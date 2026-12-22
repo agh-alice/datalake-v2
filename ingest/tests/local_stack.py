@@ -237,6 +237,7 @@ def _die_part_way(args: dict) -> None:
 
     LocalLake(Path(args["root"])).install(setattr)
     pipeline._now = retention._now = lambda: datetime.fromisoformat(args["now"])
+    retention.BATCH_SIZE = 7  # so that there are several batches to die in
     reached = 0
 
     def is_the_moment(where: str) -> bool:

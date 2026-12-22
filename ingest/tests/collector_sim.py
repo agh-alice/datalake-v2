@@ -280,8 +280,11 @@ class Ledger:
                     else older.get(name)
                     for name, value in row.items()
                 }
-                if merged["job_id"] is not None:
-                    result[job_id] = merged
+                # The lake may also have an event that is neither the last one
+                # written nor the last one the replica had.
+                times = [row["last_update"] for row in (lake, older) if row.get("last_update")]
+                if times:
+                    result[job_id] = {**merged, "job_id": job_id, "site": row["site"], "last_update": max(times)}
         return kept
 
 
