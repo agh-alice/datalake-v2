@@ -104,6 +104,10 @@ KUBECTL = r"""#!/bin/bash
 echo "$*" >> "$STUB/calls"
 if [ -e "$STUB/fails" ] && grep -q -F -f "$STUB/fails" <<<"$*"; then echo "Error from server" >&2; exit 1; fi
 case "$*" in
+  # The pod that looks into the bucket: from which attempt on is it content?
+  *metadata.uid*) cat > /dev/null; echo x >> "$STUB/looks"; [ "$(wc -l < "$STUB/looks")" -lt "$(cat "$STUB/good-from" 2>/dev/null || echo 99)" ] || echo uid ;;
+  *"get backup.postgresql.cnpg.io/x"*status.phase*) cat "$STUB/backup-phase" 2>/dev/null ;;
+  *pod*status.phase*) echo Succeeded ;;
   *" -f -"*) cat >> "$STUB/stdin"; echo --- >> "$STUB/stdin"; [[ "$*" != *"-o name"* ]] || echo backup.postgresql.cnpg.io/x ;;
   *currentPrimary*) echo db-1 ;;
   *parameters.barmanObjectName*) cat "$STUB/store" ;;
@@ -231,6 +235,24 @@ class Order(unittest.TestCase):
         self.assertEqual(run.returncode, 1)
         self.assertIn("none after 6 hours", run.stderr)
         self.assertEqual((self.stub / "stdin").read_text().count("kind: Backup"), 1)
+
+    def test_verify_replaces_a_base_backup_that_began_too_early(self):
+        """Both databases, 2026-12-22: Barman said DONE, the first WAL file was missing."""
+        self.git("catalog")
+        self.answer(last="2026-12-22T18:01:31Z", good_from="2", backup_phase="completed")
+        run = self.run_it("verify", "catalog")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("asked for a newer base backup (1 of 3)", run.stdout)
+        self.assertIn("catalog can be restored from catalog", run.stdout)
+        self.assertEqual((self.stub / "stdin").read_text().count("kind: Backup"), 1)
+
+    def test_verify_gives_up_when_newer_ones_do_not_help(self):
+        self.git("catalog")
+        self.answer(last="2026-12-22T18:01:31Z", backup_phase="completed")
+        run = self.run_it("verify", "catalog")
+        self.assertEqual(run.returncode, 1)
+        self.assertNotIn("can be restored", run.stdout)
+        self.assertEqual((self.stub / "stdin").read_text().count("kind: Backup"), 3)
 
     def test_the_alert_by_hand_goes_only_after_the_proof(self):
         self.git("catalog")

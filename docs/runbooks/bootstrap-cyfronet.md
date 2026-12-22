@@ -603,6 +603,9 @@ hack/db-backups.sh verify landing
   first base backup, has the database finish another WAL file, and then looks into the
   bucket whether there is an unbroken way from the one to the other. **Until it says so
   there is no backup**, whatever else looks green. It can be started again at any time.
+  The first base backup usually does not pass: it begins at the last checkpoint, before
+  the first file of the archive. `verify` then asks for newer ones, up to three times,
+  five to ten minutes each (2026-12-22: `catalog` needed one, `landing` two).
   `DatabaseHasNoBackup` fires until the first base backup is complete.
 - Check the metrics: in Prometheus none of the backup alerts is pending after an hour.
   They were written from the sources and have never seen the live metrics;
