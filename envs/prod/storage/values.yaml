@@ -201,7 +201,9 @@ landingDb:
 # (docs/src/backup.md at release-1.30).
 #
 # OFF, and it must stay off until the platform team has installed the plugin in
-# cnpg-system: without it the operator stops reconciling a Cluster that names it.
+# cnpg-system: the Cluster's CRD calls it "a plugin that need to be loaded for
+# this cluster to be reconciled", so expect the operator to stop looking after a
+# Cluster that names a missing one.
 # Switching it on restarts every instance once (a sidecar is added) and has its
 # own hazard: PostgreSQL keeps every WAL file it could not archive, so an S3
 # that refuses writes fills the primary's volume. `catalog` has only 5Gi. The

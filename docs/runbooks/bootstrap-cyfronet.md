@@ -644,8 +644,8 @@ cutover of the ML consumer: it fails while anything is still served as such a NU
 ### 8.7 What was tested, and what only the real server can show
 
 Tested 2026-12-22 with the release binaries, no cluster: Lakekeeper 0.12.2,
-SeaweedFS 4.59 as the S3 server, PostgreSQL 16, Trino 480 started with the catalog
-files this chart renders, pyiceberg 0.11.1. That covers `ensure`, `verify`,
+SeaweedFS 4.59 as the S3 server, PostgreSQL 16.16, Trino 480 (on Java 25) started with
+the catalog files this chart renders, pyiceberg 0.11.1. That covers `ensure`, `verify`,
 `rotate-keys` followed by revoking the old key, a read-only key, a missing key, a
 missing warehouse, and `apply-views` on a day-one table. Barman 3.20.1 (the version
 in the plugin's image) archived, backed up and restored a PostgreSQL 16 against the
@@ -656,7 +656,8 @@ the checksum headers of each client (Lakekeeper's own cannot be switched off),
 multi-object delete with or without `Content-MD5`, multipart uploads of large
 files, its limits and throttling, TLS, and how its keys and buckets are separated.
 Step 4 tries the first two. Not tested anywhere: the backup plugin inside
-CloudNativePG, and Lakekeeper's upgrade in the cluster.
+CloudNativePG (Barman was called directly), the ML extraction against a warehouse
+with static keys, and Lakekeeper's upgrade in the cluster.
 
 ## Trino sizing note (resolved, kept for history)
 
