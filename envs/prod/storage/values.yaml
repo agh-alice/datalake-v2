@@ -346,3 +346,7 @@ lakekeeper:
   # never renders either -- confirmed by inspecting the chart's own
   # values.yaml comment for that field, not just the empty-diff render.
   # Namespace-only confirmed; Step 1 does not block this chart.
+
+# Who may connect to this tier's pods (templates/network-policies.yaml).
+networkPolicies:
+  enabled: true

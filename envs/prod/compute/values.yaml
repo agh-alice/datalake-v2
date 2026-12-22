@@ -290,3 +290,7 @@ trino:
     # scope).
     tpch: null
     tpcds: null
+
+# Who may connect to this tier's pods (templates/network-policies.yaml).
+networkPolicies:
+  enabled: true

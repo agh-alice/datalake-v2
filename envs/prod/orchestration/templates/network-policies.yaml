@@ -1,0 +1,25 @@
+{{- /* Nothing here serves other pods; only Prometheus scrapes. The echo receiver
+exists on kind only and is what Alertmanager posts to. See the storage chart's
+network-policies.yaml. */}}
+{{- if .Values.networkPolicies.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: datalake-orchestration
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: from-monitoring
+  namespace: datalake-orchestration
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+{{- end }}

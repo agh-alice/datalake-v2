@@ -1,0 +1,28 @@
+{{- /* Trino has no authentication: whoever reaches it reads `landing` as
+landing_ro, and later the lake. Only our own workflows may. See the storage
+chart's network-policies.yaml. */}}
+{{- if .Values.networkPolicies.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: datalake-compute
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trino
+  namespace: datalake-compute
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    # coordinator and (future) workers among themselves, and our workflows
+    - from:
+        - podSelector: {}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
+      ports: [{port: 8080, protocol: TCP}]
+{{- end }}

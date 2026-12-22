@@ -1,0 +1,93 @@
+{{- /*
+Who may connect to the databases and the Iceberg catalog. Nothing else in the
+cluster may: Lakekeeper runs without authentication (allow-all) and will hold
+the lake's S3 keys, so the network is what protects it.
+
+Written from the connections observed live (Cilium Hubble, 2026-12-22) plus the
+ones that only happen in bad moments: a new replica being cloned (CNPG's job
+pods carry `cnpg.io/cluster` too), a failover, a migration hook. Kubelet probes
+come from the node itself and are always allowed by Cilium. Ingress only: what
+these pods may reach is not restricted.
+*/}}
+{{- if .Values.networkPolicies.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: datalake-storage
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: databases
+  namespace: datalake-storage
+spec:
+  podSelector:
+    matchExpressions: [{key: cnpg.io/cluster, operator: Exists}]
+  policyTypes: [Ingress]
+  ingress:
+    # replication, cloning, instance-to-instance status
+    - from:
+        - podSelector:
+            matchExpressions: [{key: cnpg.io/cluster, operator: Exists}]
+      ports: [{port: 5432, protocol: TCP}, {port: 8000, protocol: TCP}]
+    # the CloudNativePG operator
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cnpg-system}}
+      ports: [{port: 5432, protocol: TCP}, {port: 8000, protocol: TCP}]
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+      ports: [{port: 9187, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: landing-clients
+  namespace: datalake-storage
+spec:
+  podSelector:
+    matchLabels: {cnpg.io/cluster: {{ .Values.landingDb.name }}}
+  policyTypes: [Ingress]
+  ingress:
+    # Trino; ingest, retention and the MLClient collector
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-compute}}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
+      ports: [{port: 5432, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: catalog-clients
+  namespace: datalake-storage
+spec:
+  podSelector:
+    matchLabels: {cnpg.io/cluster: {{ .Values.lakekeeperDb.name }}}
+  policyTypes: [Ingress]
+  ingress:
+    # Lakekeeper and its migration hook, both named `lakekeeper`
+    - from:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: lakekeeper}}
+      ports: [{port: 5432, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lakekeeper
+  namespace: datalake-storage
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: lakekeeper}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-compute}}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
+      ports: [{port: 8181, protocol: TCP}]
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+      ports: [{port: 9000, protocol: TCP}]
+{{- end }}
