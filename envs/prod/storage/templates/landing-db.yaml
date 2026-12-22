@@ -1,13 +1,20 @@
 # Landing DB replacing the RAID0 VM (design D7). max_connections deliberately
 # low: the historical multi-client scaling attempts DDoSed Postgres (E6).
 #
+# The Cluster's name is `.Values.landingDb.name` (production: `landing`, NOT
+# the old `mon-data` -- see values.yaml); the PostgreSQL database inside is
+# still `mon_data`. Memory, PostgreSQL parameters and the read-only role are
+# all values-driven (values.yaml `landingDb`, per-environment overrides in
+# values-kind.yaml) -- the July design brief's tuning, never container
+# defaults again.
+#
 # Plan 5 Task 1: retargeted from the old umbrella chart's dedicated
 # `landing-db` namespace to `datalake-storage` (platform-owned, one of the
 # three tenant namespaces -- Plan 5's storage tier).
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
-  name: mon-data
+  name: {{ .Values.landingDb.name }}
   namespace: datalake-storage
   # Rollback-hazard fix (docs/runbooks/bootstrap-cyfronet.md §3): the
   # platform's ApplicationSet arms `syncPolicy.automated: {prune: true,
@@ -55,12 +62,68 @@ spec:
   postgresql:
     parameters:
       max_connections: {{ .Values.landingDb.maxConnections | quote }}
+      # Tuning (July design brief, deliverables/2026-07-12-cyfronet-cluster-
+      # requirements.md, "PostgreSQL configuration"), values-driven so each
+      # environment scales it to its own pod memory limit -- values.yaml
+      # `landingDb.parameters` carries the per-parameter rationale, and
+      # hack/tests/test_postgres_sizing.py renders every environment and
+      # fails if shared_buffers is not comfortably below the memory limit.
+      # Every value reaches PostgreSQL as a string (an unquoted `off` in
+      # values would be YAML boolean false): a non-string fails the render.
+      #
+      # synchronous_commit: "off" is set on THIS (landing) cluster ONLY --
+      # the catalog DB keeps the durable default -- and it is deliberate
+      # (owner history + July brief, 2026-07-12). Trade-off: a COMMIT is
+      # acknowledged before its WAL is flushed, so a crash (local flush
+      # delayed by up to 3 x wal_writer_delay = 600ms at the default) or a
+      # failover to a replica that was still behind (asynchronous streaming)
+      # can lose the last few seconds of commits. It never corrupts the
+      # database. Acceptable here because everything in the landing tables
+      # (JDL, job status, trace) is refetchable from JAliEn; in exchange no
+      # commit waits for an fsync on the network-attached cinder-perf volume.
+      # Do NOT copy this setting to a database that holds the only copy of
+      # its data (the catalog DB does not carry it).
+      {{- range $key, $value := .Values.landingDb.parameters }}
+      {{- if not (kindIs "string" $value) }}
+      {{- fail (printf "landingDb.parameters.%s must be a string, got %s (%v) -- quote it: an unquoted off/on/yes/no is a YAML boolean and a bare 0.9 a float" $key (kindOf $value) $value) }}
+      {{- end }}
+      {{ $key }}: {{ $value | quote }}
+      {{- end }}
       # E4 (XID wraparound) protection is monitoring, not tuning: the LandingDBXidAgeHigh
       # alert (Task 6 / design D11) + CNPG's exported cnpg_pg_database_xid_age metric.
   bootstrap:
     initdb:
       database: mon_data
       owner: mon_user
+  # Read-only role for Trino's `landing` catalog, declared here instead of
+  # created by hand-run SQL: provisioning the Secret is enough.
+  # Verified 2026-12-22 against CloudNativePG's declarative-role docs and
+  # the 1.30 API reference (docs/src/declarative_role_management.md,
+  # cloudnative-pg.v1.md#roleconfiguration, release-1.30) and against the
+  # live CRD of the operator kind runs: `login` has NO default (a role
+  # without it cannot connect, so it is set explicitly), `ensure` defaults to
+  # `present`, `inRoles` takes existing roles (pg_read_all_data is built in
+  # since PostgreSQL 14 and covers every current and future table, which
+  # replaces the old per-table GRANT/ALTER DEFAULT PRIVILEGES), and
+  # `passwordSecret` is a LocalObjectReference (name only) to a Secret in
+  # THIS namespace of type kubernetes.io/basic-auth whose `username` equals
+  # the role name -- that Secret is the ExternalSecret `{{ .Values.landingDb.readOnlyRole.secret }}` in
+  # templates/external-secrets.yaml (labelled cnpg.io/reload so a rotated
+  # password applies immediately). CNPG periodically reconciles the role
+  # back to this spec, so manual ALTER ROLE drift does not survive.
+  # If the Secret does not exist yet the Cluster still comes up healthy; the
+  # role is reported under status.managedRolesStatus.cannotReconcile until
+  # it does.
+  managed:
+    roles:
+      - name: {{ .Values.landingDb.readOnlyRole.name }}
+        ensure: present
+        comment: Trino landing catalog (read-only; password from Secret {{ .Values.landingDb.readOnlyRole.secret }})
+        login: true
+        inRoles:
+          - pg_read_all_data
+        passwordSecret:
+          name: {{ .Values.landingDb.readOnlyRole.secret }}
   # Plan 5 Task 3 Step 5: enablePodMonitor (CNPG's deprecated built-in
   # toggle) retired here -- it cannot carry `release: monitoring`, the
   # platform Prometheus's only adoption gate (values.yaml's `monitoring`

@@ -34,7 +34,7 @@ spec:
         # Plan 5 Task 1 review fix: this expr carried no selector at all --
         # written when we owned the whole cluster. On the shared platform
         # cluster, bare `cnpg_pg_database_xid_age` matches every tenant's
-        # CNPG database, not just ours. Scoped to mon-data specifically,
+        # CNPG database, not just ours. Scoped to the landing cluster specifically,
         # same job-label shape already verified live for
         # cnpg_pg_replication_streaming_replicas below (`job` =
         # "<namespace>/<cluster>", the CNPG Prometheus exporter's
@@ -45,11 +45,11 @@ spec:
         # CNPGClusterUnhealthy treatment for consistency, though this alert
         # has no identity-collision partner of its own.
         - alert: LandingDBXidAgeHigh
-          expr: max by (namespace, job) (cnpg_pg_database_xid_age{namespace="datalake-storage", job="datalake-storage/mon-data"}) > 1000000000
+          expr: max by (namespace, job) (cnpg_pg_database_xid_age{namespace="datalake-storage", job="datalake-storage/{{ .Values.landingDb.name }}"}) > 1000000000
           for: 30m
           labels:
             severity: critical
-            cluster: mon-data
+            cluster: {{ .Values.landingDb.name }}
           annotations:
             summary: Landing DB transaction-ID age approaching wraparound
             description: >-
@@ -66,12 +66,12 @@ spec:
         # per-cluster. A cascading-free CNPG cluster's replica pods always report 0
         # (nothing streams downstream of a replica) and a single-instance cluster has
         # no replicas by design -- the original `< 1` expr fired on every healthy
-        # replica pod and on kind's deliberately single-instance mon-data. Fixed by
+        # replica pod and on kind's deliberately single-instance landing cluster. Fixed by
         # taking the max across each cluster's pods (the primary's count is the
         # cluster's true streaming-replica count) and comparing against a
         # values-driven threshold (instances - 1), rendered only when the cluster is
         # actually configured for HA (instances > 1) -- on kind, landingDb.instances
-        # is 1 (values-kind.yaml), so this block is intentionally absent for mon-data.
+        # is 1 (values-kind.yaml), so this block is intentionally absent for the landing cluster.
         #
         # Deviation from plan: cnpg_pg_replication_streaming_replicas carries no
         # `cluster` label (verified live via Prometheus /api/v1/series -- only
@@ -85,11 +85,16 @@ spec:
         # Plan 5 Task 1 fix (forced by the namespace retarget, not new alert
         # logic): both CNPG clusters now live in the SAME namespace
         # (datalake-storage, templates/{landing-db,lakekeeper-db}.yaml) --
-        # `namespace=` alone can no longer tell mon-data's pods from
-        # lakekeeper-db's. Switched to the `job` label instead, using the
+        # `namespace=` alone can no longer tell the landing cluster's pods from
+        # the catalog cluster's. Switched to the `job` label instead, using the
         # exact "<namespace>/<cluster>" shape this same comment already
-        # documented as verified live -- `job="datalake-storage/mon-data"`
-        # and `job="datalake-storage/lakekeeper-db"` respectively. Not
+        # documented as verified live -- `job="datalake-storage/<landing name>"`
+        # and `job="datalake-storage/<catalog name>"` respectively (the cluster
+        # names are values: landingDb.name / lakekeeperDb.name; production:
+        # `landing` / `catalog`, renamed 2026-12-22 from `mon-data` /
+        # `lakekeeper-db` -- every selector, label and summary below is
+        # templated from them, and hack/kind-verify.sh checks the selectors
+        # against live `job` labels). Not
         # re-verified live against the prod tenant cluster (no cluster
         # access from this task); flagging that as a Task 3 (monitoring
         # integration) follow-up check once PrometheusRules actually sync.
@@ -103,20 +108,20 @@ spec:
         # alert and which summary won was unspecified. Fixed two ways: (1)
         # aggregate `by (namespace, job)` instead of `by (namespace)` alone
         # so `job` survives into the alert's own label set; (2) add a
-        # static `cluster` label (`mon-data` / `lakekeeper-db`) so a human
+        # static `cluster` label (the cluster's name) so a human
         # reading the alert in Slack doesn't have to parse a job string to
         # know which database degraded. Selectors themselves are unchanged.
         {{- if gt (int .Values.landingDb.instances) 1 }}
         - alert: CNPGClusterUnhealthy
-          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/mon-data"}) < {{ sub (int .Values.landingDb.instances) 1 }}
+          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/{{ .Values.landingDb.name }}"}) < {{ sub (int .Values.landingDb.instances) 1 }}
           for: 15m
           labels:
             severity: critical
-            cluster: mon-data
+            cluster: {{ .Values.landingDb.name }}
           annotations:
-            summary: CNPG cluster mon-data has fewer streaming replicas than expected
+            summary: CNPG cluster {{ .Values.landingDb.name }} has fewer streaming replicas than expected
             description: >-
-              cnpg_pg_replication_streaming_replicas (max across mon-data's pods,
+              cnpg_pg_replication_streaming_replicas (max across {{ .Values.landingDb.name }}'s pods,
               i.e. the primary's view) has been below
               {{ sub (int .Values.landingDb.instances) 1 }} for 15m -- HA is
               degraded. E5 was the RAID0-over-4-volumes VM with zero redundancy
@@ -125,15 +130,15 @@ spec:
         {{- end }}
         {{- if gt (int .Values.lakekeeperDb.instances) 1 }}
         - alert: CNPGClusterUnhealthy
-          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/lakekeeper-db"}) < {{ sub (int .Values.lakekeeperDb.instances) 1 }}
+          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/{{ .Values.lakekeeperDb.name }}"}) < {{ sub (int .Values.lakekeeperDb.instances) 1 }}
           for: 15m
           labels:
             severity: critical
-            cluster: lakekeeper-db
+            cluster: {{ .Values.lakekeeperDb.name }}
           annotations:
-            summary: CNPG cluster lakekeeper-db has fewer streaming replicas than expected
+            summary: CNPG cluster {{ .Values.lakekeeperDb.name }} has fewer streaming replicas than expected
             description: >-
-              cnpg_pg_replication_streaming_replicas (max across lakekeeper-db's
+              cnpg_pg_replication_streaming_replicas (max across {{ .Values.lakekeeperDb.name }}'s
               pods, i.e. the primary's view) has been below
               {{ sub (int .Values.lakekeeperDb.instances) 1 }} for 15m -- HA is
               degraded. E5 was the RAID0-over-4-volumes VM with zero redundancy

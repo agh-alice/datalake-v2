@@ -26,6 +26,12 @@
 externalSecrets:
   enabled: true
 
+# Chart-wide values (visible to the trino subchart as .Values.global). The
+# landing cluster's name: MUST equal envs/prod/storage/values.yaml's
+# `landingDb.name` (enforced by hack/tests/test_cluster_names.py).
+global:
+  landingDbCluster: landing
+
 trino:
   # fullnameOverride pins the in-cluster Service name to a short,
   # predictable "trino" regardless of whatever Helm release name Task 4/5
@@ -211,19 +217,28 @@ trino:
     # -- which values.yaml, being plain (non-templated) data, cannot do
     # conditionally on its own -- actually avoids that.
     #
-    # PostgreSQL federation -> the CNPG landing cluster `mon-data`
-    # (envs/prod/storage/templates/landing-db.yaml), namespace retargeted
-    # from `mon-data-rw.landing-db.svc` to `mon-data-rw.datalake-storage.svc`
-    # (Plan 5 Task 1's namespace merge). Read-only role `trino_ro` --
-    # provisioning mechanism (hack/kind-up.sh on kind; an ExternalSecret +
-    # a one-time role-creation step on the prod tenant cluster) is Task 3's
-    # job, unchanged here. `${ENV:...}` is Trino's own secrets-substitution
+    # PostgreSQL federation -> the CNPG landing cluster (named by
+    # `global.landingDbCluster` below = envs/prod/storage's `landingDb.name`;
+    # production: `landing`, renamed 2026-12-22 from `mon-data` -- see the
+    # storage chart's values.yaml for why), service `<name>-rw` in namespace
+    # datalake-storage (Plan 5 Task 1's namespace merge). The host is
+    # rendered through the trino chart's own `tpl` of catalog properties
+    # (verified against the pulled chart's templates/configmap-catalog.yaml),
+    # reading the chart-wide `global` value, so the cluster name is ONE value
+    # in this chart; hack/tests/test_cluster_names.py fails if it ever
+    # differs from the storage chart's. Database `mon_data` is unchanged.
+    #
+    # Read-only role `landing_ro`, created declaratively by the landing
+    # Cluster itself (envs/prod/storage/templates/landing-db.yaml,
+    # spec.managed.roles); its credentials are the `landing-ro` Secret
+    # (templates/external-secrets.yaml, same remote key the storage tier
+    # reads for CNPG). `${ENV:...}` is Trino's own secrets-substitution
     # syntax (re-verified above against 480's docs), resolved from the
     # envFrom-injected LANDING_RO_USER/LANDING_RO_PASSWORD env vars at
     # property-load time -- no plaintext password in this file.
     landing: |
       connector.name=postgresql
-      connection-url=jdbc:postgresql://mon-data-rw.datalake-storage.svc:5432/mon_data
+      connection-url=jdbc:postgresql://{{ .Values.global.landingDbCluster }}-rw.datalake-storage.svc:5432/mon_data
       connection-user=${ENV:LANDING_RO_USER}
       connection-password=${ENV:LANDING_RO_PASSWORD}
     # Intent: remove the chart's default demo catalogs (tpch, tpcds). Works

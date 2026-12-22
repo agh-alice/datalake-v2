@@ -10,6 +10,11 @@
 #
 # Plan 5 Task 1: retargeted from the old umbrella chart's `argo-workflows`
 # namespace to `datalake-orchestration` (Plan 5's orchestration tier).
+#
+# The whole file is gated by `.Values.ingest.enabled` (values.yaml): off in
+# production until S3 exists, on in kind. One value gates all three
+# CronWorkflows here and the `ingest-env` ExternalSecret they consume.
+{{- if .Values.ingest.enabled }}
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: CronWorkflow
@@ -164,3 +169,4 @@ spec:
           args: ["run-trino-maintenance"]
           resources:
             {{- toYaml .Values.ingest.resources.trinoMaintenance | nindent 12 }}
+{{- end }}

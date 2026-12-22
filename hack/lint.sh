@@ -5,15 +5,6 @@ KC_FLAGS=(-strict -ignore-missing-schemas -summary
   -schema-location default
   -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json')
 
-# Plan 5 Task 4 review finding (TDD constraint applies to Python changes
-# generally, not just ingest/**): hack/jdl_fixture_fields.py's pure
-# functions, plus the HAND_AUTHORED-vs-seed-fixture.sh drift guard,
-# hack/tests/test_jdl_fixture_fields.py -- runs with no cluster, stdlib
-# unittest only (no pytest dependency, matching tools/tests' own
-# precedent), so it belongs ahead of the cluster-dependent gates below.
-echo "== hack/ unit tests =="
-python3 -m unittest discover -s hack/tests
-
 # Plan 5: chart/ no longer exists -- split into three standalone tier
 # charts (Task 1), each with remote Helm dependencies (Task 2: Lakekeeper,
 # Trino). Chart.lock is committed; the fetched charts/*.tgz is gitignored
@@ -29,6 +20,24 @@ for tier in "${TIERS[@]}"; do
     helm dependency build "$chart_dir" >/dev/null
   fi
 done
+
+# Plan 5 Task 4 review finding (TDD constraint applies to Python changes
+# generally, not just ingest/**): hack/jdl_fixture_fields.py's pure
+# functions, plus the HAND_AUTHORED-vs-seed-fixture.sh drift guard,
+# hack/tests/test_jdl_fixture_fields.py -- runs with no cluster, stdlib
+# unittest (no pytest dependency, matching tools/tests' own precedent;
+# the render-level tests add PyYAML), so it belongs ahead of the
+# cluster-dependent gates below.
+#
+# 2026-12-22: the same discover run now also holds the render-level tests
+# (hack/tests/test_postgres_sizing.py, test_cluster_names.py,
+# test_landing_ro_role.py, test_ingest_gate.py): they `helm template` every
+# environment, so this block moved to AFTER `helm dependency build` -- a
+# fresh clone/CI runner has no charts/*.tgz before that step. They need
+# PyYAML (`python3 -c 'import yaml'`; .github/workflows/lint.yaml installs
+# it) and fail, never skip, when helm or a dependency is missing.
+echo "== hack/ unit + render tests =="
+python3 -m unittest discover -s hack/tests
 
 echo "== seam gate: every namespaced object, every deployed render state (Global Constraints) =="
 # compute:values-lake.yaml is a distinct RENDER STATE, not a fourth chart --
@@ -50,7 +59,9 @@ hack/check-seam.sh envs/prod/storage envs/prod/compute envs/prod/orchestration \
   "envs/prod/compute:values-lake.yaml" \
   envs/prod/storage:values-kind.yaml \
   envs/prod/compute:values-kind.yaml \
-  envs/prod/orchestration:values-kind.yaml
+  envs/prod/orchestration:values-kind.yaml \
+  "envs/prod/compute:values-kind.yaml,values-kind-s3.yaml" \
+  "envs/prod/orchestration:values-kind.yaml,values-kind-s3.yaml"
 
 # 2026-08-07 finding: every render below used to omit -n/--namespace, so
 # any object rendered via bare `.Release.Namespace` (a subchart
@@ -72,8 +83,19 @@ for tier in "${TIERS[@]}"; do
   echo "== helm template + kubeconform ($tier, prod values) =="
   helm template "$chart_dir" -f "$chart_dir/values.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
   if [ -f "$chart_dir/values-kind.yaml" ]; then
-    echo "== helm template + kubeconform ($tier, kind values) =="
-    helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-kind.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
+    # kind's real state: values-kind.yaml plus, where the chart has one, the
+    # S3-stand-in overlay (values-kind-s3.yaml -- compute's `lake` catalog,
+    # orchestration's ingest gate). `hack/kind-up.sh --no-s3` deploys the
+    # same without that overlay, rendered separately below.
+    kind_files=(-f "$chart_dir/values.yaml" -f "$chart_dir/values-kind.yaml")
+    if [ -f "$chart_dir/values-kind-s3.yaml" ]; then
+      echo "== helm template + kubeconform ($tier, kind values + S3 stand-in overlay) =="
+      helm template "$chart_dir" "${kind_files[@]}" -f "$chart_dir/values-kind-s3.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
+      echo "== helm template + kubeconform ($tier, kind values, --no-s3 mode) =="
+    else
+      echo "== helm template + kubeconform ($tier, kind values) =="
+    fi
+    helm template "$chart_dir" "${kind_files[@]}" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
   fi
   if [ -f "$chart_dir/values-lake.yaml" ]; then
     echo "== helm template + kubeconform ($tier, lake values -- the conditional G2 state) =="

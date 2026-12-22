@@ -55,6 +55,19 @@ externalSecrets:
 # cluster, labelled release: monitoring, selecting on `cnpg.io/cluster`
 # (the exact selector CNPG's own manual-PodMonitor doc example uses).
 lakekeeperDb:
+  # THE name of Lakekeeper's CNPG Cluster (templates/lakekeeper-db.yaml),
+  # and from it: services `<name>-rw`/`-ro`, the `<name>-app` credentials
+  # secret, the PodMonitor name (Prometheus `job` label
+  # `datalake-storage/<name>`), the alert job= selectors and `cluster`
+  # labels. Not `lakekeeper-db`: the old `lakekeeper-db` Cluster exists on
+  # the production cluster, is broken, and may only be deleted with the
+  # owner's consent -- a new name lets the deployment create a fresh
+  # cluster beside it (2026-12-22). The literals below under
+  # `lakekeeper.externalDatabase` (host_read/host_write/userSecret/
+  # passwordSecret) cannot be derived from this value -- the Lakekeeper
+  # subchart does not tpl them -- so hack/tests/test_cluster_names.py
+  # fails if they stop pointing at this cluster.
+  name: catalog
   instances: 2
   storageSize: 5Gi
   # Plan 5 Task 3 Step 1: durable Cinder class, confirmed live (2026-08-06,
@@ -75,37 +88,85 @@ lakekeeperDb:
     limits: {memory: 1Gi}
 
 landingDb:
+  # THE name of the landing CNPG Cluster (templates/landing-db.yaml); every
+  # derived name follows it -- see lakekeeperDb.name above for the full list
+  # and for why production does not use the old `mon-data`. The PostgreSQL
+  # DATABASE inside stays `mon_data` (bootstrap.initdb), unchanged.
+  name: landing
   instances: 3
-  # 40Gi, not the plan's original 25Gi: cinder-perf cannot expand today
-  # (allowVolumeExpansion: false, live-verified), so start-small-then-grow
-  # isn't available -- 40Gi is sized for the full working set up front.
-  # 25Gi becomes correct again if/when the platform flips
-  # allowVolumeExpansion on cinder-perf (posted to issue #3) -- purely a
-  # values change, but only right up until the first PVC actually exists;
-  # storage.size shrinks are rejected by the CNPG/Cinder stack once a
-  # volume is provisioned at 40Gi.
-  storageSize: 40Gi
+  # 100Gi per instance, sized from the July design brief
+  # (deliverables/2026-07-12-cyfronet-cluster-requirements.md, "Projected at
+  # production scale": "Storage 100 Gi/instance (14-day retention keeps it
+  # bounded; gen-1's whole backlog was 22 GB)"). This is the ONE sizing
+  # decision that cannot be revisited later: cinder-perf cannot expand
+  # (allowVolumeExpansion: false, live-verified 2026-08-06) and a shrink is
+  # rejected once a volume exists, so it is sized for the full working set
+  # up front. (History: 25Gi in the first plan, 40Gi in Plan 5; both were
+  # below the brief's number.) 3 x 100Gi = 300Gi of the tenant's block
+  # storage -- confirm the datalake-storage ResourceQuota covers it before
+  # the first sync (not verifiable from this repo).
+  storageSize: 100Gi
   storageClass: cinder-perf
   maxConnections: "60"
-  # cyfronet-cluster-requirements.md's only WRITTEN sizing evidence for
-  # this database is "request 4 GiB / limit 8 GiB each (shared_buffers 2
-  # GiB) -- the working set is ~10 GB total data" -- that estimate predates
-  # the tenant-quota renegotiation but is still the only real-workload
-  # sizing basis in the repo (kind's 59 MiB idle figure is a single-
-  # instance fixture-scale measurement, not evidence about the production
-  # working set under max_connections=60 and real ingestion). Landed at
-  # half that doc's number, not the kind figure: with synchronous_commit
-  # left at its CNPG/Postgres default (not yet tuned per that doc's Part 1
-  # -- out of this task's scope), per-backend memory + shared_buffers + WAL
-  # buffers under real load is what gets OOMKilled, and unlike CPU
-  # (unlimited here, matching this repo's no-cpu-limit convention -- see
-  # templates/echo-receiver.yaml), a memory LIMIT breach is a hard failure.
-  # 3 x 4Gi limit = 12Gi, one quarter of the storage tier's 48Gi quota --
-  # comfortable headroom either way; this is a case for erring toward the
-  # doc's number, not away from it.
+  # Memory: request 4Gi / limit 8Gi per instance -- the July brief's figure
+  # ("mon-data CNPG x3: request 4 GiB / limit 8 GiB each (shared_buffers
+  # 2 GiB) -- the working set is ~10 GB total data; generous"). Plan 5 had
+  # landed at half of that (2Gi/4Gi) while leaving PostgreSQL on container
+  # defaults; the two belong together: the parameters below are sized from
+  # THIS limit, and hack/tests/test_postgres_sizing.py fails if
+  # shared_buffers is not comfortably below it in ANY environment (a
+  # PostgreSQL whose shared_buffers approaches its memory limit is
+  # OOM-killed or refuses to start, and CNPG then loops on it). CPU: no
+  # limit, per this repo's convention (templates/echo-receiver.yaml).
+  # 3 x 8Gi limit = 24Gi, plus the catalog DB's 2 x 1Gi: confirm against the
+  # storage tier's memory quota (not verifiable from this repo).
   resources:
-    requests: {cpu: 500m, memory: 2Gi}
-    limits: {memory: 4Gi}
+    requests: {cpu: 500m, memory: 4Gi}
+    limits: {memory: 8Gi}
+  # PostgreSQL tuning -- NEVER container defaults again (owner history,
+  # 2026-07-12: gen-1 ran on defaults until a CERN-assisted rescue; the
+  # brief calls the CR's bare max_connections "the exact mistake repeated
+  # declaratively"). Rationale per parameter, all sized from the 8Gi limit
+  # above; every value MUST be a string (an unquoted `off` is YAML boolean
+  # false and would reach PostgreSQL as "false" -- the template fails the
+  # render on a non-string) and every size MUST carry a unit (bare numbers
+  # mean 8kB blocks / kB / MB depending on the parameter).
+  #   shared_buffers          25% of the limit (the brief: "2 GiB at the 8 GiB limit")
+  #   effective_cache_size    62.5% of the limit (brief: 60-75%); planner hint only, allocates nothing
+  #   work_mem                32MB (brief: 16-64MB). Per sort, per connection: 60 connections
+  #                           x 32MB is already ~2GB worst case; gen-1's 1GB was sized for the
+  #                           monolithic ETL's giant sorts and is a foot-gun here
+  #   max_wal_size            4GB (brief: 2-4GB), with checkpoint_completion_target 0.9: fewer,
+  #                           smoother checkpoints under the sustained update load
+  #   autovacuum_*            the tables are update-heavy (9.5 B lifetime updates): scale factor
+  #                           0.05 (default 0.2) vacuums job_info/trace before dead tuples pile
+  #                           up, 6 workers (default 3) so the big tables do not starve the
+  #                           small ones. Candidate for the first-month review: with the default
+  #                           autovacuum_vacuum_cost_limit the workers share one I/O budget
+  #                           (docs/runbooks/first-month-right-sizing.md, "Autovacuum lag").
+  #   synchronous_commit     "off" -- landing DB ONLY, deliberate; see the comment on the
+  #                           Cluster itself (templates/landing-db.yaml)
+  parameters:
+    shared_buffers: "2GB"
+    effective_cache_size: "5GB"
+    work_mem: "32MB"
+    max_wal_size: "4GB"
+    checkpoint_completion_target: "0.9"
+    synchronous_commit: "off"
+    autovacuum_max_workers: "6"
+    autovacuum_vacuum_scale_factor: "0.05"
+  # Read-only role for Trino's `landing` catalog, created DECLARATIVELY by
+  # the Cluster (spec.managed.roles) -- no out-of-band SQL. `name` is the
+  # PostgreSQL role; `secret` is the kubernetes.io/basic-auth Secret CNPG
+  # reads its password from (same namespace as the Cluster), materialised
+  # by templates/external-secrets.yaml from the remote key of the same
+  # name in the `datalake` ClusterSecretStore. Provisioning that remote
+  # secret is all that is needed. Membership in pg_read_all_data gives
+  # SELECT on every current and future table (replaces the old
+  # per-table GRANT/ALTER DEFAULT PRIVILEGES).
+  readOnlyRole:
+    name: landing_ro
+    secret: landing-ro
 
 # Lakekeeper's Postgres secret-store encryption key lives in Secret
 # datalake-storage/lakekeeper-pg-encryption -- created by hack/kind-up.sh on
@@ -190,23 +251,27 @@ lakekeeper:
 
   # Bundled `groundhog2k/postgres` subchart disabled; DB config uses
   # discrete host/port/database (plain values; not sensitive) plus
-  # user/password sourced from the CNPG secret `lakekeeper-db-app`
-  # (envs/prod/storage/templates/lakekeeper-db.yaml's Cluster `lakekeeper-db`,
-  # CNPG's default `<cluster-name>-app` Secret naming). Namespace retargeted
-  # from the old Application's `lakekeeper-db-rw.lakekeeper.svc` to
-  # `datalake-storage` (Plan 5 Task 1's namespace merge) -- otherwise
-  # byte-identical to the retired Application's values.
+  # user/password sourced from the CNPG secret `catalog-app`
+  # (envs/prod/storage/templates/lakekeeper-db.yaml's Cluster, named by
+  # `lakekeeperDb.name` above = `catalog`; CNPG's default `<cluster-name>-app`
+  # Secret naming). These four keys are plain literals that MUST track
+  # `lakekeeperDb.name` (`<name>-rw`, `<name>-app`): the Lakekeeper subchart
+  # does not tpl them and a parent chart cannot template a subchart's values.
+  # hack/tests/test_cluster_names.py renders the chart and fails when they
+  # drift. History: namespace retargeted from the old Application's
+  # `lakekeeper-db-rw.lakekeeper.svc` to `datalake-storage` (Plan 5 Task 1's
+  # namespace merge); renamed `lakekeeper-db` -> `catalog` 2026-12-22.
   postgresql:
     enabled: false
   externalDatabase:
     type: postgres
-    host_read: lakekeeper-db-rw.datalake-storage.svc
-    host_write: lakekeeper-db-rw.datalake-storage.svc
+    host_read: catalog-rw.datalake-storage.svc
+    host_write: catalog-rw.datalake-storage.svc
     port: 5432
     database: lakekeeper
-    userSecret: lakekeeper-db-app
+    userSecret: catalog-app
     userSecretKey: username
-    passwordSecret: lakekeeper-db-app
+    passwordSecret: catalog-app
     passwordSecretKey: password
 
   # secretBackend.type defaults to "Postgres" (Lakekeeper's internal secret

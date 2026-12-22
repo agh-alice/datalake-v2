@@ -1,13 +1,18 @@
 # Plan 5 Task 1: retargeted from the old umbrella chart's dedicated
 # `lakekeeper` namespace to `datalake-storage` (platform-owned, one of the
 # three tenant namespaces -- Plan 5's storage tier). Both CNPG clusters
-# (this one and mon-data, templates/landing-db.yaml) now share the same
+# (this one and the landing Cluster, templates/landing-db.yaml) now share the same
 # namespace -- see templates/datalake-alerts.yaml's CNPGClusterUnhealthy
-# comment for a consequence of that merge on the alert rules.
+# comment for a consequence of that merge on the alert rules. The name is
+# `.Values.lakekeeperDb.name` (production: `catalog`, NOT the old
+# `lakekeeper-db` -- values.yaml has the reason); the PostgreSQL database
+# inside stays `lakekeeper`. Sizing here is deliberately small (the catalog
+# DB commits "a handful/run") and keeps PostgreSQL's durable
+# synchronous_commit default -- the landing DB's `off` is NOT copied here.
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
-  name: lakekeeper-db
+  name: {{ .Values.lakekeeperDb.name }}
   namespace: datalake-storage
   # Rollback-hazard fix -- see templates/landing-db.yaml's identical
   # annotation for the full rationale (docs/runbooks/bootstrap-cyfronet.md
