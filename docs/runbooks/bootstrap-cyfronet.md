@@ -286,6 +286,27 @@ from the tenant cluster's own object state and from GitHub.
   `values.yaml` (`envs/prod/compute/values.yaml`'s Decision 2 comment: a
   Trino that's honestly missing one catalog is safer than one serving a
   catalog pointed at placeholder S3 values that would fail every query).
+- **A tier keeps syncing an OLD render after the ApplicationSet is created
+  or restored** (seen 2026-12-22, un-parking): the storage Application was
+  created while `environments/prod` still held the August render and
+  auto-synced it nine seconds before the hydrator pushed the new one. The
+  old render pointed Lakekeeper at a database that no longer existed, so its
+  migration hook (an Argo `Sync` hook with **no deadline**, retrying
+  `wait-for-db` up to 100 times per pass and restarting) held the operation
+  open; after it was made to fail, the Application synced the old revision
+  again instead of the new hydrated commit, while compute and orchestration
+  had taken the new one. Signs: `lakekeeper-config-envs` still names the old
+  database host; objects that exist only in the new render are absent.
+  Recovery, both in our control: (1) a new commit on `main`, which makes the
+  hydrator write a new hydrated commit (its `hydrator.metadata` records the
+  dry SHA, so every dry commit changes the branch) and gives every
+  Application a new target; (2) end the stale operation by failing its hook,
+  `kubectl -n datalake-storage patch job lakekeeper-db-migration-1
+  --type=merge -p '{"spec":{"activeDeadlineSeconds":30}}'`, which deletes
+  nothing — Argo recreates the hook itself (`before-hook-creation`).
+  Prevention: hydrate before the Applications exist, i.e. let the hydrator
+  write the new render to `environments/prod` first, then create or restore
+  the ApplicationSet.
 - **Nothing syncs at all, `environments/prod` doesn't exist:** the
   platform's ApplicationSet hasn't been switched to `sourceHydrator` yet
   (§2) — this is their side, not ours to debug further.
