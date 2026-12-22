@@ -465,7 +465,6 @@ kind: Cluster
 metadata:
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
-    cnpg.io/skipEmptyWalArchiveCheck: enabled
   name: catalog
   namespace: datalake-storage
 spec:
@@ -497,8 +496,8 @@ spec:
       isWALArchiver: true
       name: barman-cloud.cloudnative-pg.io
       parameters:
-        barmanObjectName: backup-off-catalog
-        serverName: none
+        barmanObjectName: backup-catalog
+        serverName: catalog
   postgresql:
     parameters:
       max_slot_wal_keep_size: 1GB
@@ -517,7 +516,6 @@ kind: Cluster
 metadata:
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
-    cnpg.io/skipEmptyWalArchiveCheck: enabled
   name: landing
   namespace: datalake-storage
 spec:
@@ -570,8 +568,8 @@ spec:
       isWALArchiver: true
       name: barman-cloud.cloudnative-pg.io
       parameters:
-        barmanObjectName: backup-off-landing
-        serverName: none
+        barmanObjectName: backup-landing
+        serverName: landing
   postgresql:
     parameters:
       autovacuum_max_workers: "6"
@@ -724,7 +722,7 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-options: PruneLast=true
     argocd.argoproj.io/sync-wave: "-1"
-  name: backup-off-landing
+  name: backup-landing
   namespace: datalake-storage
 spec:
   configuration:
@@ -741,8 +739,6 @@ spec:
         key: secret-access-key
         name: db-backup-s3
     wal:
-      archiveAdditionalCommandArgs:
-        - --version
       compression: gzip
       maxParallel: 4
   instanceSidecarConfiguration:
@@ -769,7 +765,7 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-options: PruneLast=true
     argocd.argoproj.io/sync-wave: "-1"
-  name: backup-off-catalog
+  name: backup-catalog
   namespace: datalake-storage
 spec:
   configuration:
@@ -786,8 +782,6 @@ spec:
         key: secret-access-key
         name: db-backup-s3
     wal:
-      archiveAdditionalCommandArgs:
-        - --version
       compression: gzip
       maxParallel: 4
   instanceSidecarConfiguration:
@@ -914,15 +908,24 @@ spec:
           labels:
             cluster: landing
             severity: critical
-        - alert: WALArchivingOff
+        - alert: DatabaseHasNoBackup
           annotations:
-            description: '`backups` in envs/prod/storage/values.yaml gives it no directory. Whatever is written now cannot be restored. How to go on: section 8.4 of the runbook.'
+            description: 'Normal for as long as the first one takes. Until then nothing written now can be restored, although the WAL is archived. When it is over: hack/db-backups.sh verify.'
             runbook_url: docs/runbooks/bootstrap-cyfronet.md
-            summary: Database landing is not being backed up, its WAL is thrown away
-          expr: vector(1)
+            summary: Database landing has no base backup in landing yet
+          expr: max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/landing"}) == 0
           labels:
             cluster: landing
-            namespace: datalake-storage
+            severity: warning
+        - alert: DatabaseBackupTooOld
+          annotations:
+            description: A base backup is due every day; the last ones failed. A restore still works, but takes longer with every day of WAL.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            summary: Database landing has no backup younger than 36 hours
+          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/landing"} > 0) > 129600
+          for: 1h
+          labels:
+            cluster: landing
             severity: warning
         - alert: DatabaseBackupNotMonitored
           annotations:
@@ -954,15 +957,24 @@ spec:
           labels:
             cluster: catalog
             severity: critical
-        - alert: WALArchivingOff
+        - alert: DatabaseHasNoBackup
           annotations:
-            description: '`backups` in envs/prod/storage/values.yaml gives it no directory. Whatever is written now cannot be restored. How to go on: section 8.4 of the runbook.'
+            description: 'Normal for as long as the first one takes. Until then nothing written now can be restored, although the WAL is archived. When it is over: hack/db-backups.sh verify.'
             runbook_url: docs/runbooks/bootstrap-cyfronet.md
-            summary: Database catalog is not being backed up, its WAL is thrown away
-          expr: vector(1)
+            summary: Database catalog has no base backup in catalog yet
+          expr: max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/catalog"}) == 0
           labels:
             cluster: catalog
-            namespace: datalake-storage
+            severity: warning
+        - alert: DatabaseBackupTooOld
+          annotations:
+            description: A base backup is due every day; the last ones failed. A restore still works, but takes longer with every day of WAL.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            summary: Database catalog has no backup younger than 36 hours
+          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/catalog"} > 0) > 129600
+          for: 1h
+          labels:
+            cluster: catalog
             severity: warning
         - alert: DatabaseBackupNotMonitored
           annotations:
@@ -984,6 +996,40 @@ spec:
           labels:
             cluster: catalog
             severity: warning
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+  name: landing
+  namespace: datalake-storage
+spec:
+  backupOwnerReference: self
+  cluster:
+    name: landing
+  immediate: true
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io
+  schedule: 0 30 0 * * *
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+  name: catalog
+  namespace: datalake-storage
+spec:
+  backupOwnerReference: self
+  cluster:
+    name: catalog
+  immediate: true
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io
+  schedule: 0 15 0 * * *
 ---
 apiVersion: v1
 kind: Pod
