@@ -1,0 +1,10 @@
+# The database backups' opt-in state (docs/runbooks/bootstrap-cyfronet.md). Not
+# deployed by anything: production keeps `backups.enabled: false` until the
+# platform team has installed the Barman Cloud plugin and the bucket exists. This
+# file is the `prod+backups` environment of hack/tests/_render.py, so the enabled
+# state is rendered, schema-checked, seam-gated and its alerts are unit-tested by
+# `make lint`. Switching production on is `enabled: true` and the real `bucket` in
+# values.yaml, plus the pin test in hack/tests/test_backups.py.
+backups:
+  enabled: true
+  bucket: example-backups

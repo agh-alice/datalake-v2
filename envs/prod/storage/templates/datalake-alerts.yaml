@@ -145,6 +145,41 @@ spec:
               that CNPG replaces.
             incident: E5
         {{- end }}
+        {{- if .Values.backups.enabled }}
+        {{- range $cluster := list .Values.landingDb.name .Values.lakekeeperDb.name }}
+
+        # Backups (values.yaml `backups`). The first one is about the database, not
+        # about the backup: PostgreSQL keeps what it cannot archive. It has two
+        # signs: the last attempt failed (-1 means "never", so a cluster without a
+        # failure gives 0 or less), or files pile up although nothing fails (an
+        # upload that hangs). 64 files are 1 GiB, a fifth of catalog's volume.
+        - alert: WALArchivingFailing
+          expr: max by (namespace, job) (cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage", job="datalake-storage/{{ $cluster }}"} - cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage", job="datalake-storage/{{ $cluster }}"}) > 0 or max by (namespace, job) (cnpg_collector_pg_wal_archive_status{namespace="datalake-storage", job="datalake-storage/{{ $cluster }}", value="ready"}) > 64
+          for: 15m
+          labels:
+            severity: critical
+            cluster: {{ $cluster }}
+          annotations:
+            summary: Database {{ $cluster }} cannot write its WAL to S3 and is filling its own disk
+            description: >-
+              For 15 minutes either every attempt to archive a WAL file has failed
+              or more than 64 files have been waiting. PostgreSQL keeps every file
+              it could not archive; when the volume is full the database stops.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+        - alert: DatabaseBackupTooOld
+          expr: (time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/{{ $cluster }}"})) > 129600 or absent(barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/{{ $cluster }}"})
+          for: 1h
+          labels:
+            severity: warning
+            cluster: {{ $cluster }}
+          annotations:
+            summary: Database {{ $cluster }} has no backup younger than 36 hours
+            description: >-
+              A base backup is due every day. Either the last one failed, or the
+              plugin reports none at all.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+        {{- end }}
+        {{- end }}
 
         # Plan 5 Task 1 review fix: NodeDiskPressure deleted. As written
         # (`node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} /

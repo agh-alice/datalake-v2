@@ -1,0 +1,100 @@
+{{- /*
+Backups of the two databases (values.yaml `backups`), per cluster: an ObjectStore
+(where, with which key, how long; the Barman Cloud plugin's own kind) and a
+ScheduledBackup. The Clusters refer to the ObjectStore under `spec.plugins`; from
+then on the primary archives its WAL there.
+
+One ObjectStore each, as the plugin's documentation asks: `retentionPolicy` is a
+property of the store. Files go to s3://<bucket>/<cluster>/{base,wals}: Barman adds
+the cluster's name itself.
+
+Checked against the plugin's CRD at v0.16.0 and CloudNativePG 1.30's.
+*/}}
+{{- if .Values.backups.enabled }}
+{{- range $key := list "endpoint" "region" "bucket" }}
+{{- $_ := required (printf "backups.enabled is true but backups.%s is empty" $key) (index $.Values.backups $key) }}
+{{- end }}
+{{- if .Values.externalSecrets.enabled }}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: db-backup-s3
+  namespace: datalake-storage
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: datalake
+    kind: ClusterSecretStore
+  target:
+    name: db-backup-s3
+    creationPolicy: Owner
+    # Not Delete, unlike everywhere else: if the remote Secret is removed by
+    # mistake the archiving has to go on, or the primary's volume fills up.
+    deletionPolicy: Retain
+  data:
+    {{- range $name := list "access-key-id" "secret-access-key" }}
+    - secretKey: {{ $name }}
+      remoteRef:
+        key: db-backup-s3
+        property: {{ $name }}
+        conversionStrategy: Default
+        decodingStrategy: None
+        metadataPolicy: None
+    {{- end }}
+{{- end }}
+{{- range list (list .Values.landingDb.name .Values.backups.landing) (list .Values.lakekeeperDb.name .Values.backups.catalog) }}
+{{- $cluster := index . 0 }}
+{{- $backup := index . 1 }}
+---
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: {{ $cluster }}-backup
+  namespace: datalake-storage
+spec:
+  retentionPolicy: {{ $backup.retention }}
+  configuration:
+    destinationPath: s3://{{ $.Values.backups.bucket }}/
+    endpointURL: {{ $.Values.backups.endpoint }}
+    s3AddressingStyle: path
+    s3Credentials:
+      accessKeyId: {name: db-backup-s3, key: access-key-id}
+      secretAccessKey: {name: db-backup-s3, key: secret-access-key}
+    wal:
+      compression: gzip
+      # PostgreSQL asks for one file at a time; the sidecar uploads this many of
+      # the waiting ones with it. Lets the archive catch up after an S3 outage.
+      maxParallel: 4
+    data:
+      compression: gzip
+  instanceSidecarConfiguration:
+    # Defaults, written out (they would show as OutOfSync).
+    logLevel: info
+    retentionPolicyIntervalSeconds: 1800
+    env:
+      - {name: AWS_DEFAULT_REGION, value: {{ $.Values.backups.region | quote }}}
+      # botocore adds checksum headers and trailers that S3 servers other than
+      # AWS may reject. The workaround is the plugin documentation's own.
+      - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
+      - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
+    resources:
+      {{- toYaml $.Values.backups.resources | nindent 6 }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ $cluster }}
+  namespace: datalake-storage
+spec:
+  schedule: {{ $backup.schedule | quote }}
+  # One backup right away: WAL alone cannot be restored.
+  immediate: true
+  backupOwnerReference: self
+  cluster:
+    name: {{ $cluster }}
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io
+{{- end }}
+{{- end }}

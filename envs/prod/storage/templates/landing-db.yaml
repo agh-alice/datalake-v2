@@ -91,6 +91,16 @@ spec:
       {{- end }}
       # E4 (XID wraparound) protection is monitoring, not tuning: the LandingDBXidAgeHigh
       # alert (Task 6 / design D11) + CNPG's exported cnpg_pg_database_xid_age metric.
+  {{- if .Values.backups.enabled }}
+  # templates/db-backups.yaml. `enabled` is the CRD's default, written out like
+  # the other defaults: the live object has it, and would show OutOfSync.
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      enabled: true
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: {{ .Values.landingDb.name }}-backup
+  {{- end }}
   bootstrap:
     initdb:
       database: mon_data

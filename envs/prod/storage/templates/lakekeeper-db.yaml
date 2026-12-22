@@ -65,6 +65,16 @@ spec:
       # Same reason as on landing (values.yaml): a dead replica must not fill
       # the primary's volume, here only {{ .Values.lakekeeperDb.storageSize }}.
       max_slot_wal_keep_size: {{ .Values.lakekeeperDb.maxSlotWalKeepSize | quote }}
+  {{- if .Values.backups.enabled }}
+  # templates/db-backups.yaml. `enabled` is the CRD's default, written out like
+  # the other defaults: the live object has it, and would show OutOfSync.
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      enabled: true
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: {{ .Values.lakekeeperDb.name }}-backup
+  {{- end }}
   bootstrap:
     initdb:
       database: lakekeeper
