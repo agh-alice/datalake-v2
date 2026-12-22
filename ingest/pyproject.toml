@@ -29,3 +29,8 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = '-m "not slow"'
+markers = ["slow: weeks of simulated collector traffic; `pytest -m slow` (CI runs them on every pull request)"]

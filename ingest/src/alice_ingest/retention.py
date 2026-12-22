@@ -178,6 +178,11 @@ _MON_JDLS_DELETE_SQL = (
 # --------------------------------------------------------------------------
 
 
+def _now() -> datetime:
+    """Seam for tests to move the clock, same as maintenance.py's."""
+    return datetime.now(timezone.utc)
+
+
 class RetentionAbortError(RuntimeError):
     """Raised by check_trace_plausibility() when the trace table's decoded
     timestamps look implausible -- caught by run() and turned into a loud,
@@ -515,7 +520,7 @@ def run(env: Mapping[str, str] | None = None) -> int:
     import psycopg2
 
     retention_days = int(env.get("RETENTION_DAYS", DEFAULT_RETENTION_DAYS))
-    now_aware = datetime.now(timezone.utc)
+    now_aware = _now()
     cutoffs: dict[str, datetime] = {
         "naive": now_aware.replace(tzinfo=None) - timedelta(days=retention_days),
         "aware": now_aware - timedelta(days=retention_days),
