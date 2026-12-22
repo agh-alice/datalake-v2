@@ -254,34 +254,26 @@ ingest:
     sitesonar: 21600
     maintenance: 3600
   retentionDays: "14"
-  # Plan 5 Task 3 Step 3: CPU + memory requests/limits per DAG step
-  # (templates/ingest-cronworkflows.yaml). `run-nightly` (the dlt
-  # ingestion + JDL canonicalization leg) is sized directly from
-  # cyfronet-cluster-requirements.md's already-agreed figure -- "Ingest
-  # CronWorkflows: transient 2-4GiB nightly (request 2/limit 4; set at
-  # cyfronet activation -- tracked ride-along N6)" -- this task is that
-  # activation. CPU held at 1 (not more): the dress rehearsal's real-data
-  # finding was that the JDL leg is single-core CPU-bound (research/
-  # 2026-07-13_production-data-dress-rehearsal.md, ~45h projected for the
-  # full 9.9M backlog at that rate) -- a higher CPU request wouldn't speed
-  # up a single-threaded stage, but the request still needs to be >= what
-  # one core's worth of sustained work needs to avoid throttling during
-  # the backfill burst. The other steps are lighter DB/HTTP-bound legs,
-  # scaled down from run-nightly's baseline. concurrencyPolicy: Forbid
-  # keeps each CronWorkflow's own steps sequential (DAG dependencies, only
-  # one step's pod exists at a time within one Workflow), but nightly
-  # (up to its 6h activeDeadlineSeconds) can in principle still overlap a
-  # neighboring CronWorkflow's own run -- worst-case concurrent total
-  # (nightly's heaviest step + sitesonar + trino-maintenance) is well
-  # under the orchestration tier's 8 CPU / 16Gi agreed quota (see
-  # task-3-report.md for the arithmetic).
+  # CPU + memory requests/limits per DAG step (templates/ingest-cronworkflows.yaml).
+  # Measured 2026-12-22 with rows of production's size (docs/runbooks/
+  # ingestion-pipeline.md, section 8):
+  #   nightly    about 13 minutes; peak 1.2 GB, and 2.9 GB when it has to replace
+  #              rows in the fullest possible partition (every job with a JDL)
+  #   retention  about 10 minutes; peak 1.8 GB on that same partition
+  # One CPU each: the long parts, parsing and comparing JDLs, use one. There is no
+  # CPU limit, so the rest (Parquet) takes what the node has. Both peaks follow the
+  # fullest partition of mon_jdls_parsed (lake.py, PARTITION_WIDTH), not the
+  # night's rows. The two never run at the same time: they are steps of one DAG,
+  # and concurrencyPolicy: Forbid. The other steps are lighter. The worst case at
+  # one moment (nightly + sitesonar + trino-maintenance) is well under the
+  # orchestration tier's 8 CPU / 16Gi agreed quota.
   resources:
     nightly:
       requests: {cpu: 1, memory: 2Gi}
       limits: {memory: 4Gi}
     retention:
-      requests: {cpu: 250m, memory: 512Mi}
-      limits: {memory: 1Gi}
+      requests: {cpu: 1, memory: 2Gi}
+      limits: {memory: 4Gi}
     freshness:
       requests: {cpu: 100m, memory: 256Mi}
       limits: {memory: 512Mi}

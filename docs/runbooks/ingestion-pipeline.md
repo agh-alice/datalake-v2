@@ -470,7 +470,7 @@ up and 113 MB/s down for one stream). **Check it against the first real nights.*
 | Requests to S3 | about 1 s per slice | 16 slices, 0.3 min | 39 slices, 0.7 min |
 | Bytes to and from S3 | up to 300 MB / 800 MB | 0.2 min | 0.5 min |
 | **`run-nightly`** | | **about 13 min** | **about 33 min** |
-| **`run-retention`** | 0.85 ms per job with a JDL, 0.1 ms per job without | **about 10 min** | **about 25 min** |
+| **`run-retention`** | 1.1 ms per job with a JDL, 0.13 ms per job without | **about 10 min** | **about 29 min** |
 
 A slice makes 5 or 6 small writes one after the other (manifest list, one or two
 manifests, `metadata.json` written by Lakekeeper, dlt's state and load record),
@@ -484,7 +484,9 @@ about 20 small reads and HEAD requests, and five calls to Lakekeeper.
 - With the size of the lake: next to nothing for rows that are new. A slice that
   replaces rows opens the list of all files, 2.5 ms per file of the table: one
   second more per JDL slice after two years at today's rate.
-- Memory: with the slice, not the night, and with the fullest partition (below).
+- Memory: with the slice, not the night, and with the fullest partition of JDLs: at
+  most 2.9 GB for the nightly and 1.8 GB for retention, if every job had a JDL of
+  3.75 KB. It doubles if JDLs become twice as long.
 
 **Objects in the bucket** (Cyfronet recommends at most 50,000). After the weekly
 maintenance there is one file per partition:

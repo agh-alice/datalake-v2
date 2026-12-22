@@ -93,6 +93,18 @@ def test_tables_and_columns_the_consumer_relies_on(landing, lake):
     assert set(columns("job_info")) == set(JOB_INFO_COLUMNS.values())
 
 
+def test_layout_of_the_tables(landing, lake):
+    """Set when dlt creates them, and nothing would say so if it did not: nights
+    would only get slower and slower."""
+    add_job(landing, 1)
+    nightly(landing, lake)
+    for name, width in {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 500_000}.items():
+        table = lake.catalog().load_table(f"alice.{name}")
+        (field,) = table.spec().fields
+        assert (table.schema().find_column_name(field.source_id), str(field.transform)) == ("job_id", f"truncate[{width}]")
+        assert table.properties["commit.manifest-merge.enabled"] == "true"
+
+
 def test_reads_what_was_written_since_and_nothing_twice(landing, lake):
     add_job(landing, 1, status="RUNNING")
     add_job(landing, 2)

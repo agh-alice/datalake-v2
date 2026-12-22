@@ -87,10 +87,10 @@ from alice_ingest.pipeline import (
 logger = logging.getLogger(__name__)
 
 # Jobs handled at a time: held in memory with their JDLs, twice (PostgreSQL's
-# and the lake's), and deleted in one bounded transaction. Peak of the whole
-# process, measured 2026-12-22 against the pod's limit of 1 GiB: 332 MB with
-# 8 KB JDLs, 612 MB with 35 KB ones. (10,000 jobs: 587 MB with 8 KB, and no
-# faster.) A module-level variable so tests can make it small.
+# and the lake's), and deleted in one bounded transaction. 10,000 would take no
+# less time. What decides the process's memory is the lake's side, one partition
+# of JDLs (lake.py): 1.8 GB for the fullest possible one, measured 2026-12-22.
+# A module-level variable so tests can make it small.
 BATCH_SIZE = 2_000
 
 LANDING_TABLES = ("job_info", "trace", "mon_jdls")
