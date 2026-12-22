@@ -114,10 +114,12 @@ spec:
         # The trend, long before Kubernetes' own KubePersistentVolumeFillingUp
         # (four days ahead, and only below 15% free). These volumes cannot grow,
         # so three weeks is about what a way out takes: docs/capacity/README.md.
+        # Not below 20% use: a new database first fills its WAL area and then stays
+        # as it is, which looks like growth without end for a day or two.
         - alert: DiskFullInThreeWeeks
           expr: >-
             predict_linear(kubelet_volume_stats_available_bytes{job="kubelet", namespace="datalake-storage"}[2d], 21 * 86400) < 0
-            and count_over_time(kubelet_volume_stats_available_bytes{job="kubelet", namespace="datalake-storage"}[2d]) > 720
+            and kubelet_volume_stats_available_bytes{job="kubelet", namespace="datalake-storage"} / kubelet_volume_stats_capacity_bytes{job="kubelet", namespace="datalake-storage"} < 0.8
           for: 6h
           labels:
             severity: warning

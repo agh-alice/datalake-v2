@@ -66,5 +66,5 @@ and is not the bottleneck: 150 to 290 MB/s per reading machine, 546 MB/s for thr
 ## The alarm
 
 `DiskFullInThreeWeeks` extends the last two days of growth of both databases' volumes by
-three weeks. It does not know the plans, only the trend: the calculator is for before,
-the alarm for after.
+three weeks, once a fifth of a volume is used. It does not know the plans, only the trend:
+the calculator is for before, the alarm for after.
