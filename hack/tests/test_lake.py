@@ -96,6 +96,11 @@ class On(unittest.TestCase):
         self.assertEqual(lake["s3.region"], settings["region"])
         self.assertEqual(lake["iceberg.rest-catalog.warehouse"], settings["warehouse"])
 
+    def test_dropped_tables_are_kept_as_long_as_the_catalogs_backups(self):
+        # A catalog restored to before a drop needs the table's files.
+        days = r.values_of("compute", ["values.yaml"])["global"]["lake"]["softDeleteDays"]
+        self.assertEqual(f"{days}d", r.values_of("storage", ["values.yaml"])["backups"]["catalog"]["retention"])
+
     def test_every_variable_a_catalog_reads_is_in_the_secret(self):
         for env in r.ENVIRONMENTS:
             docs = r.render_env(env, "compute")
@@ -112,10 +117,25 @@ class On(unittest.TestCase):
         self.assertEqual(coordinator_secrets(on()), ["landing-ro-and-lake"])
 
     def test_which_key_trino_gets(self):
-        for sets, remote in (((), "lake-s3"), (("global.lake.readOnlyKey=true",), "lake-s3-ro")):
-            source = secret_sources(on(*sets))["landing-ro-and-lake"]
+        # Two names, so that changing readOnlyKey changes the pod and restarts Trino:
+        # a running one would keep the read-write key and nobody would know.
+        for sets, remote, name in (
+            ((), "lake-s3", "landing-ro-and-lake"),
+            (("global.lake.readOnlyKey=true",), "lake-s3-ro", "landing-ro-and-lake-ro"),
+        ):
+            docs = on(*sets)
+            self.assertEqual(coordinator_secrets(docs), [name])
+            source = secret_sources(docs)[name]
             self.assertEqual(source["LAKE_S3_ACCESS_KEY_ID"], (remote, "access-key-id"))
             self.assertEqual(source["LAKE_S3_SECRET_ACCESS_KEY"], (remote, "secret-access-key"))
+
+    def test_the_ingest_has_no_copy_of_the_key(self):
+        # kind is the one state that renders the ingest.
+        source = secret_sources(r.render_env("kind", "orchestration"))["ingest-env"]
+        self.assertEqual(source["S3_ACCESS_KEY"], ("lake-s3", "access-key-id"))
+        self.assertEqual(source["S3_SECRET_KEY"], ("lake-s3", "secret-access-key"))
+        kind_up = (r.REPO_ROOT / "hack" / "kind-up.sh").read_text()
+        self.assertIn("create secret generic lake-s3", kind_up)
 
     def test_an_unset_bucket_fails_the_render(self):
         with self.assertRaisesRegex(AssertionError, "global.lake.bucket is empty"):
