@@ -212,43 +212,18 @@ differs), so the same `Prune=false` fence is live on kind's
 `catalog`/`landing` Clusters too — a revert on kind behaves the same
 way it would in prod, which is the point of the mirror.
 
-### 3a. The old `mon-data` / `lakekeeper-db` Clusters (renamed 2026-12-22)
+### 3a. The databases' names
 
-The storage tier's two CNPG `Cluster`s are named by one value each
-(`landingDb.name`, `lakekeeperDb.name` in `envs/prod/storage/values.yaml`),
-and production now uses **`landing`** and **`catalog`**. The previous
-`mon-data` and `lakekeeper-db` objects exist on the production cluster, are
-broken, and their deletion needs the owner's consent; new names let the
-deployment create fresh clusters beside them instead of adopting broken
-ones. What to expect, and not to "fix":
+One value each (`landingDb.name`, `lakekeeperDb.name` in `envs/prod/storage/values.yaml`):
+`landing` and `catalog`. Services (`landing-rw`, `landing-ro`), PodMonitors, the alerts'
+`job` and `cluster` labels and the backups follow them. The PostgreSQL *database* inside
+`landing` is still called `mon_data`. The predecessors `mon-data` and `lakekeeper-db` were
+deleted on 2026-12-22 with the owner's consent; three of their volumes are left as
+`Released`. No database object is expected to be OutOfSync any more: one that is, is a
+finding.
 
-- The old `Cluster` objects are no longer in the rendered manifest. They
-  carry `Prune=false,Delete=false` (§3 point 2), so the storage Application
-  reports them as **requires pruning / skipped prune** (OutOfSync on those
-  two objects) and leaves them running. That is the fence working, not a
-  failure. Remove them only on the owner's say-so, deliberately (§3 point 3).
-- Derived names moved with the value: services `landing-rw`/`landing-ro` and
-  `catalog-rw`/`catalog-ro`, credentials secrets `landing-app`/`catalog-app`,
-  PodMonitors `landing`/`catalog` (so the Prometheus `job` labels are
-  `datalake-storage/landing` and `datalake-storage/catalog`), and the alert
-  selectors and `cluster` labels. The PostgreSQL *database* inside the landing
-  cluster is still `mon_data`.
-- Anything outside this repo that still points at `mon-data-rw` keeps
-  pointing at the OLD, broken cluster: the remote `ingest-env` secret's
-  `PG_URL` (provisioned out-of-band when S3 lands) must use
-  `landing-rw.datalake-storage:5432/mon_data` with the new cluster's
-  `landing-app` credentials, and MLClient's writer connection has to be
-  moved the same way. The new landing cluster starts empty. (Once
-  `mlclient.enabled` is switched on, `mon_user`'s password comes from the
-  remote key `landing-mon-user` instead and `landing-app` goes stale for that
-  role: `docs/runbooks/mlclient.md` §7.)
-- The read-only role is declarative: the landing `Cluster` creates
-  `landing_ro` (`spec.managed.roles`) from the Secret `landing-ro`, which an
-  `ExternalSecret` in `datalake-storage` materialises from the remote key
-  `landing-ro` (`username` = `landing_ro`, `password`) in the `datalake`
-  store — the same remote key Trino's own `landing-ro` ExternalSecret in
-  `datalake-compute` reads. Provisioning that one remote secret is the whole
-  job; there is no role-creation SQL.
+The read-only role is declarative: `landing` creates `landing_ro` from the remote key
+`landing-ro`, which Trino's own ExternalSecret reads too. There is no SQL for it.
 
 ## 4. When a sync goes wrong
 
@@ -320,13 +295,12 @@ from the tenant cluster's own object state and from GitHub.
 
 - **S3.** The bucket, its keys and some answers from Cyfronet: §8.
 
-- **Slack webhook (gate G3).** Alertmanager's `slack-datalake` receiver
-  needs a real incoming-webhook URL, delivered the same `ExternalSecret`
-  way as everything else here, once the owner provides one. The kind-only
-  `echoReceiver` stand-in (`envs/prod/orchestration/values-kind.yaml`)
-  proves the whole route/group/inhibit/receiver pipeline end-to-end without
-  it; prod inherits the base `echoReceiver.enabled: false` and simply has no
-  working receiver until this lands.
+- **Alerts reach nobody yet.** Our rules are evaluated, and Alertmanager has them, but
+  its only receiver is `null` (platform repository, `addons/monitoring/values.yaml`). A
+  webhook URL from the owner is not enough: the receiver, a route for
+  `namespace=~"datalake-.*"` and the Secret with the URL have to be added there, and one
+  test alert has to be confirmed by a person. `echoReceiver`
+  (`envs/prod/orchestration/values-kind.yaml`) proves the same chain on kind.
 
 - **ResourceQuotas (their issue #8).** Not yet applied — confirmed live
   2026-08-06, `kubectl get resourcequota -A` shows none in any `datalake-*`
@@ -340,22 +314,6 @@ from the tenant cluster's own object state and from GitHub.
   Nothing in this repo enforces those totals until the platform applies the
   actual quota objects — a values change that pushes real usage above the
   agreed figures today would only be caught by manual review.
-
-- **The missing database taint.** `db-0`/`db-1`/`db-2` carry the
-  `pool=db`/`cpu=x86-64-v3`/`datalake.agh.edu.pl/role=database` labels but
-  — confirmed live 2026-08-06,
-  `kubectl get nodes -l pool=db -o jsonpath='{.items[*].spec.taints}'` →
-  empty on all three — **not** the `dedicated=database:NoSchedule` taint
-  the original platform brief described as already present. Reported as a
-  platform-side regression on issue #3 (present 2026-08-05, gone
-  2026-08-06). The storage tier's `tolerations` block is a harmless no-op
-  until the taint returns. The compute tier compensates with an explicit
-  `nodeAffinity` exclusion on `datalake.agh.edu.pl/role=database`
-  (`envs/prod/compute/values.yaml`) so a Trino coordinator can't land on a
-  database node and compete with Postgres for memory/IO in the meantime.
-  Remove that compensating affinity once the platform confirms the taint is
-  back — leaving it is harmless, but it's a workaround for a gap that
-  shouldn't exist.
 
 - **Storage class trade-off, unresolved.** No live StorageClass is both the
   fast default and expandable — confirmed live 2026-08-06: `cinder-perf`
@@ -719,7 +677,14 @@ The old key stays valid until everything is proven to use the new one.
    have the key that is in the store, and only then restarts Trino, which reads it when
    it starts. It names an ingest that is still running with the old key: let it finish.
 5. `hack/lake-warehouse.sh verify --trino`
-6. Owner: revoke the old key. Then step 5 again.
+6. If the same key is used for more than the lake, change those too before anything is
+   revoked. **On 2026-12-22 one key served all of it**: `lake-s3`, `db-backup-s3`, and the
+   control plane's snapshots, whose copy no script knows:
+   `kubectl -n kube-system edit secret etcd-s3-config` (`etcd-s3-access-key`,
+   `etcd-s3-secret-key`, base64), then on the server
+   `sudo k3s etcd-snapshot save --etcd-s3 --etcd-s3-config-secret etcd-s3-config`.
+   Better: ask for one key per bucket while at it.
+7. Owner: revoke the old key. Then step 5 again.
 
 `lake-s3-ro`: `put`, `sync`, `verify --trino`, revoke, `verify --trino`.
 
@@ -836,11 +801,22 @@ multi-object deletes, Lakekeeper needs `legacyMd5` and Barman deletes one by one
 instead. With a host name instead of an address, pyiceberg, botocore and Barman still
 use path-style; Lakekeeper and Trino are told to.
 
-Only Cyfronet's server can show: whether it accepts those headers and chunks,
-multipart uploads of large files, its limits and throttling, TLS, and how its keys and
-buckets are separated. Steps 5, 6 and 8 try the first. Not tested anywhere: the plugin
-inside CloudNativePG, the alerts on live metrics, the scripts on a real cluster, DuckDB
-with static keys, and Lakekeeper's upgrade in the cluster.
+**On the real system**, the same evening:
+
+- The bucket, the warehouse, pyiceberg, Trino's reads and writes and its compaction work
+  with Cyfronet's S3 and static keys, and so does DuckDB (`tools/extract_training_data.py`).
+- Both databases were restored from S3 beside the originals and compared: `catalog` in 80
+  seconds, every table equal; `landing` in under five minutes, 84,503 JDLs and 54,369
+  traces equal. Backups go on after the plugin's certificates were renewed by force.
+- The ingest was killed halfway and between writing and committing, tables were dropped
+  and brought back, rows deleted and repaired, the lake wiped and loaded again.
+- An alert fired for the first real failure, nine minutes after it.
+- Two control-plane snapshots were downloaded from S3 and unpacked with `etcdutl`.
+
+**Not tried:** rebuilding the control plane from such a snapshot, a recovery with
+`hack/recover_database.py` on the real cluster, the emergency stop there, Barman's
+deletion of expired backups (first due after 7 days: `OldBackupsNotDeleted` watches it),
+and an upgrade of Lakekeeper.
 
 ## Trino sizing note (resolved, kept for history)
 

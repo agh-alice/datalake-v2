@@ -36,6 +36,14 @@ done
 [ "$#" -gt 0 ] || usage
 
 image="$(yq -r .images.ingest envs/prod/orchestration/values.yaml)"
+retention="$(yq -r .ingest.retentionDays envs/prod/orchestration/values.yaml)"
+unseen="$(yq -r .ingest.allowUnseenFields envs/prod/orchestration/values.yaml)"
+[ "$unseen" = true ] || unseen=""
+memory="$(yq -r .ingest.resources.nightly.limits.memory envs/prod/orchestration/values.yaml)"
+disk="$(yq -r '.ingest.resources.nightly.limits["ephemeral-storage"]' envs/prod/orchestration/values.yaml)"
+# A ConfigMap takes the files of one directory and says nothing about the rest.
+[ -z "$(find ingest/src/alice_ingest -mindepth 1 -type d ! -name __pycache__)" ] ||
+  { echo "FAIL: ingest/src/alice_ingest has subdirectories now, which this script would leave out" >&2; exit 1; }
 name="try-ingest-$(date +%H%M%S)"
 run='import sys, alice_ingest.pipeline as p; sys.exit(p.main(sys.argv[1:]))'
 quote() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
@@ -71,9 +79,10 @@ spec:
         # As in templates/ingest-cronworkflows.yaml.
         - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
         - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
-        - {name: APPLY_VIEWS_ALLOW_UNSEEN, value: "true"}
+        - {name: APPLY_VIEWS_ALLOW_UNSEEN, value: "$unseen"}
+        - {name: RETENTION_DAYS, value: "$retention"}
 $extra
-      resources: {requests: {cpu: "1", memory: 2Gi}, limits: {memory: 4Gi}}
+      resources: {requests: {cpu: "1", memory: 2Gi, ephemeral-storage: 1Gi}, limits: {memory: $memory, ephemeral-storage: $disk}}
       volumeMounts: [{name: source, mountPath: /checkout/alice_ingest}]
   volumes: [{name: source, configMap: {name: $name}}]
 YAML

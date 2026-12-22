@@ -29,15 +29,7 @@ helloCron:
 # -- values-kind.yaml does NOT override this to false; it stays true on
 # kind too, same store name as production (renamed from `platform` to
 # `datalake` on both sides together, so the ExternalSecrets stay
-# byte-identical across environments). Independent-review finding
-# (2026-08-07, resolved): Task 4
-# left a gap here -- SITESONAR_LIMIT (see ingest.sitesonarLimit above) had
-# no ExternalSecret data: entry at all, so kind inherited prod's daily
-# SiteSonar schedule with no way to bound the first-ever unbounded fetch
-# against the real alimonitor.cern.ch backlog. Closed: the data: entry
-# below is now values-gated (`{{- if .Values.ingest.sitesonarLimit }}`),
-# empty/unset by default (prod's ExternalSecret is byte-for-byte the same
-# 10-property request it always was), populated by values-kind.yaml.
+# byte-identical across environments).
 externalSecrets:
   enabled: true
 
@@ -179,15 +171,9 @@ images:
 
 # CronWorkflow scheduling (Plan 2 Task 4). Consumed by
 # templates/ingest-cronworkflows.yaml's `.Values.ingest.schedules.*`.
-# retentionDays documents the retention window operators must keep in sync
-# with the ingest-env Secret's RETENTION_DAYS key (harness-created --
-# hack/kind-up.sh on kind, ExternalSecret on the prod tenant cluster --
-# same no-secrets-in-rendered-branches convention as lakekeeperDb's
-# encryption key, envs/prod/storage/values.yaml); it is NOT consumed by
-# any chart template directly, since the CronWorkflow's run-retention step
-# gets RETENTION_DAYS via envFrom the Secret, not from values -- this
-# field exists so the intended value is visible in Git even though the
-# actual runtime value is set out-of-band.
+# retentionDays: how long a job stays in the landing database after its last event,
+# once the lake has it. The first thing to lower when that database's disk fills up
+# (docs/capacity/README.md); the next nightly goes by it.
 ingest:
   # The gate for everything the pipeline runs: three CronWorkflows and the
   # `ingest-env` ExternalSecret. On in production since 2026-12-22; what has to be
@@ -209,15 +195,18 @@ ingest:
   # CronWorkflows exist.
   enabled: true
   allowUnseenFields: true
-  # Independent-review finding (2026-08-07): base default empty string --
-  # `{{- if .Values.ingest.sitesonarLimit }}` in templates/
-  # external-secrets.yaml only renders the SITESONAR_LIMIT data: entry when
-  # this is non-empty, so prod's ExternalSecret keeps requesting exactly
-  # the same 10 properties it always has (unbounded backlog drain stays
-  # the prod behavior, unchanged). values-kind.yaml overrides this to "5"
-  # -- see that file's comment for why kind needs a bound at all, and
-  # hack/kind-up.sh for the matching remote-secret literal.
-  sitesonarLimit: ""
+  # The newest files one Site Sonar run fetches; one appears per day. Without a
+  # limit the first run would fetch all 1,903 since 2021 in one go, about 300 GB
+  # unpacked, on a node with 40 GB free (measured 2026-12-22). OLDER FILES ARE
+  # THEN NEVER FETCHED: the pipeline remembers the newest one it has. Loading the
+  # history is a job of its own, in portions, once somebody needs it.
+  sitesonarLimit: "7"
+  # Site Sonar has never loaded anything in production. Its first run, by hand on
+  # 2026-12-22, was refused by the import's own rule that a column keeps its type:
+  # `taskset_other_processes.percentage_pinned_cpus` is a whole number in some rows
+  # and a decimal in others. What to do with that is for whoever works on the
+  # processing (AGENTS.md); until then the schedule is suspended.
+  sitesonarSuspended: true
   schedules:
     nightly: "0 2 * * *"
     sitesonar: "0 3 * * *"
@@ -246,6 +235,9 @@ ingest:
     sitesonar: 21600
     maintenance: 3600
   retentionDays: "14"
+  # Only on the worker nodes: Trino's node and the control plane have no taint, and
+  # less free disk than one step may use.
+  nodeSelector: {pool: workers}
   # CPU + memory requests/limits per DAG step (templates/ingest-cronworkflows.yaml).
   # Measured 2026-12-22 with rows of production's size (docs/runbooks/
   # ingestion-pipeline.md, section 8):
@@ -262,25 +254,27 @@ ingest:
   # The limits are far above both peaks on purpose: a review of the code expects
   # 5 to 6 GB for a full partition that Trino has compacted into one row group,
   # which was not measured. A run that is killed for memory fails again every night.
+  # Disk: a run writes what it loads to its node first. Without a limit it could
+  # fill the node and take the collector down with it. A nightly uses about 0.2 GB.
   resources:
     nightly:
-      requests: {cpu: 1, memory: 2Gi}
-      limits: {memory: 8Gi}
+      requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 8Gi, ephemeral-storage: 20Gi}
     retention:
-      requests: {cpu: 1, memory: 2Gi}
-      limits: {memory: 8Gi}
+      requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 8Gi, ephemeral-storage: 5Gi}
     freshness:
-      requests: {cpu: 100m, memory: 256Mi}
-      limits: {memory: 512Mi}
-    sitesonar:
-      requests: {cpu: 500m, memory: 1Gi}
-      limits: {memory: 2Gi}
+      requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 100Mi}
+      limits: {memory: 512Mi, ephemeral-storage: 1Gi}
+    sitesonar:  # 1.4 GB for seven files, and that was before its load step
+      requests: {cpu: 500m, memory: 2Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 4Gi, ephemeral-storage: 20Gi}
     maintenance:
-      requests: {cpu: 250m, memory: 512Mi}
-      limits: {memory: 1Gi}
+      requests: {cpu: 250m, memory: 512Mi, ephemeral-storage: 100Mi}
+      limits: {memory: 1Gi, ephemeral-storage: 1Gi}
     trinoMaintenance:
-      requests: {cpu: 250m, memory: 512Mi}
-      limits: {memory: 1Gi}
+      requests: {cpu: 250m, memory: 512Mi, ephemeral-storage: 100Mi}
+      limits: {memory: 1Gi, ephemeral-storage: 1Gi}
 
 # ---------------------------------------------------------------------
 # Folded in from the old umbrella chart's chart/values-cyfronet.yaml
@@ -322,7 +316,6 @@ ingest:
 #   S3_REGION              <region, or any non-empty string>            # TO VERIFY
 #   LAKEKEEPER_URI         http://lakekeeper.datalake-storage.svc:8181   # namespace updated, Plan 5 Task 1
 #   LAKEKEEPER_WAREHOUSE   default
-#   RETENTION_DAYS         "14"                                        # keep in sync with ingest.retentionDays above
 #   TRINO_URI              http://trino.datalake-compute.svc:8080       # namespace updated, Plan 5 Task 1;
 #                          non-secret (final review R1) -- required per-command by
 #                          check-freshness/run-trino-maintenance/apply-views, see

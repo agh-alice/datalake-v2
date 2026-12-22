@@ -4,9 +4,9 @@
 # shipped with argo-workflows chart 1.0.19 / app v4.0.7 -- verified via
 # `kubectl explain cronworkflow.spec.schedules`), same pipeline-runner
 # ServiceAccount + RBAC (templates/workflows-rbac.yaml), same
-# ttlStrategy cleanup pattern -- 86400s (24h) here rather than hello's 3600s
-# so a failed nightly run's pod/logs survive long enough for a human to
-# triage the next morning.
+# ttlStrategy cleanup pattern -- but a day after a success and a week after a
+# failure: the pod's log is the only place that says why, and it has to outlive a
+# weekend.
 #
 # Plan 5 Task 1: retargeted from the old umbrella chart's `argo-workflows`
 # namespace to `datalake-orchestration` (Plan 5's orchestration tier).
@@ -31,8 +31,11 @@ spec:
   concurrencyPolicy: Forbid
   workflowSpec:
     serviceAccountName: pipeline-runner
+    {{- with .Values.ingest.nodeSelector }}
+    nodeSelector: {{- toYaml . | nindent 6 }}
+    {{- end }}
     entrypoint: main
-    ttlStrategy: {secondsAfterCompletion: 86400}
+    ttlStrategy: {secondsAfterSuccess: 86400, secondsAfterFailure: 604800}
     # Final-review N5: a stuck run-nightly/run-retention pod previously had
     # no upper bound and would hold concurrencyPolicy: Forbid's slot
     # indefinitely, blocking every later scheduled tick -- see
@@ -79,6 +82,7 @@ spec:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            - {name: RETENTION_DAYS, value: {{ .Values.ingest.retentionDays | quote }}}
           args: ["run-nightly"]
           resources:
             {{- toYaml .Values.ingest.resources.nightly | nindent 12 }}
@@ -89,6 +93,7 @@ spec:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            - {name: RETENTION_DAYS, value: {{ .Values.ingest.retentionDays | quote }}}
           args: ["run-retention"]
           resources:
             {{- toYaml .Values.ingest.resources.retention | nindent 12 }}
@@ -121,14 +126,16 @@ metadata:
   namespace: datalake-orchestration
 spec:
   schedules: [{{ .Values.ingest.schedules.sitesonar | quote }}]
+  suspend: {{ .Values.ingest.sitesonarSuspended }}
   concurrencyPolicy: Forbid
   workflowSpec:
     serviceAccountName: pipeline-runner
+    {{- with .Values.ingest.nodeSelector }}
+    nodeSelector: {{- toYaml . | nindent 6 }}
+    {{- end }}
     entrypoint: main
-    ttlStrategy: {secondsAfterCompletion: 86400}
-    # Final-review N5 -- see ingest-nightly's activeDeadlineSeconds comment
-    # above; sitesonar's unbounded real-cyfronet backlog (sitesonar.py's
-    # module docstring) makes a hang here at least as plausible as nightly.
+    ttlStrategy: {secondsAfterSuccess: 86400, secondsAfterFailure: 604800}
+    # See ingest-nightly's activeDeadlineSeconds comment above.
     activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.sitesonar }}
     templates:
       - name: main
@@ -138,6 +145,8 @@ spec:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            - name: SITESONAR_LIMIT
+              value: {{ required "ingest.sitesonarLimit: without a limit the first run fetches five years" .Values.ingest.sitesonarLimit | quote }}
           args: ["run-sitesonar"]
           resources:
             {{- toYaml .Values.ingest.resources.sitesonar | nindent 12 }}
@@ -166,8 +175,11 @@ spec:
   concurrencyPolicy: Forbid
   workflowSpec:
     serviceAccountName: pipeline-runner
+    {{- with .Values.ingest.nodeSelector }}
+    nodeSelector: {{- toYaml . | nindent 6 }}
+    {{- end }}
     entrypoint: main
-    ttlStrategy: {secondsAfterCompletion: 86400}
+    ttlStrategy: {secondsAfterSuccess: 86400, secondsAfterFailure: 604800}
     # Final-review N5 -- see ingest-nightly's activeDeadlineSeconds comment
     # above. Covers BOTH steps below (Plan 3 Task 3 extends this Workflow,
     # not the deadline): the pyiceberg expire_snapshots() pass per alice.*

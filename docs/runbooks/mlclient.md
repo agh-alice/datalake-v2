@@ -317,7 +317,7 @@ Consequences to know:
   `IfNotPresent` keeps later restarts off the registry.
 - The JDBC driver in the image is PostgreSQL 42.4.0: SCRAM-SHA-256 (CNPG's
   default) is supported.
-- The landing cluster allows 60 connections, and gen-1's own scaling attempts
+- The landing cluster allows 100 connections (`landingDb.maxConnections`), and gen-1's own scaling attempts
   with several clients overloaded PostgreSQL once (design E6). Keep the
   Deployment at one replica.
 

@@ -82,6 +82,17 @@ class AlertRuleUnitTests(unittest.TestCase):
             check = subprocess.run([self.promtool, "check", "rules", "full.yaml"], cwd=tmp, capture_output=True, text=True)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
+    def test_schedules_that_have_stopped(self) -> None:
+        groups = production_rule_groups("orchestration", sets=("ingest.sitesonarSuspended=false",))
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": groups}, sort_keys=False))
+            shutil.copy(TESTS_DIR / "not-triggered.test.yaml", Path(tmp, "not-triggered.test.yaml"))
+            test = subprocess.run([self.promtool, "test", "rules", "not-triggered.test.yaml"], cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
+        # Suspended, as it is now, nobody waits for it.
+        names = {rule["alert"] for group in production_rule_groups("orchestration") for rule in group["rules"]}
+        self.assertNotIn("SiteSonarStale", names)
+
     def test_disk_forecast(self) -> None:
         groups = production_rule_groups("storage")
         with tempfile.TemporaryDirectory() as tmp:

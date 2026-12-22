@@ -1,0 +1,48 @@
+# promtool unit tests for the three "schedule has stopped" alerts (run by
+# hack/tests/test_alert_rules.py against the production render, Site Sonar resumed).
+# A sample every 5 minutes, or `offset` finds none; the counter appears with the first trigger and starts at 1.
+rule_files: [rules.yaml]
+evaluation_interval: 15m
+tests:
+  - name: the first scheduled run raises no alarm, nor do the days after it
+    interval: 5m
+    input_series:
+      - {series: 'argo_workflows_cronworkflows_triggered_total{name="ingest-nightly",exported_namespace="datalake-orchestration",pod="a"}', values: '_x24 1x287 2x287 3x287 4x131'}
+    alert_rule_test:
+      - {eval_time: 3h, alertname: IcebergIngestStale, exp_alerts: []}
+      - {eval_time: 20h, alertname: IcebergIngestStale, exp_alerts: []}
+      - {eval_time: 50h, alertname: IcebergIngestStale, exp_alerts: []}
+      - {eval_time: 80h, alertname: IcebergIngestStale, exp_alerts: []}
+  - name: a new controller pod, whose counter starts again, raises none either
+    interval: 5m
+    input_series:
+      - {series: 'argo_workflows_cronworkflows_triggered_total{name="ingest-nightly",exported_namespace="datalake-orchestration",pod="a"}', values: '1x287 2x131 _x960'}
+      - {series: 'argo_workflows_cronworkflows_triggered_total{name="ingest-nightly",exported_namespace="datalake-orchestration",pod="b"}', values: '_x564 1x287 2x287'}
+    alert_rule_test:
+      - {eval_time: 40h, alertname: IcebergIngestStale, exp_alerts: []}
+      - {eval_time: 55h, alertname: IcebergIngestStale, exp_alerts: []}
+      - {eval_time: 70h, alertname: IcebergIngestStale, exp_alerts: []}
+      - {eval_time: 90h, alertname: IcebergIngestStale, exp_alerts: []}
+  - name: the schedule stops while the controller goes on
+    interval: 5m
+    input_series:
+      - {series: 'argo_workflows_cronworkflows_triggered_total{name="ingest-nightly",exported_namespace="datalake-orchestration",pod="a"}', values: '1x287 2x971'}
+    alert_rule_test:
+      - {eval_time: 48h, alertname: IcebergIngestStale, exp_alerts: []}
+      - {eval_time: 53h, alertname: IcebergIngestStale, exp_alerts: [{exp_labels: {severity: critical}}]}
+  - name: the controller is gone, or nothing was ever triggered
+    interval: 5m
+    input_series:
+      - {series: 'argo_workflows_cronworkflows_triggered_total{name="ingest-nightly",exported_namespace="datalake-orchestration",pod="a"}', values: '1x287 2x47 _x960'}
+    alert_rule_test:
+      - {eval_time: 40h, alertname: IcebergIngestStale, exp_alerts: []}
+      - {eval_time: 56h, alertname: IcebergIngestStale, exp_alerts: [{exp_labels: {severity: critical}}]}
+      - {eval_time: 56h, alertname: SiteSonarStale, exp_alerts: [{exp_labels: {severity: warning}}]}
+  - name: the weekly maintenance
+    interval: 5m
+    input_series:
+      - {series: 'argo_workflows_cronworkflows_triggered_total{name="ingest-maintenance",exported_namespace="datalake-orchestration",pod="a"}', values: '1x2015 2x4391'}
+    alert_rule_test:
+      - {eval_time: 6d, alertname: IcebergMaintenanceStale, exp_alerts: []}
+      - {eval_time: 14d, alertname: IcebergMaintenanceStale, exp_alerts: []}
+      - {eval_time: 16d, alertname: IcebergMaintenanceStale, exp_alerts: [{exp_labels: {severity: warning}}]}

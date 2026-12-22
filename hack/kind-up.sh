@@ -364,20 +364,10 @@ fi
 # endpoints, DNS names updated to the three-tier namespaces (Plan 5 Task
 # 1). Plan 5 Task 3 moved this Secret onto a real ExternalSecret
 # (namespace `datalake-orchestration`, envs/prod/orchestration/templates/
-# external-secrets.yaml) resolving 11 named properties off a remote Secret
+# external-secrets.yaml) resolving 9 named properties off a remote Secret
 # `ingest-env` in eso-secret-source -- created here instead of directly in
 # the target namespace.
 #
-# SITESONAR_LIMIT (independent-review finding, 2026-08-07, resolved):
-# kind-only -- values-kind.yaml's `ingest.sitesonarLimit: "5"` is what
-# makes the ExternalSecret's data: list request this 11th property at all
-# (values-gated, `{{- if .Values.ingest.sitesonarLimit }}` --
-# envs/prod/orchestration/templates/external-secrets.yaml); prod leaves
-# sitesonarLimit unset, so prod's ExternalSecret never requests this
-# property and the real unbounded backlog drain is untouched. Matches
-# `alice_ingest.sitesonar._resolve_limit()`'s documented kind-only bound
-# (sitesonar.py's module docstring) -- without it, a scheduled kind tick
-# would attempt the real ~1740-file alimonitor.cern.ch backlog.
 # Skipped in --no-s3 mode: the ingest CronWorkflows and this ExternalSecret are
 # gated off there (orchestration `ingest.enabled`), and the S3 values need MinIO.
 # The S3 key has a remote Secret of its own, `lake-s3`, as in production; the same
@@ -409,9 +399,7 @@ else
     --from-literal=S3_REGION="local-01" \
     --from-literal=LAKEKEEPER_URI="http://lakekeeper.datalake-storage.svc:8181" \
     --from-literal=LAKEKEEPER_WAREHOUSE="default" \
-    --from-literal=RETENTION_DAYS="14" \
-    --from-literal=TRINO_URI="http://trino.datalake-compute.svc:8080" \
-    --from-literal=SITESONAR_LIMIT="5"
+    --from-literal=TRINO_URI="http://trino.datalake-compute.svc:8080"
   echo "ingest-env remote secret created"
 fi
 

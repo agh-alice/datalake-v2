@@ -28,13 +28,19 @@ hack/capacity.py --add-table samples=50,120       # new records: 50 a second, 12
 |---|---|---|---|
 | `landing`, disk for 14 days of rows | 20 of 78 GB | 37 of 75 GB | **61 of 72 GB** |
 | full, after the nightly ingest stops | 53 days | 19 days | **3 days** |
+| full, after S3 refuses the backups | **2.2 days** | **0.7 days** | **0.2 days** |
 | `landing`, connections (limit 100) | 73 | **116** | **159** |
-| collectors needed for every job's details | 1 | 2 | **3, two fit** |
-| S3, files in the backup bucket (50,000 recommended) | 21,000 | **49,000** | **82,000** |
-| S3, database backups | 0.2 TB | 0.5 TB | 0.8 TB |
+| collectors, as many details as today | 1 | 2 | **3, two fit** |
+| collectors, details of every job | 2 | **5** | **7** |
+| S3, files in the backup bucket (50,000 recommended) | 31,000 | **74,000** | **123,000** |
+| S3, database backups | 0.3 TB | 0.6 TB | 1.0 TB |
 | S3, the lake, per year | 0.16 TB | 0.3 TB | 0.5 TB |
 
-Until ingest and retention run, `landing` only grows: 1.1 GB a day, full after about 70 days.
+"Details" are the job descriptions and traces. One collector fetches fewer than there are
+new jobs, so it works through a queue that grows; at V1's rate that would have been so,
+too, and V1 has details for about four jobs in ten.
+
+Without ingest and retention, `landing` only grows: 1.1 GB a day, full after about 70 days.
 
 ## What gives way first, and the way out
 
@@ -44,6 +50,7 @@ Until ingest and retention run, `landing` only grows: 1.1 GB a day, full after a
 | `landing` connections | a collector opens up to 43 | `landingDb.maxConnections` with the memory limit |
 | collectors | one JAliEn connection each: 6 job descriptions a second | ask CERN; split the sites; request less CPU than 10 (1 to 5 are used); another worker |
 | files in the backup bucket | the change log is cut into 16 MB files, and deleted ones stay a week | shorter `backups.landing.retention`; a higher limit from Cyfronet |
+| an outage of S3 | PostgreSQL keeps every change it cannot archive | `WALArchivingFailing` fires after 15 minutes; `hack/db-backups.sh stop` (`docs/runbooks/bootstrap-cyfronet.md`, 8.4) |
 | nightly run | 6 hours at most | not modelled yet |
 
 ## How it is calculated
@@ -53,13 +60,13 @@ assumed. The limits come from the charts, so changing a chart changes the answer
 
 - **Disk:** new bytes a day x days kept x 1.3 for space not reused yet, plus the
   collector's own tables. 24 GB stay reserved for the change log.
-- **Change log:** every job event writes about 400 bytes, although it takes no space in
-  the tables. It is 20 times the new data and decides the size of the backups.
+- **Change log:** every job event writes about 600 bytes, although it takes no space in
+  the tables. It is 20 to 30 times the new data and decides the size of the backups.
 - **Backups:** the retention window plus one week, in which the bucket keeps deleted files.
 - **Lake:** a seventh of the size in PostgreSQL, times 3 for snapshots and small files.
 
 **Weakest guesses:** the factor 3 for the lake, the 1.3 for the tables, and that V1 loads
-the database per job as V2 does. **Not covered:** how long the nightly takes, Trino's
+the database per job as V2 does. **Not covered:** how long the nightly takes, its and Trino's
 memory, many students reading at once, the `catalog` database. The S3 itself was measured
 and is not the bottleneck: 150 to 290 MB/s per reading machine, 546 MB/s for three.
 

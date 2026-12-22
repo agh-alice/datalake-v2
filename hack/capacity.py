@@ -42,6 +42,7 @@ def limits() -> dict:
     return {
         "disk": gb(landing["storageSize"]) * 0.98,  # the file system's own share
         "wal": gb(landing["parameters"]["max_slot_wal_keep_size"]) + gb(landing["parameters"]["max_wal_size"]),
+        "max_wal": gb(landing["parameters"]["max_wal_size"]),
         "connections": int(landing["maxConnections"]),
         "retention_days": int(orchestration["ingest"]["retentionDays"]),
         "backup_days": int(backups["landing"]["retention"].rstrip("d")),
@@ -75,8 +76,9 @@ def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
     days = limit["backup_days"] + 7
     backups = (wal + size) * model["gzip_ratio"] * days
     lake = per_day * model["lake_bytes_per_db_byte"] * model["lake_overhead"]
-    details = scenario["tables"]["mon_jdls"][0]
-    collectors = max(1, -(-details // model["collector"]["details_per_s"]))
+    # mon_jdls is what the collector manages today, not what there is.
+    needed = lambda rate: max(1, -(-rate // model["collector"]["details_per_s"]))  # noqa: E731
+    collectors = needed(scenario["tables"]["mon_jdls"][0])
     return {
         "per_day": per_day,
         "wal": wal,
@@ -88,7 +90,9 @@ def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
         "backup_objects": (wal * GB / 2**24) * days,
         "lake_per_year": lake * 365,
         "years_of_s3": max(0.0, (model["limits"]["s3_gb"] - backups) / (lake * 365)),
+        "days_after_s3_refuses_backups": max(0.0, limit["disk"] - limit["max_wal"] - size) / wal,
         "collectors": collectors,
+        "collectors_for_all": needed(scenario["tables"]["job_info"][0]),
         "connections": collectors * model["collector"]["connections"] + 30,  # Trino 20, ingest and system 10
         "jalien": collectors * model["collector"]["jalien_requests_per_s"],
         "ingest": ingest,
@@ -110,12 +114,17 @@ def report(f: dict, model: dict, limit: dict) -> list[tuple[str, str, str, str]]
         left = f["days_without_ingest"]
         rows.append(("FULL" if left < 14 else "tight" if left < 60 else "ok", "landing database, disk",
                      f"+{f['per_day']:.1f} GB a day, full in {left:.0f} days", "switch on ingest and retention before that"))
+    left = f["days_after_s3_refuses_backups"]
+    rows.append(("FULL" if left < 0.5 else "tight" if left < 3 else "ok", "... if S3 refuses the backups", f"full {left:.1f} days later",
+                 "WALArchivingFailing (critical) says so after 15 minutes; hack/db-backups.sh stop is the way out"))
     peak = f["connections"] / limit["connections"]
     rows.append((state(peak, 0.8), "landing database, connections", f"{f['connections']:.0f} of {limit['connections']}",
                  "raise maxConnections together with the memory limit (hack/tests/test_postgres_sizing.py)"))
-    rows.append((state(f["collectors"] / model["limits"]["collectors_that_fit"], 1.0), "collectors needed for all details",
-                 f"{f['collectors']:.0f}, {model['limits']['collectors_that_fit']} fit; {f['jalien']:.0f} requests/s to CERN",
+    fit = model["limits"]["collectors_that_fit"]
+    rows.append((state(f["collectors"] / fit, 1.0), "collectors, as many details as today", f"{f['collectors']:.0f}, {fit} fit; {f['jalien']:.0f} requests/s to CERN",
                  "ask CERN first; then split the sites, lower the CPU request to what is used, or add a worker"))
+    rows.append((state(f["collectors_for_all"] / fit, 1.0), "collectors, details of every job", f"{f['collectors_for_all']:.0f}, {fit} fit",
+                 "the same, and maxConnections: each one opens up to 43"))
     rows.append((state(f["backup_objects"] / model["limits"]["s3_objects_per_bucket"]), "S3, files in the backup bucket",
                  f"{f['backup_objects']:,.0f} of {model['limits']['s3_objects_per_bucket']:,} recommended",
                  "shorter backup retention, or ask Cyfronet for a higher limit"))
@@ -138,10 +147,10 @@ def show(args) -> None:
     print(f"  {'change log':<14}{scenario['events']:>8.0f} events/s{'':<16}= {f['wal']:6.1f} GB/day\n")
     rows = report(f, model, limit)
     for state, what, figures, todo in rows:
-        print(f"  {state:<6}{what:<36}{figures}")
+        print(f"  {state:<6}{what:<39}{figures}")
         if state != "ok":
             print(f"        -> {todo}")
-    print("\nNot modelled yet: how long the nightly takes, Trino's memory, the catalog database.")
+    print("\nNot modelled yet: the ingest's and Trino's memory, how long the nightly takes, the catalog database.")
 
 
 PROM = "/api/v1/namespaces/monitoring/services/monitoring-kube-prometheus-prometheus:9090/proxy/api/v1/query?query="
