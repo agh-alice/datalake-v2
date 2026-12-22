@@ -93,6 +93,12 @@ landingDb:
   # and for why production does not use the old `mon-data`. The PostgreSQL
   # DATABASE inside stays `mon_data` (bootstrap.initdb), unchanged.
   name: landing
+  # The PostgreSQL role that owns the `mon_data` database: CNPG creates it at
+  # bootstrap (`CREATE ROLE ... LOGIN`, random password in `<name>-app`) and
+  # it is the identity the generation-1 MLClient collector writes with. One
+  # value, used by bootstrap.initdb.owner and, when mlclient.enabled, by the
+  # managed role below -- the two cannot drift apart.
+  owner: mon_user
   instances: 3
   # 100Gi per instance, sized from the July design brief
   # (deliverables/2026-07-12-cyfronet-cluster-requirements.md, "Projected at
@@ -167,6 +173,20 @@ landingDb:
   readOnlyRole:
     name: landing_ro
     secret: landing-ro
+
+# MLClient collector (docs/runbooks/mlclient.md): the database half. The
+# collector (envs/prod/orchestration) writes the landing tables as the
+# database owner `landingDb.owner`; this gate puts that bootstrap-created role
+# under CNPG's declarative management with a password from the remote key
+# `secret` (an ExternalSecret in this namespace, templates/external-secrets.yaml)
+# and makes the same Secret the cluster's application secret, so CNPG has ONE
+# source for the owner's password. Default FALSE: nothing may run until the
+# owner has provisioned the remote secrets and given the go-ahead. The
+# orchestration chart has its own `mlclient.enabled`; switch both together
+# (hack/tests/test_mlclient.py renders the enabled state as `prod+mlclient`).
+mlclient:
+  enabled: false
+  secret: landing-mon-user
 
 # Lakekeeper's Postgres secret-store encryption key lives in Secret
 # datalake-storage/lakekeeper-pg-encryption -- created by hack/kind-up.sh on

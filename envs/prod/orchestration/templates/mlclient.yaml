@@ -1,0 +1,100 @@
+{{- /*
+MLClient collector (values.yaml `mlclient`, docs/runbooks/mlclient.md): the
+generation-1 Deployment ported with the same behaviour. Gated by
+`mlclient.enabled` (default false until the owner provisions the remote secrets).
+
+Same as gen-1 (helm/mlclient/templates/clients.yaml, read from its templates
+only): the image build that ran in production (66ff27d, here pinned by digest),
+command `/bin/bash -c "sleep 10; yes $PEM_PASSPHRASE | ./run.sh"` (run.sh feeds
+the key passphrase to the JAliEn/Globus loader on stdin and copies /root/certs
+to /root/.globus), env SITES / POSTGRES_HOST / POSTGRES_PORT / POSTGRES_USER /
+POSTGRES_PASSWORD / POSTGRES_DB / PEM_PASSPHRASE, the certificate Secret
+mounted at /root/certs as usercert.pem + userkey.pem, gen-1's resources, one
+replica, runs as root (the image writes /root/.globus; baseline PodSecurity
+allows it).
+
+Different, on purpose and not visible to the collector:
+  - POSTGRES_PASSWORD and PEM_PASSPHRASE come from Secrets (gen-1 rendered
+    them from Helm values as plain values / env literals); both Secrets are
+    materialised by ExternalSecrets (mlclient-external-secrets.yaml).
+  - POSTGRES_HOST is the in-cluster landing database, not gen-1's VM.
+  - strategy Recreate: a rolling update would run two collectors on the same
+    grid identity and database while the new pod starts. Gen-1 restarted by
+    deleting the pod, which is the same replace-one-with-one.
+  - imagePullPolicy IfNotPresent: the image is digest-pinned, and `Always`
+    would hit Docker Hub's anonymous rate limit on every daily restart.
+  - the Secret volume projects only the two PEM files (`items`): run.sh copies
+    the whole mount into /root/.globus and the passphrase must not go there.
+Placement: none -- the orchestration tier's general-purpose nodes, like every
+other workload in this chart (no nodeSelector, no tolerations).
+
+Egress: the namespace has no NetworkPolicy of any kind (live check,
+2026-12-22), so MonALISA (Jini lookup, dynamic ports) and JAliEn
+(alice-jcentral.cern.ch, aliendb10.cern.ch) are limited only by the nodes' own
+network path.
+*/}}
+{{- if .Values.mlclient.enabled }}
+{{- if not .Values.externalSecrets.enabled }}
+{{- fail "mlclient.enabled needs externalSecrets.enabled: the collector's passphrase, certificate and database password are only ever delivered by ExternalSecrets" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mlclient
+  namespace: datalake-orchestration
+  labels:
+    app: mlclient
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mlclient
+  template:
+    metadata:
+      labels:
+        app: mlclient
+    spec:
+      containers:
+        - name: client
+          image: {{ .Values.images.mlclient }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash"]
+          args: ["-c", "sleep 10; yes $PEM_PASSPHRASE | ./run.sh"]
+          env:
+            - name: PEM_PASSPHRASE
+              valueFrom:
+                secretKeyRef:
+                  name: mlclient-grid
+                  key: pem-passphrase
+            - name: SITES
+              value: {{ .Values.mlclient.sites | quote }}
+            - name: POSTGRES_HOST
+              value: {{ printf "%s-rw.datalake-storage.svc" .Values.landingDbCluster | quote }}
+            - name: POSTGRES_PORT
+              value: {{ .Values.mlclient.postgres.port | quote }}
+            - name: POSTGRES_USER
+              value: {{ .Values.mlclient.postgres.user | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: landing-mon-user
+                  key: password
+            - name: POSTGRES_DB
+              value: {{ .Values.mlclient.postgres.database | quote }}
+          volumeMounts:
+            - name: cern-certificate-volume
+              mountPath: /root/certs
+          resources:
+            {{- toYaml .Values.mlclient.resources | nindent 12 }}
+      volumes:
+        - name: cern-certificate-volume
+          secret:
+            secretName: mlclient-grid
+            items:
+              - key: usercert.pem
+                path: usercert.pem
+              - key: userkey.pem
+                path: userkey.pem
+{{- end }}
