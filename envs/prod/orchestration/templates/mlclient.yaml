@@ -16,6 +16,7 @@ line, SITES, APMON_CONFIG, memory limit, one replica, strategy Recreate, certifi
 Secret at /root/certs, root user (it writes /root/.globus).
 
 Different, on purpose:
+  - a liveness probe and the driver's defaults (both explained where they are).
   - POSTGRES_HOST is our landing database; the password comes from a Secret
     (gen-1 has it as a literal in the Deployment).
   - CPU request is values-driven and lower than gen-1's 16: our largest nodes
@@ -40,10 +41,12 @@ only, and lets this pod (label app: mlclient) reach the landing database.
 # old library opens connections one at a time under a lock that all 40 of its
 # threads need. With TLS that took 100 ms each and capped it at ~600 writes a
 # second, about what arrives, so its queue never emptied (2026-12-22). Without
-# TLS and with a cheap password check (storage chart, external-secrets.yaml) it
-# is a few ms. SCRAM never sends the password, and only named pods can reach the
-# database (network-policies.yaml); what travels in the clear is job metadata
-# inside the cluster network.
+# TLS it takes half of that. SCRAM never sends the password, and only named pods
+# can reach the database (network-policies.yaml); what travels in the clear is
+# job metadata inside the cluster network. The other half is SCRAM's 4096
+# rounds. DO NOT lower those with a prepared verifier: this driver refuses fewer
+# than 4096, and the collector then stops writing without an error (it did, for
+# 12 minutes).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -157,6 +160,17 @@ spec:
                   key: password
             - name: POSTGRES_DB
               value: {{ .Values.mlclient.postgres.database | quote }}
+          # After a failed login the old library stops trying to reach the
+          # database, for good and without a word; the pod looks healthy. So:
+          # alive means it has a connection to PostgreSQL (port 5432 = 0x1538,
+          # state 01 = established). Normal is 7 to 43.
+          livenessProbe:
+            exec:
+              command: [sh, -c, "grep -q ':1538 01 ' /proc/net/tcp /proc/net/tcp6"]
+            initialDelaySeconds: 180
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
           volumeMounts:
             - name: cern-certificate-volume
               mountPath: /root/certs
