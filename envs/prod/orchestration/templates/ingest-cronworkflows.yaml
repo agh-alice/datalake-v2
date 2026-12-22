@@ -4,9 +4,9 @@
 # shipped with argo-workflows chart 1.0.19 / app v4.0.7 -- verified via
 # `kubectl explain cronworkflow.spec.schedules`), same pipeline-runner
 # ServiceAccount + RBAC (templates/workflows-rbac.yaml), same
-# ttlStrategy cleanup pattern -- 86400s (24h) here rather than hello's 3600s
-# so a failed nightly run's pod/logs survive long enough for a human to
-# triage the next morning.
+# ttlStrategy cleanup pattern -- but a day after a success and a week after a
+# failure: the pod's log is the only place that says why, and it has to outlive a
+# weekend.
 #
 # Plan 5 Task 1: retargeted from the old umbrella chart's `argo-workflows`
 # namespace to `datalake-orchestration` (Plan 5's orchestration tier).
@@ -32,7 +32,7 @@ spec:
   workflowSpec:
     serviceAccountName: pipeline-runner
     entrypoint: main
-    ttlStrategy: {secondsAfterCompletion: 86400}
+    ttlStrategy: {secondsAfterSuccess: 86400, secondsAfterFailure: 604800}
     # Final-review N5: a stuck run-nightly/run-retention pod previously had
     # no upper bound and would hold concurrencyPolicy: Forbid's slot
     # indefinitely, blocking every later scheduled tick -- see
@@ -128,7 +128,7 @@ spec:
   workflowSpec:
     serviceAccountName: pipeline-runner
     entrypoint: main
-    ttlStrategy: {secondsAfterCompletion: 86400}
+    ttlStrategy: {secondsAfterSuccess: 86400, secondsAfterFailure: 604800}
     # See ingest-nightly's activeDeadlineSeconds comment above.
     activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.sitesonar }}
     templates:
@@ -170,7 +170,7 @@ spec:
   workflowSpec:
     serviceAccountName: pipeline-runner
     entrypoint: main
-    ttlStrategy: {secondsAfterCompletion: 86400}
+    ttlStrategy: {secondsAfterSuccess: 86400, secondsAfterFailure: 604800}
     # Final-review N5 -- see ingest-nightly's activeDeadlineSeconds comment
     # above. Covers BOTH steps below (Plan 3 Task 3 extends this Workflow,
     # not the deadline): the pyiceberg expire_snapshots() pass per alice.*
