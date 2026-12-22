@@ -1,67 +1,50 @@
-# Runbook: bounded historical backfill / backlog drain
+# Runbook: re-reading rows from the landing database
 
-How to re-run `alice-ingest run-nightly` over a bounded historical window,
-rather than from each table's current incremental watermark. This is the
-gen-1 "backlog-drain" replacement procedure Plan 4's migration will use to
-pull historical rows gen-1 never processed (or processed under a bug this
-pipeline has since fixed) into gen-2's Iceberg tables, without touching
-gen-1 itself and without waiting for the nightly schedule to slowly catch
-up one day at a time.
+When the lake should be brought up to date from the landing PostgreSQL beyond
+what the nightly does by itself. Read `docs/runbooks/ingestion-pipeline.md`
+first (architecture, env-var contract, where the watermark is kept).
 
-Read `docs/runbooks/ingestion-pipeline.md` first (architecture, env-var
-contract, watermark state location) if this is unfamiliar territory --
-this doc only covers the backfill-specific mechanism on top of that.
+**What the landing database can give back is the last 14 days.** Retention
+deletes older rows once the lake has them, so for everything older the lake
+holds the only copy in this system. Re-reading can refresh or repair the lake.
+It can never rebuild it. (Older history can only come from gen-1, which is
+Plan 4's migration, a separate procedure.)
 
-## 1. The mechanism: `INGEST_INITIAL_*` env overrides
+## 1. When it is needed
 
-`pipeline.py`'s three incremental cursors each have a hardcoded default
-`initial_value` (job_info: `2026-01-01`; trace and mon_jdls: `0`). Plan 2
-Task 6 added an env-var override for each, resolved once per
-`build_*_source()`/`build_mon_jdls_resource()` call (`env` defaults to
-`os.environ`, same pattern as every other `alice-ingest` entry point) --
-no code change needed for a one-off backfill window:
+Usually it is not. Every nightly reads all rows written since the last nightly
+that succeeded, however long ago that was (`pipeline.py`'s module docstring), so
+skipped or failed nights need nothing. Rows that retention has refused to delete
+for two days are also read again by every nightly.
 
-| Var | Table / cursor | Format |
-|---|---|---|
-| `INGEST_INITIAL_JOB_INFO` | `job_info.last_update` | ISO date/date-time, naive -- `2026-03-01` or `2026-03-01T00:00:00` |
-| `INGEST_INITIAL_TRACE` | `trace.laststatuschangetimestamp` | integer, epoch **milliseconds** |
-| `INGEST_INITIAL_MON_JDLS` | `mon_jdls.job_id` | integer |
+Do it by hand in these cases:
 
-Unset (or empty-string) means "use the normal default" -- a backfill run
-only needs to set the var(s) for the table(s) actually being backfilled;
-the others fall through to their usual incremental behavior.
+- **The landing database was restored from a backup** (to a point in time), or
+  replaced by a copy. The nightly notices most such changes by itself and then
+  reads everything. It cannot notice when the restored database has already
+  written more transactions than were rolled back.
+- **Retention reports `unverified` rows** and you do not want to wait for the
+  nightly to repair them (`ingestion-pipeline.md` section 5b).
+- **A bug in the parsing was fixed** and the rows still in the landing database
+  should be parsed again.
 
-**job_info's format is naive, deliberately.** Production's `last_update`
-column is `timestamp WITHOUT time zone` -- passing a value with a UTC
-offset (`2026-03-01T00:00:00+02:00`) is refused with a `SystemExit`
-(`_resolve_naive_initial_value` in `pipeline.py`), not silently accepted,
-because an aware literal pushed down against a naive column forces a
-session-timezone cast in the SQL comparison and silently shifts the cursor
--- exactly the bug class already fixed once in this codebase (commit
-`a610069`, mirror-image case). If you have a wall-clock cutoff in mind,
-write it as a plain local timestamp with no `+HH:MM`/`Z` suffix.
+## 2. How: `INGEST_REREAD_SINCE`
 
-**trace and mon_jdls take raw integers, no unit conversion.** `pipeline.py`
-hands the parsed integer straight to dlt's incremental cursor; it is your
-responsibility to supply it in the column's own unit (epoch
-**milliseconds** for `trace`, plain `job_id` for `mon_jdls` -- see
-`retention.py`'s docstring for the epoch-unit ground truth, since the same
-`laststatuschangetimestamp` column is read by both modules).
+One nightly run with this variable set also reads every row (`job_info`, `trace`
+and `mon_jdls`) of every job whose `job_info.last_update` is at or after the
+given time. It works on a running pipeline. Nothing is reset, and the next
+scheduled nightly carries on as usual.
 
-## 2. Running a backfill window
-
-Same pod pattern as `docs/runbooks/ingestion-pipeline.md` section 3 (a
-one-shot `Workflow`, `envFrom: ingest-env`, `pipeline-runner` SA), with the
-override(s) added as extra `env` entries **after** `envFrom` (later entries
-win on a name collision, so this cleanly layers on top of the Secret's
-values without needing a modified Secret):
+The value is an ISO date or date-time **without a UTC offset**, for example
+`2026-12-15` or `2026-12-15T06:00:00`. `last_update` is `timestamp WITHOUT time
+zone`, and a value with an offset would be shifted silently, so it is refused.
 
 ```bash
-IMAGE=$(yq -r '.images.ingest' chart/values.yaml)
-kubectl -n argo-workflows create -o name -f - <<EOF
+IMAGE=$(yq -r '.images.ingest' envs/prod/orchestration/values.yaml)
+kubectl -n datalake-orchestration create -o name -f - <<EOF
 apiVersion: argoproj.io/v1alpha1
 kind: Workflow
-metadata: {generateName: ingest-backfill-}
+metadata: {generateName: ingest-reread-}
 spec:
   serviceAccountName: pipeline-runner
   entrypoint: main
@@ -72,89 +55,49 @@ spec:
         image: $IMAGE
         envFrom: [{secretRef: {name: ingest-env}}]
         env:
-          - {name: INGEST_INITIAL_JOB_INFO, value: "2026-01-01"}
-          - {name: INGEST_INITIAL_TRACE, value: "0"}
+          - {name: INGEST_REREAD_SINCE, value: "2026-12-15"}
         args: ["run-nightly"]
 EOF
 ```
 
-This example backfills `job_info` and `trace` from the very start of the
-fixture's window while leaving `mon_jdls` on its normal watermark. Adjust
-the `env` entries and values to the window actually needed; poll/logs the
-same way `hack/run-ingest-once.sh` does.
+Do not start it while `ingest-nightly` is running: both would write the same
+tables. Poll and read logs the way `hack/run-ingest-once.sh` does.
 
-**`run-nightly` always processes all three resources in one invocation**
-(`pipeline.py`'s `run_nightly()`) -- there is no per-table subcommand. A
-backfill that should touch only one table still runs all three; the other
-two simply continue from their own current watermark (unaffected, since
-each resource's `initial_value` only matters the FIRST time dlt has no
-prior state for that resource -- see section 3).
+Choose the shortest window that covers the problem. JDL parsing is the slow
+part: the July rehearsal extrapolated to about 220,000 JDLs an hour.
 
-## 3. Why upsert makes re-running safe
+(The `INGEST_INITIAL_*` variables this replaces are gone, and a run that sets
+one refuses to start. They only had an effect on a pipeline's very first run.)
 
-`initial_value` only controls where dlt's incremental cursor starts **the
-first time** a given resource has no prior watermark state (i.e., right
-after `hack/reset-pipeline.sh`, or the very first run ever). On every
-subsequent run, dlt reads its own persisted high-water mark from the
-bucket-side `_dlt_pipeline_state/` object (`docs/runbooks/
-ingestion-pipeline.md` section 4) and resumes from there, **ignoring**
-`initial_value` -- so setting `INGEST_INITIAL_JOB_INFO` on a run against a
-pipeline that already has state does nothing by itself.
+## 3. Why reading rows again is harmless
 
-To force a real re-scan of an already-ingested window (the actual
-backlog-drain use case: pull rows gen-1 dropped, gen-2 has never seen), the
-override alone is not enough -- there are two supported paths, pick based
-on scope:
+`job_info`, `trace` and `mon_jdls_parsed` are upserted by `job_id`, so a row read
+twice replaces itself. Two things to know:
 
-- **Full reset, then backfill from a chosen start** (safe, simple, but
-  reprocesses everything from that point forward): `hack/reset-pipeline.sh`
-  (wipes the catalog + bucket-side dlt state for the WHOLE `alice`
-  namespace, all tables), then run with the `INGEST_INITIAL_*` override(s)
-  set to the desired start. Every row from that point on gets re-fetched
-  and re-merged. Safe to do even against tables you don't intend to
-  backfill, since a full re-ingest of an unmodified table just re-merges
-  identical rows (see below) -- but it does mean a larger single run
-  (re-scans everything, not just the gap).
-- **Targeted re-run of a bounded window, no reset**: not directly supported
-  by `initial_value` alone (per the ignored-after-first-run behavior
-  above). If gen-1's backlog only covers a KNOWN bounded historical range
-  and gen-2's tables already have later data, a full reset + backfill from
-  the historical start is still the straightforward option (it will
-  re-touch the later, already-correct rows too, harmlessly -- see below)
-  unless the reprocessing cost of the full range is prohibitive, in which
-  case this needs a scoped SQL predicate change in `pipeline.py`'s
-  `build_*` functions rather than an env-only mechanism -- out of scope
-  for this env-var hook, flag it if it comes up.
+- A JDL row read again is rewritten even if nothing changed, because it carries
+  the id of the load that wrote it (`_dlt_load_id`). Unchanged `job_info` and
+  `trace` rows are not.
+- `site_sonar` is not part of this. `run-sitesonar` is a separate command that
+  appends, with its own high-water mark (`ingestion-pipeline.md` section 7).
 
-Either way, **re-running over rows already in Iceberg is safe and
-idempotent for the three tables `run-nightly` touches**: `job_info`,
-`trace`, and `mon_jdls_parsed` all use `write_disposition=
-{"disposition": "merge", "strategy": "upsert"}` on `primary_key="job_id"`.
-Verified live (Task 3): running the same ingest twice back to back
-produced identical row counts, identical distinct-`job_id` counts (no
-duplicates), and identical Iceberg snapshot IDs on the second run. A
-backfill window that overlaps already-ingested data merges cleanly -- it
-does not duplicate rows, and a window with zero actually-new/changed rows
-commits no new snapshot at all.
+## 4. A full reset is NOT a backfill, and is not safe
 
-(This backfill mechanism does not apply to `site_sonar` in the first
-place -- `run-sitesonar` is a separate subcommand from `run-nightly`, has
-no `INGEST_INITIAL_*` override, and is append-only with its own
-file-level high-water mark, not merge/upsert; see `docs/runbooks/
-ingestion-pipeline.md` section 7 for its weaker crash-retry semantics
--- final-review N4, correcting this section's prior blanket "every table"
-claim.)
+`hack/reset-pipeline.sh` deletes every table of the `alice` namespace, their
+files, and the pipeline's state. The next nightly then loads what the landing
+database still has: **about the last 14 days. Everything older is gone for
+good**, because retention has deleted it from PostgreSQL on the strength of the
+lake having it. (`site_sonar` is deleted as well.)
 
-## 4. After a backfill: watermark cleanup
+This runbook used to call the reset safe. That is only true for a lake that
+retention has never relied on: on kind, or before the first `run-retention` that
+deleted anything.
 
-A backfill Workflow's `pipeline.run()` calls persist their OWN
-`_dlt_pipeline_state` entry, same as any other run -- the NEXT scheduled
-`ingest-nightly` tick resumes from wherever the backfill run left the
-cursor (i.e., the backfill's own high-water mark, not the pre-backfill
-one). No manual watermark cleanup step is needed after a normal
-(non-reset) backfill run; only the reset path (section 3, first bullet)
-requires a deliberate `INGEST_INITIAL_*` value, since reset removes all
-prior state.
+If the tables really have to be rebuilt (a frozen column type that is wrong,
+`ingestion-pipeline.md` section 5a), **copy the existing tables first**, outside
+the `alice` namespace and outside its bucket prefix, check the row counts of the
+copy, and merge the older rows back afterwards. Suspend `ingest-nightly` for the
+whole time, so that no retention runs in between. This needs its own reviewed
+plan and the owner's consent; there is no script for it.
 
 ## Snapshot retention vs migration (Plan 4)
 
@@ -178,7 +121,7 @@ snapshots that comparison needs. Two supported options, pick one **before**
 starting the dual-run window:
 
 - **Pause the maintenance CronWorkflow for the migration period.** Suspend
-  `ingest-maintenance` (`kubectl -n argo-workflows patch cronworkflow
+  `ingest-maintenance` (`kubectl -n datalake-orchestration patch cronworkflow
   ingest-maintenance --type merge -p '{"spec":{"suspend":true}}'`, unsuspend
   the same way when the comparison window closes) -- simplest, no config
   drift to remember to revert, but also means NO maintenance runs at all
