@@ -63,8 +63,9 @@ spec:
 EOF
 ```
 
-Do not start it while `ingest-nightly` is running: both would write the same
-tables. Poll and read logs the way `hack/run-ingest-once.sh` does.
+It refuses to start while another nightly or a retention is running (a lock in
+the landing database, released when that run ends, however it ends). Poll and
+read logs the way `hack/run-ingest-once.sh` does.
 
 Choose the shortest window that covers the problem. JDL parsing is the slow
 part: the July rehearsal extrapolated to about 220,000 JDLs an hour.

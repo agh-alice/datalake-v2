@@ -322,9 +322,15 @@ rows left in place, including the other rows of those jobs. A warning lists up t
 `implausible timestamp`, ... (column names only, never values). A job that gets
 an event while retention runs is no longer old and is not counted.
 
-After a failover PostgreSQL can have an older row than the lake. Retention accepts
-two such differences: an earlier `last_update`, and another status where the lake
-has `DONE`.
+After a crash or a failover PostgreSQL can have an older row than the lake, so
+three differences are accepted, by the same rules by which the nightly writes
+(`lake_status_stands` in `pipeline.py`):
+
+- the lake has `DONE`: nothing the collector writes later replaces it, because it
+  stops asking about a job once it is `DONE`;
+- the lake has another final status (JAliEn's list), and PostgreSQL one that is
+  not final and no later event;
+- the lake has a later `last_update`; there it never goes back.
 
 What to do:
 
@@ -351,13 +357,13 @@ served, and the older copy was deleted with the job.
 
 `trace.laststatuschangetimestamp` is epoch milliseconds. A value that does not
 decode to a date between 2020 and 2035 cannot be one (0, -1, or a wrong unit).
-One such row holds back its own job (5b). When there are many, at least 10 and 5%
-of all traces, the unit has most likely changed, and `check_trace_plausibility()`
-stops the whole run **before any table's delete**:
+One such row holds back its own job (5b). When there are many among the recent
+jobs, at least 10 and 5% of their traces, the unit has most likely changed, and
+`check_trace_plausibility()` stops the whole run **before any table's delete**:
 
 ```
-RETENTION ABORT: implausible trace timestamps in N of M rows (from ... to ...;
-expected epoch milliseconds between 2020-01-01 and 2035-01-01) -- refusing to
+RETENTION ABORT: implausible trace timestamps in N of M rows of recent jobs
+(from ... to ...; expected epoch milliseconds between 2020-01-01 and 2035-01-01) -- refusing to
 delete anything. ...
 ```
 
@@ -406,7 +412,12 @@ margin are rewritten with a new `_dlt_load_id`, so on a small database, such as
 kind's, every run commits a new `mon_jdls_parsed` snapshot.
 
 Several JDL rows of one job (the landing table has no key, and a restarted
-collector inserts a JDL twice) become one row in the lake: the one written last.
+collector inserts a JDL twice) become one row in the lake: the one written last,
+by `mon_jdls.seq`. That column is ours, added by the collector's schema step
+(`mlclient.md`); without it `run-nightly` and `run-retention` refuse to start.
+
+Only one nightly or retention runs at a time, also when one is started by hand:
+a second one exits at once with `another nightly or retention is running`.
 
 **`site_sonar` is the one exception** (final-review N4 -- this section
 previously and incorrectly claimed "every table" uses merge/upsert;
