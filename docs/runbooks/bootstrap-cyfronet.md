@@ -439,8 +439,8 @@ collector's older JDBC driver out for 12 minutes. What each check really uses:
 | `lake-warehouse.sh ensure`, `rotate-keys` | Lakekeeper's own (Rust) | Lakekeeper |
 | `lake-warehouse.sh verify` | pyiceberg with botocore, in the ingest image | the ingest |
 | `lake-warehouse.sh verify --trino` | Trino's (AWS SDK for Java) | Trino |
-| `check-backup-store.sh` | Barman with boto3, in the plugin's image | the backups |
-| `check-backup-store.sh --archiving` | the running databases and their sidecars | the backups |
+| `db-backups.sh try`, `chain` | Barman with boto3, in the plugin's image | the backups |
+| `db-backups.sh verify` | the running databases and their sidecars, then the bucket | the backups |
 | `mlclient.md` §6, `LandingWritesStalled` quiet | the collector's JDBC driver | the collector |
 | nothing here | DuckDB | the ML users: try it before they get a key |
 
@@ -544,7 +544,15 @@ Only after step 5: Trino would start without a warehouse, but not without the ke
 
 Independent of 8.2. CloudNativePG 1.30 deprecates its built-in object-store backup
 (removed in 1.32) and recommends the Barman Cloud plugin, so that is what the
-chart uses.
+chart uses. `hack/db-backups.sh` does the checking; without arguments it explains itself.
+
+**One directory in the bucket is one unbroken chain.** A base backup can be restored as
+far as the WAL files after it go on without a gap. A restore that comes to a gap takes it
+for the end, starts the database there and reports success (tried: 2,000 rows instead of
+15,200, `archive recovery complete`). Nothing else notices either: PostgreSQL counts WAL
+that is thrown away as archived, and Barman calls a base backup complete whose WAL never
+arrived. So after every interruption the archive goes on in a **new directory**, and the
+render fails if one that is listed under `closed` is used again.
 
 **7. Install the plugin** — platform team, in `cnpg-system`, through their GitOps:
 chart `plugin-barman-cloud` 0.9.0 (plugin v0.16.0) from
@@ -559,53 +567,46 @@ allow us. If the AppProject lists allowed kinds, it must also allow `ObjectStore
 
 **8. Key and bucket, tried before a database depends on them** — like steps 2 and 3:
 `hack/s3-key.sh put db-backup-s3`, then `backups.bucket` in Git with `enabled` still
-`false`, then
-
-```bash
-hack/check-backup-store.sh
-```
+`false`, then `hack/db-backups.sh try`.
 
 - Check: a WAL file was written, read back and deleted, by the plugin's own image.
 - Rollback: delete the Secret, revert.
 
-**9. Switch the backups on, in two merges.** Argo CD gives a sync up when a database is
-in the middle of a switchover, tries again for about three minutes, and after that
-waits for another commit. So the restart comes first and alone; the second merge
-restarts nothing and gets through.
-
-**9a, the sidecars** — us, pull request: `backups.enabled: true`, and the pin in
+**9a. The sidecars** — us, pull request: `backups.enabled: true`, and the pin in
 `hack/tests/test_backups.py`. **This restarts every instance of both databases, one
 after the other, with a switchover each**, and the collector writes to one of them:
-choose a quiet hour. Nothing is archived yet. If the key is missing, Argo CD stops
-before it touches the databases.
+choose a quiet hour. Nothing is archived yet, and `WALArchivingOff` says so from now on.
+If the key is missing, Argo CD stops before it touches the databases.
 
-- Check: both Clusters healthy, and every instance has the sidecar:
+- Check: `hack/db-backups.sh status` says `OFF` for both, and every instance has the
+  sidecar:
   ```bash
-  kubectl -n datalake-storage get cluster
   kubectl -n datalake-storage get pod -l cnpg.io/podRole=instance \
     -o custom-columns='POD:.metadata.name,SIDECARS:.spec.initContainers[*].name'
   ```
 - Check that **the collector** came back: `last_update` in `mlclient.md` §6 is seconds
   old. Its driver does not reconnect by itself; it is restarted after a minute without
   new rows. `catalog` still waits up to three minutes for its clients at a switchover.
-- `DatabaseBackupTooOld` fires after an hour: there is no backup yet. Go on with 9b.
+- Argo CD gives a sync up while a database is in a switchover. It tries again, and 9b is
+  a new commit in any case: that is why these are two merges.
 - Rollback: `backups.enabled: false`. That restarts every instance once more.
 
-**9b, the archiving** — us, pull request: `archiving: true` for both databases.
+**9b. The archiving** — us, pull request: `directory: landing` and `directory: catalog`.
+This restarts nothing. Then, for each:
 
-- Check:
-  ```bash
-  hack/check-backup-store.sh --archiving
-  kubectl -n datalake-storage get scheduledbackup,backup
-  ```
-  Both databases have archived a file finished just now; two ScheduledBackups, and for
-  each a first `Backup`, `completed` within the hour. If the ScheduledBackups are
-  missing, this sync has failed too: someone with access to the Argo CD hub has to
-  start it again, or any change of the rendered manifests does.
-- Check the metrics: in Prometheus none of the four new alerts is pending after an
-  hour. They were written from the sources and have never seen the live metrics;
+```bash
+hack/db-backups.sh verify catalog
+hack/db-backups.sh verify landing
+```
+
+- Check: both end with `can be restored from`. `verify` waits for Argo CD and for the
+  first base backup, has the database finish another WAL file, and then looks into the
+  bucket whether there is an unbroken way from the one to the other. **Until it says so
+  there is no backup**, whatever else looks green. It can be started again at any time.
+- Check the metrics: in Prometheus none of the backup alerts is pending after an hour.
+  They were written from the sources and have never seen the live metrics;
   `DatabaseBackupNotMonitored` fires if one of them does not exist.
-- Rollback: `archiving: false`. Restarts nothing.
+- Rollback: 8.4.
 
 **10. Restore once** — us. A backup that was never restored is a guess. Restore
 `catalog` next to the real one, look at it, delete the copy:
@@ -640,7 +641,8 @@ spec:
     - name: origin
       plugin:
         name: barman-cloud.cloudnative-pg.io
-        parameters: {barmanObjectName: catalog-backup, serverName: catalog}
+        # both as `kubectl -n datalake-storage get objectstore` shows them
+        parameters: {barmanObjectName: backup-catalog, serverName: catalog}
 ```
 
 - Check: the cluster becomes healthy, and
@@ -654,74 +656,51 @@ spec:
 `WALArchivingFailing` (critical) means a database is filling its own volume.
 PostgreSQL keeps every WAL file it could not archive, and while anything is written
 there is a new one of 16 MB at least every 5 minutes. `catalog` has 5Gi: that is
-**about a day**, less under load. Below, `catalog`; for `landing` change the name.
+**about a day**, less under load.
 
-**First look** — the reason, and the space left:
+**First look**: `hack/db-backups.sh status` (files waiting, disk), and the reason in
+`kubectl -n datalake-storage logs <primary> -c plugin-barman-cloud --tail=50`: an expired
+grant, a revoked key, a full bucket, or Cyfronet is down. If it can be repaired in time,
+do that: the waiting files are archived by themselves, and nothing is lost.
+
+**The stop**, without a restart:
 
 ```bash
-primary=$(kubectl -n datalake-storage get cluster catalog -o jsonpath='{.status.currentPrimary}')
-kubectl -n datalake-storage logs "$primary" -c plugin-barman-cloud --tail=50
-kubectl -n datalake-storage exec "$primary" -c postgres -- df -h /var/lib/postgresql/data
+hack/db-backups.sh stop catalog "S3 refused writes"
 ```
 
-An expired grant, a revoked key, a full bucket, or Cyfronet is down. If it can be
-repaired in time, do that: the waiting files are archived by themselves.
+It switches an alert on, suspends the base backups, makes Barman do nothing and report
+success, and waits until the disk is free again. Then it prints the lines for **Git**:
+`directory: ""` and the old directory under `closed`, with the moment up to which it is
+good. Merge them the same day; until then Argo CD leaves the stop alone (tried with a
+real API server and server-side apply). `WALArchivingOff` fires until the archiving is
+proven again.
 
-**The stop** — archiving off, without a restart:
+If the script cannot be used, this is the heart of it, for the store that
+`kubectl -n datalake-storage get cluster catalog -o jsonpath='{.spec.plugins[0].parameters}'`
+names:
 
 ```bash
-kubectl -n datalake-storage annotate cluster catalog cnpg.io/skipEmptyWalArchiveCheck=enabled --overwrite
-kubectl -n datalake-storage patch objectstore catalog-backup --type=merge \
+kubectl -n datalake-storage patch scheduledbackup catalog --type=merge -p '{"spec":{"suspend":true}}'
+kubectl -n datalake-storage patch objectstore backup-catalog --type=merge \
   -p '{"spec":{"configuration":{"wal":{"archiveAdditionalCommandArgs":["--version"]}}}}'
 ```
 
-From then on Barman is called with `--version`, does nothing and reports success, and
-PostgreSQL throws the files away. The sidecar notices within 10 seconds, but a call
-that is hanging has to time out first.
+**On again**, when S3 is back: a new `directory` in Git (`catalog-2`), merge, and
 
-- Check: the number falls to 0, and the checkpoint frees the disk:
-  ```bash
-  kubectl -n datalake-storage exec "$primary" -c postgres -- psql -Atc \
-    "select count(*) from pg_ls_archive_statusdir() where name like '%.ready'"
-  kubectl -n datalake-storage exec "$primary" -c postgres -- psql -c checkpoint
-  ```
-- **Right after it, the same in Git**: `backups.catalog.archiving: false`, pull
-  request, merge. It also suspends the base backups, which would be useless. Argo CD
-  is not expected to undo the two commands meanwhile, because they set fields that Git
-  does not mention, but that was never tried.
-- The alerts stay. `WALArchivingFailing` ends; `DatabaseBackupTooOld` starts after 36
-  hours and reminds.
+```bash
+hack/db-backups.sh verify catalog
+```
+
+What was written between the stop and the end of the first base backup in the new
+directory is in the database, but no moment of that time can be restored. The old
+directory can be until the moment noted beside it. Nothing deletes it: remove it from the
+bucket when its `retention` has passed, with the owner's consent.
 
 **What not to do.** `isWALArchiver: false` changes nothing: CloudNativePG goes on
 calling the plugin. `backups.enabled: false`, `enabled: false` on the plugin and the
 annotation `cnpg.io/skipWalArchiving` restart the database, on a disk that is nearly
-full. (Read in the sources of CloudNativePG 1.30.0 and 1.30.3 and the plugin v0.16.0;
-the first one and the stop itself were run with their code, the stop with a real
-Barman.)
-
-**On again**, when S3 is back. First Git: `backups.catalog.archiving: true`, merge.
-Then:
-
-```bash
-# What was set by hand; Git does not take back a field that somebody else set too.
-kubectl -n datalake-storage patch objectstore catalog-backup --type=json \
-  -p '[{"op":"remove","path":"/spec/configuration/wal/archiveAdditionalCommandArgs"}]'
-kubectl -n datalake-storage annotate cluster catalog cnpg.io/skipEmptyWalArchiveCheck-
-# Fails while anything is still switched off.
-hack/check-backup-store.sh --archiving
-# A base backup now, not only tonight.
-kubectl -n datalake-storage create -f - <<'EOF'
-apiVersion: postgresql.cnpg.io/v1
-kind: Backup
-metadata: {generateName: catalog-after-stop-, namespace: datalake-storage}
-spec:
-  cluster: {name: catalog}
-  method: plugin
-  pluginConfiguration: {name: barman-cloud.cloudnative-pg.io}
-EOF
-```
-
-No moment between the stop and the end of that backup can be restored.
+full.
 
 ### 8.5 Changing a key
 
@@ -739,12 +718,10 @@ The old key stays valid until everything is proven to use the new one.
 
 `lake-s3-ro`: `put`, `sync`, `verify --trino`, revoke, `verify --trino`.
 
-`db-backup-s3`: `put`; `hack/check-backup-store.sh` tries the new key without a
-database; `hack/s3-key.sh sync db-backup-s3` waits for the Secret and for the sidecars'
-10-second memory of it, then makes both databases finish a WAL file and waits until
-those very files are in S3; revoke; then `hack/check-backup-store.sh --archiving`, which
-is the real proof. Do not go by `ContinuousArchiving=True`: it
-was true before, and stays so until the next file fails.
+`db-backup-s3`: `put`; `hack/db-backups.sh try` tries the new key without a database;
+`hack/s3-key.sh sync db-backup-s3` waits for the Secret and for the sidecars' 10-second
+memory of it, then runs `verify` for both databases; revoke; `verify` again, which is the
+real proof.
 
 ### 8.6 Recovery
 
@@ -753,24 +730,48 @@ brought back: `GET deleted-tabulars`, then `POST deleted-tabulars/undrop` with
 `{"targets":[{"type":"table","id":"<id>"}]}`, both under
 `/management/v1/warehouse/<warehouse id>/`.
 
-**A lost database.** The Cluster is made again under its own name, from the backup.
-The manifests are checked against the schemas, but this was never done in a cluster;
-the restore itself was (8.8).
+**A lost database** comes back as a new Cluster under a **new name** (`catalog-b`), made
+from the old one's directory. Nothing has to be deleted first and nothing done on the
+Argo CD hub; every client follows, because all addresses and password Secrets carry the
+name. The old Cluster stays (`Prune=false`), cut off by its missing network policy.
 
-1. If the whole cluster was lost: `lakekeeper-pg-encryption` back into the store first,
-   from the copy of step 4.
-2. Git, in one commit: `backups.catalog.restoreFrom: catalog`, `serverName: catalog-2`
-   (Barman refuses a directory that is in use) and `archiving: false` (an old primary
-   that still runs would otherwise write into the new directory, and it would be in use
-   too). Merge **before** the next step: Argo CD would otherwise make an empty database
-   within minutes. If the old primary still works, save its last WAL first:
-   `hack/check-backup-store.sh --archiving`.
-3. Owner's consent, then `kubectl -n datalake-storage delete cluster catalog`. Its
-   volumes stay (`cinder-perf`). Argo CD creates it again, from the backup.
-4. `kubectl -n datalake-storage rollout restart deployment/lakekeeper`: the
-   database has a new password. For `landing`: check the collector (step 9).
-5. Check: `hack/lake-warehouse.sh verify --trino`.
-6. Archiving on again as in 8.4, with a base backup by hand.
+1. If the whole Kubernetes cluster was lost: `lakekeeper-pg-encryption` back into the
+   store first, from the copy of step 4.
+2. What is there: `hack/db-backups.sh chain`. For every directory it names the base
+   backups and the WAL file up to which each can be restored; `closed` in
+   `envs/prod/storage/values.yaml` says why a directory ended and when. CloudNativePG
+   takes the newest base backup of the directory. If that one is `NOT USABLE`, or there
+   is none yet, take the directory before it (`--source` in point 4).
+3. If the old primary still runs, `hack/db-backups.sh verify catalog` saves its last WAL.
+4. `hack/recover_database.py catalog`, look at the diff, `make lint`, pull request, merge.
+   For `landing` also `PG_URL` in the remote Secret `ingest-env`, once the ingest is on.
+5. Check: the new Cluster is healthy; `hack/db-backups.sh verify catalog`;
+   `hack/lake-warehouse.sh verify --trino`; for `landing`, the collector (step 9a).
+6. The old Cluster and its volumes: section 3, point 3, with the owner's consent, and
+   soon if its primary still runs: it cannot archive any more, so its disk fills up.
+   `restoreFrom` can stay or be emptied; it only counts when a Cluster is created.
+
+The passwords need no attention. The restored database has the old ones, but
+CloudNativePG sets the owner's to that of the new Secret as soon as the primary runs,
+because the recovery names `database` and `owner` (`instance_controller.go`,
+`refreshCredentialsFromSecret`; the same is why `landing-mon-user` works).
+
+**Under its own name** it needs a hand on the hub, and nobody has tried it. Argo CD does
+not make a deleted Cluster again while its last sync of the same commit has failed, and
+it fails while the Cluster is broken. If it has to be:
+
+1. Merge `restoreFrom`, a new `directory` and the `closed` entry. CloudNativePG accepts
+   that on the existing Cluster and ignores `restoreFrom` there. Never the other way
+   round: a Cluster deleted first may come back empty within seconds.
+2. Delete the Cluster and wait until
+   `kubectl -n datalake-storage get pod,pvc -l cnpg.io/cluster=catalog` is empty.
+3. On the hub, if the operation is still running:
+   `argocd app terminate-op datalake-storage` (*Terminate* in the UI). Then
+   `argocd app sync datalake-storage`, or
+   ```bash
+   kubectl -n argocd patch applications.argoproj.io datalake-storage --type merge \
+     -p '{"operation":{"initiatedBy":{"username":"recovery"},"sync":{"syncStrategy":{"hook":{}}}}}'
+   ```
 
 Restored to the latest moment, the lake is complete. A `catalog` restored to an
 earlier one also needs the data files of that time, and the weekly maintenance deletes
@@ -784,7 +785,8 @@ replaced ones after 7 days: further back, single tables may be unreadable.
   (pull request #8, merged 2026-12-22) **and** the `apply-views` change that came with
   this section. The image pinned before that is the old one: its retention deletes the
   only correct job statuses from the landing database.
-- The backups run and a restore has worked (steps 9 and 10): retention deletes.
+- `hack/db-backups.sh verify landing` says that it can be restored, and a restore has
+  worked (steps 9b and 10): retention deletes.
 - If Trino has the read-only key: there is another way to run the compaction.
 - The remote Secret `ingest-env` exists. `S3_BUCKET` is `<bucket>/<keyPrefix>`,
   both parts, `S3_REGION` is `us-east-1`; the S3 key is not in it, that comes from
@@ -806,22 +808,31 @@ Tested 2026-12-22 with release binaries, no cluster: Lakekeeper 0.12.2, SeaweedF
 4.59 as the S3 server, PostgreSQL 16.16, Trino 480 (on Java 25) started with the
 catalog files this chart renders, pyiceberg 0.11.1, and Barman 3.20.1 with the boto3 of
 the plugin's image. That covers 8.2, the key changes, a read-only, a wrong and a
-missing key, the views from the first night on, a dropped table brought back, and a
-whole recovery: `catalog` backed up, restored elsewhere, Lakekeeper started on it, a
-table written after the base backup read through it. The emergency stop was run with
-the plugin's own code.
+missing key, the views from the first night on, a dropped table brought back, and
+Lakekeeper started on a restored `catalog`.
+
+**The whole life of a backup** was rehearsed with the scripts as they are, a real
+Kubernetes API server (1.36) with the real CRDs, and the plugin's own archiving code as
+PostgreSQL's `archive_command`: on, an S3 that answers every write with 403, the stop,
+Argo CD's server-side apply against it, more writes, the stop in Git, on again in a new
+directory, more writes, the Cluster lost, recovery under a new name, its own backups
+verified. The contents were the same to the last row. What stood in for the rest: a small
+program did the work of CloudNativePG, External Secrets and the kubelet. The changes of
+the Cluster went through CloudNativePG's own webhook code, and the plugin's own code
+gives the same pod in every state.
 
 What the clients send, recorded in front of the server: pyiceberg, Barman and Trino no
 checksum headers on uploads, Trino in signed chunks (`aws-chunked`), Lakekeeper
 `x-amz-checksum-crc32` on every upload. With a server that demands `Content-MD5` for
 multi-object deletes, Lakekeeper needs `legacyMd5` and Barman deletes one by one
-instead.
+instead. With a host name instead of an address, pyiceberg, botocore and Barman still
+use path-style; Lakekeeper and Trino are told to.
 
 Only Cyfronet's server can show: whether it accepts those headers and chunks,
 multipart uploads of large files, its limits and throttling, TLS, and how its keys and
 buckets are separated. Steps 5, 6 and 8 try the first. Not tested anywhere: the plugin
-inside CloudNativePG, the scripts' `kubectl` part on a real cluster (a stand-in was
-used), DuckDB with static keys, and Lakekeeper's upgrade in the cluster.
+inside CloudNativePG, the alerts on live metrics, the scripts on a real cluster, DuckDB
+with static keys, and Lakekeeper's upgrade in the cluster.
 
 ## Trino sizing note (resolved, kept for history)
 
