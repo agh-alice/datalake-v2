@@ -87,16 +87,19 @@ commit to main (dry source)
      (automated selfHeal, on the hub) sync from environments/prod HEAD
 ```
 
-The `values.yaml only` line above **assumes their ApplicationSet sets
-`sourceHydrator.drySource.helm.valueFiles: [values.yaml]` explicitly** —
-unverified, since we can't read their (private) ApplicationSet template. If
-they instead leave `valueFiles` empty/unset, Helm falls back to a bare
-render, which is a materially different shape: live-verified 2026-08-06,
-`helm template envs/prod/compute` with no `-f` at all renders Trino's
-default `tpch`/`tpcds` demo catalogs (harmless, namespaced, not a seam
-violation — but §4's troubleshooting bullet on Trino's catalog list assumes
-the explicit-`valueFiles` shape and would be wrong under the bare one).
-Confirm which shape their ApplicationSet actually uses at first sync.
+The `values.yaml only` line above holds since 2026-12-22: the platform's
+ApplicationSet sets `sourceHydrator.drySource.helm.valueFiles: [values.yaml]`
+(alice-k8s-gitops PR #13). Before that the hydrator rendered bare, with no
+`-f`, a materially different shape: a `key: null` in our values then does not
+delete a subchart default, and production Trino served the `tpch`/`tpcds`
+demo catalogs.
+
+**A change to the hydrator's settings does nothing until the next commit on
+`main`.** Argo CD 3.5 skips a dry commit it has already hydrated without
+looking at the settings (`commitserver/commit/commit.go`, `IsHydrated`): the
+Application reports `Hydrated`/`Synced` with the old manifests. Seen with
+PR #13. `envs/prod/<tier>/hydrator.metadata` on `environments/prod` shows the
+command the current manifests were really rendered with.
 
 Three tier charts, three Applications, one dry source path each:
 `envs/prod/storage`, `envs/prod/compute`, `envs/prod/orchestration` on

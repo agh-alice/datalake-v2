@@ -192,7 +192,8 @@ class LandingMatchesJulyDesign(unittest.TestCase):
         self.assertEqual(p["checkpoint_completion_target"], "0.9")
         self.assertGreater(int(p["autovacuum_max_workers"]), 3, "autovacuum_max_workers must exceed PostgreSQL's default of 3")
         self.assertLess(float(p["autovacuum_vacuum_scale_factor"]), 0.2, "autovacuum_vacuum_scale_factor must be below the 0.2 default")
-        self.assertEqual(p["max_connections"], "60")
+        # July said 60; raised 2026-12-22 after measuring the collector at 43.
+        self.assertEqual(p["max_connections"], "100")
 
     def test_catalog_keeps_its_small_sizing(self):
         c = catalog("prod")
@@ -201,5 +202,47 @@ class LandingMatchesJulyDesign(unittest.TestCase):
         self.assertEqual(c["spec"]["storage"]["size"], "5Gi")
 
 
-if __name__ == "__main__":
-    unittest.main()
+
+class LandingHeadroom(unittest.TestCase):
+    """Failure modes of the landing primary that only show under load."""
+
+    def landing(self):
+        return next(c for c in r.of_kind(r.render_env("prod", "storage"), "Cluster")
+                    if c["spec"]["bootstrap"]["initdb"]["database"] == "mon_data")
+
+    def test_a_dead_replica_cannot_fill_the_primary(self):
+        c = self.landing()
+        cap = r.pg_bytes(c["spec"]["postgresql"]["parameters"]["max_slot_wal_keep_size"])
+        disk = r.k8s_bytes(c["spec"]["storage"]["size"])
+        self.assertGreater(cap, 0, "-1/0 means unlimited or none")
+        self.assertLess(cap, disk * 0.3)
+
+    def test_connections_leave_room_beside_the_collector(self):
+        c = self.landing()["spec"]
+        conns = int(c["postgresql"]["parameters"]["max_connections"])
+        self.assertGreaterEqual(conns, 43 * 2, "collector peak measured on gen-1: 43")
+        # Worst case: every connection runs one hash node at PostgreSQL 16's
+        # hash_mem_multiplier of 2, plus ~12MB per backend process, plus
+        # autovacuum workers at the 64MB maintenance_work_mem default.
+        params, mb = c["postgresql"]["parameters"], 1024**2
+        worst = (r.pg_bytes(params["shared_buffers"]) + conns * (2 * r.pg_bytes(params["work_mem"]) + 12 * mb)
+                 + int(params["autovacuum_max_workers"]) * 64 * mb)
+        self.assertLess(worst, r.k8s_bytes(c["resources"]["limits"]["memory"]) * 0.9)
+
+    def test_trino_cannot_starve_the_collector(self):
+        c = self.landing()["spec"]
+        ro = next(x for x in c["managed"]["roles"] if x["name"] == "landing_ro")
+        self.assertGreater(ro["connectionLimit"], 0)
+        self.assertGreaterEqual(int(c["postgresql"]["parameters"]["max_connections"]) - ro["connectionLimit"], 43 + 20)
+
+    def test_catalog_spreads_over_nodes_and_physical_hosts(self):
+        cat = next(c for c in r.of_kind(r.render_env("prod", "storage"), "Cluster") if c["metadata"]["name"] == "catalog")["spec"]
+        a = cat["affinity"]
+        # setting these would replace or disable the operator's own per-node rule
+        self.assertNotIn("topologyKey", a)
+        self.assertNotIn("enablePodAntiAffinity", a)
+        (rule,) = a["additionalPodAntiAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
+        self.assertEqual(rule["podAffinityTerm"]["topologyKey"], "datalake.agh.edu.pl/hypervisor")
+        self.assertEqual(rule["podAffinityTerm"]["labelSelector"]["matchLabels"], {"cnpg.io/cluster": "catalog", "cnpg.io/podRole": "instance"})
+        cap = r.pg_bytes(cat["postgresql"]["parameters"]["max_slot_wal_keep_size"])
+        self.assertTrue(0 < cap < r.k8s_bytes(cat["storage"]["size"]) * 0.3)
