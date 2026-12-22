@@ -5,8 +5,23 @@ ScheduledBackup. The Clusters refer to the ObjectStore under `spec.plugins`; fro
 then on the primary archives its WAL there.
 
 One ObjectStore each, as the plugin's documentation asks: `retentionPolicy` is a
-property of the store. Files go to s3://<bucket>/<cluster>/{base,wals}: Barman adds
-the cluster's name itself.
+property of the store. Files go to s3://<bucket>/<serverName>/{base,wals}.
+
+Order (sync waves): the Secret and the ObjectStores first, then the Clusters, which
+have no wave and so wait until the Secret is there; a missing remote key therefore
+leaves the databases as they are. The ScheduledBackups last: a Backup fails for good
+if the Cluster does not have the plugin yet. Secret and ObjectStore share a wave so
+that the emergency stop, an ObjectStore change, is applied even without the Secret.
+
+The emergency stop (`archiving: false`). What does NOT work, read in the sources and
+tried with them (CloudNativePG 1.30.0 and 1.30.3, plugin v0.16.0, 2026-12-22):
+- `isWALArchiver: false`: CloudNativePG hands the WAL to every enabled plugin that
+  can archive, whatever this says (internal/cnpi/plugin/client/wal.go). No effect.
+- removing the plugin, or `enabled: false`: recreates every pod.
+- the annotation `cnpg.io/skipWalArchiving`: restarts every PostgreSQL.
+What does: an extra argument for barman-cloud-wal-archive, read from the ObjectStore
+at every call and not part of the pod. `--version` makes it exit 0 without touching
+S3, so PostgreSQL regards the file as archived and reuses it.
 
 Checked against the plugin's CRD at v0.16.0 and CloudNativePG 1.30's.
 */}}
@@ -21,6 +36,8 @@ kind: ExternalSecret
 metadata:
   name: db-backup-s3
   namespace: datalake-storage
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
 spec:
   refreshInterval: 1h
   secretStoreRef:
@@ -46,12 +63,23 @@ spec:
 {{- range list (list .Values.landingDb.name .Values.backups.landing) (list .Values.lakekeeperDb.name .Values.backups.catalog) }}
 {{- $cluster := index . 0 }}
 {{- $backup := index . 1 }}
+{{- if not (kindIs "bool" $backup.archiving) }}
+{{- fail (printf "backups: archiving of %s must be true or false" $cluster) }}
+{{- end }}
+{{- if eq $backup.serverName $backup.restoreFrom }}
+{{- fail (printf "backups: %s would be restored from the directory it writes to; give it another serverName" $cluster) }}
+{{- end }}
+{{- if not (regexMatch "^[1-9][0-9]*d$" $backup.retention) }}
+{{- fail (printf "backups: retention of %s must be in days, like 30d (an alert is computed from it)" $cluster) }}
+{{- end }}
 ---
 apiVersion: barmancloud.cnpg.io/v1
 kind: ObjectStore
 metadata:
   name: {{ $cluster }}-backup
   namespace: datalake-storage
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
 spec:
   retentionPolicy: {{ $backup.retention }}
   configuration:
@@ -66,6 +94,10 @@ spec:
       # PostgreSQL asks for one file at a time; the sidecar uploads this many of
       # the waiting ones with it. Lets the archive catch up after an S3 outage.
       maxParallel: 4
+      {{- if not $backup.archiving }}
+      # THE EMERGENCY STOP IS ON: no WAL is archived (see the top of this file).
+      archiveAdditionalCommandArgs: ["--version"]
+      {{- end }}
     data:
       compression: gzip
   instanceSidecarConfiguration:
@@ -86,8 +118,12 @@ kind: ScheduledBackup
 metadata:
   name: {{ $cluster }}
   namespace: datalake-storage
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   schedule: {{ $backup.schedule | quote }}
+  # A base backup without the WAL written meanwhile cannot be restored.
+  suspend: {{ not $backup.archiving }}
   # One backup right away: WAL alone cannot be restored.
   immediate: true
   backupOwnerReference: self

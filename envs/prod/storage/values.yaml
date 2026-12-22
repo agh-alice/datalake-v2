@@ -204,11 +204,12 @@ landingDb:
 # cnpg-system: the Cluster's CRD calls it "a plugin that need to be loaded for
 # this cluster to be reconciled", so expect the operator to stop looking after a
 # Cluster that names a missing one.
-# Switching it on restarts every instance once (a sidecar is added) and has its
-# own hazard: PostgreSQL keeps every WAL file it could not archive, so an S3
-# that refuses writes fills the primary's volume. `catalog` has only 5Gi. The
-# alert WALArchivingFailing comes with the gate; what to do then is in
-# docs/runbooks/bootstrap-cyfronet.md, as are switch-on, check and rollback.
+# Switching it on, or off again, restarts every instance once (a sidecar comes or
+# goes). It has a hazard of its own: PostgreSQL keeps every WAL file it could not
+# archive, so an S3 that refuses writes fills the primary's volume, and `catalog`
+# has only 5Gi. The way out of that is `archiving: false`, NOT `enabled: false`.
+# Switch-on, checks, the emergency stop and recovery: docs/runbooks/
+# bootstrap-cyfronet.md, section 8.
 #
 # The bucket is a separate one, with a separate key (remote Secret `db-backup-s3`,
 # properties `access-key-id` and `secret-access-key`): whoever holds the lake's
@@ -220,22 +221,44 @@ backups:
   endpoint: https://s3p.cloud.cyfronet.pl
   region: us-east-1
   bucket: ""  # not known yet; the render fails if the gate is on without it
-  # Six fields, seconds first (CloudNativePG's format), in UTC.
-  # `retention` is the recovery window: any moment in it can be restored.
+  # Per database:
+  #   archiving   false = the emergency stop. PostgreSQL throws its WAL away again
+  #               and no base backup is made. Restarts nothing; the sidecar, the
+  #               store and the alerts stay. templates/db-backups.yaml says how.
+  #   schedule    six fields, seconds first (CloudNativePG's format), in UTC.
+  #   retention   the recovery window in days: any moment in it can be restored.
+  #   waitingWal  WALArchivingFailing also fires when more 16 MB files than this
+  #               wait for 15 minutes. About 5% of catalog's volume, 1% of landing's.
+  #   serverName  the directory in the bucket. Change it when a cluster is created
+  #               again under its old name: Barman refuses a directory that is in use.
+  #   restoreFrom a serverName. A Cluster that does not exist yet is then created
+  #               from that backup instead of empty. Only for a recovery.
   landing:
+    archiving: true
     schedule: "0 30 0 * * *"
     # Everything in it can be fetched from JAliEn again and is moved to the lake
     # after 14 days; a base backup is a full copy. Hence one week, not a month.
     retention: 7d
+    waitingWal: 64
+    serverName: landing
+    restoreFrom: ""
   catalog:
+    archiving: true
     schedule: "0 15 0 * * *"
-    # Small, and the only record of which files make up the lake's tables.
+    # Small, and the only record of which files make up the lake's tables. Dropped
+    # tables keep their files as long (global.lake.softDeleteDays, compute chart).
     retention: 30d
+    waitingWal: 16
+    serverName: catalog
+    restoreFrom: ""
   # Per sidecar, one in every instance pod. Requests and limits because the
   # platform's ResourceQuota wants them on every container.
+  # Measured with Barman 3.20.1: 78 MiB for a WAL upload, of which four run at once
+  # after an S3 outage, and 253 MiB for a base backup. Together with a deletion of
+  # old backups about 700 MiB, the plugin itself not counted.
   resources:
     requests: {cpu: 100m, memory: 256Mi}
-    limits: {memory: 1Gi}
+    limits: {memory: 2Gi}
 
 # MLClient collector (docs/runbooks/mlclient.md): the database half. The
 # collector (envs/prod/orchestration) writes the landing tables as the

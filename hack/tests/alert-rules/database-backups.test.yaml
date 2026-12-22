@@ -2,25 +2,38 @@
 # datalake-alerts.yaml, `backups.enabled`), run by hack/tests/test_backups.py on
 # the rendered `prod+backups` state.
 #
-# Metric shapes from the documentation at release-1.30 (docs/src/monitoring.md,
-# config/manager/default-monitoring.yaml) and the plugin's observability page, not
-# from a live cluster: check them there after switching the gate on.
+# Metric shapes from the sources (CloudNativePG 1.30.0, config/manager/
+# default-monitoring.yaml and pkg/management/postgres/metrics; plugin v0.16.0,
+# internal/cnpgi/instance/metrics.go), not from a live cluster. If one is different
+# there, DatabaseBackupNotMonitored says so.
+#   cnpg_pg_stat_archiver_*                only on the primary; -1 = never
+#   cnpg_collector_pg_wal_archive_status   on every instance
+#   barman_cloud_*                         on every instance; 0 = none yet
 rule_files: [rules.yaml]
 evaluation_interval: 1m
 tests:
+  # Everything as it should be, on both databases. Many files marked `done` are normal.
   - name: healthy
     interval: 1m
     input_series:
       - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '-1x180'}
       - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x180'}
       - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '1x180'}
-      # "done" files are the archived ones: many of them are normal.
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x180'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x180'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x180'}
       - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="done"}', values: '500x180'}
-      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x180'}
-      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x180'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x180'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x180'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1",value="ready"}', values: '1x180'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x180'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x180'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x180'}
     alert_rule_test:
       - {eval_time: 180m, alertname: WALArchivingFailing, exp_alerts: []}
       - {eval_time: 180m, alertname: DatabaseBackupTooOld, exp_alerts: []}
+      - {eval_time: 180m, alertname: DatabaseBackupNotMonitored, exp_alerts: []}
+      - {eval_time: 180m, alertname: OldBackupsNotDeleted, exp_alerts: []}
   # A failure that a later success has overtaken is over.
   - name: one-failure-then-success
     interval: 1m
@@ -29,7 +42,7 @@ tests:
       - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '900x60'}
     alert_rule_test:
       - {eval_time: 60m, alertname: WALArchivingFailing, exp_alerts: []}
-  # Nothing archived since t=5m, retries fail: quiet at 10m, firing at 30m.
+  # Nothing archived since t=5m, every retry fails: quiet at 10m, firing at 30m.
   - name: s3-refuses-writes
     interval: 1m
     input_series:
@@ -41,7 +54,7 @@ tests:
         alertname: WALArchivingFailing
         exp_alerts:
           - exp_labels: {severity: critical, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}
-  # The first attempt ever fails: "never archived" is -1.
+  # The first attempt ever fails.
   - name: never-worked
     interval: 1m
     input_series:
@@ -52,26 +65,175 @@ tests:
         alertname: WALArchivingFailing
         exp_alerts:
           - exp_labels: {severity: critical, cluster: landing, namespace: datalake-storage, job: datalake-storage/landing}
-  # An upload that hangs fails nothing; the files pile up.
-  - name: hanging-upload
+  # An upload that hangs fails nothing. Each database has a limit of its own: 20 files
+  # are a lot for catalog's 5Gi and nothing for landing.
+  - name: files-pile-up
     interval: 1m
     input_series:
       - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '-1x60'}
-      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '300x60'}
-      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '70x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '20x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1",value="ready"}', values: '20x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
     alert_rule_test:
       - eval_time: 30m
         alertname: WALArchivingFailing
         exp_alerts:
           - exp_labels: {severity: critical, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}
-  # catalog's last backup is at t=0; landing reports no backup metric at all.
-  - name: backup-too-old-and-metric-missing
-    interval: 1h
+  # An S3 that works now and then: a success every ten minutes keeps the first sign
+  # quiet, the pile grows all the same.
+  - name: flaky-s3
+    interval: 1m
     input_series:
-      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x40'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '60+600x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '0+1x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
     alert_rule_test:
-      - eval_time: 39h
-        alertname: DatabaseBackupTooOld
+      - {eval_time: 30m, alertname: WALArchivingFailing, exp_alerts: []}
+      - eval_time: 40m
+        alertname: WALArchivingFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}
+  # After a switchover the former primary still has files marked as waiting. Nobody
+  # needs them; the new primary archives.
+  - name: former-primary
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-2"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-2"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-2",value="ready"}', values: '0x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-2"}', values: '0x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '90x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '1x60'}
+    alert_rule_test:
+      - {eval_time: 60m, alertname: WALArchivingFailing, exp_alerts: []}
+  - name: metric-missing-failed
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '1x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1",value="ready"}', values: '1x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+    alert_rule_test:
+      - {eval_time: 20m, alertname: DatabaseBackupNotMonitored, exp_alerts: []}
+      - eval_time: 60m
+        alertname: DatabaseBackupNotMonitored
         exp_alerts:
           - exp_labels: {severity: warning, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}
-          - exp_labels: {severity: warning, cluster: landing, namespace: datalake-storage, job: datalake-storage/landing}
+  - name: metric-missing-archived
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '-1x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '1x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1",value="ready"}', values: '1x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+    alert_rule_test:
+      - {eval_time: 20m, alertname: DatabaseBackupNotMonitored, exp_alerts: []}
+      - eval_time: 60m
+        alertname: DatabaseBackupNotMonitored
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}
+  - name: metric-missing-waiting
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1",value="ready"}', values: '1x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+    alert_rule_test:
+      - {eval_time: 20m, alertname: DatabaseBackupNotMonitored, exp_alerts: []}
+      - eval_time: 60m
+        alertname: DatabaseBackupNotMonitored
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}
+  - name: metric-missing-recovery
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '1x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1",value="ready"}', values: '1x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+    alert_rule_test:
+      - {eval_time: 20m, alertname: DatabaseBackupNotMonitored, exp_alerts: []}
+      - eval_time: 60m
+        alertname: DatabaseBackupNotMonitored
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}
+  - name: metric-missing-backup
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '1x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1",value="ready"}', values: '1x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+    alert_rule_test:
+      - {eval_time: 20m, alertname: DatabaseBackupNotMonitored, exp_alerts: []}
+      - eval_time: 60m
+        alertname: DatabaseBackupNotMonitored
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}
+  - name: metric-missing-oldest
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '1x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x60'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1",value="ready"}', values: '1x60'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+60x60'}
+    alert_rule_test:
+      - {eval_time: 20m, alertname: DatabaseBackupNotMonitored, exp_alerts: []}
+      - eval_time: 60m
+        alertname: DatabaseBackupNotMonitored
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}

@@ -40,6 +40,11 @@ metadata:
   # object by hand, deliberately, which is the point.
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    {{- if and .Values.backups.enabled (not .Values.backups.landing.archiving) }}
+    # Part of the emergency stop: without it a cluster that has never archived
+    # anything asks S3 first whether the directory is empty.
+    cnpg.io/skipEmptyWalArchiveCheck: enabled
+    {{- end }}
 spec:
   instances: {{ .Values.landingDb.instances }}
   # Digest-pinned per no-mutable-tags convention (Plan-1 final-review N2) --
@@ -91,18 +96,14 @@ spec:
       {{- end }}
       # E4 (XID wraparound) protection is monitoring, not tuning: the LandingDBXidAgeHigh
       # alert (Task 6 / design D11) + CNPG's exported cnpg_pg_database_xid_age metric.
-  {{- if .Values.backups.enabled }}
-  # templates/db-backups.yaml. `enabled` is the CRD's default, written out like
-  # the other defaults: the live object has it, and would show OutOfSync.
-  plugins:
-    - name: barman-cloud.cloudnative-pg.io
-      enabled: true
-      isWALArchiver: true
-      parameters:
-        barmanObjectName: {{ .Values.landingDb.name }}-backup
-  {{- end }}
+  {{- include "datalake.backup.plugins" (dict "name" .Values.landingDb.name "backup" .Values.backups.landing "enabled" .Values.backups.enabled) }}
   bootstrap:
+    {{- if and .Values.backups.enabled .Values.backups.landing.restoreFrom }}
+    recovery:
+      source: backup
+    {{- else }}
     initdb:
+    {{- end }}
       database: mon_data
       owner: {{ .Values.landingDb.owner }}
       {{- if .Values.mlclient.enabled }}
