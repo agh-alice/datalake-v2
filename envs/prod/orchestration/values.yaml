@@ -41,6 +41,56 @@ helloCron:
 externalSecrets:
   enabled: true
 
+# The landing CNPG Cluster's name, for everything in this tier that connects
+# to it: `<landingDbCluster>-rw.datalake-storage.svc`. MUST equal
+# envs/prod/storage/values.yaml's `landingDb.name` (the compute chart keeps the
+# same copy as `global.landingDbCluster`; hack/tests/test_cluster_names.py and
+# test_mlclient.py enforce both).
+landingDbCluster: landing
+
+# MLClient -- the generation-1 collector (MonALISA Jini subscription + JAliEn
+# fetchers writing mon_jobs_data_v3, mon_jdls, job_info and trace into the
+# landing database), run here beside gen-1 with the same image build, command,
+# environment contract, certificate layout and daily restart. Runbook:
+# docs/runbooks/mlclient.md. Templates: mlclient.yaml,
+# mlclient-restarter.yaml, mlclient-external-secrets.yaml.
+#
+# `enabled` is the gate, default FALSE in every environment: the grid
+# certificate generation 1 authenticates with has expired and the owner has to
+# renew it (and provision the remote secrets `mlclient-grid` and
+# `landing-mon-user`) before the collector can run. It is a pair with the
+# storage chart's own `mlclient.enabled` (the database owner role and its
+# password): switch both in the same change. Not enabled on kind either (no
+# grid certificate there). With it false nothing below renders.
+mlclient:
+  enabled: false
+  # One Deployment, one replica, gen-1's single `sites` entry: the six CERN
+  # farms, semicolon-separated, handed to the collector as -Dsites.
+  sites: "CERN-ZENITH;CERN-SIRIUS;CERN-TRITON;CERN-CORONA;CERN-MIRAGE;CERN-AURORA"
+  # Database target. Host = <landingDbCluster>-rw.datalake-storage.svc. `user`
+  # MUST equal storage's `landingDb.owner` (the role CNPG creates at bootstrap
+  # and the managed role the storage chart declares); the password is never a
+  # value here: it comes from the Secret `landing-mon-user`, materialised from
+  # the remote key of that name.
+  postgres:
+    port: "5432"
+    database: mon_data
+    user: mon_user
+  # Gen-1's own figures (helm/mlclient/templates/clients.yaml), kept as they
+  # were: requests 0.5 CPU / 256Mi, limits 2 CPU / 4096Mi. The image's run.sh
+  # sets no -Xmx, so the JVM sizes its heap from the 4096Mi limit (a quarter of
+  # it). The CPU limit departs from this repo's memory-limit-only convention on
+  # purpose: it is what the collector was tuned and ran under.
+  resources:
+    requests: {cpu: 500m, memory: 256Mi}
+    limits: {cpu: "2", memory: 4096Mi}
+  # Daily restart, gen-1's schedule (midnight; the controller's time zone).
+  restart:
+    schedule: "0 0 * * *"
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 64Mi}
+
 # echo-receiver: kind-only Slack-webhook stand-in the `slack-datalake`
 # Alertmanager receiver posts to (the platform's Alertmanager, per Plan 5
 # context -- Alertmanager itself is now platform-owned) -- proves the
@@ -74,9 +124,21 @@ echoReceiver:
 # by templates/ingest-cronworkflows.yaml (Task 4 nightly/sitesonar, Task 5
 # maintenance) and hack/run-ingest-once.sh/hack/kind-verify.sh's probes
 # (via `yq -r '.images.ingest' <values file>`).
+#
+# mlclient: groundnuty/mlclient:66ff27d on Docker Hub (pushed 2025-10-29,
+# linux/amd64 only) -- the build generation 1 actually ran in production, NOT
+# the 0.1.6 tag its uncommitted chart template names. Digest read from the
+# registry API (Docker Hub v2 manifest endpoint, tag 66ff27d ->
+# Docker-Content-Digest; the Hub tags API agrees). Consumed by
+# templates/mlclient.yaml.
+# kubectl: registry.k8s.io/kubectl:v1.36.2 (the cluster runs k3s v1.36.2), the
+# index digest from registry.k8s.io's manifest endpoint; entrypoint
+# /bin/kubectl, no shell. Consumed by templates/mlclient-restarter.yaml.
 images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
   ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:898ae4ee94a4a255ee8e973dce1a3fe65a226f2d08cb0b25a243862e06948767"
+  mlclient: "groundnuty/mlclient@sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d"
+  kubectl: "registry.k8s.io/kubectl@sha256:b0d792e0d8dfb9bb1b922b78b23137e2a34bb6f9667640353a9d2aadd1fd7761"
 
 # CronWorkflow scheduling (Plan 2 Task 4). Consumed by
 # templates/ingest-cronworkflows.yaml's `.Values.ingest.schedules.*`.

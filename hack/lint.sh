@@ -69,6 +69,8 @@ echo "== seam gate: every namespaced object, every deployed render state (Global
 # now goes through the same gate.
 hack/check-seam.sh envs/prod/storage envs/prod/compute envs/prod/orchestration \
   "envs/prod/compute:values-lake.yaml" \
+  envs/prod/storage:values-mlclient.yaml \
+  envs/prod/orchestration:values-mlclient.yaml \
   envs/prod/storage:values-kind.yaml \
   envs/prod/compute:values-kind.yaml \
   envs/prod/orchestration:values-kind.yaml \
@@ -108,6 +110,14 @@ for tier in "${TIERS[@]}"; do
       echo "== helm template + kubeconform ($tier, kind values) =="
     fi
     helm template "$chart_dir" "${kind_files[@]}" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
+  fi
+  if [ -f "$chart_dir/values-mlclient.yaml" ]; then
+    # The MLClient collector's opt-in state (docs/runbooks/mlclient.md):
+    # production keeps `mlclient.enabled: false`, so without this pass nothing
+    # would ever schema-check the objects it adds until the owner switches it
+    # on in production.
+    echo "== helm template + kubeconform ($tier, mlclient overlay -- the opt-in collector state) =="
+    helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-mlclient.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
   fi
   if [ -f "$chart_dir/values-lake.yaml" ]; then
     echo "== helm template + kubeconform ($tier, lake values -- the conditional G2 state) =="

@@ -45,6 +45,17 @@ ENVIRONMENTS: dict[str, dict[str, list[str]]] = {
         "compute": ["values.yaml", "values-lake.yaml"],
         "orchestration": ["values.yaml"],
     },
+    # The MLClient collector's opt-in state: `mlclient.enabled: true` in both
+    # the storage chart (the owner role + its password) and the orchestration
+    # chart (the collector). Production keeps it off until the owner has
+    # renewed the grid certificate (docs/runbooks/mlclient.md); the overlay
+    # exists so the enabled state is rendered, schema-checked and seam-gated
+    # by every test and by hack/lint.sh before anybody switches it on.
+    "prod+mlclient": {
+        "storage": ["values.yaml", "values-mlclient.yaml"],
+        "compute": ["values.yaml"],
+        "orchestration": ["values.yaml", "values-mlclient.yaml"],
+    },
     "kind": {
         "storage": ["values.yaml", "values-kind.yaml"],
         "compute": ["values.yaml", "values-kind.yaml", "values-kind-s3.yaml"],

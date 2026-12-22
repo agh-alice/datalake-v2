@@ -1,0 +1,10 @@
+# The MLClient collector's opt-in state (docs/runbooks/mlclient.md). Not
+# deployed by anything: production's `values.yaml` keeps `mlclient.enabled:
+# false` until the owner has renewed the grid certificate. This file is the
+# `prod+mlclient` environment of hack/tests/_render.py, so the enabled state
+# is rendered, schema-checked (kubeconform) and seam-gated by `make lint`
+# before anyone flips the switch. Switch-on in production is the one-line
+# change of `mlclient.enabled` to true in BOTH charts' values.yaml
+# (storage: the owner role and its password; orchestration: the collector).
+mlclient:
+  enabled: true

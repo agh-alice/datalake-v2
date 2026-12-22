@@ -248,7 +248,10 @@ ones. What to expect, and not to "fix":
   `PG_URL` (provisioned out-of-band when S3 lands) must use
   `landing-rw.datalake-storage:5432/mon_data` with the new cluster's
   `landing-app` credentials, and MLClient's writer connection has to be
-  moved the same way. The new landing cluster starts empty.
+  moved the same way. The new landing cluster starts empty. (Once
+  `mlclient.enabled` is switched on, `mon_user`'s password comes from the
+  remote key `landing-mon-user` instead and `landing-app` goes stale for that
+  role: `docs/runbooks/mlclient.md` §7.)
 - The read-only role is declarative: the landing `Cluster` creates
   `landing_ro` (`spec.managed.roles`) from the Secret `landing-ro`, which an
   `ExternalSecret` in `datalake-storage` materialises from the remote key

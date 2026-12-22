@@ -94,7 +94,26 @@ spec:
   bootstrap:
     initdb:
       database: mon_data
-      owner: mon_user
+      owner: {{ .Values.landingDb.owner }}
+      {{- if .Values.mlclient.enabled }}
+      {{- /*
+      MLClient (values.yaml `mlclient`): name the ESO-materialised Secret as the
+      cluster's application secret. CNPG's instance manager applies the
+      application secret's password to the database owner whenever its
+      in-memory cache is empty (every instance-manager start and every
+      failover; internal/management/controller/instance_controller.go,
+      refreshCredentialsFromSecret -> reconcileUser, release-1.30), and
+      `GetApplicationSecretName()` honours `initdb.secret` at any time, not
+      only during bootstrap. Left at the default `<cluster>-app` it would
+      write the old random password over the managed role's one after each
+      restart; pointed at the managed role's own Secret both writers apply the
+      same value. The operator then stops generating `<cluster>-app` (an
+      existing one is left in place, unused, and no longer matches the
+      owner's password).
+      */}}
+      secret:
+        name: {{ .Values.mlclient.secret }}
+      {{- end }}
   # Read-only role for Trino's `landing` catalog, declared here instead of
   # created by hand-run SQL: provisioning the Secret is enough.
   # Verified 2026-12-22 against CloudNativePG's declarative-role docs and
@@ -134,6 +153,41 @@ spec:
           - pg_read_all_data
         passwordSecret:
           name: {{ .Values.landingDb.readOnlyRole.secret }}
+      {{- if .Values.mlclient.enabled }}
+      {{- /*
+      The database owner, adopted by CNPG's declarative role management
+      (MLClient, values.yaml `mlclient`). Verified against CloudNativePG
+      release-1.30 (docs declarative_role_management.md, the API reference,
+      the role reconciler source and the webhook): the webhook rejects only
+      reserved names (postgres, streaming_replica, cnpg_*, pg_*), so the
+      owner is accepted -- the project's own sample cluster-example-with-roles
+      manages `app`; live status shows it as `not-managed` until listed here.
+      The reconciler compares login, superuser, createdb, createrole, inherit,
+      replication, bypassrls, connection limit and valid-until against the
+      spec with CREATE ROLE defaults for anything omitted, so:
+        - `login: true` is mandatory. Bootstrap creates the owner with
+          `CREATE ROLE ... LOGIN`; omitted, the spec says false and CNPG would
+          ALTER the owner to NOLOGIN and lock the collector out.
+        - superuser/createdb/createrole/replication/bypassrls are left out:
+          their default (false) equals what bootstrap created, and the field
+          set stays the one `landing_ro` above already proves drift-free live.
+        - `inherit`/`connectionLimit` are the CRD defaults, written out as for
+          landing_ro so the Cluster does not show OutOfSync.
+        - no `inRoles` (the owner has no memberships), no validUntil (NULL).
+      Ownership never changes: the reconciler issues ALTER ROLE / COMMENT ON
+      ROLE only, never DROP unless `ensure: absent`; `mon_data` and its tables
+      stay owned by this role. The password comes from the SAME Secret as
+      bootstrap.initdb.secret above (see there for why).
+      */}}
+      - name: {{ .Values.landingDb.owner }}
+        ensure: present
+        comment: Database owner; the MLClient collector writes the landing tables as this role (password from Secret {{ .Values.mlclient.secret }})
+        login: true
+        inherit: true
+        connectionLimit: -1
+        passwordSecret:
+          name: {{ .Values.mlclient.secret }}
+      {{- end }}
   # Plan 5 Task 3 Step 5: enablePodMonitor (CNPG's deprecated built-in
   # toggle) retired here -- it cannot carry `release: monitoring`, the
   # platform Prometheus's only adoption gate (values.yaml's `monitoring`

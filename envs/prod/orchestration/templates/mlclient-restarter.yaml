@@ -1,0 +1,79 @@
+{{- /*
+Daily restart of the MLClient collector (values.yaml `mlclient.restart`),
+gen-1's mlclient-restarter CronJob (midnight) ported with a tighter shape.
+
+Gen-1 ran `bitnami/kubectl` with a ConfigMap script that DELETED every pod
+labelled app=monalisa-client in its namespace. Pod deletion cannot be scoped to
+one Deployment by RBAC (it needs `delete` on pods, all of them), and on this
+tenant namespace that would include Argo Workflows' step pods. Here the job
+runs `kubectl rollout restart deployment/mlclient`, and the Role grants
+get+patch on that one Deployment by name, nothing else. The collector
+Deployment uses strategy Recreate, so a rollout restart is the same
+replace-one-with-one as gen-1's pod deletion. No script, so no ConfigMap.
+
+Image: registry.k8s.io/kubectl, digest-pinned (values.yaml images.kubectl);
+its entrypoint is /bin/kubectl and it has no shell, hence `args` only.
+Gated with the collector by `mlclient.enabled`.
+*/}}
+{{- if .Values.mlclient.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mlclient-restarter
+  namespace: datalake-orchestration
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mlclient-restarter
+  namespace: datalake-orchestration
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [mlclient]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mlclient-restarter
+  namespace: datalake-orchestration
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mlclient-restarter
+subjects:
+  - kind: ServiceAccount
+    name: mlclient-restarter
+    namespace: datalake-orchestration
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: mlclient-restarter
+  namespace: datalake-orchestration
+spec:
+  schedule: {{ .Values.mlclient.restart.schedule | quote }}
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 300
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          serviceAccountName: mlclient-restarter
+          restartPolicy: OnFailure
+          containers:
+            - name: kubectl
+              image: {{ .Values.images.kubectl }}
+              imagePullPolicy: IfNotPresent
+              args: ["rollout", "restart", "deployment/mlclient", "-n", "datalake-orchestration"]
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 65534
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: [ALL]
+              resources:
+                {{- toYaml .Values.mlclient.restart.resources | nindent 16 }}
+{{- end }}
