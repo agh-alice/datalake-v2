@@ -72,6 +72,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Iterator, Mapping, Protocol, Sequence
 
+from alice_ingest import lake as lake_tables
 from alice_ingest.jdl import UNPARSEABLE, decode_jdl, needs_text, values_by_column
 from alice_ingest.pipeline import (
     DEFAULT_RETENTION_DAYS,
@@ -91,9 +92,6 @@ logger = logging.getLogger(__name__)
 # 8 KB JDLs, 612 MB with 35 KB ones. (10,000 jobs: 587 MB with 8 KB, and no
 # faster.) A module-level variable so tests can make it small.
 BATCH_SIZE = 2_000
-
-# job_ids in one lake scan's `In` filter.
-LAKE_LOOKUP_SIZE = 10_000
 
 LANDING_TABLES = ("job_info", "trace", "mon_jdls")
 # mon_jdls -> mon_jdls_parsed mirrors pipeline.py's table_name hint.
@@ -252,49 +250,25 @@ def _bounds(cutoffs: Mapping[str, datetime]) -> dict:
 class Lake(Protocol):
     """What retention needs from the lake; tests substitute it."""
 
+    def expect(self, job_ids: Sequence[int]) -> None:
+        """All the jobs of a pass, in ascending order, before the first `rows`."""
+        ...
+
     def rows(self, landing_table: str, job_ids: Sequence[int]) -> Mapping[int, list[dict]]:
         """The lake's rows of these jobs, by job_id."""
         ...
 
 
-def open_lake_table(catalog, name: str):
-    """The pyiceberg table, or None when it does not exist (yet)."""
-    from pyiceberg.exceptions import NoSuchTableError
-
-    try:
-        return catalog.load_table(name)
-    except NoSuchTableError:
-        return None
-
-
 def read_lake_rows(table, job_ids: Sequence[int], columns: Sequence[str] = ("*",)) -> Iterator[dict]:
-    """The rows with these job_ids; none without a table. `In` filter verified
-    live against Lakekeeper (Plan 2 Task 4), bounded so no scan is planned for an
-    endless list. Row by row: the parts cannot be joined into one Arrow table,
-    because pyiceberg gives a part without rows other string types."""
-    from pyiceberg.expressions import In
-
-    if table is None:
-        return
-    job_ids = sorted(job_ids)
-    for i in range(0, len(job_ids), LAKE_LOOKUP_SIZE):
-        part = job_ids[i : i + LAKE_LOOKUP_SIZE]
-        found = table.scan(row_filter=In("job_id", part), selected_fields=tuple(columns)).to_arrow()
-        for batch in found.to_batches(max_chunksize=500):
-            yield from batch.to_pylist()
+    """The rows with these job_ids; none without a table."""
+    if table is not None:
+        for found in lake_tables.read_rows(table, job_ids, columns):
+            yield from _as_dicts(found)
 
 
-def upper_bound(table, column: str):
-    """A value that nothing in this column exceeds, from the table's metadata,
-    without reading any data; None when the metadata does not say."""
-    from pyiceberg.conversions import from_bytes
-
-    field = table.schema().find_field(column)
-    bounds = [task.file.upper_bounds.get(field.field_id) for task in table.scan().plan_files()]
-    if not bounds or None in bounds:
-        return None
-    micros = max(from_bytes(field.field_type, bound) for bound in bounds)
-    return datetime(1970, 1, 1) + timedelta(microseconds=micros)
+def _as_dicts(rows) -> Iterator[dict]:
+    for batch in rows.to_batches(max_chunksize=500):
+        yield from batch.to_pylist()
 
 
 class IcebergLake:
@@ -303,14 +277,20 @@ class IcebergLake:
 
     def __init__(self, catalog):
         self._catalog = catalog
-        self._tables: dict = {}
+        self._expected: Sequence[int] = ()
+        self._tables: dict[str, lake_tables.Reader] = {}
+
+    def expect(self, job_ids: Sequence[int]) -> None:
+        self._expected, self._tables = job_ids, {}
 
     def rows(self, landing_table: str, job_ids: Sequence[int]) -> Mapping[int, list[dict]]:
         if landing_table not in self._tables:
-            self._tables[landing_table] = open_lake_table(self._catalog, LAKE_TABLES[landing_table])
+            table = lake_tables.open_table(self._catalog, LAKE_TABLES[landing_table])
+            self._tables[landing_table] = lake_tables.Reader(table, self._expected)
         by_job: dict[int, list[dict]] = {}
-        for row in read_lake_rows(self._tables[landing_table], job_ids):
-            by_job.setdefault(row["job_id"], []).append(row)
+        for found in self._tables[landing_table].rows(job_ids):
+            for row in _as_dicts(found):
+                by_job.setdefault(row["job_id"], []).append(row)
         return by_job
 
 
@@ -570,6 +550,7 @@ def run_retention_pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dic
     check_trace_plausibility(conn, cutoffs)
     job_ids = select_old_job_ids(conn, cutoffs)
     conn.commit()
+    lake.expect(job_ids)
     totals = {table: TableResult(kept=0, deleted=0, unverified=0) for table in LANDING_TABLES}
     for i in range(0, len(job_ids), BATCH_SIZE):
         for table, result in retain_batch(conn, lake, job_ids[i : i + BATCH_SIZE], cutoffs).items():

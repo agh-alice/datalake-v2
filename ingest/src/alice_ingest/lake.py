@@ -1,0 +1,227 @@
+"""Rows of the three job tables in the lake, by job_id: find them, read them,
+replace them, without touching the rest of the table.
+
+pyiceberg can do all three with an `In` filter, and that is what made a night
+grow with the lake: above 200 values it no longer compares the filter with the
+files' statistics, so every lookup and every batch of an upsert read every file.
+Here the files are chosen by their lowest and highest job_id.
+
+That needs files with narrow ranges. Job ids grow roughly with time, so what a
+night writes is narrow by itself; the partitions (`PARTITION_WIDTH`) keep it so
+when Trino's weekly OPTIMIZE joins files, which it only does within a partition.
+They also bound the largest file, and with it the memory it takes to replace one
+row in it.
+"""
+
+from __future__ import annotations
+
+import itertools
+import uuid
+from bisect import bisect_left
+from datetime import datetime, timedelta
+from typing import Iterator, Sequence
+
+KEY = "job_id"
+
+# Job ids per partition, by lake table. One partition is the most that is held
+# in memory at a time, decoded: about 1 GB for 250,000 JDLs of 3.9 KB, the only
+# wide table. Smaller ones would cost time instead: every commit reads the list
+# of all files (1 ms each), and a year has about 450 million ids.
+PARTITION_WIDTH = {"job_info": 1_000_000, "trace": 1_000_000, "mon_jdls_parsed": 250_000}
+
+
+def open_table(catalog, name: str):
+    """The pyiceberg table, or None when it does not exist (yet)."""
+    from pyiceberg.exceptions import NoSuchTableError
+
+    try:
+        return catalog.load_table(name)
+    except NoSuchTableError:
+        return None
+
+
+def files_with(table, job_ids: Sequence[int]) -> list:
+    """The data files (pyiceberg scan tasks) that can have a row of one of these
+    jobs, by their statistics. `job_ids` must be sorted."""
+    from pyiceberg.expressions import And, GreaterThanOrEqual, LessThanOrEqual
+
+    if not job_ids:
+        return []
+    # The range alone already rules out most partitions, without opening the
+    # lists of their files.
+    between = And(GreaterThanOrEqual(KEY, job_ids[0]), LessThanOrEqual(KEY, job_ids[-1]))
+    return [task for task in table.scan(row_filter=between).plan_files() if _can_have(table, task.file, job_ids)]
+
+
+def _can_have(table, file, job_ids: Sequence[int]) -> bool:
+    from pyiceberg.conversions import from_bytes
+
+    field = table.schema().find_field(KEY)
+    lowest, highest = (
+        default if (value := (bounds or {}).get(field.field_id)) is None else from_bytes(field.field_type, value)
+        for bounds, default in ((file.lower_bounds, job_ids[0]), (file.upper_bounds, job_ids[-1]))
+    )
+    i = bisect_left(job_ids, lowest)
+    return i < len(job_ids) and job_ids[i] <= highest
+
+
+def read_file(table, task, columns: Sequence[str] = ("*",)):
+    """All rows of one data file as an Arrow table, in the table's schema of
+    today: columns the file does not have yet are NULL."""
+    from pyiceberg.expressions import AlwaysTrue
+    from pyiceberg.io.pyarrow import ArrowScan
+
+    schema = table.schema() if "*" in columns else table.schema().select(*columns)
+    return ArrowScan(table.metadata, table.io, schema, AlwaysTrue()).to_table([task])
+
+
+def _is_one_of(rows, job_ids):
+    import pyarrow.compute as pc
+
+    return pc.is_in(rows[KEY], value_set=job_ids)
+
+
+def read_rows(table, job_ids: Sequence[int], columns: Sequence[str] = ("*",)) -> Iterator:
+    """The rows of these jobs, as one Arrow table per file that has any."""
+    import pyarrow as pa
+
+    job_ids = sorted(job_ids)
+    wanted = pa.array(job_ids, pa.int64())
+    for task in files_with(table, job_ids):
+        rows = read_file(table, task, columns)
+        rows = rows.filter(_is_one_of(rows, wanted))
+        if rows.num_rows:
+            yield rows
+
+
+class Reader:
+    """`read_rows` for many lookups in ascending order: `job_ids` are all the
+    jobs that will be asked for. Each file is read once; what it has of these
+    jobs is kept until the lookups have gone past it."""
+
+    def __init__(self, table, job_ids: Sequence[int]):
+        import pyarrow as pa
+
+        self._table = table
+        job_ids = sorted(job_ids)
+        self._wanted = pa.array(job_ids, pa.int64())
+        self._tasks = files_with(table, job_ids) if table is not None else []
+        self._read: dict = {}
+
+    def rows(self, job_ids: Sequence[int]) -> Iterator:
+        import pyarrow as pa
+
+        job_ids = sorted(job_ids)
+        wanted = pa.array(job_ids, pa.int64())
+        overlapping = [task for task in self._tasks if _can_have(self._table, task.file, job_ids)]
+        paths = {task.file.file_path for task in overlapping}
+        self._read = {path: rows for path, rows in self._read.items() if path in paths}
+        for task in overlapping:
+            if (rows := self._read.get(task.file.file_path)) is None:
+                rows = read_file(self._table, task)
+                rows = self._read[task.file.file_path] = _plain(rows.filter(_is_one_of(rows, self._wanted)))
+            if (found := rows.filter(_is_one_of(rows, wanted))).num_rows:
+                yield found
+
+
+def latest(table, column: str):
+    """A moment that nothing in this timestamp column exceeds, from the table's
+    metadata, without reading any data; None when the metadata does not say."""
+    from pyiceberg.conversions import from_bytes
+
+    field = table.schema().find_field(column)
+    bounds = [task.file.upper_bounds.get(field.field_id) for task in table.scan().plan_files()]
+    if not bounds or None in bounds:
+        return None
+    micros = max(from_bytes(field.field_type, bound) for bound in bounds)
+    return datetime(1970, 1, 1) + timedelta(microseconds=micros)
+
+
+def replace_rows(table, data) -> None:
+    """Put the rows of `data` (Arrow, one per job) into the table, in place of
+    whatever rows it has of the same jobs. One commit: a reader, and a run that
+    starts after this one was killed, sees all of it or nothing.
+
+    Files in the lake cannot be changed, so a file with rows that go is replaced
+    by one without them. Partition by partition, so that no more than one is in
+    memory. If the process dies before the commit, the files it has written are
+    never referred to; the weekly maintenance removes them (`remove_orphan_files`)."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    from pyiceberg.io.pyarrow import _check_pyarrow_schema_compatible, _dataframe_to_data_files
+
+    if not data.num_rows:
+        return
+    job_ids = sorted(data[KEY].to_pylist())
+    if twice := sorted({a for a, b in itertools.pairwise(job_ids) if a == b}):
+        raise ValueError(f"{'.'.join(table.name())}: {len(twice)} job(s) with more than one new row: {twice[:20]}")
+    _check_pyarrow_schema_compatible(table.schema(), data.schema, format_version=table.format_version)
+    data, given = _plain(data), pa.array(job_ids, pa.int64())
+
+    old_files, new_files, commit, numbers = [], [], uuid.uuid4(), itertools.count()
+    for rows, tasks in _by_partition(table, data, files_with(table, job_ids)):
+        for task in tasks:
+            goes = _is_one_of(read_file(table, task, (KEY,)), given)
+            if pc.any(goes).as_py():
+                old_files.append(task.file)
+                rows.append(_plain(read_file(table, task).filter(pc.invert(goes))))
+        merged = pa.concat_tables(rows, promote_options="default") if rows else None
+        rows.clear()
+        if merged is not None and merged.num_rows:
+            new_files += _dataframe_to_data_files(table.metadata, merged, table.io, commit, numbers)
+
+    with table.transaction() as transaction:
+        with _snapshot(transaction, table.io, replaces=bool(old_files)) as snapshot:
+            for file in old_files:
+                snapshot.delete_data_file(file)
+            for file in new_files:
+                snapshot.append_data_file(file)
+
+
+def _plain(rows):
+    """Strings with 32-bit offsets, whatever they came with: with a hundred
+    columns, most of them empty, the offsets are a good part of the memory."""
+    import pyarrow as pa
+
+    large = pa.types.is_large_string
+    return rows.cast(pa.schema([f.with_type(pa.string()) if large(f.type) else f for f in rows.schema]))
+
+
+def _by_partition(table, data, tasks) -> Iterator[tuple[list, list]]:
+    """([the new rows of a partition], [its files]) for each one that has either.
+    A file from before the table had its present partitions comes by itself."""
+    import pyarrow.compute as pc
+
+    spec = table.spec()
+    files: dict = {}
+    for task in tasks:
+        current = task.file.spec_id == spec.spec_id
+        files.setdefault(tuple(task.file.partition) if current else task.file.file_path, []).append(task)
+
+    if spec.is_unpartitioned():
+        yield [data], files.pop((), [])
+    else:
+        (field,) = spec.fields
+        part_of = field.transform.pyarrow_transform(table.schema().find_field(KEY).field_type)(data[KEY])
+        for part in pc.unique(part_of).to_pylist():
+            yield [data.filter(pc.equal(part_of, part))], files.pop((part,), [])
+    for rest in files.values():
+        yield [], rest
+
+
+def _snapshot(transaction, io, replaces: bool):
+    """pyiceberg's own snapshot producers, except that it has none that both
+    replaces files and joins the lists of files (manifests): without that, every
+    commit adds two or three for the next one to open, for ever."""
+    from pyiceberg.table.snapshots import Operation
+    from pyiceberg.table.update.snapshot import _MergeAppendFiles, _OverwriteFiles
+
+    if not replaces:
+        return transaction.update_snapshot().merge_append()
+
+    class ReplaceFiles(_OverwriteFiles, _MergeAppendFiles):
+        def _existing_manifests(self):
+            # A list that says only which files an earlier commit removed.
+            return [m for m in super()._existing_manifests() if m.has_added_files() or m.has_existing_files()]
+
+    return ReplaceFiles(operation=Operation.OVERWRITE, transaction=transaction, io=io)

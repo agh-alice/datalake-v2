@@ -171,8 +171,9 @@ Argo names after it).
 
 Commands:
 
-- `run-nightly` -- job_info, trace, mon_jdls (-> `mon_jdls_parsed`), each a
-  separate `pipeline.run()` call, merge/upsert write disposition.
+- `run-nightly` -- job_info, trace, mon_jdls (-> `mon_jdls_parsed`), each in
+  slices of up to 500,000 rows (JDLs: 50,000), every slice a `pipeline.run()`
+  call and one Iceberg commit of its own; merge/upsert write disposition.
 - `run-sitesonar [--limit N]` -- Site Sonar HTTP scrape -> `site_sonar`
   table. `--limit N` caps fetching to the N most-recent `.out.xz` files
   (bounded probe use; omit for the real nightly run, which uses the
@@ -237,8 +238,9 @@ s3://warehouse/lakekeeper-warehouse/alice/
                           THIS is the incremental watermark: the most recent file
                           holds, per table, the landing database's transaction id
                           (`landing_position`) from which the next run reads on
-                          (`pipeline.py`'s module docstring). Written only after
-                          the table's load has completed
+                          (`pipeline.py`'s module docstring), and how far a run
+                          has come that is not through a table yet (`unfinished`).
+                          Written only after a slice's load has completed
   _dlt_version/          schema-version bookkeeping, one file per schema change
   init                   marker object written on first pipeline init
   job_info/               } real Iceberg table dirs (data/ + metadata/),
@@ -408,12 +410,19 @@ absent` / `0 object(s)` if there's nothing left to wipe.
 **`job_info`, `trace`, and `mon_jdls_parsed`** use
 `write_disposition={"disposition": "merge", "strategy": "upsert"}` on
 `primary_key="job_id"`: one row per job, whatever is read twice replaces itself.
-A run that fails or is killed leaves the watermark where it was, and the next one
-starts from the same place. A nightly reads only rows written since the last
+A run that fails or is killed leaves the watermark where it was; the next one
+goes on after the last slice that was loaded, and then reads what has been
+written since. A nightly reads only rows written since the last
 successful one, plus a safety margin of a million transactions (about half an
-hour of collector traffic; `pipeline.py`, `XID_SAFETY_MARGIN`). JDL rows in that
-margin are rewritten with a new `_dlt_load_id`, so on a small database, such as
-kind's, every run commits a new `mon_jdls_parsed` snapshot.
+hour of collector traffic; `pipeline.py`, `XID_SAFETY_MARGIN`). Rows in that
+margin are rewritten, so on a small database, such as kind's, every run commits
+new snapshots.
+
+The three tables are partitioned by ranges of `job_id` (`lake.py`,
+`PARTITION_WIDTH`), so that a slice opens only the few files that can have its
+jobs, however large the lake is. **A table gets its partitions when it is
+created.** One from before this change keeps working, but slowly: on kind, reset
+the pipeline (section 6).
 
 Several JDL rows of one job (the landing table has no key, and a restarted
 collector inserts a JDL twice) become one row in the lake: the one written last,

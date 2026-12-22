@@ -99,7 +99,11 @@ class FakeLake:
             meanwhile,
         )
 
+    def expect(self, job_ids):
+        self.expected = list(job_ids)
+
     def rows(self, landing_table, job_ids):
+        assert set(job_ids) <= set(self.expected)
         self.calls.append((landing_table, list(job_ids)))
         if landing_table == "mon_jdls" and self.meanwhile:
             meanwhile, self.meanwhile = self.meanwhile, None

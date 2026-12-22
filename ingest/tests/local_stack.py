@@ -237,19 +237,23 @@ class LocalLake:
         watermark comes back from the lake or not at all."""
         shutil.rmtree(os.environ["DLT_DATA_DIR"], ignore_errors=True)
 
-    def killed(self, env: dict, now: datetime, where: str, nth: int) -> str | None:
+    def killed(self, env: dict, now: datetime, where: str, nth: int, table: str | None = None) -> str | None:
         """Run a nightly or retention in its own process that dies at the n-th
-        time it gets to `where`:
+        time it gets to `where` (with `table`, a landing table: the n-th time
+        for that one):
 
-        - "commit": inside an Iceberg commit, with half of its rows written;
-        - "record": after a table's load, before dlt has recorded it;
+        - "files": after a slice's files are written, before its Iceberg commit;
+        - "commit": after an Iceberg commit with half of the slice's rows in it;
+        - "record": after a slice's commit, before dlt has recorded it;
+        - "slice": after dlt has recorded a slice, before the next one;
         - "delete": in retention, after a DELETE, before its transaction ends.
 
         Returns None, or the error when the run ended by itself before that."""
-        from alice_ingest import pipeline
+        from alice_ingest import lake, pipeline
 
-        args = {"root": str(self.root), "env": env, "now": now.isoformat(), "where": where, "nth": nth}
+        args = {"root": str(self.root), "env": env, "now": now.isoformat(), "where": where, "nth": nth, "table": table}
         args["margin"] = pipeline.XID_SAFETY_MARGIN
+        args["slices"], args["partitions"] = pipeline.SLICE_ROWS, lake.PARTITION_WIDTH
         proc = subprocess.run(
             [sys.executable, str(Path(__file__)), json.dumps(args)],
             capture_output=True,
@@ -265,33 +269,49 @@ KILLED = 137
 
 def _die_part_way(args: dict) -> None:
     from dlt.destinations.impl.filesystem.filesystem import FilesystemClient
-    from pyiceberg.table import Table
 
-    from alice_ingest import pipeline, retention
+    from alice_ingest import lake, pipeline, retention
 
     LocalLake(Path(args["root"])).install(setattr)
     pipeline._now = retention._now = lambda: datetime.fromisoformat(args["now"])
     retention.BATCH_SIZE = 7  # so that there are several batches to die in
     pipeline.XID_SAFETY_MARGIN = args["margin"]
-    reached = 0
+    pipeline.SLICE_ROWS, lake.PARTITION_WIDTH = args["slices"], args["partitions"]
+    reached, table_now = 0, None
 
     def is_the_moment(where: str) -> bool:
         nonlocal reached
-        reached += where == args["where"]
-        return where == args["where"] and reached == args["nth"]
+        reached += where == args["where"] and args["table"] in (None, table_now)
+        return where == args["where"] and args["table"] in (None, table_now) and reached == args["nth"]
 
-    real_upsert, real_complete, real_connect = Table.upsert, FilesystemClient.complete_load, psycopg2.connect
+    real_replace, real_snapshot, real_complete = lake.replace_rows, lake._snapshot, FilesystemClient.complete_load
+    real_begin, real_loaded, real_connect = pipeline._Pass.begin, pipeline._Pass.loaded, psycopg2.connect
 
-    def upsert(self, df, *a, **kw):
+    def replace_rows(table, data):
         if is_the_moment("commit"):
-            real_upsert(self, df.slice(0, max(1, len(df) // 2)), *a, **kw)
+            real_replace(table, data.slice(0, max(1, len(data) // 2)))
             os._exit(KILLED)
-        return real_upsert(self, df, *a, **kw)
+        return real_replace(table, data)
+
+    def snapshot(*a, **kw):
+        if is_the_moment("files"):
+            os._exit(KILLED)
+        return real_snapshot(*a, **kw)
 
     def complete_load(self, load_id):
         if is_the_moment("record"):
             os._exit(KILLED)
         return real_complete(self, load_id)
+
+    def begin(self, table, *a, **kw):
+        nonlocal table_now
+        table_now = table
+        return real_begin(self, table, *a, **kw)
+
+    def loaded(self):
+        real_loaded(self)
+        if not self.done and is_the_moment("slice"):
+            os._exit(KILLED)
 
     class Cursor(psycopg2.extensions.cursor):
         def execute(self, sql, params=None):
@@ -299,7 +319,8 @@ def _die_part_way(args: dict) -> None:
             if str(sql).startswith("DELETE") and is_the_moment("delete"):
                 os._exit(KILLED)
 
-    Table.upsert, FilesystemClient.complete_load = upsert, complete_load
+    lake.replace_rows, lake._snapshot, FilesystemClient.complete_load = replace_rows, snapshot, complete_load
+    pipeline._Pass.begin, pipeline._Pass.loaded = begin, loaded
     psycopg2.connect = lambda *a, **kw: real_connect(*a, cursor_factory=Cursor, **kw)
     if args["where"] == "delete":
         retention.run(args["env"])
