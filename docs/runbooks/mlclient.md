@@ -121,22 +121,21 @@ kubectl -n eso-secret-source-datalake create secret generic mlclient-grid \
   --from-file=pem-passphrase=<PATH-TO-FILE-WITH-THE-PASSPHRASE>
 ```
 
-**`landing-mon-user`** - the database owner's credentials: `password` for the
-clients, `password-scram` for PostgreSQL. They must belong together, so a script
-makes both:
+**`landing-mon-user`** - the database owner's credentials. A fresh random
+password, hex only: the collector passes it through `envsubst` into a Java
+`.properties` file, where `\`, `#`, `!`, `=`, `:` or spaces would corrupt it.
 
 ```bash
-python3 hack/landing-mon-user-secret.py | kubectl create -f -     # `replace` for a new password
+kubectl -n eso-secret-source-datalake create secret generic landing-mon-user \
+  --from-literal=username=mon_user \
+  --from-literal=password="$(openssl rand -hex 32)"
 ```
 
-The verifier has 256 rounds instead of 4096. The collector's library opens about
-9 connections a second, one at a time, while its 40 threads wait; at 4096 rounds
-plus TLS that took 100 ms each and it could not keep up (2026-12-22). Rounds only
-protect a password somebody could guess; this one is random.
-
 After changing either secret, refresh all ExternalSecrets that read it (they do
-it by themselves within an hour) and then restart the collector: it reads them
-only at start. In between it cannot open new connections.
+it by themselves within an hour), then restart the collector: it reads them only
+at start. **A failed login silences it for good**: it stops trying and logs
+nothing. The liveness probe restarts it after three minutes without a database
+connection, so a mismatch heals once both sides have the new password.
 
 ## 4. Certificate expiry: the check, and the alarm
 

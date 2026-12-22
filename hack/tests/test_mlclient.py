@@ -238,7 +238,7 @@ class Collector(unittest.TestCase):
         self.assertLess(cpu, WORKER_ALLOCATABLE_CPU - 1, "would never schedule on a worker node")
 
     def test_opening_a_connection_is_cheap(self):
-        """Both halves: with either missing, the collector cannot keep up."""
+        """With TLS on this link the collector cannot keep up."""
         docs = r.render_env(ON, "orchestration")
         dep = by_name(docs, "Deployment")["mlclient"]["spec"]["template"]["spec"]
         (mount,) = [m for m in dep["containers"][0]["volumeMounts"] if m["mountPath"].endswith(".properties")]
@@ -246,10 +246,18 @@ class Collector(unittest.TestCase):
         self.assertEqual(mount["mountPath"], "/app/bin/org/postgresql/driverconfig.properties")
         (vol,) = [v for v in dep["volumes"] if v["name"] == mount["name"]]
         self.assertEqual(by_name(docs, "ConfigMap")[vol["configMap"]["name"]]["data"][mount["subPath"]].strip(), "sslmode=disable")
-        db = by_name(r.render_env(ON, "storage"), "ExternalSecret")["landing-mon-user"]["spec"]["data"]
-        self.assertEqual([d["remoteRef"]["property"] for d in db], ["password-scram"])
-        client = by_name(docs, "ExternalSecret")["landing-mon-user"]["spec"]["data"]
-        self.assertEqual([d["remoteRef"]["property"] for d in client], ["password"])
+
+    def test_a_collector_without_a_database_connection_is_restarted(self):
+        probe = container(deployment())["livenessProbe"]
+        pattern = re.search(r"grep -q '([^']+)'", probe["exec"]["command"][2]).group(1)
+        # /proc/net/tcp: sl, local address, remote address, state
+        established = "   7: 0100007F:9C40 0A2E0105:1538 01 00000000:00000000 00:00000000 00000000     0        0 1 1"
+        closing = established.replace(" 01 ", " 06 ")
+        elsewhere = established.replace(":1538", ":1FA2")
+        self.assertRegex(established, pattern)
+        self.assertNotRegex(closing, pattern)
+        self.assertNotRegex(elsewhere, pattern)
+        self.assertGreaterEqual(probe["periodSeconds"] * probe["failureThreshold"], 120, "a failover must not count")
 
     def test_general_purpose_placement_no_selector_no_tolerations(self):
         spec = deployment()["spec"]["template"]["spec"]
@@ -456,8 +464,7 @@ class ExternalSecrets(unittest.TestCase):
         self.assertEqual(tmpl["mergePolicy"], "Replace")
         self.assertEqual(tmpl["data"]["username"], "mon_user")
         got = {d["secretKey"]: (d["remoteRef"]["key"], d["remoteRef"]["property"]) for d in es["spec"]["data"]}
-        # the verifier, not the password: PostgreSQL needs no more than that
-        self.assertEqual(got, {"password": ("landing-mon-user", "password-scram")})
+        self.assertEqual(got, {"password": ("landing-mon-user", "password")})
 
 
 class OwnerRole(unittest.TestCase):
