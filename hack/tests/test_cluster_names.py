@@ -95,6 +95,8 @@ class MonitoringFollowsTheName(unittest.TestCase):
             jobs, cluster_labels = set(), set()
             for group in rule["spec"]["groups"]:
                 for alert in group["rules"]:
+                    if alert["alert"] == "DiskFullInThreeWeeks":
+                        continue  # every volume in the namespace, whatever the clusters are called
                     found = re.findall(r'job="([^"]+)"', alert["expr"])
                     # WALArchivingOff asks no metric: it says what is in Git.
                     self.assertTrue(found or alert["expr"] == "vector(1)", f"{env}: alert {alert['alert']} has no job= selector")

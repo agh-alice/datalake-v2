@@ -111,6 +111,22 @@ spec:
         # static `cluster` label (the cluster's name) so a human
         # reading the alert in Slack doesn't have to parse a job string to
         # know which database degraded. Selectors themselves are unchanged.
+        # The trend, long before Kubernetes' own KubePersistentVolumeFillingUp
+        # (four days ahead, and only below 15% free). These volumes cannot grow,
+        # so three weeks is about what a way out takes: docs/capacity/README.md.
+        - alert: DiskFullInThreeWeeks
+          expr: >-
+            predict_linear(kubelet_volume_stats_available_bytes{job="kubelet", namespace="datalake-storage"}[2d], 21 * 86400) < 0
+            and count_over_time(kubelet_volume_stats_available_bytes{job="kubelet", namespace="datalake-storage"}[2d]) > 720
+          for: 6h
+          labels:
+            severity: warning
+          annotations:
+            summary: Volume {{ "{{ $labels.persistentvolumeclaim }}" }} will be full within three weeks
+            description: >-
+              If it goes on growing as in the last two days. Is the nightly ingest
+              running, with its retention step? Has the collector been given more to
+              collect? What to do first: docs/capacity/README.md.
         {{- if .Values.mlclient.enabled }}
         # The collector can hang while its pod stays Running: on gen-1 that went
         # unnoticed for weeks (May 2026). So this watches the RESULT, rows
