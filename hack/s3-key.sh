@@ -19,8 +19,6 @@
 set -euo pipefail
 set +x # also under `bash -x`: a trace would show the key
 cd "$(dirname "$0")/.."
-# shellcheck source=lib/wal-archiving.sh
-. hack/lib/wal-archiving.sh
 
 STORE=eso-secret-source-datalake
 
@@ -77,7 +75,7 @@ sync_trino() { # sync_trino <externalsecret>
 }
 
 sync() {
-  local cluster running
+  local database running
   case "$name" in
     lake-s3)
       sync_trino landing-ro-and-lake
@@ -93,7 +91,11 @@ sync() {
       refresh datalake-storage db-backup-s3 access-key-id secret-access-key || return 0
       # The sidecar remembers what it read from Kubernetes for 10 seconds.
       sleep 15
-      for cluster in $(wal_clusters); do prove_wal_archiving "$cluster"; done
+      for database in landing catalog; do
+        if [ -n "$(yq -r ".backups.$database.directory" envs/prod/storage/values.yaml)" ]; then
+          hack/db-backups.sh verify "$database"
+        fi
+      done
       ;;
   esac
 }

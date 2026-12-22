@@ -1,5 +1,10 @@
 {{/* datalake-storage chart helpers — intentionally minimal */}}
 
+{{- /* The ObjectStore a Cluster uses now (templates/db-backups.yaml). */}}
+{{- define "datalake.backup.store" -}}
+{{- if .backup.directory }}backup-{{ .backup.directory }}{{ else }}backup-off-{{ .name }}{{ end }}
+{{- end }}
+
 {{- /*
 What a Cluster gets for its backups (values.yaml `backups`). Argument: a dict with
 `name` (the Cluster), `backup` (its block in values) and `enabled`.
@@ -14,8 +19,8 @@ What a Cluster gets for its backups (values.yaml `backups`). Argument: a dict wi
       enabled: true
       isWALArchiver: true
       parameters:
-        barmanObjectName: {{ .name }}-backup
-        serverName: {{ .backup.serverName }}
+        barmanObjectName: {{ include "datalake.backup.store" . }}
+        serverName: {{ .backup.directory | default "none" | quote }}
 {{- with .backup.restoreFrom }}
   externalClusters:
     - name: backup
@@ -24,8 +29,8 @@ What a Cluster gets for its backups (values.yaml `backups`). Argument: a dict wi
         enabled: true
         isWALArchiver: false
         parameters:
-          barmanObjectName: {{ $.name }}-backup
-          serverName: {{ . }}
+          barmanObjectName: {{ include "datalake.backup.store" $ }}
+          serverName: {{ . | quote }}
 {{- end }}
 {{- end }}
 {{- end }}

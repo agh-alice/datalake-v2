@@ -214,6 +214,24 @@ spec:
               file it could not archive; when the volume is full the database stops.
               The emergency stop is in section 8.4 of the runbook.
             runbook_url: docs/runbooks/bootstrap-cyfronet.md
+        {{- if not $backup.directory }}
+        # Fires for as long as it is so. hack/db-backups.sh stop makes the same alert
+        # by hand for the time until Git says it too.
+        - alert: WALArchivingOff
+          expr: vector(1)
+          labels:
+            severity: warning
+            cluster: {{ $cluster }}
+            namespace: datalake-storage
+          annotations:
+            summary: Database {{ $cluster }} is not being backed up, its WAL is thrown away
+            description: >-
+              `backups` in envs/prod/storage/values.yaml gives it no directory. Whatever
+              is written now cannot be restored. How to go on: section 8.4 of the runbook.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+        {{- else }}
+        # Also until the first base backup in a new directory is complete: the metric
+        # is 0 then.
         - alert: DatabaseBackupTooOld
           expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{ {{- $job -}} }) > 129600
           for: 1h
@@ -223,9 +241,10 @@ spec:
           annotations:
             summary: Database {{ $cluster }} has no backup younger than 36 hours
             description: >-
-              A base backup is due every day. The last one failed, or the archiving
-              is switched off (`backups` in envs/prod/storage/values.yaml).
+              A base backup is due every day, and one right after the archiving is
+              switched on. WAL without a base backup before it cannot be restored.
             runbook_url: docs/runbooks/bootstrap-cyfronet.md
+        {{- end }}
         # Without this one a renamed metric would silence the others for good.
         - alert: DatabaseBackupNotMonitored
           expr: >-

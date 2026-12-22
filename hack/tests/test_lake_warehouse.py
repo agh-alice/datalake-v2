@@ -1,6 +1,6 @@
 """hack/lake_warehouse.py (what runs in the pod) against a stand-in for
 Lakekeeper's management API, and the shell scripts around it (hack/lake-warehouse.sh,
-hack/check-backup-store.sh, hack/s3-key.sh) with a stand-in for kubectl.
+hack/db-backups.sh, hack/s3-key.sh) with a stand-in for kubectl.
 
 The stand-in's answers were copied from a real Lakekeeper 0.12.2 (2026-12-22),
 which the script was also run against, with SeaweedFS as the S3 server, once behind
@@ -268,21 +268,17 @@ KUBECTL = r"""#!/bin/bash
 echo "$*" >> "$STUB/calls"
 case "$*" in
   *current-context*) echo test ;;
-  *" -f -"*) cat >> "$STUB/stdin"; echo --- >> "$STUB/stdin" ;;
+  *" -f -"*) cat >> "$STUB/stdin"; echo --- >> "$STUB/stdin"; [[ "$*" != *metadata.uid* ]] || echo uid-of-the-job ;;
   *"wait --for"*) exit "$(cat "$STUB/wait" 2>/dev/null || echo 0)" ;;
-  *status.phase*) if [ -s "$STUB/hang" ]; then /bin/sleep 1; echo Pending; else cat "$STUB/phase"; fi ;;
-  *status.conditions*waiting*) cat "$STUB/waiting" 2>/dev/null ;;
+  *"get pod"*status.phase*) if [ -s "$STUB/hang" ]; then /bin/sleep 1; echo Pending; else cat "$STUB/phase"; fi ;;
+  *"get pod"*waiting*) cat "$STUB/waiting" 2>/dev/null ;;
   *" logs "*) echo "from the pod" ;;
-  *"get events"*) echo "the events" ;;
+  *"get events"*) cat "$STUB/calls" | grep -o "lake-warehouse-[0-9a-f]*\|db-backups-[0-9a-f]*" | tail -1 | sed "s/$/ the events/" ;;
   *"get secret lake-s3"*|*"get secret db-backup-s3"*|*"get secret landing-ro-and-lake"*)
     # The refreshed Secret: other than the store until the third look.
     if [[ "$*" == *eso-secret-source-datalake* ]]; then cat "$STUB/store" 2>/dev/null || exit 1
     else echo x >> "$STUB/looks"; [ "$(wc -l < "$STUB/looks")" -lt 3 ] && echo "b2xk b2xk" || cat "$STUB/store"; fi ;;
   *"get externalsecret ingest-env"*) exit 1 ;;
-  *currentPrimary*) echo db-1 ;;
-  *"get objectstore"*) cat "$STUB/objectstore" 2>/dev/null ;;
-  *pg_switch_wal*) echo 0000000100000000000000A7 ;;
-  *last_archived_wal*) cat "$STUB/archived" ;;
 esac
 """
 
@@ -294,7 +290,7 @@ class Scripts(unittest.TestCase):
         self.tree = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tree)
         shutil.copytree(r.REPO_ROOT / "hack" / "lib", self.tree / "hack" / "lib")
-        for name in ("lake-warehouse.sh", "lake_warehouse.py", "s3-key.sh", "check-backup-store.sh", "check_backup_store.py"):
+        for name in ("lake-warehouse.sh", "lake_warehouse.py", "s3_keys.py", "s3-key.sh", "db-backups.sh", "db_backups.py"):
             shutil.copy(r.REPO_ROOT / "hack" / name, self.tree / "hack" / name)
         for chart in ("storage", "compute", "orchestration"):
             (self.tree / "envs/prod" / chart).mkdir(parents=True)
@@ -315,6 +311,8 @@ class Scripts(unittest.TestCase):
             for key in path:
                 block = block[key]
             block["bucket"] = value
+            if chart == "storage":
+                block["landing"]["directory"] = block["catalog"]["directory"] = ""
             file.write_text(yaml.safe_dump(values))
 
     def command(self, name, *args):
@@ -337,13 +335,13 @@ class Scripts(unittest.TestCase):
         (name,) = {w for call in self.calls() for w in call.split() if w.startswith(title + "-")}
         deletes = [c for c in self.calls() if " delete " in c]
         self.assertIn(f"delete externalsecret {name} ", deletes[-2])
-        self.assertIn(f"delete secret,pod,configmap {name} ", deletes[-1])
+        self.assertIn(f"delete secret,job,configmap {name} ", deletes[-1])
         return name
 
     def test_refuses_an_unset_or_strange_bucket(self):
         for lake, backups in (("", ""), ('x", evil: "', 'x", evil: "')):
             self.set_buckets(lake, backups)
-            for name, args in (("lake-warehouse.sh", ("ensure", "--print")), ("check-backup-store.sh", ("--print",))):
+            for name, args in (("lake-warehouse.sh", ("ensure", "--print")), ("db-backups.sh", ("try", "--print"))):
                 run = self.run_it(name, *args)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertRegex(run.stderr, "bucket.*(not set|unset or strange|unexpected characters)")
@@ -356,18 +354,23 @@ class Scripts(unittest.TestCase):
             ("s3-key.sh", ("put",)),
             ("s3-key.sh", ("put", "ingest-env")),
             ("s3-key.sh", ("delete", "lake-s3")),
-            ("check-backup-store.sh", ("--force",)),
+            ("db-backups.sh", ()),
+            ("db-backups.sh", ("try", "--force")),
+            ("db-backups.sh", ("verify",)),
+            ("db-backups.sh", ("verify", "other")),
+            ("db-backups.sh", ("stop", "catalog")),
         ):
             self.assertEqual(self.run_it(name, *args).returncode, 2, (name, args))
 
     def test_manifests(self):
         for name, args, key, file in (
             ("lake-warehouse.sh", ("verify", "--trino", "--print"), "lake-s3", "lake_warehouse.py"),
-            ("check-backup-store.sh", ("--print",), "db-backup-s3", "check_backup_store.py"),
+            ("db-backups.sh", ("try", "--print"), "db-backup-s3", "db_backups.py"),
         ):
             run = self.run_it(name, *args)
             self.assertEqual(run.returncode, 0, run.stderr)
-            external, script, pod = yaml.safe_load_all(run.stdout)
+            job, external, script = yaml.safe_load_all(run.stdout)
+            pod = job["spec"]["template"]
             # Allowed through the network policies: right namespace, right label.
             policy = [
                 p for p in r.of_kind(r.render_env("prod", "storage"), "NetworkPolicy") if p["metadata"]["name"] == "lakekeeper"
@@ -375,12 +378,19 @@ class Scripts(unittest.TestCase):
             label = {"datalake.agh.edu.pl/lake-client": "true"}
             self.assertIn(label, [f["podSelector"].get("matchLabels") for i in policy["spec"]["ingress"] for f in i["from"]])
             self.assertLessEqual(label.items(), pod["metadata"]["labels"].items())
-            self.assertEqual({d["metadata"]["namespace"] for d in (external, script, pod)}, {"datalake-storage"})
-            self.assertEqual(len({d["metadata"]["name"] for d in (external, script, pod)}), 1)
-            # The pod runs the file these tests test.
-            self.assertEqual(script["data"]["run.py"], (r.REPO_ROOT / "hack" / file).read_text())
+            self.assertEqual({d["metadata"]["namespace"] for d in (external, script, job)}, {"datalake-storage"})
+            self.assertEqual(len({d["metadata"]["name"] for d in (external, script, job)}), 1)
+            # Kubernetes removes the key if this machine cannot: the Job goes by
+            # itself and takes along what it owns.
+            self.assertLessEqual(job["spec"]["activeDeadlineSeconds"] + job["spec"]["ttlSecondsAfterFinished"], 1200)
+            for owned in (external, script):
+                (owner,) = owned["metadata"]["ownerReferences"]
+                self.assertEqual((owner["kind"], owner["name"]), ("Job", job["metadata"]["name"]))
+            # The pod runs the files these tests test.
+            for each in (file, "s3_keys.py"):
+                self.assertEqual(script["data"][each], (r.REPO_ROOT / "hack" / each).read_text())
             (container,) = pod["spec"]["containers"]
-            self.assertIn("/script/run.py", container["command"])
+            self.assertIn(f"/script/{file}", container["command"])
             self.assertIn("@sha256:", container["image"])
             # The key arrives as files and in no other way.
             for entry in container["env"]:
@@ -391,8 +401,8 @@ class Scripts(unittest.TestCase):
             self.assertEqual({d["remoteRef"]["key"] for d in external["spec"]["data"]}, {key})
 
     def test_the_check_uses_the_sidecars_settings(self):
-        *_, pod = yaml.safe_load_all(self.run_it("check-backup-store.sh", "--print").stdout)
-        given = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"]}
+        job, *_ = yaml.safe_load_all(self.run_it("db-backups.sh", "try", "--print").stdout)
+        given = {e["name"]: e["value"] for e in job["spec"]["template"]["spec"]["containers"][0]["env"]}
         for store in r.of_kind(r.render_env("prod+backups", "storage"), "ObjectStore"):
             for entry in store["spec"]["instanceSidecarConfiguration"]["env"]:
                 self.assertEqual(given[entry["name"]], entry["value"])
@@ -408,6 +418,10 @@ class Scripts(unittest.TestCase):
             self.assertEqual(run.returncode, code, run.stdout + run.stderr)
             self.assertIn("from the pod", run.stdout)
             self.assert_everything_removed("lake-warehouse")
+            # What Kubernetes needs to do the same if this machine cannot.
+            job, external, script, *_ = yaml.safe_load_all((self.stub / "stdin").read_text())
+            self.assertEqual(external["metadata"]["ownerReferences"][0]["uid"], "uid-of-the-job")
+            self.answer(stdin="")
 
     def test_a_missing_key_is_said_and_no_pod_is_waited_for(self):
         self.answer(wait="1", phase="Pending")
@@ -419,12 +433,12 @@ class Scripts(unittest.TestCase):
 
     def test_a_pod_that_cannot_start_says_why(self):
         self.answer(phase="Pending", waiting="ImagePullBackOff Back-off pulling image")
-        run = self.run_it("check-backup-store.sh")
+        run = self.run_it("db-backups.sh", "try")
         self.assertEqual(run.returncode, 1)
         self.assertIn("waiting: ImagePullBackOff Back-off pulling image", run.stdout)
         self.assertIn("the events", run.stderr)
         self.assertLess(sum("status.phase" in c for c in self.calls()), 5, "waited although it cannot get better")
-        self.assert_everything_removed("check-backup-store")
+        self.assert_everything_removed("db-backups")
 
     def test_a_signal_leaves_nothing(self):
         for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -479,27 +493,20 @@ class Scripts(unittest.TestCase):
         self.assertIn("ingest-env: not there, its gate is off", run.stdout)
         self.assertIn("rotate-keys", run.stdout)
 
-    def test_a_backup_key_is_proven_with_a_file_finished_after_the_change(self):
-        self.answer(store="bmV3 bmV3", archived="t")
+    def test_a_backup_key_is_proven_by_db_backups(self):
+        self.answer(store="bmV3 bmV3")
         run = self.run_it("s3-key.sh", "sync", "db-backup-s3")
-        self.assertEqual(run.returncode, 0, run.stderr)
-        for cluster in ("landing", "catalog"):
-            self.assertIn(f"{cluster}: WAL file 0000000100000000000000A7, finished just now, is archived", run.stdout)
-        calls = self.calls()
-        looks = [i for i, c in enumerate(calls) if "datalake-storage get secret db-backup-s3" in c]
-        self.assertLess(looks[-1], next(i for i, c in enumerate(calls) if "pg_switch_wal" in c))
-        self.answer(archived="f", looks="")
+        self.assertEqual(run.returncode, 0, "no database has a directory yet: nothing to prove")
+        file = self.tree / "envs/prod/storage/values.yaml"
+        values = yaml.safe_load(file.read_text())
+        values["backups"]["catalog"]["directory"] = "catalog"
+        file.write_text(yaml.safe_dump(values))
+        verify = self.tree / "hack/db-backups.sh"
+        verify.write_text('#!/bin/bash\necho "verify: $*"; grep -c "get secret db-backup-s3" "$STUB/calls"; exit 3\n')
         run = self.run_it("s3-key.sh", "sync", "db-backup-s3")
-        self.assertEqual(run.returncode, 1)
-        self.assertIn("is not archived after 5 minutes", run.stderr)
-
-    def test_a_switched_off_archiving_is_not_taken_for_a_working_one(self):
-        self.answer(archived="t", objectstore="wal:\n  archiveAdditionalCommandArgs:\n  - --version\n")
-        run = self.run_it("check-backup-store.sh", "--archiving")
-        self.assertEqual(run.returncode, 1)
-        self.assertIn("is switched OFF", run.stderr)
-        self.answer(objectstore="wal:\n  compression: gzip\n")
-        self.assertEqual(self.run_it("check-backup-store.sh", "--archiving").returncode, 0)
+        self.assertEqual(run.returncode, 3, "what verify says counts")
+        self.assertIn("verify: verify catalog", run.stdout)
+        self.assertNotIn("verify landing", run.stdout)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,22 @@
+# One database without backups, on purpose or after hack/db-backups.sh stop: said at once
+# and for as long as it is so, although every metric looks healthy.
+rule_files: [rules.yaml]
+evaluation_interval: 1m
+tests:
+  - name: off-looks-healthy
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '-1x600'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+60x600'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '0x600'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x600'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x600'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x600'}
+    alert_rule_test:
+      - &off
+        eval_time: 1m
+        alertname: WALArchivingOff
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: catalog, namespace: datalake-storage}
+      - {<<: *off, eval_time: 600m}
+      - {eval_time: 600m, alertname: WALArchivingFailing, exp_alerts: []}

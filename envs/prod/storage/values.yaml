@@ -204,12 +204,11 @@ landingDb:
 # cnpg-system: the Cluster's CRD calls it "a plugin that need to be loaded for
 # this cluster to be reconciled", so expect the operator to stop looking after a
 # Cluster that names a missing one.
-# Switching it on, or off again, restarts every instance once (a sidecar comes or
-# goes). It has a hazard of its own: PostgreSQL keeps every WAL file it could not
-# archive, so an S3 that refuses writes fills the primary's volume, and `catalog`
-# has only 5Gi. The way out of that is `archiving: false`, NOT `enabled: false`.
-# Switch-on, checks, the emergency stop and recovery: docs/runbooks/
-# bootstrap-cyfronet.md, section 8.
+# `enabled` restarts every instance once (a sidecar comes or goes). Archiving has a
+# hazard of its own: PostgreSQL keeps every WAL file it could not archive, so an S3
+# that refuses writes fills the primary's volume, and `catalog` has only 5Gi. The way
+# out of that is hack/db-backups.sh stop, NOT `enabled: false`. Everything else, too:
+# docs/runbooks/bootstrap-cyfronet.md, section 8.
 #
 # The bucket is a separate one, with a separate key (remote Secret `db-backup-s3`,
 # properties `access-key-id` and `secret-access-key`): whoever holds the lake's
@@ -222,36 +221,38 @@ backups:
   region: us-east-1
   bucket: ""  # not known yet; the render fails if the gate is on without it
   # Per database:
-  #   archiving   the second switch, after `enabled`, in a merge of its own. false:
-  #               PostgreSQL throws its WAL away as it does today, and no base backup
-  #               is made. Changing it restarts nothing, so false is also the
-  #               emergency stop. templates/db-backups.yaml says how it works.
+  #   directory   where in the bucket its WAL and base backups go now. Empty: nowhere;
+  #               PostgreSQL throws its WAL away, as it does today. The second switch,
+  #               after `enabled`, in a merge of its own; changing it restarts nothing.
+  #   closed      the directories that are finished: {directory, until, why}. ONE
+  #               DIRECTORY IS ONE UNBROKEN CHAIN: after any interruption the next one
+  #               gets a new name, and the render fails if an old one is used again. A
+  #               restore from a directory with a gap would stop at the gap, without an
+  #               error, and miss everything after it.
+  #   restoreFrom one of `closed`. A Cluster that does not exist yet is then created
+  #               from its newest backup instead of empty (hack/recover_database.py).
   #   schedule    six fields, seconds first (CloudNativePG's format), in UTC.
   #   retention   the recovery window in days: any moment in it can be restored.
   #   waitingWal  WALArchivingFailing also fires when more 16 MB files than this
   #               wait for 15 minutes. About 5% of catalog's volume, 1% of landing's.
-  #   serverName  the directory in the bucket. Change it when a cluster is created
-  #               again under its old name: Barman refuses a directory that is in use.
-  #   restoreFrom a serverName. A Cluster that does not exist yet is then created
-  #               from that backup instead of empty. Only for a recovery.
   landing:
-    archiving: false
+    directory: ""
+    closed: []  # - {directory: landing, until: "2027-01-03T02:10Z", why: "S3 refused writes"}
+    restoreFrom: ""
     schedule: "0 30 0 * * *"
     # Everything in it can be fetched from JAliEn again and is moved to the lake
     # after 14 days; a base backup is a full copy. Hence one week, not a month.
     retention: 7d
     waitingWal: 64
-    serverName: landing
-    restoreFrom: ""
   catalog:
-    archiving: false
+    directory: ""
+    closed: []
+    restoreFrom: ""
     schedule: "0 15 0 * * *"
     # Small, and the only record of which files make up the lake's tables. Dropped
     # tables keep their files as long (global.lake.softDeleteDays, compute chart).
     retention: 30d
     waitingWal: 16
-    serverName: catalog
-    restoreFrom: ""
   # Per sidecar, one in every instance pod. Requests and limits because the
   # platform's ResourceQuota wants them on every container.
   # Measured with Barman 3.20.1: 78 MiB for a WAL upload, of which four run at once

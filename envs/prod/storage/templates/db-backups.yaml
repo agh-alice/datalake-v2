@@ -1,34 +1,35 @@
 {{- /*
-Backups of the two databases (values.yaml `backups`), per cluster: an ObjectStore
-(where, with which key, how long; the Barman Cloud plugin's own kind) and a
-ScheduledBackup. The Clusters refer to the ObjectStore under `spec.plugins`; from
-then on the primary archives its WAL there.
+Backups of the two databases (values.yaml `backups`): for each an ObjectStore (where,
+with which key, how long; the Barman Cloud plugin's own kind), to which the Cluster
+refers under `spec.plugins`, and a ScheduledBackup. Files go to
+s3://<bucket>/<directory>/{base,wals}.
 
-One ObjectStore each, as the plugin's documentation asks: `retentionPolicy` is a
-property of the store. Files go to s3://<bucket>/<serverName>/{base,wals}.
+One directory is one unbroken chain of WAL. Off, on, and on again after a gap are
+therefore different OBJECTS, `backup-off-<cluster>` and `backup-<directory>`, and what
+switches is one change of the Cluster. That settles a number of things at once:
+- There is no moment with the new settings half in place.
+- Whatever hack/db-backups.sh stop did to the old store by hand goes with that store.
+  (A field that kubectl added is not removed by Argo CD's server-side apply.)
+- The plugin's metrics belong to the store: a new one has no backup until a base
+  backup has been completed in it, and DatabaseBackupTooOld says so.
+- The ScheduledBackup is new as well, so its `immediate` backup is made at once.
 
-Order (sync waves): the Secret and the ObjectStores first, then the Clusters, which
-have no wave and so wait until the Secret is there; a missing remote key therefore
-leaves the databases as they are. The ScheduledBackups last: a Backup fails for good
-if the Cluster does not have the plugin yet. Secret and ObjectStore share a wave so
-that the emergency stop, an ObjectStore change, is applied even without the Secret.
-
-Two switches in two merges, because Argo CD fails a sync as soon as a Cluster is in a
-switchover ("Degraded"), tries again for about three minutes, and then not any more
-until there is another commit: `enabled` restarts the databases and may end like that,
-without the ScheduledBackups; `archiving` is that other commit, restarts nothing, and
-so gets through. A ScheduledBackup that starts out suspended makes its `immediate`
-backup when it is released.
-
-How `archiving: false` stops it. What does NOT work, read in the sources and
-tried with them (CloudNativePG 1.30.0 and 1.30.3, plugin v0.16.0, 2026-12-22):
+`backup-off-*` makes Barman do nothing: `archiveAdditionalCommandArgs: ["--version"]`
+is read from the store at every call, is not part of the pod, and barman-cloud-wal-
+archive then exits 0 without touching S3, so PostgreSQL regards the file as archived
+and reuses it. What does NOT stop the archiving, read in the sources and tried with
+them (CloudNativePG 1.30.0 and 1.30.3, plugin v0.16.0, 2026-12-22):
 - `isWALArchiver: false`: CloudNativePG hands the WAL to every enabled plugin that
   can archive, whatever this says (internal/cnpi/plugin/client/wal.go). No effect.
 - removing the plugin, or `enabled: false`: recreates every pod.
 - the annotation `cnpg.io/skipWalArchiving`: restarts every PostgreSQL.
-What does: an extra argument for barman-cloud-wal-archive, read from the ObjectStore
-at every call and not part of the pod. `--version` makes it exit 0 without touching
-S3, so PostgreSQL regards the file as archived and reuses it.
+
+Order (sync waves): the Secret and the ObjectStores, then the Clusters, which have no
+wave and so wait until the Secret is there: a missing remote key leaves the databases
+as they are. The ScheduledBackups last, a Backup fails for good if the Cluster does not
+have the plugin yet. `enabled` restarts the databases, and Argo CD fails a sync during
+a switchover ("Degraded"); it may give up before the last wave. That is why the
+directory comes in a second merge: it restarts nothing and gets through.
 
 Checked against the plugin's CRD at v0.16.0 and CloudNativePG 1.30's.
 */}}
@@ -70,11 +71,24 @@ spec:
 {{- range list (list .Values.landingDb.name .Values.backups.landing) (list .Values.lakekeeperDb.name .Values.backups.catalog) }}
 {{- $cluster := index . 0 }}
 {{- $backup := index . 1 }}
-{{- if not (kindIs "bool" $backup.archiving) }}
-{{- fail (printf "backups: archiving of %s must be true or false" $cluster) }}
+{{- $closed := list }}
+{{- range $backup.closed }}
+{{- if not (and .directory .until .why) }}
+{{- fail (printf "backups: every entry in `closed` of %s needs directory, until and why" $cluster) }}
 {{- end }}
-{{- if eq $backup.serverName $backup.restoreFrom }}
-{{- fail (printf "backups: %s would be restored from the directory it writes to; give it another serverName" $cluster) }}
+{{- $closed = append $closed .directory }}
+{{- end }}
+{{- if has $backup.directory $closed }}
+{{- fail (printf "backups: directory %s of %s is closed. A new one needs a new name: a restore from a directory with a gap stops at the gap without an error" $backup.directory $cluster) }}
+{{- end }}
+{{- if and $backup.directory (not (regexMatch "^[a-z][a-z0-9-]*$" $backup.directory)) }}
+{{- fail (printf "backups: directory of %s must consist of a-z, 0-9 and -" $cluster) }}
+{{- end }}
+{{- if and $backup.directory (eq $.Values.backups.landing.directory $.Values.backups.catalog.directory) }}
+{{- fail "backups: the two databases cannot share a directory" }}
+{{- end }}
+{{- if and $backup.restoreFrom (not (has $backup.restoreFrom $closed)) }}
+{{- fail (printf "backups: restoreFrom of %s must be one of its `closed` directories" $cluster) }}
 {{- end }}
 {{- if not (regexMatch "^[1-9][0-9]*d$" $backup.retention) }}
 {{- fail (printf "backups: retention of %s must be in days, like 30d (an alert is computed from it)" $cluster) }}
@@ -83,7 +97,7 @@ spec:
 apiVersion: barmancloud.cnpg.io/v1
 kind: ObjectStore
 metadata:
-  name: {{ $cluster }}-backup
+  name: {{ include "datalake.backup.store" (dict "name" $cluster "backup" $backup) }}
   namespace: datalake-storage
   annotations:
     argocd.argoproj.io/sync-wave: "-1"
@@ -101,7 +115,7 @@ spec:
       # PostgreSQL asks for one file at a time; the sidecar uploads this many of
       # the waiting ones with it. Lets the archive catch up after an S3 outage.
       maxParallel: 4
-      {{- if not $backup.archiving }}
+      {{- if not $backup.directory }}
       # ARCHIVING IS OFF: the WAL is thrown away (see the top of this file).
       archiveAdditionalCommandArgs: ["--version"]
       {{- end }}
@@ -119,18 +133,19 @@ spec:
       - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
     resources:
       {{- toYaml $.Values.backups.resources | nindent 6 }}
+{{- if $backup.directory }}
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: ScheduledBackup
 metadata:
-  name: {{ $cluster }}
+  name: {{ $backup.directory | quote }}
   namespace: datalake-storage
   annotations:
     argocd.argoproj.io/sync-wave: "1"
 spec:
   schedule: {{ $backup.schedule | quote }}
-  # A base backup without the WAL written meanwhile cannot be restored.
-  suspend: {{ not $backup.archiving }}
+  # No `suspend: false` here: hack/db-backups.sh stop sets `suspend`, and Argo CD would
+  # undo that within seconds if this said anything about it.
   # One backup right away: WAL alone cannot be restored.
   immediate: true
   backupOwnerReference: self
@@ -139,5 +154,6 @@ spec:
   method: plugin
   pluginConfiguration:
     name: barman-cloud.cloudnative-pg.io
+{{- end }}
 {{- end }}
 {{- end }}

@@ -40,7 +40,7 @@ metadata:
   # object by hand, deliberately, which is the point.
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
-    {{- if and .Values.backups.enabled (not .Values.backups.landing.archiving) }}
+    {{- if and .Values.backups.enabled (not .Values.backups.landing.directory) }}
     # Archiving is off. Without this a cluster that has never archived anything
     # would still ask S3 first whether the directory is empty.
     cnpg.io/skipEmptyWalArchiveCheck: enabled

@@ -23,7 +23,7 @@ metadata:
   # now requires a deliberate, separate step.
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
-    {{- if and .Values.backups.enabled (not .Values.backups.catalog.archiving) }}
+    {{- if and .Values.backups.enabled (not .Values.backups.catalog.directory) }}
     # Archiving is off. Without this a cluster that has never archived anything
     # would still ask S3 first whether the directory is empty.
     cnpg.io/skipEmptyWalArchiveCheck: enabled
