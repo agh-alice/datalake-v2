@@ -221,17 +221,28 @@ class LandingHeadroom(unittest.TestCase):
         c = self.landing()["spec"]
         conns = int(c["postgresql"]["parameters"]["max_connections"])
         self.assertGreaterEqual(conns, 43 * 2, "collector peak measured on gen-1: 43")
-        # even if every connection used its full work_mem once, it must fit
-        params = c["postgresql"]["parameters"]
-        worst = r.pg_bytes(params["shared_buffers"]) + conns * r.pg_bytes(params["work_mem"])
-        self.assertLess(worst, r.k8s_bytes(c["resources"]["limits"]["memory"]) * 0.75)
+        # Worst case: every connection runs one hash node at PostgreSQL 16's
+        # hash_mem_multiplier of 2, plus ~12MB per backend process, plus
+        # autovacuum workers at the 64MB maintenance_work_mem default.
+        params, mb = c["postgresql"]["parameters"], 1024**2
+        worst = (r.pg_bytes(params["shared_buffers"]) + conns * (2 * r.pg_bytes(params["work_mem"]) + 12 * mb)
+                 + int(params["autovacuum_max_workers"]) * 64 * mb)
+        self.assertLess(worst, r.k8s_bytes(c["resources"]["limits"]["memory"]) * 0.9)
 
-    def test_catalog_instances_prefer_different_physical_hosts(self):
-        cat = next(c for c in r.of_kind(r.render_env("prod", "storage"), "Cluster") if c["metadata"]["name"] == "catalog")
-        a = cat["spec"]["affinity"]
-        self.assertEqual((a["topologyKey"], a["podAntiAffinityType"], a["enablePodAntiAffinity"]),
-                         ("datalake.agh.edu.pl/hypervisor", "preferred", True))
+    def test_trino_cannot_starve_the_collector(self):
+        c = self.landing()["spec"]
+        ro = next(x for x in c["managed"]["roles"] if x["name"] == "landing_ro")
+        self.assertGreater(ro["connectionLimit"], 0)
+        self.assertGreaterEqual(int(c["postgresql"]["parameters"]["max_connections"]) - ro["connectionLimit"], 43 + 20)
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_catalog_spreads_over_nodes_and_physical_hosts(self):
+        cat = next(c for c in r.of_kind(r.render_env("prod", "storage"), "Cluster") if c["metadata"]["name"] == "catalog")["spec"]
+        a = cat["affinity"]
+        # setting these would replace or disable the operator's own per-node rule
+        self.assertNotIn("topologyKey", a)
+        self.assertNotIn("enablePodAntiAffinity", a)
+        (rule,) = a["additionalPodAntiAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
+        self.assertEqual(rule["podAffinityTerm"]["topologyKey"], "datalake.agh.edu.pl/hypervisor")
+        self.assertEqual(rule["podAffinityTerm"]["labelSelector"]["matchLabels"], {"cnpg.io/cluster": "catalog", "cnpg.io/podRole": "instance"})
+        cap = r.pg_bytes(cat["postgresql"]["parameters"]["max_slot_wal_keep_size"])
+        self.assertTrue(0 < cap < r.k8s_bytes(cat["storage"]["size"]) * 0.3)

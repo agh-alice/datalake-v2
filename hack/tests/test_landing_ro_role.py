@@ -39,7 +39,7 @@ class LandingRoRole(unittest.TestCase):
             self.assertIs(role["login"], True, f"{env}: `login` has no default in CNPG -- without it the role cannot connect")
             self.assertEqual(role["inRoles"], ["pg_read_all_data"], env)
             self.assertIs(role["inherit"], True, env)
-            self.assertEqual(role["connectionLimit"], -1, env)
+            self.assertEqual(role["connectionLimit"], 20, env)  # Trino must not starve the collector
             self.assertEqual(role["passwordSecret"], {"name": "landing-ro"}, env)
             self.assertLessEqual(set(role), ALLOWED_ROLE_FIELDS, f"{env}: field(s) outside the verified set")
 

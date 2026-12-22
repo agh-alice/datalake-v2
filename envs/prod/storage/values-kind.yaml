@@ -129,7 +129,7 @@ landingDb:
 # that fits `values.yaml`'s prod default (5Gi/instance) fits easily in 1Gi
 # on a synthetic-fixture-scale kind cluster.
 lakekeeperDb:
-  antiAffinityTopologyKey: ""  # one node, no hypervisor label
+  spreadAcross: ""  # one node, no hypervisor label
   storageClass: local-path
   storageSize: 1Gi
 
