@@ -44,7 +44,7 @@ flowchart LR
     end
 
     PG -->|connectorx / sqlalchemy\nvia dlt sql_database| RN
-    PG -->|read-only, trino_ro role| TR
+    PG -->|read-only, landing_ro role| TR
     SS -->|HTTP, dlt resource| RS
     CW1 --> RN --> RR --> CF
     CW2 --> RS
@@ -76,8 +76,9 @@ dlt involved on those paths).
 (`apps/infra/trino.yaml`, chart 1.40.0/appVersion 476 -- kind-only pin, see
 that file's comment) serves two catalogs: `lake` (Iceberg REST -> Lakekeeper,
 vended S3 credentials, the same tables this pipeline writes) and `landing`
-(PostgreSQL federation -> `mon-data`, read-only role `trino_ro`, provisioned
-by `hack/kind-up.sh` -- the dual-run comparison surface Plan 4 needs). A
+(PostgreSQL federation -> the landing cluster, `landing` in production,
+read-only role `landing_ro`, created declaratively by the landing CNPG
+`Cluster` itself -- the dual-run comparison surface Plan 4 needs). A
 dedicated schema, `lake.contract`, holds views restoring the ML consumer's
 original dtypes-contract column spellings (`LPMPassName`, `TTL`, `Packages`,
 ...) over the dlt-normalized `alice.*` tables (`jdl__lpm_pass_name`,
@@ -105,7 +106,7 @@ missing -- `pipeline.py`'s `_REQUIRED_ENV_VARS` / `_check_required_env`):
 
 | Var | Meaning | kind value (hack/kind-up.sh) |
 |---|---|---|
-| `PG_URL` | landing PostgreSQL connection string (mon-data) | CNPG `mon-data-app` secret's `uri` |
+| `PG_URL` | landing PostgreSQL connection string (the landing cluster) | CNPG `landing-app` secret's `uri` |
 | `S3_ENDPOINT` | S3-compatible endpoint | `http://minio.minio.svc:9000` |
 | `S3_ACCESS_KEY` | S3 access key id | `minio-creds` Secret |
 | `S3_SECRET_KEY` | S3 secret access key | `minio-creds` Secret |

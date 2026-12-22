@@ -18,7 +18,7 @@ spec:
       targetRevision: main
       path: envs/prod/orchestration
       helm:
-        valueFiles: [values.yaml, values-kind.yaml]
+        valueFiles: [values.yaml, values-kind.yaml, values-kind-s3.yaml]
         namespace: datalake-orchestration
     syncSource:
       targetBranch: environments/kind
@@ -45,3 +45,13 @@ spec:
   syncPolicy:
     automated: {prune: true, selfHeal: true}
     syncOptions: [ServerSideApply=true]
+    # Kind only (prod's Applications are the platform's): retry a failed sync.
+    # An automated sync is attempted ONCE per revision; without `retry`, a
+    # sync that fails because another Application's CRDs (Cluster, ExternalSecret,
+    # PodMonitor, PrometheusRule, CronWorkflow...) are not installed yet stays
+    # failed until the revision changes -- the cold-start race the 2026-12-22
+    # kind rebuild hit (research/2026-12-23_kind-revival-drift.md, F5).
+    # ~25 minutes of backoff outlasts slow image pulls on a cold cluster.
+    retry:
+      limit: 8
+      backoff: {duration: 20s, factor: 2, maxDuration: 5m}

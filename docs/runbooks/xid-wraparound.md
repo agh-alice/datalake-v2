@@ -11,8 +11,8 @@ table's frozen-XID horizon never advanced, which pinned the whole database's
 `datfrozenxid` and stalled autovacuum's freeze progress until the safety
 limit was hit.
 
-In this v2 platform, `landing-db` (CNPG cluster `mon-data`) is the equivalent
-component. `LandingDBXidAgeHigh` (`chart/templates/datalake-alerts.yaml`)
+In this v2 platform, the landing DB (CNPG cluster `landing`; before 2026-12-22 `mon-data`) is
+the equivalent component. `LandingDBXidAgeHigh` (`chart/templates/datalake-alerts.yaml`)
 fires at `cnpg_pg_database_xid_age > 1e9` for 30m specifically so this class
 of incident is caught early instead of silently, as it was in Gen-1.
 

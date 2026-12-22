@@ -1,5 +1,55 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck source=lib/cluster-names.sh
+. hack/lib/cluster-names.sh
+
+# Modes (same switches as hack/kind-up.sh, which must have been run in the
+# same mode):
+#   --no-s3 (or KIND_NO_S3=1)  verify a kind cluster that runs WITHOUT object
+#       storage (MinIO's images are gone upstream): no minio Application, no
+#       warehouse / Iceberg / `lake` checks, no ingest-env. What it still
+#       proves: both CNPG clusters healthy under their configured names; the
+#       tuned PostgreSQL parameters are live (SHOW ... on the landing primary,
+#       compared with the Cluster's own spec); the declarative `landing_ro`
+#       role exists and Trino's `landing` catalog queries THROUGH it;
+#       PodMonitors and alert job selectors match live `job` labels in
+#       Prometheus; plus the platform checks both modes share (Argo CD
+#       Applications, ESO round trip, Dex, Grafana, rules, Alertmanager ->
+#       receiver, a manual Workflow). Run hack/seed-fixture.sh first (it needs
+#       no S3) so the landing tables have rows to query.
+#   DATALAKE_REVISION=<branch>  the branch the tier Applications hydrate from
+#       (default main); the hydration gate compares against ITS head.
+#
+# No probe in this script pulls an image the harness does not already run:
+# HTTP checks go through the API server's service proxy (kubectl get --raw)
+# or `kubectl exec` into a pod that has the tool, not a throwaway
+# curlimages/curl pod (an unpinned `latest`). Only the S3-mode warehouse
+# probe still uses one.
+NO_S3="${KIND_NO_S3:-}"
+for arg in "$@"; do
+  case "$arg" in
+    --no-s3) NO_S3=1 ;;
+    *) echo "usage: $0 [--no-s3]   (env: KIND_NO_S3, DATALAKE_REVISION)" >&2; exit 2 ;;
+  esac
+done
+DATALAKE_REVISION="${DATALAKE_REVISION:-main}"
+if [ "$DATALAKE_REVISION" = main ]; then
+  HYDRATED_BRANCH="${HYDRATED_BRANCH:-environments/kind}"
+else
+  HYDRATED_BRANCH="${HYDRATED_BRANCH:-environments/kind-${DATALAKE_REVISION//\//-}}"
+fi
+echo "kind-verify: revision=${DATALAKE_REVISION} s3=$([ -n "$NO_S3" ] && echo none || echo minio) landing=${LANDING_DB} catalog=${CATALOG_DB}"
+
+# svc_get <namespace> <service>:<port> <path[?query]>  -- GET through the API
+# server's service proxy; body (or the server's error text) on stdout.
+svc_get() { kubectl get --raw "/api/v1/namespaces/$1/services/$2/proxy$3" 2>&1; }
+# prom_query <promql> -- instant query against kind's Prometheus (JSON).
+prom_query() {
+  local q
+  q=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1")
+  svc_get monitoring prometheus-operated:9090 "/api/v1/query?query=${q}"
+}
 # Dependency-first order (Task 8 review finding, carried forward through
 # Plan 5 Task 4's rework): CRD-providing apps verify before their
 # consumers. This ordering is NOT what makes convergence succeed --
@@ -23,6 +73,9 @@ set -euo pipefail
 # consume CNPG/External Secrets; orchestration consumes Argo Workflows'
 # CRDs + external-secrets).
 EXPECTED_APPS=(cloudnative-pg external-secrets dex monitoring minio argo-workflows datalake-storage datalake-compute datalake-orchestration)
+if [ -n "$NO_S3" ]; then
+  EXPECTED_APPS=(cloudnative-pg external-secrets dex monitoring argo-workflows datalake-storage datalake-compute datalake-orchestration)
+fi
 for app in "${EXPECTED_APPS[@]}"; do
   for i in $(seq 1 60); do
     sync=$(kubectl -n argocd get application "$app" -o jsonpath='{.status.sync.status}' 2>/dev/null || echo "")
@@ -57,15 +110,17 @@ fi
 # single-Application version of this gate caught). Right after a push,
 # hydration takes ~1-2 min to catch up, so poll (every 15s, up to 300s)
 # rather than checking once.
-MAIN_SHA=$(git ls-remote origin refs/heads/main | cut -f1)
+# `main` by default; DATALAKE_REVISION when testing a pushed branch (the
+# Applications hydrate THAT branch, so its head is what drySHA must equal).
+MAIN_SHA=$(git ls-remote origin "refs/heads/${DATALAKE_REVISION}" | cut -f1)
 for app in datalake-storage datalake-compute datalake-orchestration; do
   for i in $(seq 1 20); do
     DRY_SHA=$(kubectl -n argocd get application "$app" -o jsonpath='{.status.sourceHydrator.lastSuccessfulOperation.drySHA}' 2>/dev/null || echo "")
     if [ -n "$MAIN_SHA" ] && [ "$DRY_SHA" = "$MAIN_SHA" ]; then
-      echo "hydration current for $app (drySHA == origin/main)"
+      echo "hydration current for $app (drySHA == origin/${DATALAKE_REVISION})"
       break
     fi
-    [ "$i" = 20 ] && { echo "FAIL: $app hydrator stale or dead (drySHA=$DRY_SHA main=$MAIN_SHA)"; exit 1; }
+    [ "$i" = 20 ] && { echo "FAIL: $app hydrator stale or dead (drySHA=$DRY_SHA ${DATALAKE_REVISION}=$MAIN_SHA)"; exit 1; }
     sleep 15
   done
 done
@@ -77,16 +132,7 @@ done
 # Same create/poll/logs/delete throwaway-pod pattern as every other probe
 # in this file (Task 2/3 review: a non-TTY `kubectl run --rm -i` can drop
 # the attached stdout).
-kubectl -n dex delete pod oidc-discovery-probe --ignore-not-found >/dev/null 2>&1
-kubectl -n dex run oidc-discovery-probe --restart=Never --image=curlimages/curl -- \
-  sh -c 'curl -s http://dex.dex.svc.cluster.local:5556/dex/.well-known/openid-configuration' >/dev/null
-for i in $(seq 1 30); do
-  phase=$(kubectl -n dex get pod oidc-discovery-probe -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
-  { [ "$phase" = "Succeeded" ] || [ "$phase" = "Failed" ]; } && break
-  sleep 2
-done
-OIDC_DISCOVERY=$(kubectl -n dex logs oidc-discovery-probe 2>/dev/null || echo "")
-kubectl -n dex delete pod oidc-discovery-probe --ignore-not-found >/dev/null 2>&1
+OIDC_DISCOVERY=$(svc_get dex dex:5556 /dex/.well-known/openid-configuration || true)
 if echo "$OIDC_DISCOVERY" | grep -q '"issuer"' && echo "$OIDC_DISCOVERY" | grep -q '"authorization_endpoint"'; then
   echo "dex OIDC discovery endpoint resolves"
 else
@@ -107,34 +153,15 @@ fi
 # endpoint.
 GRAFANA_ADMIN_USER=$(kubectl -n monitoring get secret monitoring-grafana -o jsonpath='{.data.admin-user}' | base64 -d)
 GRAFANA_ADMIN_PASSWORD=$(kubectl -n monitoring get secret monitoring-grafana -o jsonpath='{.data.admin-password}' | base64 -d)
-kubectl -n monitoring delete pod grafana-oidc-probe --ignore-not-found >/dev/null 2>&1
-cat <<PODYAML | kubectl -n monitoring apply -f -
-apiVersion: v1
-kind: Pod
-metadata:
-  name: grafana-oidc-probe
-spec:
-  restartPolicy: Never
-  containers:
-    - name: probe
-      image: curlimages/curl
-      command:
-        - sh
-        - -c
-        - |
-          echo "===LOGIN_PAGE==="
-          curl -s http://monitoring-grafana.monitoring.svc/login
-          echo "===LOCAL_ADMIN_API==="
-          curl -s -u '$GRAFANA_ADMIN_USER:$GRAFANA_ADMIN_PASSWORD' http://monitoring-grafana.monitoring.svc/api/user
-PODYAML
-phase=""
-for i in $(seq 1 30); do
-  phase=$(kubectl -n monitoring get pod grafana-oidc-probe -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
-  { [ "$phase" = "Succeeded" ] || [ "$phase" = "Failed" ]; } && break
-  sleep 2
-done
-GRAFANA_PROBE_LOG=$(kubectl -n monitoring logs grafana-oidc-probe 2>/dev/null || echo "")
-kubectl -n monitoring delete pod grafana-oidc-probe --ignore-not-found >/dev/null 2>&1
+# Probed from INSIDE the Grafana pod (its image is alpine: busybox wget +
+# base64) rather than a curl pod -- the API-server proxy cannot carry the
+# Basic-auth header the local-admin proof needs.
+GRAFANA_PROBE_LOG=$(kubectl -n monitoring exec deploy/monitoring-grafana -c grafana -- sh -c "
+  echo ===LOGIN_PAGE===
+  wget -qO- http://localhost:3000/login
+  echo ===LOCAL_ADMIN_API===
+  wget -qO- --header \"Authorization: Basic \$(printf %s '$GRAFANA_ADMIN_USER:$GRAFANA_ADMIN_PASSWORD' | base64)\" http://localhost:3000/api/user
+" 2>&1 || true)
 if echo "$GRAFANA_PROBE_LOG" | grep -q '"name":"Dex"' && echo "$GRAFANA_PROBE_LOG" | grep -q '"login":"admin"'; then
   echo "grafana OIDC login option present + local-admin login/API still works"
 else
@@ -145,28 +172,86 @@ fi
 # Namespace `datalake-storage` (Plan 5 Task 1 merged the old dedicated
 # `lakekeeper`/`landing-db` namespaces into the storage tier's single
 # namespace; Task 4 updated every probe below to follow).
-LK_PRIMARY=$(kubectl -n datalake-storage get cluster lakekeeper-db -o jsonpath='{.status.currentPrimary}')
-if kubectl -n datalake-storage wait cluster/lakekeeper-db --for=condition=Ready --timeout=300s \
-   && kubectl -n datalake-storage exec "$LK_PRIMARY" -- psql -U postgres -Atc "SELECT 1" | grep -qx 1; then
-  echo "lakekeeper-db OK"
+# The clusters are named by values (production: `landing` / `catalog`; see
+# hack/lib/cluster-names.sh) -- never the old mon-data / lakekeeper-db.
+LK_PRIMARY=$(kubectl -n datalake-storage get cluster "$CATALOG_DB" -o jsonpath='{.status.currentPrimary}')
+if kubectl -n datalake-storage wait "cluster/$CATALOG_DB" --for=condition=Ready --timeout=300s \
+   && kubectl -n datalake-storage exec "$LK_PRIMARY" -c postgres -- psql -U postgres -Atc "SELECT 1" | grep -qx 1; then
+  echo "$CATALOG_DB (Lakekeeper catalog DB) OK"
 else
-  echo "FAIL: lakekeeper-db not Ready or not answering"; exit 1
+  echo "FAIL: $CATALOG_DB not Ready or not answering"; exit 1
 fi
 # Hard gate + primary-resolved pod (Task 3 review: never pin -1; failover breaks it)
-MD_PRIMARY=$(kubectl -n datalake-storage get cluster mon-data -o jsonpath='{.status.currentPrimary}')
-if kubectl -n datalake-storage wait cluster/mon-data --for=condition=Ready --timeout=300s \
-   && kubectl -n datalake-storage exec "$MD_PRIMARY" -- psql -U postgres -d mon_data -Atc "SHOW max_connections" | grep -qx 60; then
-  echo "landing-db OK"
+MD_PRIMARY=$(kubectl -n datalake-storage get cluster "$LANDING_DB" -o jsonpath='{.status.currentPrimary}')
+if kubectl -n datalake-storage wait "cluster/$LANDING_DB" --for=condition=Ready --timeout=300s \
+   && kubectl -n datalake-storage exec "$MD_PRIMARY" -c postgres -- psql -U postgres -d mon_data -Atc "SHOW max_connections" | grep -qx 60; then
+  echo "$LANDING_DB (landing DB) OK"
 else
-  echo "FAIL: mon-data not Ready or max_connections wrong"; exit 1
+  echo "FAIL: $LANDING_DB not Ready or max_connections wrong"; exit 1
 fi
+# Hard gate (2026-12-22, the July design brief's tuning): every PostgreSQL
+# parameter the CHART declares for the landing Cluster (the keys of
+# `landingDb.parameters` in values.yaml/values-kind.yaml, plus max_connections)
+# must be LIVE on the primary, with the value the live Cluster CR carries --
+# so the check follows whatever each environment sets (kind's numbers differ
+# from prod's, the parameter SET must match). The CR's spec also holds ~30
+# operator-defaulted parameters (log_*, wal_*, ...) that are not ours and
+# whose SHOW spelling differs ('false' vs 'off'); only our keys are compared.
+# The brief's mandatory parameters must be present at all. synchronous_commit
+# is off on the landing DB ONLY.
+PG_SHOW() { kubectl -n datalake-storage exec "$1" -c postgres -- psql -U postgres -d "$2" -Atc "SHOW $3"; }
+REQUIRED_PARAMS="shared_buffers effective_cache_size work_mem max_wal_size checkpoint_completion_target synchronous_commit autovacuum_max_workers autovacuum_vacuum_scale_factor"
+OUR_PARAMS=$( { echo max_connections
+  for f in envs/prod/storage/values.yaml envs/prod/storage/values-kind.yaml; do
+    yq -r '(.landingDb.parameters // {}) | keys | .[]' "$f"
+  done; } | sort -u)
+DECLARED=$(kubectl -n datalake-storage get cluster "$LANDING_DB" -o json | OUR_PARAMS="$OUR_PARAMS" python3 -c '
+import json, os, sys
+ours = set(os.environ["OUR_PARAMS"].split())
+for k, v in sorted(json.load(sys.stdin)["spec"].get("postgresql", {}).get("parameters", {}).items()):
+    if k in ours:
+        print(f"{k}={v}")')
+for param in $REQUIRED_PARAMS; do
+  echo "$DECLARED" | grep -q "^${param}=" || { echo "FAIL: $LANDING_DB's Cluster does not declare $param (the July brief requires it)"; exit 1; }
+done
+LIVE_REPORT=""
+while IFS='=' read -r param want; do
+  [ -z "$param" ] && continue
+  got=$(PG_SHOW "$MD_PRIMARY" mon_data "$param")
+  [ "$got" = "$want" ] || { echo "FAIL: $LANDING_DB $param declared '$want' but live '$got'"; exit 1; }
+  LIVE_REPORT="${LIVE_REPORT}${param}=${got} "
+done <<< "$DECLARED"
+[ "$(PG_SHOW "$MD_PRIMARY" mon_data synchronous_commit)" = off ] || { echo "FAIL: $LANDING_DB synchronous_commit is not off"; exit 1; }
+echo "landing DB tuned parameters live on $MD_PRIMARY: ${LIVE_REPORT}"
+if kubectl -n datalake-storage get cluster "$CATALOG_DB" -o json | python3 -c 'import json,sys; sys.exit(0 if "synchronous_commit" in json.load(sys.stdin)["spec"].get("postgresql",{}).get("parameters",{}) else 1)'; then
+  echo "FAIL: $CATALOG_DB overrides synchronous_commit (only the landing DB may)"; exit 1
+fi
+CATALOG_SC=$(PG_SHOW "$LK_PRIMARY" lakekeeper synchronous_commit)
+[ "$CATALOG_SC" = on ] || { echo "FAIL: $CATALOG_DB synchronous_commit is '$CATALOG_SC', expected the default 'on'"; exit 1; }
+echo "catalog DB keeps the durable default: synchronous_commit=$CATALOG_SC"
+# Hard gate: the read-only role is declarative. CNPG reports it reconciled,
+# it can log in and read everything but nothing else, and the Secret behind
+# it is the ExternalSecret-materialised kubernetes.io/basic-auth one.
+ROLES_JSON=$(kubectl -n datalake-storage get cluster "$LANDING_DB" -o jsonpath='{.status.managedRolesStatus}')
+if ! echo "$ROLES_JSON" | grep -q "\"$LANDING_RO_ROLE\"" || echo "$ROLES_JSON" | grep -q cannotReconcile; then
+  echo "FAIL: CNPG managedRolesStatus does not show $LANDING_RO_ROLE as reconciled: $ROLES_JSON"; exit 1
+fi
+ROLE_ROW=$(kubectl -n datalake-storage exec "$MD_PRIMARY" -c postgres -- psql -U postgres -d mon_data -Atc \
+  "SELECT rolcanlogin, NOT rolsuper, pg_has_role(rolname, 'pg_read_all_data', 'member'), NOT has_table_privilege(rolname, 'pg_catalog.pg_class', 'INSERT') FROM pg_roles WHERE rolname = '$LANDING_RO_ROLE'")
+[ "$ROLE_ROW" = "t|t|t|t" ] || { echo "FAIL: role $LANDING_RO_ROLE attributes wrong (login|not-superuser|pg_read_all_data|no-write): '$ROLE_ROW'"; exit 1; }
+SECRET_TYPE=$(kubectl -n datalake-storage get secret "$LANDING_RO_SECRET" -o jsonpath='{.type}')
+SECRET_RELOAD=$(kubectl -n datalake-storage get secret "$LANDING_RO_SECRET" -o jsonpath='{.metadata.labels.cnpg\.io/reload}')
+SECRET_USER=$(kubectl -n datalake-storage get secret "$LANDING_RO_SECRET" -o jsonpath='{.data.username}' | base64 -d)
+{ [ "$SECRET_TYPE" = kubernetes.io/basic-auth ] && [ "$SECRET_RELOAD" = true ] && [ "$SECRET_USER" = "$LANDING_RO_ROLE" ]; } \
+  || { echo "FAIL: datalake-storage/$LANDING_RO_SECRET is type=$SECRET_TYPE reload=$SECRET_RELOAD username=$SECRET_USER"; exit 1; }
+echo "declarative role $LANDING_RO_ROLE OK (reconciled by CNPG, login + pg_read_all_data, read-only; Secret $LANDING_RO_SECRET is basic-auth with cnpg.io/reload)"
 git fetch origin 'refs/heads/environments/*:refs/remotes/origin/environments/*' 2>/dev/null || true
 # Hard gate (Task 2 review finding): a bare `A && B` under set -e falls through
 # on non-match, and the final success echo would still run.
-if git ls-remote --heads origin | grep -q 'refs/heads/environments/kind$'; then
-  echo "hydrated branch environments/kind exists"
+if git ls-remote --heads origin | grep -q "refs/heads/${HYDRATED_BRANCH}\$"; then
+  echo "hydrated branch ${HYDRATED_BRANCH} exists"
 else
-  echo "FAIL: hydrated branch environments/kind missing on origin"; exit 1
+  echo "FAIL: hydrated branch ${HYDRATED_BRANCH} missing on origin"; exit 1
 fi
 # Hard gate (Task 4 review Critical, carried forward): harness-provisioned
 # secrets must exist -- ArgoCD once pruned one after it left the chart;
@@ -179,7 +264,9 @@ fi
 # eso-secret-source -> ClusterSecretStore -> ExternalSecret -> target
 # Secret) actually worked, not just that the harness wrote the remote
 # side.
-for pair in "datalake-storage:lakekeeper-pg-encryption" "datalake-compute:landing-ro" "datalake-orchestration:ingest-env"; do
+SECRET_PAIRS=("datalake-storage:lakekeeper-pg-encryption" "datalake-storage:${LANDING_RO_SECRET}" "datalake-compute:${LANDING_RO_SECRET}")
+[ -z "$NO_S3" ] && SECRET_PAIRS+=("datalake-orchestration:ingest-env")
+for pair in "${SECRET_PAIRS[@]}"; do
   ns=${pair%%:*}
   name=${pair##*:}
   if kubectl -n "$ns" get secret "$name" >/dev/null 2>&1; then
@@ -190,25 +277,16 @@ for pair in "datalake-storage:lakekeeper-pg-encryption" "datalake-compute:landin
 done
 # Hard gate: the probe must actually gate (Task 2/3 review pattern). A 4xx on the
 # unconfigured-warehouse query is acceptable proof of liveness; connection failure is not.
-# `kubectl run --rm -i` attaches container stdout to the client over the same session
-# used for stdin; in a non-TTY runner the attach can silently fail to relay output (only
-# the `--rm` "pod deleted" message reaches stdout, dropping the actual curl result) --
-# create/poll/logs/delete avoids the attach path entirely.
-kubectl -n datalake-storage delete pod rest-probe --ignore-not-found >/dev/null 2>&1
-kubectl -n datalake-storage run rest-probe --restart=Never --image=curlimages/curl -- \
-  sh -c 'curl -s -o /dev/null -w "%{http_code}" http://lakekeeper.datalake-storage.svc:8181/catalog/v1/config?warehouse=none' >/dev/null
-for i in $(seq 1 30); do
-  phase=$(kubectl -n datalake-storage get pod rest-probe -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
-  { [ "$phase" = "Succeeded" ] || [ "$phase" = "Failed" ]; } && break
-  sleep 2
-done
-REST_CODE=$(kubectl -n datalake-storage logs rest-probe 2>/dev/null || echo "")
-kubectl -n datalake-storage delete pod rest-probe --ignore-not-found >/dev/null 2>&1
-if echo "$REST_CODE" | grep -qE "^[234]"; then
+# Goes through the API server's service proxy (svc_get) instead of a curl pod: a proxy
+# failure to reach the pod surfaces as ServiceUnavailable/Timeout/"no endpoints", while
+# an upstream 4xx comes back as an `Error from server (BadRequest|NotFound|...)` or a body.
+REST_OUT=$(svc_get datalake-storage lakekeeper:8181 '/catalog/v1/config?warehouse=none' || true)
+if [ -n "$REST_OUT" ] && ! echo "$REST_OUT" | grep -qiE 'ServiceUnavailable|no endpoints|connection refused|dial tcp|timeout|InternalError'; then
   echo "lakekeeper REST endpoint reachable"
 else
-  echo "FAIL: lakekeeper REST endpoint unreachable (got: '$REST_CODE')"; exit 1
+  echo "FAIL: lakekeeper REST endpoint unreachable (got: '$REST_OUT')"; exit 1
 fi
+if [ -z "$NO_S3" ]; then
 # Hard gate (Task 1, Plan 2): the `default` warehouse must exist -- proves
 # hack/lakekeeper-warehouse.sh actually ran and Lakekeeper accepted the
 # MinIO-backed storage profile, not just that the REST endpoint answers.
@@ -228,41 +306,33 @@ if echo "$WH_LIST" | grep -q '"name":"default"'; then
 else
   echo "FAIL: lakekeeper warehouse 'default' not found (got: '$WH_LIST')"; exit 1
 fi
-# Hard gate (probe pattern per Task 2/3 reviews). Queried over the network
-# via a throwaway curlimages/curl pod against `prometheus-operated` --
-# the prometheus-operator's own fixed-name headless Service for every
-# Prometheus it manages (NOT the chart-release-derived Service/STS name,
-# which per this comment's earlier version "can change"; `prometheus-
-# operated` is an even more stable target than that, since it needs no
-# label discovery at all). Switched off `kubectl exec ... wget` INTO the
-# prometheus container (Plan 5 Task 4 finish, live-caught 2026-08-06): the
-# 88.1.5 chart bump's default Prometheus image is `v3.13.2-distroless` --
-# no shell, no wget, no ls, nothing but the prometheus binary itself
-# (verified live: even `kubectl exec ... which` fails with "executable
-# file not found in $PATH") -- so the exec-based probe could never have
-# worked against this image and would have failed the very first time this
-# script ran post-bump. A network probe pod is also more robust than
-# fixing the exec target: it does not care what is or isn't inside the
-# Prometheus image, matching every other probe in this file's own
-# established pattern (rest-probe/warehouse-probe/oidc-discovery-probe
-# above).
+else
+  echo "skip warehouse probe (--no-s3: no warehouse without S3)"
+fi
+# Hard gate (probe pattern per Task 2/3 reviews). Queried through the API
+# server's service proxy against `prometheus-operated` -- the
+# prometheus-operator's own fixed-name headless Service for every Prometheus
+# it manages (NOT the chart-release-derived Service/STS name, which "can
+# change"; `prometheus-operated` needs no label discovery at all). Not an
+# `kubectl exec ... wget` INTO the prometheus container (Plan 5 Task 4
+# finish, live-caught 2026-08-06): the 88.1.5 chart's default Prometheus
+# image is `v3.13.2-distroless` -- no shell, no wget -- and not a curl pod
+# either (2026-12-22: no image the harness does not already run).
 # Extended (Plan 2 Task 5): also asserts WorkflowFailed (the `datalake-
 # pipeline` PrometheusRule group, envs/prod/orchestration/templates/
 # datalake-alerts.yaml) loaded alongside the original `datalake` group's
 # LandingDBXidAgeHigh (envs/prod/storage/templates/datalake-alerts.yaml,
 # Plan 5 Task 1 split these into two PrometheusRule objects, one per
 # tier) -- proves BOTH tiers' rules hydrated, not just whichever happened
-# to already be present.
-kubectl -n monitoring delete pod prom-rules-probe --ignore-not-found >/dev/null 2>&1
-kubectl -n monitoring run prom-rules-probe --restart=Never --image=curlimages/curl -- \
-  sh -c 'curl -s http://prometheus-operated.monitoring.svc:9090/api/v1/rules' >/dev/null
+# to already be present. (The CronWorkflow staleness alerts stay rendered
+# in --no-s3 mode: they select a series that does not exist yet and cannot
+# fire.)
+RULES_JSON=""
 for i in $(seq 1 30); do
-  phase=$(kubectl -n monitoring get pod prom-rules-probe -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
-  { [ "$phase" = "Succeeded" ] || [ "$phase" = "Failed" ]; } && break
-  sleep 2
+  RULES_JSON=$(svc_get monitoring prometheus-operated:9090 /api/v1/rules || true)
+  echo "$RULES_JSON" | grep -q LandingDBXidAgeHigh && echo "$RULES_JSON" | grep -q WorkflowFailed && break
+  sleep 10
 done
-RULES_JSON=$(kubectl -n monitoring logs prom-rules-probe 2>/dev/null || echo "")
-kubectl -n monitoring delete pod prom-rules-probe --ignore-not-found >/dev/null 2>&1
 if echo "$RULES_JSON" | grep -q LandingDBXidAgeHigh && echo "$RULES_JSON" | grep -q WorkflowFailed \
    && echo "$RULES_JSON" | grep -q IcebergSnapshotStale && echo "$RULES_JSON" | grep -q WorkflowChronicFailure \
    && echo "$RULES_JSON" | grep -q SiteSonarStale && echo "$RULES_JSON" | grep -q IcebergMaintenanceStale; then
@@ -274,41 +344,71 @@ fi
 # Hard gate (Plan 5 Task 4 -- brief: "Live-verify the CNPG `job` label
 # claim... query Prometheus for cnpg_pg_replication_streaming_replicas and
 # confirm the job label really has that shape. Report the actual label
-# values."). envs/prod/storage/templates/datalake-alerts.yaml's
-# LandingDBXidAgeHigh/CNPGClusterUnhealthy exprs hardcode
-# job="datalake-storage/mon-data" / job="datalake-storage/lakekeeper-db",
-# documented there as "not re-verified live against the prod tenant
-# cluster... flagging as a Task 3/5 follow-up". This is that
-# verification, run against kind's real CNPG + prometheus-operator stack
-# (both database clusters are up by this point in the script). Both
-# clusters' PodMonitors are named after the CNPG cluster
-# (envs/prod/storage/templates/monitoring.yaml: `name: mon-data` / `name:
-# lakekeeper-db`) -- prometheus-operator's default job-relabeling for a
-# PodMonitor-derived target is `<namespace>/<podmonitor-name>` (NOT, as
-# the alert file's own comment implies, an identity the CNPG exporter
-# itself sets), so the "datalake-storage/mon-data" shape holds ONLY
-# because the PodMonitor happens to be named identically to the CNPG
-# Cluster it selects -- load-bearing on that naming choice, not a
-# CNPG-exporter guarantee. Reporting the actual observed values either way.
-kubectl -n monitoring delete pod prom-cnpg-probe --ignore-not-found >/dev/null 2>&1
-kubectl -n monitoring run prom-cnpg-probe --restart=Never --image=curlimages/curl -- \
-  sh -c 'curl -s "http://prometheus-operated.monitoring.svc:9090/api/v1/query?query=cnpg_pg_replication_streaming_replicas"' >/dev/null
-for i in $(seq 1 30); do
-  phase=$(kubectl -n monitoring get pod prom-cnpg-probe -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
-  { [ "$phase" = "Succeeded" ] || [ "$phase" = "Failed" ]; } && break
-  sleep 2
+# values."), extended 2026-12-22 for the renamed clusters. The alert exprs in
+# envs/prod/storage/templates/datalake-alerts.yaml select
+# job="datalake-storage/<cluster>"; prometheus-operator's default
+# job-relabeling for a PodMonitor-derived target is `<namespace>/<podmonitor-
+# name>` (NOT an identity the CNPG exporter itself sets), so that shape
+# holds ONLY because each PodMonitor (templates/monitoring.yaml) is named
+# after its CNPG Cluster -- both come from the same value
+# (landingDb.name / lakekeeperDb.name), and this gate proves it live:
+#   1. both PodMonitors exist under the cluster names, and both clusters'
+#      targets are scraped (up == 1) with the expected job labels;
+#   2. EVERY job="..." selector in the live PrometheusRule matches live
+#      series: each alert expression's `metric{selector}` is queried and must
+#      return data (the comparison operators are stripped -- a healthy
+#      cluster should not fire, but the selector must see it).
+# Scrape takes up to a couple of minutes after the Cluster is Ready, so poll.
+for name in "$LANDING_DB" "$CATALOG_DB"; do
+  kubectl -n datalake-storage get podmonitor "$name" >/dev/null 2>&1 \
+    || { echo "FAIL: PodMonitor $name missing in datalake-storage (PodMonitor name == Cluster name is what makes job=datalake-storage/$name)"; exit 1; }
 done
-CNPG_METRICS_JSON=$(kubectl -n monitoring logs prom-cnpg-probe 2>/dev/null || echo "")
-kubectl -n monitoring delete pod prom-cnpg-probe --ignore-not-found >/dev/null 2>&1
-OBSERVED_JOBS=$(echo "$CNPG_METRICS_JSON" | grep -oE '"job":"[^"]*"' | sort -u | tr '\n' ' ')
-echo "Task 4 CNPG job-label live-verification -- cnpg_pg_replication_streaming_replicas observed job label values: ${OBSERVED_JOBS:-<none>}"
-if echo "$CNPG_METRICS_JSON" | grep -q '"job":"datalake-storage/mon-data"' \
-   && echo "$CNPG_METRICS_JSON" | grep -q '"job":"datalake-storage/lakekeeper-db"'; then
-  echo "CONFIRMED: job label shape is <namespace>/<podmonitor-name> == datalake-storage/mon-data and datalake-storage/lakekeeper-db for both CNPG clusters -- envs/prod/storage/templates/datalake-alerts.yaml's job= selectors match live metrics, load-bearing on the PodMonitor/Cluster name match (see comment above)."
-else
-  echo "FAIL: CNPG job label does NOT match the shape envs/prod/storage/templates/datalake-alerts.yaml's alert exprs assume (job=\"datalake-storage/mon-data\" / job=\"datalake-storage/lakekeeper-db\") -- observed instead: ${OBSERVED_JOBS:-<none>}. LandingDBXidAgeHigh/CNPGClusterUnhealthy are broken as committed -- this is a live finding to report, not paper over."
-  exit 1
-fi
+OBSERVED_JOBS=""
+for i in $(seq 1 36); do
+  UP_JSON=$(prom_query 'up{namespace="datalake-storage"}' || true)
+  OBSERVED_JOBS=$(echo "$UP_JSON" | grep -oE '"job":"[^"]*"' | sort -u | tr '\n' ' ')
+  if echo "$UP_JSON" | python3 -c '
+import json, sys
+want = {f"datalake-storage/{n}" for n in sys.argv[1:]}
+try:
+    series = json.load(sys.stdin)["data"]["result"]
+except Exception:
+    sys.exit(1)
+up = {s["metric"].get("job") for s in series if s["value"][1] == "1"}
+sys.exit(0 if want <= up else 1)' "$LANDING_DB" "$CATALOG_DB"; then
+    break
+  fi
+  [ "$i" = 36 ] && { echo "FAIL: Prometheus is not scraping both CNPG clusters as job=datalake-storage/$LANDING_DB and datalake-storage/$CATALOG_DB -- observed up{} job labels: ${OBSERVED_JOBS:-<none>}"; exit 1; }
+  sleep 10
+done
+echo "CNPG job-label live-verification -- up{namespace=datalake-storage} job label values: ${OBSERVED_JOBS}"
+ALERT_SELECTORS=$(kubectl -n datalake-storage get prometheusrule datalake-alerts -o json | python3 -c '
+import json, re, sys
+for group in json.load(sys.stdin)["spec"]["groups"]:
+    for rule in group["rules"]:
+        for sel in re.findall(r"\w+\{[^}]*\}", rule["expr"]):
+            print(sel)' | sort -u)
+[ -n "$ALERT_SELECTORS" ] || { echo "FAIL: found no metric selectors in the live datalake-alerts PrometheusRule"; exit 1; }
+CHECKED_SELECTORS=0
+while IFS= read -r selector; do
+  [ -z "$selector" ] && continue
+  for i in $(seq 1 30); do
+    if prom_query "$selector" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if d.get("status") == "success" and d["data"]["result"] else 1)'; then
+      break
+    fi
+    [ "$i" = 30 ] && { echo "FAIL: alert selector $selector matches NO live series -- the alert can never fire (observed up{} jobs: ${OBSERVED_JOBS})"; exit 1; }
+    sleep 10
+  done
+  CHECKED_SELECTORS=$((CHECKED_SELECTORS + 1))
+  echo "  alert selector matches live series: $selector"
+done <<< "$ALERT_SELECTORS"
+echo "CONFIRMED: PodMonitors ${LANDING_DB} and ${CATALOG_DB} are scraped as job=datalake-storage/<cluster>, and all ${CHECKED_SELECTORS} alert selectors in datalake-alerts match live series."
 
 # Hard gate (Plan 4 Task T2S1 prework): fire a synthetic always-firing
 # PrometheusRule end-to-end through the real pipeline -- Prometheus evals it
@@ -333,6 +433,13 @@ kind: PrometheusRule
 metadata:
   name: kind-verify-synthetic-alert
   namespace: monitoring
+  # Required since Plan 5 Task 4 made kind mirror the tenant Prometheus,
+  # whose ruleSelector adopts ONLY `release: monitoring` rules
+  # (environments/kind/infra/monitoring.yaml): without the label Prometheus
+  # never loads this rule and the gate below can never pass (found
+  # 2026-12-22 -- this gate had no label since it was written, before the
+  # selector existed).
+  labels: {release: monitoring}
 spec:
   groups:
     - name: kind-verify-synthetic
@@ -403,6 +510,7 @@ if kubectl -n datalake-orchestration get "$WF_NAME" -o jsonpath='{.status.phase}
 else
   echo "FAIL: manual verification workflow did not succeed"; exit 1
 fi
+if [ -z "$NO_S3" ]; then
 # Hard gate (Plan 2 Task 3): Iceberg contents probe. Everything above proves
 # infrastructure is up; this proves data actually flowed fixture-PostgreSQL
 # -> dlt -> Lakekeeper/Iceberg/MinIO end to end. Depends on hack/seed-
@@ -519,11 +627,11 @@ else
   echo "FAIL: iceberg-contents-probe phase=$phase"; exit 1
 fi
 # Hard gate (Plan 3 Task 1): Trino query probes. Everything above proves the
-# lakehouse (Iceberg/Lakekeeper/MinIO) and the landing DB (mon-data) are
+# lakehouse (Iceberg/Lakekeeper/MinIO) and the landing DB are
 # each independently correct; this proves Trino's SQL layer actually
 # federates both -- `lake.alice.job_info` (Iceberg REST catalog, vended
 # creds) and `landing.public.job_info` (PostgreSQL connector, the
-# `trino_ro` read-only role from hack/kind-up.sh). Namespace
+# `landing_ro` read-only role the landing Cluster creates declaratively). Namespace
 # `datalake-compute` (Plan 5 Task 1 retargeted Trino out of the old
 # umbrella chart's dedicated `trino` namespace).
 #
@@ -709,7 +817,46 @@ if [ "$phase" = "Succeeded" ] && echo "$TRINO_PROBE_LOG" | grep -q "trino-query-
 else
   echo "FAIL: trino-query-probe phase=$phase"; exit 1
 fi
+else
+  # --no-s3: no warehouse, no Iceberg, no `lake` catalog. What is left of the
+  # Trino layer is the landing catalog -- and it is the part this change
+  # rewired (cluster rename + the declarative landing_ro role), so prove it
+  # end to end THROUGH THE ROLE. Run from inside the coordinator pod with the
+  # Trino CLI that ships in its image (no extra image, no client protocol
+  # parsing): hack/seed-fixture.sh must have run so landing.public.job_info
+  # has rows.
+  echo "skip Iceberg contents + Trino lake probes (--no-s3)"
+  # stdout+stderr merged so a failure shows Trino's own error; the CLI's
+  # harmless jline "dumb terminal" warning (non-TTY exec) is filtered out.
+  # sed always exits 0, so pipefail carries kubectl/trino's own status.
+  trino_q() {
+    kubectl -n datalake-compute exec deploy/trino-coordinator -- \
+      trino --server localhost:8080 --user kind-verify --output-format CSV_UNQUOTED --execute "$1" 2>&1 \
+      | sed -e '/org\.jline\.utils\.Log/d' -e '/Unable to create a system terminal/d'
+  }
+  trino_retry() {  # <sql>; the coordinator may still be warming up
+    local out="" i
+    for i in $(seq 1 20); do
+      if out=$(trino_q "$1"); then echo "$out"; return 0; fi
+      echo "trino query attempt $i/20 failed: $(echo "$out" | tail -1); retrying in 15s" >&2
+      sleep 15
+    done
+    echo "$out"; return 1
+  }
+  CATALOGS=$(trino_retry "SHOW CATALOGS") || { echo "FAIL: SHOW CATALOGS never succeeded: $CATALOGS"; exit 1; }
+  echo "SHOW CATALOGS -> $(echo "$CATALOGS" | tr '\n' ' ')"
+  echo "$CATALOGS" | grep -qx landing || { echo "FAIL: Trino has no landing catalog"; exit 1; }
+  if echo "$CATALOGS" | grep -qx lake; then echo "FAIL: Trino serves a lake catalog in --no-s3 mode"; exit 1; fi
+  if echo "$CATALOGS" | grep -vxE 'landing|system|tpch|tpcds'; then echo "FAIL: unexpected catalog(s) above"; exit 1; fi
+  LANDING_COUNT=$(trino_retry "SELECT count(*) FROM landing.public.job_info") || { echo "FAIL: landing.public.job_info query failed (seed first: hack/seed-fixture.sh): $LANDING_COUNT"; exit 1; }
+  [ "$LANDING_COUNT" -ge 900 ] 2>/dev/null || { echo "FAIL: landing.public.job_info count '$LANDING_COUNT' < 900 (hack/seed-fixture.sh not run?)"; exit 1; }
+  # Prove WHICH PostgreSQL role Trino connected as: the system.query table
+  # function passes SQL through to the PostgreSQL connector's own session.
+  TRINO_PG_USER=$(trino_retry "SELECT * FROM TABLE(landing.system.query(query => 'SELECT current_user'))") || { echo "FAIL: pass-through query failed: $TRINO_PG_USER"; exit 1; }
+  [ "$TRINO_PG_USER" = "$LANDING_RO_ROLE" ] || { echo "FAIL: Trino's landing catalog connected as '$TRINO_PG_USER', expected '$LANDING_RO_ROLE'"; exit 1; }
+  echo "trino landing catalog OK: ${LANDING_COUNT} rows in landing.public.job_info, connected to PostgreSQL as ${TRINO_PG_USER} (declarative role), no lake catalog"
+fi
 # Banner moved here (final review R1): this must be the LAST line of the
 # script. It used to print before the workflow probe above, so a log reader
 # scanning for this line would see "success" on a run that later failed.
-echo "kind-verify: all applications Synced/Healthy"
+echo "kind-verify: all applications Synced/Healthy$([ -n "$NO_S3" ] && echo " (--no-s3 mode: warehouse/Iceberg/lake checks skipped)")"

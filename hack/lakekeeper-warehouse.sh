@@ -54,7 +54,7 @@ spec:
           # the Plan 3 Task 5 clean-room: on a fully cold cluster (kind-down
           # then kind-up, every image a fresh pull) lakekeeper took ~6 min to
           # first answer (CNPG operator pull, then postgres pull + the
-          # lakekeeper-db Cluster bootstrap + the db-migration Job, then the
+          # catalog Cluster bootstrap + the db-migration Job, then the
           # lakekeeper pull -- strictly sequential), and this poll gave up at
           # 5m. Same cold-pull failure class the Task 8 clean-room hit on the
           # argocd helm install, fixed there the same way (5m -> 10m). The

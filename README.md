@@ -29,7 +29,8 @@ runbook (name kept for link stability; the content is the tenant runbook).
 - `tools/` — standalone consumer-side scripts, not part of the ingest image
   (the DuckDB extraction recipe).
 - `docs/runbooks/` — operator guides (ingestion, backfill, tenant
-  deployment, ML extraction, XID wraparound, adding a component).
+  deployment, ML extraction, XID wraparound, adding a component, first-month
+  right-sizing review).
 - `hack/` — `make lint`/`make kind-up`/`make kind-verify` and their
   supporting scripts, including `check-seam.sh` (the cluster-scoped-kind
   gate, reused locally, in CI, and conceptually by the platform's
@@ -43,7 +44,7 @@ runbook (name kept for link stability; the content is the tenant runbook).
 
 | env | purpose | how it's driven |
 |-----|---------|-----------|
-| kind | local/CI verification, mirrors the tenant topology | `make kind-up && make kind-verify` |
+| kind | local/CI verification, mirrors the tenant topology | `make kind-up && make kind-verify`; without object storage (MinIO's images are gone upstream): `make kind-up-no-s3 && hack/seed-fixture.sh && make kind-verify-no-s3`; to test an unmerged branch: `DATALAKE_REVISION=<pushed-branch>` on both (it hydrates into its own `environments/kind-<branch>`) |
 | prod (`alice-k8s-datalake`) | production, platform-managed | commit to `main` → platform's Argo CD hydrates → PR `environments/prod-next` → `environments/prod` → their ArgoCD syncs. `docs/runbooks/bootstrap-cyfronet.md` for the full flow, rollback, and current open dependencies. |
 
 ## Ownership — the seam
@@ -72,11 +73,11 @@ admission at sync time).
 
 | Component | Role | Defined in |
 |---|---|---|
-| `datalake-storage` chart | `landing-db`/`lakekeeper-db` CNPG `Cluster` CRs, hand-authored `PodMonitor`s (CNPG's own toggle can't carry `release: monitoring`), storage-tier alert rules, `ExternalSecret`s | `envs/prod/storage/` |
+| `datalake-storage` chart | `landing`/`catalog` CNPG `Cluster` CRs (landing DB and Lakekeeper's catalog DB; names are values), hand-authored `PodMonitor`s (CNPG's own toggle can't carry `release: monitoring`), storage-tier alert rules, `ExternalSecret`s | `envs/prod/storage/` |
 | Lakekeeper | Iceberg REST catalog, chart **dependency** of `datalake-storage` (not a standalone Application — the AppProject shape doesn't allow one) | `envs/prod/storage/Chart.yaml` |
 | `datalake-compute` chart | Trino placement, resources, catalog config, `ExternalSecret`s | `envs/prod/compute/` |
-| Trino | SQL query layer, chart **dependency** of `datalake-compute`; catalogs `lake` (Iceberg REST, conditional on `values-lake.yaml` pending S3 creds) and `landing` (PostgreSQL federation, read-only `trino_ro` role) | `envs/prod/compute/Chart.yaml` |
-| `datalake-orchestration` chart | Ingest CronWorkflows (nightly/sitesonar/maintenance), workflow RBAC, orchestration-tier alert rules, kind-only `hello` canary and `echoReceiver`, `ExternalSecret`s | `envs/prod/orchestration/` |
+| Trino | SQL query layer, chart **dependency** of `datalake-compute`; catalogs `lake` (Iceberg REST, conditional on `values-lake.yaml` pending S3 creds) and `landing` (PostgreSQL federation, read-only `landing_ro` role, created by the landing Cluster itself) | `envs/prod/compute/Chart.yaml` |
+| `datalake-orchestration` chart | Ingest CronWorkflows (nightly/sitesonar/maintenance; gated off in prod until S3 exists, `ingest.enabled`), workflow RBAC, orchestration-tier alert rules, kind-only `hello` canary and `echoReceiver`, `ExternalSecret`s | `envs/prod/orchestration/` |
 | `alice-ingest` (ingest image) | `run-nightly`, `run-sitesonar`, `run-retention`, `check-freshness`, `run-maintenance`, `run-trino-maintenance`, `apply-views` | `ingest/`, `docs/runbooks/ingestion-pipeline.md` |
 | `tools/extract_training_data.py` | Consumer-side DuckDB extraction recipe: reads `lake.contract.*` (falls back to `lake.alice.*` with a disambiguated reason — DuckDB's Iceberg extension can't read REST-catalog views), writes Parquet + a provenance manifest | `tools/`, `docs/runbooks/ml-extraction.md` |
 

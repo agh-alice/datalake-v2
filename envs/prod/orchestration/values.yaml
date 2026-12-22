@@ -90,6 +90,28 @@ images:
 # field exists so the intended value is visible in Git even though the
 # actual runtime value is set out-of-band.
 ingest:
+  # THE gate for everything that needs object storage: the three ingest
+  # CronWorkflows (templates/ingest-cronworkflows.yaml) and the `ingest-env`
+  # ExternalSecret (templates/external-secrets.yaml). OFF in production until
+  # Cyfronet S3 exists (plan gate G2): the pipeline's destination is an
+  # Iceberg warehouse on S3, so nothing it runs can succeed before that, and
+  # a synced-but-failing CronWorkflow plus an ExternalSecret with no remote
+  # secret behind it are exactly the red, noisy Applications that train
+  # people to ignore red. values-kind.yaml turns it on (MinIO stands in for
+  # S3 there); values-kind-no-s3.yaml turns it back off for the kind mode
+  # that runs without MinIO, so that mode renders exactly what production
+  # renders. To enable in production once S3 is provisioned: set `true`
+  # here, provision the remote `ingest-env` secret, and layer compute's
+  # values-lake.yaml -- one reviewable change.
+  #
+  # Alerts: the staleness alerts that select these CronWorkflows by name
+  # (IcebergIngestStale, SiteSonarStale, IcebergMaintenanceStale in
+  # templates/datalake-alerts.yaml) stay rendered while this is off: their
+  # `increase(argo_workflows_cronworkflows_triggered_total{name=...}) == 0`
+  # selects a series that does not exist yet, so they evaluate to an empty
+  # vector and cannot fire. They start meaning something the moment the
+  # CronWorkflows exist.
+  enabled: false
   # Independent-review finding (2026-08-07): base default empty string --
   # `{{- if .Values.ingest.sitesonarLimit }}` in templates/
   # external-secrets.yaml only renders the SITESONAR_LIMIT data: entry when
@@ -198,7 +220,7 @@ ingest:
 # three-tier split -- S3/object-storage VALUES are still TO VERIFY against
 # real cyfronet/platform credentials (Plan 4 gate G2); the delivery
 # MECHANISM (this ExternalSecret) is Plan 5 Task 3's job and is done:
-#   PG_URL                postgresql://mon_user:<REDACTED>@mon-data-rw.datalake-storage:5432/mon_data
+#   PG_URL                postgresql://mon_user:<REDACTED>@landing-rw.datalake-storage:5432/mon_data   # `<landingDb.name>-rw` (renamed from mon-data-rw, 2026-12-22)
 #   S3_ENDPOINT            <platform/cyfronet S3 endpoint>              # TO VERIFY
 #   S3_ACCESS_KEY          <platform/cyfronet S3 access key id>         # TO VERIFY
 #   S3_SECRET_KEY           <platform/cyfronet S3 secret access key>     # TO VERIFY

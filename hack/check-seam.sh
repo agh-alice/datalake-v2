@@ -21,7 +21,7 @@
 # (it costs nothing to keep) -- it is no longer what stands between a
 # cluster-scoped object and a passing gate.
 #
-# Usage: hack/check-seam.sh <chart-dir>[:extra-values.yaml] [<chart-dir> ...]
+# Usage: hack/check-seam.sh <chart-dir>[:extra-values.yaml[,more.yaml]] [<chart-dir> ...]
 #   hack/check-seam.sh envs/prod/storage envs/prod/compute envs/prod/orchestration
 #   hack/check-seam.sh "envs/prod/compute:values-lake.yaml"   # a distinct
 #     values-layering STATE, not a different chart -- e.g. compute's
@@ -175,8 +175,14 @@ for arg in "$@"; do
   ns="datalake-$(basename "$chart_dir")"
   helm_args=(template "$chart_dir" -f "$chart_dir/values.yaml" -n "$ns" --include-crds)
   if [ "$arg" != "$chart_dir" ]; then
+    # One or more extra values files, comma-separated, layered in order
+    # after values.yaml (e.g. "values-kind.yaml,values-kind-s3.yaml" -- the
+    # kind state with its S3 stand-in overlay).
     extra_values="${arg#*:}"
-    helm_args+=(-f "$chart_dir/$extra_values")
+    IFS=',' read -ra extra_files <<< "$extra_values"
+    for extra_file in "${extra_files[@]}"; do
+      helm_args+=(-f "$chart_dir/$extra_file")
+    done
   fi
   echo "== seam gate: $chart_dir${extra_values:+ (+ $extra_values)} (-n $ns) =="
   rendered="$(helm "${helm_args[@]}")"

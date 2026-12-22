@@ -46,8 +46,8 @@
 # cluster), matching the identical value ALSO written to Secret
 # monitoring/dex-grafana-oauth that apps/infra/monitoring.yaml's
 # `grafana.envFromSecret` consumes (same shared-secret-two-namespaces
-# pattern hack/kind-up.sh already uses for trino_ro's password between the
-# landing-db role and the `trino/landing-ro` Secret). Confirmed live
+# pattern hack/kind-up.sh uses for the remote `landing-ro` secret that both the
+# landing CNPG role and Trino's catalog credentials are materialised from). Confirmed live
 # (dexidp/dex chart 0.24.1's own values.yaml + templates/deployment.yaml):
 # `envFrom: [...]` values key renders verbatim as the container's
 # `envFrom:` (toYaml passthrough) -- no chart-side name-mangling.

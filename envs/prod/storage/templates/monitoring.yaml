@@ -12,30 +12,37 @@
 # `podMonitorSelector: {matchLabels: {release: monitoring}}` with an empty
 # `podMonitorNamespaceSelector` (all namespaces) -- same adoption-gate
 # shape as ruleSelector/serviceMonitorSelector, label is the only gate.
+#
+# The PodMonitor name MUST equal the CNPG Cluster name: prometheus-operator
+# labels a PodMonitor's targets `job="<namespace>/<podmonitor-name>"`, and
+# templates/datalake-alerts.yaml selects on exactly that. Both names come
+# from the same values (`landingDb.name`, `lakekeeperDb.name`), so they
+# cannot diverge; hack/kind-verify.sh and hack/tests/test_cluster_names.py
+# check the result against live and rendered labels.
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
 metadata:
-  name: mon-data
+  name: {{ .Values.landingDb.name }}
   namespace: datalake-storage
   labels:
     release: monitoring
 spec:
   selector:
     matchLabels:
-      cnpg.io/cluster: mon-data
+      cnpg.io/cluster: {{ .Values.landingDb.name }}
   podMetricsEndpoints:
     - port: metrics
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
 metadata:
-  name: lakekeeper-db
+  name: {{ .Values.lakekeeperDb.name }}
   namespace: datalake-storage
   labels:
     release: monitoring
 spec:
   selector:
     matchLabels:
-      cnpg.io/cluster: lakekeeper-db
+      cnpg.io/cluster: {{ .Values.lakekeeperDb.name }}
   podMetricsEndpoints:
     - port: metrics
