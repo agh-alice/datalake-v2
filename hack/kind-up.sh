@@ -311,6 +311,33 @@ for f in environments/kind/apps/*.yaml; do
       "$f" | kubectl apply -f -
 done
 
+# Hydration check (2026-12-22 finding, kind-up cold run): the FIRST hydration
+# into a brand-new hydrated branch -- which is what any DATALAKE_REVISION other
+# than main starts with -- can commit only some of the three tier Applications
+# (observed: compute + orchestration, never storage). The hydrator then
+# considers the branch hydrated for that dry commit and never retries it, so
+# the dropped Application sits at sync status Unknown ("app path does not
+# exist") and the ExternalSecret waits below would burn their whole timeout
+# on a state that cannot heal. Fail fast and say how to heal it: ANY new
+# commit on the revision branch re-hydrates all three (the branch now exists).
+if [ "$DATALAKE_REVISION" != main ]; then
+  i=0
+  while true; do
+    unknown=""
+    for app in datalake-storage datalake-compute datalake-orchestration; do
+      [ "$(kubectl -n argocd get application "$app" -o jsonpath='{.status.sync.status}' 2>/dev/null)" = Unknown ] && unknown="$unknown $app"
+    done
+    [ -z "$unknown" ] && break
+    i=$((i + 1))
+    if [ "$i" -gt 36 ]; then
+      echo "FAIL: Application(s)${unknown} still at sync status Unknown after 6m: the Source Hydrator did not commit them into ${HYDRATED_BRANCH}."
+      echo "      Push any new commit to ${DATALAKE_REVISION} (it re-hydrates all three) and rerun this script (it is idempotent)."
+      exit 1
+    fi
+    sleep 10
+  done
+fi
+
 # Warehouse bootstrap: idempotent, self-guards on lakekeeper Service
 # readiness internally (Task 1) -- no separate wait needed here. Needs S3.
 if [ -z "$NO_S3" ]; then
