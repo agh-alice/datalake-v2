@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "245663645edc6a07d3a6e96725bc935d4cf25b24",
+  "drySha": "a84a3a93bb00b83dd65731e3a1c28abe2eaf9878",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T17:25:42Z",
-  "subject": "Merge pull request #18 from agh-alice/feat/capacity-model",
-  "body": "feat: a capacity model that says what fills up first, and when\n"
+  "date": "2026-12-22T17:37:34Z",
+  "subject": "Merge: backup sidecars for both databases (PR #19)",
+  "body": "feat: backup sidecars for both databases\n"
 }

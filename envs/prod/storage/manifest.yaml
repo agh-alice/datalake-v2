@@ -465,6 +465,7 @@ kind: Cluster
 metadata:
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    cnpg.io/skipEmptyWalArchiveCheck: enabled
   name: catalog
   namespace: datalake-storage
 spec:
@@ -491,6 +492,13 @@ spec:
       owner: lakekeeper
   imageName: ghcr.io/cloudnative-pg/postgresql:16.6@sha256:53be6d727c7b3cf0df2b147f7ce7cdd31d37fd285314294871a4ccc3837b6872
   instances: 2
+  plugins:
+    - enabled: true
+      isWALArchiver: true
+      name: barman-cloud.cloudnative-pg.io
+      parameters:
+        barmanObjectName: backup-off-catalog
+        serverName: none
   postgresql:
     parameters:
       max_slot_wal_keep_size: 1GB
@@ -509,6 +517,7 @@ kind: Cluster
 metadata:
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    cnpg.io/skipEmptyWalArchiveCheck: enabled
   name: landing
   namespace: datalake-storage
 spec:
@@ -556,6 +565,13 @@ spec:
         name: landing-metrics
     disableDefaultQueries: false
     enablePodMonitor: false
+  plugins:
+    - enabled: true
+      isWALArchiver: true
+      name: barman-cloud.cloudnative-pg.io
+      parameters:
+        barmanObjectName: backup-off-landing
+        serverName: none
   postgresql:
     parameters:
       autovacuum_max_workers: "6"
@@ -578,6 +594,38 @@ spec:
   storage:
     size: 100Gi
     storageClass: cinder-perf
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+  name: db-backup-s3
+  namespace: datalake-storage
+spec:
+  data:
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: db-backup-s3
+        metadataPolicy: None
+        property: access-key-id
+      secretKey: access-key-id
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: db-backup-s3
+        metadataPolicy: None
+        property: secret-access-key
+      secretKey: secret-access-key
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: datalake
+  target:
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    name: db-backup-s3
 ---
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
@@ -669,6 +717,96 @@ spec:
         labels:
           cnpg.io/reload: "true"
       type: kubernetes.io/basic-auth
+---
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: PruneLast=true
+    argocd.argoproj.io/sync-wave: "-1"
+  name: backup-off-landing
+  namespace: datalake-storage
+spec:
+  configuration:
+    data:
+      compression: gzip
+    destinationPath: s3://alice-datalake-v2-db-backups/
+    endpointURL: https://s3p.cloud.cyfronet.pl
+    s3AddressingStyle: path
+    s3Credentials:
+      accessKeyId:
+        key: access-key-id
+        name: db-backup-s3
+      secretAccessKey:
+        key: secret-access-key
+        name: db-backup-s3
+    wal:
+      archiveAdditionalCommandArgs:
+        - --version
+      compression: gzip
+      maxParallel: 4
+  instanceSidecarConfiguration:
+    env:
+      - name: AWS_DEFAULT_REGION
+        value: us-east-1
+      - name: AWS_REQUEST_CHECKSUM_CALCULATION
+        value: when_required
+      - name: AWS_RESPONSE_CHECKSUM_VALIDATION
+        value: when_required
+    logLevel: info
+    resources:
+      limits:
+        memory: 2Gi
+      requests:
+        cpu: 100m
+        memory: 256Mi
+    retentionPolicyIntervalSeconds: 1800
+  retentionPolicy: 7d
+---
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: PruneLast=true
+    argocd.argoproj.io/sync-wave: "-1"
+  name: backup-off-catalog
+  namespace: datalake-storage
+spec:
+  configuration:
+    data:
+      compression: gzip
+    destinationPath: s3://alice-datalake-v2-db-backups/
+    endpointURL: https://s3p.cloud.cyfronet.pl
+    s3AddressingStyle: path
+    s3Credentials:
+      accessKeyId:
+        key: access-key-id
+        name: db-backup-s3
+      secretAccessKey:
+        key: secret-access-key
+        name: db-backup-s3
+    wal:
+      archiveAdditionalCommandArgs:
+        - --version
+      compression: gzip
+      maxParallel: 4
+  instanceSidecarConfiguration:
+    env:
+      - name: AWS_DEFAULT_REGION
+        value: us-east-1
+      - name: AWS_REQUEST_CHECKSUM_CALCULATION
+        value: when_required
+      - name: AWS_RESPONSE_CHECKSUM_VALIDATION
+        value: when_required
+    logLevel: info
+    resources:
+      limits:
+        memory: 2Gi
+      requests:
+        cpu: 100m
+        memory: 256Mi
+    retentionPolicyIntervalSeconds: 1800
+  retentionPolicy: 30d
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
@@ -766,6 +904,86 @@ spec:
           labels:
             cluster: catalog
             severity: critical
+        - alert: WALArchivingFailing
+          annotations:
+            description: For 15 minutes either every attempt to archive a WAL file has failed or more than 64 files have been waiting. PostgreSQL keeps every file it could not archive; when the volume is full the database stops. The emergency stop is in section 8.4 of the runbook.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            summary: Database landing cannot write its WAL to S3 and is filling its own disk
+          expr: max by (namespace, job) (cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage", job="datalake-storage/landing"} - cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage", job="datalake-storage/landing"}) > 0 or max by (namespace, job) (cnpg_collector_pg_wal_archive_status{namespace="datalake-storage", job="datalake-storage/landing", value="ready"} and on (namespace, pod) cnpg_pg_replication_in_recovery{namespace="datalake-storage", job="datalake-storage/landing"} == 0) > 64
+          for: 15m
+          labels:
+            cluster: landing
+            severity: critical
+        - alert: WALArchivingOff
+          annotations:
+            description: '`backups` in envs/prod/storage/values.yaml gives it no directory. Whatever is written now cannot be restored. How to go on: section 8.4 of the runbook.'
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            summary: Database landing is not being backed up, its WAL is thrown away
+          expr: vector(1)
+          labels:
+            cluster: landing
+            namespace: datalake-storage
+            severity: warning
+        - alert: DatabaseBackupNotMonitored
+          annotations:
+            description: A metric that the backup alerts are made of does not exist. Until it is back, look at the ContinuousArchiving condition of the Cluster.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            summary: Nobody would notice if the backups of landing stopped
+          expr: max by (namespace, job) ( absent(cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage", job="datalake-storage/landing"}) or absent(cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage", job="datalake-storage/landing"}) or absent(cnpg_pg_replication_in_recovery{namespace="datalake-storage", job="datalake-storage/landing"}) or absent(cnpg_collector_pg_wal_archive_status{namespace="datalake-storage", job="datalake-storage/landing", value="ready"}) or absent(barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/landing"}) or absent(barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage", job="datalake-storage/landing"}))
+          for: 30m
+          labels:
+            cluster: landing
+            severity: warning
+        - alert: OldBackupsNotDeleted
+          annotations:
+            description: The oldest backup is two days older than the 7d that are kept. The bucket grows until S3 refuses writes. The reason is in the log of the plugin-barman-cloud container of the primary.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            summary: Old backups of landing are not deleted
+          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage", job="datalake-storage/landing"} > 0) > 777600
+          for: 1h
+          labels:
+            cluster: landing
+            severity: warning
+        - alert: WALArchivingFailing
+          annotations:
+            description: For 15 minutes either every attempt to archive a WAL file has failed or more than 16 files have been waiting. PostgreSQL keeps every file it could not archive; when the volume is full the database stops. The emergency stop is in section 8.4 of the runbook.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            summary: Database catalog cannot write its WAL to S3 and is filling its own disk
+          expr: max by (namespace, job) (cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage", job="datalake-storage/catalog"} - cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage", job="datalake-storage/catalog"}) > 0 or max by (namespace, job) (cnpg_collector_pg_wal_archive_status{namespace="datalake-storage", job="datalake-storage/catalog", value="ready"} and on (namespace, pod) cnpg_pg_replication_in_recovery{namespace="datalake-storage", job="datalake-storage/catalog"} == 0) > 16
+          for: 15m
+          labels:
+            cluster: catalog
+            severity: critical
+        - alert: WALArchivingOff
+          annotations:
+            description: '`backups` in envs/prod/storage/values.yaml gives it no directory. Whatever is written now cannot be restored. How to go on: section 8.4 of the runbook.'
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            summary: Database catalog is not being backed up, its WAL is thrown away
+          expr: vector(1)
+          labels:
+            cluster: catalog
+            namespace: datalake-storage
+            severity: warning
+        - alert: DatabaseBackupNotMonitored
+          annotations:
+            description: A metric that the backup alerts are made of does not exist. Until it is back, look at the ContinuousArchiving condition of the Cluster.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            summary: Nobody would notice if the backups of catalog stopped
+          expr: max by (namespace, job) ( absent(cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage", job="datalake-storage/catalog"}) or absent(cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage", job="datalake-storage/catalog"}) or absent(cnpg_pg_replication_in_recovery{namespace="datalake-storage", job="datalake-storage/catalog"}) or absent(cnpg_collector_pg_wal_archive_status{namespace="datalake-storage", job="datalake-storage/catalog", value="ready"}) or absent(barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/catalog"}) or absent(barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage", job="datalake-storage/catalog"}))
+          for: 30m
+          labels:
+            cluster: catalog
+            severity: warning
+        - alert: OldBackupsNotDeleted
+          annotations:
+            description: The oldest backup is two days older than the 30d that are kept. The bucket grows until S3 refuses writes. The reason is in the log of the plugin-barman-cloud container of the primary.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            summary: Old backups of catalog are not deleted
+          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage", job="datalake-storage/catalog"} > 0) > 2764800
+          for: 1h
+          labels:
+            cluster: catalog
+            severity: warning
 ---
 apiVersion: v1
 kind: Pod
