@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "a84a3a93bb00b83dd65731e3a1c28abe2eaf9878",
+  "drySha": "1ac958e7704adf0d3dd3051b2a9fba37676fef6f",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T17:37:34Z",
-  "subject": "Merge: backup sidecars for both databases (PR #19)",
-  "body": "feat: backup sidecars for both databases\n"
+  "date": "2026-12-22T17:48:06Z",
+  "subject": "Merge: the disk forecast ignores a nearly empty database (PR #20)",
+  "body": "fix: the disk forecast ignores a database that is less than a fifth full\n"
 }
