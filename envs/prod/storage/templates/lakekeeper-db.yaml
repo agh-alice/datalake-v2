@@ -40,6 +40,11 @@ spec:
   # Plan 5 Task 3 Step 2 -- see templates/landing-db.yaml's identical block
   # for the live-verification note.
   affinity:
+    {{- with .Values.lakekeeperDb.antiAffinityTopologyKey }}
+    enablePodAntiAffinity: true
+    topologyKey: {{ . }}
+    podAntiAffinityType: preferred
+    {{- end }}
     nodeSelector:
       {{- toYaml .Values.placement.nodeSelector | nindent 6 }}
     tolerations:

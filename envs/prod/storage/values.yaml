@@ -69,6 +69,11 @@ lakekeeperDb:
   # fails if they stop pointing at this cluster.
   name: catalog
   instances: 2
+  # Keep the two instances on different PHYSICAL hosts, not just different
+  # nodes: db-0 and db-1 share one hypervisor, and on 2026-12-22 both instances
+  # were on it. The label is set by the platform (node-role-labeler). Preferred,
+  # not required: with one host down the instance should still be able to run.
+  antiAffinityTopologyKey: datalake.agh.edu.pl/hypervisor
   storageSize: 5Gi
   # Plan 5 Task 3 Step 1: durable Cinder class, confirmed live (2026-08-06,
   # `kubectl get storageclass`) -- cinder-perf (n.performance, 5014 IOPS /
@@ -113,7 +118,11 @@ landingDb:
   # the first sync (not verifiable from this repo).
   storageSize: 100Gi
   storageClass: cinder-perf
-  maxConnections: "60"
+  # 100, not 60: the live gen-1 collector was measured holding up to 43
+  # connections at once (median 10, p95 42; 2026-12-22), and ingest, retention,
+  # Trino and the metrics exporter share this database with it. Still far from
+  # E6's connection storm, which came from many collectors, not from this.
+  maxConnections: "100"
   # Memory: request 4Gi / limit 8Gi per instance -- the July brief's figure
   # ("mon-data CNPG x3: request 4 GiB / limit 8 GiB each (shared_buffers
   # 2 GiB) -- the working set is ~10 GB total data; generous"). Plan 5 had
@@ -161,6 +170,11 @@ landingDb:
     synchronous_commit: "off"
     autovacuum_max_workers: "6"
     autovacuum_vacuum_scale_factor: "0.05"
+    # Caps the WAL a replication slot may pin. Unlimited by default: a replica
+    # that stays down would make the primary keep WAL until its 100Gi volume is
+    # full, and cinder-perf cannot expand. Past the cap that replica has to be
+    # cloned again; the primary keeps accepting writes, which is the priority.
+    max_slot_wal_keep_size: "20GB"
   # Read-only role for Trino's `landing` catalog, created DECLARATIVELY by
   # the Cluster (spec.managed.roles) -- no out-of-band SQL. `name` is the
   # PostgreSQL role; `secret` is the kubernetes.io/basic-auth Secret CNPG
