@@ -48,7 +48,7 @@ global:
     endpoint: https://s3p.cloud.cyfronet.pl
     region: us-east-1
     # `bucket` and `keyPrefix` cannot be changed once the warehouse exists.
-    bucket: ""  # not known yet; the render fails if the gate is on without it
+    bucket: alice-datalake-v2-lake  # created 2026-12-22
     keyPrefix: warehouse
     warehouse: default
     # Only if creating the warehouse fails over a checksum or Content-MD5: some S3

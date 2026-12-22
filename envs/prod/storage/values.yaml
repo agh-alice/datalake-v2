@@ -219,7 +219,7 @@ backups:
   enabled: false
   endpoint: https://s3p.cloud.cyfronet.pl
   region: us-east-1
-  bucket: ""  # not known yet; the render fails if the gate is on without it
+  bucket: alice-datalake-v2-db-backups  # created 2026-12-22, versioned, old versions kept 7 days
   # Per database:
   #   directory   where in the bucket its WAL and base backups go now. Empty: nowhere;
   #               PostgreSQL throws its WAL away, as it does today. The second switch,
