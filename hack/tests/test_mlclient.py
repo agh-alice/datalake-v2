@@ -456,7 +456,8 @@ class ExternalSecrets(unittest.TestCase):
         self.assertEqual(tmpl["mergePolicy"], "Replace")
         self.assertEqual(tmpl["data"]["username"], "mon_user")
         got = {d["secretKey"]: (d["remoteRef"]["key"], d["remoteRef"]["property"]) for d in es["spec"]["data"]}
-        self.assertEqual(got, {"password": ("landing-mon-user", "password")})
+        # the verifier, not the password: PostgreSQL needs no more than that
+        self.assertEqual(got, {"password": ("landing-mon-user", "password-scram")})
 
 
 class OwnerRole(unittest.TestCase):
