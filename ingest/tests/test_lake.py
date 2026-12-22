@@ -133,6 +133,18 @@ def test_dies_before_the_commit(lake, table, monkeypatch):
     assert content(lake) == {1: "a", 2: "a"}
 
 
+def test_a_file_that_is_not_read_in_full_is_not_replaced(lake, table, monkeypatch):
+    from pyiceberg.io.pyarrow import ArrowScan
+
+    lake_tables.replace_rows(table, rows({1: "a", 2: "a", 3: "a"}))
+    with monkeypatch.context() as patch:
+        whole = ArrowScan.to_table
+        patch.setattr(ArrowScan, "to_table", lambda self, tasks: whole(self, tasks).slice(0, 2))
+        with pytest.raises(OSError, match="read 2 rows, it has 3"):
+            lake_tables.replace_rows(table, rows({1: "b"}))
+    assert content(lake) == {1: "a", 2: "a", 3: "a"}
+
+
 def test_somebody_else_commits_in_between(lake, table):
     """OPTIMIZE by Trino, for one. Files that are no longer the table's must not
     be replaced: that would bring rows back, or lose them."""
@@ -165,6 +177,19 @@ def test_table_with_files_from_before_it_had_partitions(lake):
     lake_tables.replace_rows(table, rows({5: "b", 40: "b"}))
     lake_tables.replace_rows(table, rows({5: "c", 6: "c"}))
     assert content(lake) == {j: "a" for j in range(30)} | {5: "c", 6: "c", 40: "b"}
+
+
+def test_another_width_for_a_table_that_exists(lake, table):
+    lake_tables.replace_rows(table, rows({j: "a" for j in range(60)}))
+    with table.update_spec() as update:
+        update.remove_field("job_id_trunc")
+        update.add_field("job_id", TruncateTransform(3 * WIDTH), "job_id_trunc_30")
+    table = lake.catalog().load_table("alice.t")
+    lake_tables.replace_rows(table, rows({5: "b", 70: "b"}))
+    lake_tables.replace_rows(table, rows({5: "c", 6: "c", 45: "c"}))
+    assert content(lake) == {j: "a" for j in range(60)} | {5: "c", 6: "c", 45: "c", 70: "b"}
+    found = lake_tables.read_rows(table, [5, 44, 45])
+    assert sorted((r["job_id"], r["v"]) for t in found for r in t.to_pylist()) == [(5, "c"), (44, "a"), (45, "c")]
 
 
 def test_the_lists_of_files_do_not_pile_up(lake):

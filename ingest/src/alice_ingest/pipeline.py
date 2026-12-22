@@ -52,8 +52,8 @@ nightly notes the oldest transaction still running when it starts, and the next
 one reads every row version from that transaction on. That holds whatever the
 collector's rules are or become, and an unchanged row is not read again (except
 for the two small overlaps below). Re-reading the last two days by
-`last_update` instead would also work, but triples the JDL leg, which already
-takes hours.
+`last_update` instead would also work, but triples the JDL leg, by far the
+longest.
 
 Slices: a killed run does not start again from zero
 ---------------------------------------------------
@@ -97,6 +97,8 @@ Where transaction ids can mislead, and what covers it:
     read instead of one.
   - Another database altogether (a different system identifier): the ids mean
     nothing, and neither does the time. The nightly reads everything.
+  - Any of these between a killed run and the next one: that one's own pass goes
+    by the position the killed one noted, so it notices, too.
   - Whatever is missed all the same stays in PostgreSQL: retention compares
     contents before it deletes. Rows it has refused for REREAD_GRACE_DAYS are
     read again by every nightly, so a miss repairs itself.
@@ -161,6 +163,9 @@ REREAD_GRACE_DAYS = 2
 # (a commit in the lake, dlt's bookkeeping), and its rows are held in memory:
 # 50,000 JDLs of 3.9 KB are 200 MB, 500,000 rows of the other two far less.
 SLICE_ROWS = {"job_info": 500_000, "trace": 500_000, "mon_jdls": 50_000}
+
+# How long dlt's record of each load is kept, for looking things up.
+LOAD_RECORDS_DAYS = 30
 
 # Which of several JDL rows of one job is served: the one written last. The
 # table has no key, so a collector that restarts between inserting a JDL and
@@ -437,8 +442,6 @@ class _Pass:
         if self._state is None:
             self._state = copy.deepcopy(dict(state))
         unfinished = self._state.get("unfinished")
-        if unfinished and unfinished["position"]["system"] != current.system:
-            unfinished = None  # job ids that another database had loaded
         if self._bounds is None and unfinished:
             self.resumed = True
             logger.warning("%s: a run has stopped after job %s, going on there", table, unfinished["up_to"])
@@ -667,7 +670,7 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None, t
         credentials=pg_url,
         table="mon_jdls",
         backend="sqlalchemy",
-        chunk_size=20_000,
+        chunk_size=5_000,
         table_adapter_callback=_hide_seq,
         query_adapter_callback=_next_slice(env, through, _last_copy_per_job),
     )
@@ -768,7 +771,20 @@ def _load_all_tables(env: Mapping[str, str]) -> int:
 
     for build in (build_job_info_source, build_trace_source, build_mon_jdls_resource):
         _load_table(pipeline, build, pg_url, env)
+    _remove_old_load_records(pipeline)
     return 0
+
+
+def _remove_old_load_records(pipeline) -> None:
+    """dlt writes one small object into `_dlt_loads` for every slice, reads none
+    of them and removes none, thousands a year in a bucket that should not have
+    more than 50,000 objects."""
+    with pipeline.destination_client() as client:
+        oldest = (_now() - timedelta(days=LOAD_RECORDS_DAYS)).timestamp()
+        for path in client.list_table_files(client.schema.loads_table_name):
+            # <schema>__<load id>.jsonl; the load id is the time it began.
+            if float(path.rsplit("__", 1)[1].removesuffix(".jsonl")) < oldest:
+                client.fs_client.rm_file(path)
 
 
 def _load_table(pipeline, build, pg_url: str, env: Mapping[str, str]) -> None:

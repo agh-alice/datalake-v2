@@ -424,6 +424,13 @@ jobs, however large the lake is. **A table gets its partitions when it is
 created.** One from before this change keeps working, but slowly: on kind, reset
 the pipeline (section 6).
 
+The weekly `run-trino-maintenance` joins the files within each partition, about
+100 partitions of `mon_jdls_parsed` a week. Trino lets one writer have 100
+partitions open. If `optimize` ever fails with `Exceeded limit of 100 open
+writers for partitions` (most likely the first one after a first run of many
+weeks), raise `iceberg.max-partitions-per-writer` in the `lake` catalog. Until
+then nothing is lost and nights get only a little slower.
+
 Several JDL rows of one job (the landing table has no key, and a restarted
 collector inserts a JDL twice) become one row in the lake: the one written last,
 by `mon_jdls.seq`. That column is ours, added by the collector's schema step

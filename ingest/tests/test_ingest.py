@@ -474,6 +474,25 @@ def test_the_weekly_maintenance_commits_at_the_same_moment(landing, lake, monkey
     assert served(lake, "job_info", "status") == {1: "DONE"}
 
 
+def test_records_of_old_loads_are_removed(landing, lake, monkeypatch):
+    records = lake.root / "warehouse" / "alice" / "_dlt_loads"
+    add_job(landing, 1)
+    monkeypatch.setattr(pipeline, "_now", lambda: datetime.now(timezone.utc))
+    nightly(landing, lake)
+    first = set(records.iterdir())
+    assert len(first) == 3
+    monkeypatch.setattr(pipeline, "_now", lambda: datetime.now(timezone.utc) + timedelta(days=29))
+    nightly(landing, lake)
+    assert first < set(records.iterdir())
+    monkeypatch.setattr(pipeline, "_now", lambda: datetime.now(timezone.utc) + timedelta(days=31))
+    nightly(landing, lake)
+    assert list(records.iterdir()) == []
+    # Nothing depends on them.
+    add_job(landing, 2)
+    nightly(landing, lake)
+    assert set(served(lake, "trace")) == {1, 2}
+
+
 def test_the_collectors_own_tables_stay_out(landing, lake):
     """mon_data also has some twenty tables of the MonALISA library. None of
     them is loaded, or even looked at."""

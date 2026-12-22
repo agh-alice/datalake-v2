@@ -23,11 +23,19 @@ from typing import Iterator, Sequence
 
 KEY = "job_id"
 
-# Job ids per partition, by lake table. One partition is the most that is held
-# in memory at a time, decoded: about 1 GB for 250,000 JDLs of 3.9 KB, the only
-# wide table. Smaller ones would cost time instead: every commit reads the list
-# of all files (1 ms each), and a year has about 450 million ids.
-PARTITION_WIDTH = {"job_info": 1_000_000, "trace": 1_000_000, "mon_jdls_parsed": 250_000}
+# Job ids per partition, by lake table. After the weekly OPTIMIZE a partition is
+# one file, so this decides two numbers:
+#
+#   - files: the bucket should stay below 50,000 objects (Cyfronet's guide). At
+#     450 million ids a year (one million jobs a day) these widths make 1,400
+#     files, of 15 to 50 MB; at five times generation 1's traffic, 4,800.
+#   - memory: replacing one row of a partition takes all of it, decoded. That is
+#     0.8 GB for today's JDLs, and 1.6 GB if every job had one (3.9 KB each). The
+#     other two tables are far narrower.
+#
+# It takes effect when a table is created. A table that exists can be given
+# another width at any time (docs/runbooks/ingestion-pipeline.md, section 8).
+PARTITION_WIDTH = {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 500_000}
 
 
 def open_table(catalog, name: str):
@@ -72,7 +80,12 @@ def read_file(table, task, columns: Sequence[str] = ("*",)):
     from pyiceberg.io.pyarrow import ArrowScan
 
     schema = table.schema() if "*" in columns else table.schema().select(*columns)
-    return ArrowScan(table.metadata, table.io, schema, AlwaysTrue()).to_table([task])
+    rows = ArrowScan(table.metadata, table.io, schema, AlwaysTrue()).to_table([task])
+    # What is read here decides what a new file will have in place of this one,
+    # and what retention deletes. So not on trust.
+    if not task.delete_files and rows.num_rows != task.file.record_count:
+        raise OSError(f"{task.file.file_path}: read {rows.num_rows} rows, it has {task.file.record_count}")
+    return rows
 
 
 def _is_one_of(rows, job_ids):
@@ -161,10 +174,11 @@ def replace_rows(table, data) -> None:
     old_files, new_files, commit, numbers = [], [], uuid.uuid4(), itertools.count()
     for rows, tasks in _by_partition(table, data, files_with(table, job_ids)):
         for task in tasks:
-            goes = _is_one_of(read_file(table, task, (KEY,)), given)
-            if pc.any(goes).as_py():
+            if pc.any(_is_one_of(read_file(table, task, (KEY,)), given)).as_py():
+                before = read_file(table, task)
                 old_files.append(task.file)
-                rows.append(_plain(read_file(table, task).filter(pc.invert(goes))))
+                rows.append(_plain(before.filter(pc.invert(_is_one_of(before, given)))))
+                del before
         merged = pa.concat_tables(rows, promote_options="default") if rows else None
         rows.clear()
         if merged is not None and merged.num_rows:
