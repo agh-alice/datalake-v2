@@ -259,13 +259,16 @@ ingest:
   # and concurrencyPolicy: Forbid. The other steps are lighter. The worst case at
   # one moment (nightly + sitesonar + trino-maintenance) is well under the
   # orchestration tier's 8 CPU / 16Gi agreed quota.
+  # The limits are far above both peaks on purpose: a review of the code expects
+  # 5 to 6 GB for a full partition that Trino has compacted into one row group,
+  # which was not measured. A run that is killed for memory fails again every night.
   resources:
     nightly:
       requests: {cpu: 1, memory: 2Gi}
-      limits: {memory: 4Gi}
+      limits: {memory: 8Gi}
     retention:
       requests: {cpu: 1, memory: 2Gi}
-      limits: {memory: 4Gi}
+      limits: {memory: 8Gi}
     freshness:
       requests: {cpu: 100m, memory: 256Mi}
       limits: {memory: 512Mi}

@@ -80,6 +80,13 @@ namespaces.
 - The collector fetches JDL and trace of only part of the jobs. Which ones are missing,
   and whether that matters for training, has not been looked at.
 - A job that is DONE, removed by retention and then resubmitted keeps DONE.
+- Memory at larger volumes: a review expects `lake.replace_rows` and `lake.Reader` to need
+  5 to 6 GB for a full `mon_jdls_parsed` partition that Trino has written as one row group.
+  Not measured. The limit is 8Gi; today's runs stay far below.
+- The lock that keeps two runs apart lives in PostgreSQL. If the database fails over during
+  a nightly, the new primary does not know it: do not start another run by hand then.
+- A nightly and Trino's compaction that commit to the same table at the same moment: one of
+  them fails with a conflict. The nightly goes on where it stopped the next time it runs.
 - `tools/extract_training_data.py` has not run against this lake (static keys, no STS).
 - More data is coming, up to five times generation 1: `docs/capacity/` says what fills up
   first. Speed is not a problem today.
