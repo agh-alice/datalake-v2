@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "041e89de873f6bcb7fdfe1e089b23054d572032e",
+  "drySha": "b569bc437e4387d1bcbd10c25c5fe6f1973cb8b4",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T14:27:03Z",
-  "subject": "Merge: restart the collector when rows stop arriving (PR #15)",
-  "body": "fix: restart the collector when rows stop arriving; fail over in seconds\n"
+  "date": "2026-12-22T17:14:13Z",
+  "subject": "Merge: Trino gets the lake (PR #17)",
+  "body": "feat: Trino gets the lake\n"
 }

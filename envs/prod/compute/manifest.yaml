@@ -50,6 +50,20 @@ spec:
 ---
 apiVersion: v1
 data:
+  lake.properties: |
+    connector.name=iceberg
+    iceberg.catalog.type=rest
+    iceberg.rest-catalog.uri=http://lakekeeper.datalake-storage.svc:8181/catalog
+    iceberg.rest-catalog.warehouse=default
+    iceberg.rest-catalog.security=OAUTH2
+    iceberg.rest-catalog.oauth2.token=dummy
+    iceberg.rest-catalog.vended-credentials-enabled=false
+    fs.native-s3.enabled=true
+    s3.endpoint=https://s3p.cloud.cyfronet.pl
+    s3.region=us-east-1
+    s3.path-style-access=true
+    s3.aws-access-key=${ENV:LAKE_S3_ACCESS_KEY_ID}
+    s3.aws-secret-key=${ENV:LAKE_S3_SECRET_ACCESS_KEY}
   landing.properties: |
     connector.name=postgresql
     connection-url=jdbc:postgresql://landing-rw.datalake-storage.svc:5432/mon_data
@@ -198,7 +212,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/catalog-config: 337ffc3f6fa9ef4440af7ffd1777210085b9f937775b7b9d2612fde6986b21a7
+        checksum/catalog-config: 0e602c9b08455cd9c1a85620aefeaf8de6b1df86d06a0f1cf4fde02cfe92c019
         checksum/coordinator-config: 5040cf01c05fbad9b928d813099c3f978e097c107d9f42e90864298f2f88e50f
       labels:
         app.kubernetes.io/component: coordinator
@@ -222,7 +236,7 @@ spec:
         - env: []
           envFrom:
             - secretRef:
-                name: landing-ro
+                name: landing-ro-and-lake
           image: trinodb/trino@sha256:1565e8cac299a32dd9177a4da2d748da4ceb9f1560a9c409d1d18fd72ea5253e
           imagePullPolicy: IfNotPresent
           lifecycle: {}
@@ -323,6 +337,50 @@ spec:
     creationPolicy: Owner
     deletionPolicy: Delete
     name: landing-ro
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: landing-ro-and-lake
+  namespace: datalake-compute
+spec:
+  data:
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: landing-ro
+        metadataPolicy: None
+        property: username
+      secretKey: LANDING_RO_USER
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: landing-ro
+        metadataPolicy: None
+        property: password
+      secretKey: LANDING_RO_PASSWORD
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: lake-s3
+        metadataPolicy: None
+        property: access-key-id
+      secretKey: LAKE_S3_ACCESS_KEY_ID
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: lake-s3
+        metadataPolicy: None
+        property: secret-access-key
+      secretKey: LAKE_S3_SECRET_ACCESS_KEY
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: datalake
+  target:
+    creationPolicy: Owner
+    deletionPolicy: Delete
+    name: landing-ro-and-lake
 ---
 apiVersion: v1
 kind: Pod
