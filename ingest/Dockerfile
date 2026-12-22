@@ -11,10 +11,15 @@ WORKDIR /app
 
 # Only the package's build/runtime inputs -- tests/fixtures stay out of the
 # shipped image (see .dockerignore); pytest runs on the host VM per Task 2.
-COPY pyproject.toml ./
+COPY pyproject.toml requirements.lock ./
 COPY src ./src
 
-RUN pip install --no-cache-dir .
+# Exactly the versions CI tests, checked by hash (requirements.lock, written by
+# hack/lock-ingest.sh). `pip check` fails the build if pyproject.toml asks for
+# something the lock does not satisfy.
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock \
+    && pip install --no-cache-dir --no-deps . \
+    && pip check
 
 # Non-root runtime user (brief requirement, Step 5).
 RUN groupadd --system --gid 10001 alice \

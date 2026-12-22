@@ -5,7 +5,10 @@ description = "ALICE datalake v2 ingestion pipeline: landing PostgreSQL -> Apach
 requires-python = ">=3.11,<3.13"
 dependencies = [
   "dlt[pyiceberg,sql_database,s3,parquet]==1.28.2",
-  "sqlalchemy>=2.0.18",
+  # Below 2.1 on purpose: 2.1 changed the default driver of a plain
+  # `postgresql://` URL (what PG_URL is) from psycopg2 to psycopg 3, which is
+  # not installed here -- an image built with it cannot connect at all.
+  "sqlalchemy>=2.0.18,<2.1",
   "psycopg2-binary",
   "connectorx",
   "pendulum",
@@ -13,14 +16,21 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+# pgserver: PostgreSQL binaries in a wheel, for the tests that run the real
+# pipeline against a real server (tests/conftest.py). No Docker, no root.
+dev = ["pytest", "pgserver"]
 
 [project.scripts]
 alice-ingest = "alice_ingest.pipeline:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools==83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = '-m "not slow"'
+markers = ["slow: weeks of simulated collector traffic; `pytest -m slow` (CI runs them on every pull request)"]

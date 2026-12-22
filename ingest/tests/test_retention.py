@@ -1,1029 +1,804 @@
-"""TDD for alice_ingest.retention (Plan 2 Task 4).
+"""alice_ingest.retention against a real PostgreSQL with the collector's real
+tables. Only the lake is a stand-in (`FakeLake`), so that a test can make it
+hold anything; the real one is exercised by test_ingest.py and by the
+simulation.
 
-Written BEFORE alice_ingest/retention.py exists -- first run must be RED
-(collection error: `ModuleNotFoundError: No module named 'alice_ingest.retention'`).
-
-Scope: unit-test the PRESENCE-CHECK / delete-orchestration logic
-(`classify_and_delete`) against a fake catalog interface (brief's explicit
-ask) and a fake PG connection -- no live Postgres or Lakekeeper needed.
-There is no local Postgres available in this test environment, so the age
-predicate's actual SQL text is asserted structurally (parameterized, correct
-comparison direction) rather than executed against a real cutoff boundary;
-end-to-end date-boundary behavior is verified separately against the live
-kind fixture (Plan 2 Task 4 acceptance run, see task-4-report.md).
-
-The three cases from the brief map onto `classify_and_delete` as follows:
-  1. "older than cutoff AND present in Iceberg -> deleted": job_id present
-     in the fake catalog's `present` set is deleted (batched DELETE,
-     bounded per-batch commit).
-  2. "older but MISSING from Iceberg -> kept + counted + logged": job_id
-     absent from the fake catalog's `present` set is left alone (no DELETE
-     issued for it), counted into both `kept` and `unverified`, and a
-     warning is logged (captured via caplog).
-  3. "younger -> untouched": younger-than-cutoff rows never reach
-     `classify_and_delete` in the first place -- `select_old_job_ids`'s SQL
-     WHERE clause excludes them (structurally asserted below: parameterized
-     cutoff, strict `<` comparison). From `classify_and_delete`'s side this
-     is exactly the empty-candidate-list case: no catalog call, no cursor
-     call, no commit -- asserted explicitly.
+These tests used to run on mocked cursors, and on SQLite with the SQL rewritten
+to fit. Every guarantee they covered is still covered here, by the statement
+that production runs.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
-import sqlite3
-from datetime import datetime, timezone
-from typing import Sequence
+import random
+import threading
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
+from hostile import hostile_jdls
 
+from alice_ingest import retention
+from alice_ingest.jdl import column_name, parse_jdl
 from alice_ingest.retention import (
-    BATCH_SIZE,
     PLAUSIBLE_MAX,
     PLAUSIBLE_MIN,
-    TABLES,
     RetentionAbortError,
     TableResult,
-    check_trace_plausibility,
-    classify_and_delete,
     exit_code,
     format_summary,
-    retain_table,
+    jdl_differences,
+    job_info_differences,
     run_retention_pass,
     select_old_job_ids,
+    trace_differences,
 )
 
+NOW = datetime(2026, 11, 20, 2, 0)
+CUTOFF = NOW - timedelta(days=14)
+CUTOFFS = {"naive": CUTOFF, "aware": CUTOFF.replace(tzinfo=timezone.utc)}
+OLD, YOUNG = CUTOFF - timedelta(days=1), CUTOFF + timedelta(days=1)
+JDL = '{\\"TTL\\": \\"3600\\", \\"Packages\\": [\\"a\\", \\"b\\"], \\"LPMPASSNAME\\": \\"pass1\\"}'
 
-class FakePresenceCatalog:
-    """Fake `IcebergPresenceCatalog`: canned present-set, records calls."""
 
-    def __init__(self, present):
-        self._present = set(present)
-        self.calls = []
+def ms(moment: datetime) -> int:
+    return int(moment.replace(tzinfo=timezone.utc).timestamp() * 1000)
 
-    def present_job_ids(self, iceberg_table, job_ids):
-        job_ids = list(job_ids)
-        self.calls.append((iceberg_table, job_ids))
-        return self._present & set(job_ids)
 
+def add_job(landing, job_id, last_update=OLD, *, status="DONE", trace_time="same", jdls=(JDL,)):
+    """A job with everything fetched. trace_time: "same" as last_update, a
+    datetime, None (NULL in the column) or False (no trace)."""
+    landing.execute(
+        "INSERT INTO job_info VALUES (%s, true, true, %s, 1790000000, %s, 'CERN')", (job_id, status, last_update)
+    )
+    if trace_time is not False:
+        add_trace(landing, job_id, last_update if trace_time == "same" else trace_time)
+    for jdl in jdls:
+        add_jdl(landing, job_id, jdl)
 
-class FakeCursor:
-    def __init__(self, conn):
-        self._conn = conn
-        self.rowcount = 0
 
-    def __enter__(self):
-        return self
+def add_trace(landing, job_id, moment):
+    landing.execute(
+        "INSERT INTO trace (job_id, cputime, host, laststatuschangetimestamp) VALUES (%s, 12.5, 'wn1', %s)",
+        (job_id, None if moment is None else ms(moment)),
+    )
 
-    def __exit__(self, exc_type, exc, tb):
-        return False
 
-    def execute(self, sql, params):
-        self._conn.executed.append((sql, params))
-        # DELETE ... WHERE job_id = ANY(%s) form: params == (batch_list,).
-        self.rowcount = len(params[0])
+def add_jdl(landing, job_id, jdl=JDL):
+    landing.execute("INSERT INTO mon_jdls (job_id, LPMJobTypeID, full_jdl) VALUES (%s, '33022', %s)", (job_id, jdl))
 
 
-class FakeConnection:
-    """Fake connection for classify_and_delete: records DELETE calls and
-    commits, never touches a real database."""
+def served_jdl(row: dict) -> dict:
+    parsed = parse_jdl({name: value for name, value in row.items() if name != "seq"})
+    fields = parsed.pop("jdl", {})
+    return {"full_jdl": None, "full_jdl_raw": None, **parsed, **{column_name(k): v for k, v in fields.items()}}
 
-    def __init__(self):
-        self.executed = []
-        self.commits = 0
 
-    def cursor(self):
-        return FakeCursor(self)
+class FakeLake:
+    """Starts as a faithful copy of the landing database (`copy_of`); `tables`
+    can then be changed at will. `meanwhile` runs once, between the comparison
+    and the delete: the window in which production keeps writing."""
 
-    def commit(self):
-        self.commits += 1
-
-
-class FakeSelectCursor(FakeCursor):
-    def __init__(self, conn, rows):
-        super().__init__(conn)
-        self._rows = rows
-
-    def execute(self, sql, params):
-        # This fake connection is reused for both the SELECT
-        # (select_old_job_ids, params == (cutoff,)) and the DELETE
-        # (classify_and_delete, params == (batch_list,)) -- only compute a
-        # DELETE-shaped rowcount when params[0] is actually a batch
-        # (list/tuple); a SELECT's scalar cutoff just gets recorded, and
-        # fetchall() below returns the canned rows for that path.
-        self._conn.executed.append((sql, params))
-        if params and isinstance(params[0], (list, tuple)):
-            self.rowcount = len(params[0])
-
-    def fetchall(self):
-        return self._rows
-
-
-class FakeSelectConnection(FakeConnection):
-    """Fake connection for select_old_job_ids: cursor().fetchall() returns
-    canned rows regardless of the real SQL text (no real DB available)."""
-
-    def __init__(self, rows):
-        super().__init__()
-        self._rows = rows
-
-    def cursor(self):
-        return FakeSelectCursor(self, self._rows)
-
-
-JOB_INFO_TABLE = next(t for t in TABLES if t.landing_table == "job_info")
-TRACE_TABLE = next(t for t in TABLES if t.landing_table == "trace")
-MON_JDLS_TABLE = next(t for t in TABLES if t.landing_table == "mon_jdls")
-
-
-#: Standard cutoff used by tests that don't care about its exact value --
-#: classify_and_delete now threads a cutoff through to the DELETE statement
-#: (N1 fix below), so every call site needs one even when the test's focus
-#: is elsewhere (batching, presence-check cases, etc.).
-_CUTOFF = datetime(2026, 1, 1)
-
-
-class TestClassifyAndDeletePresenceCheckCases:
-    """The three cases named explicitly in the brief (Step 1)."""
-
-    def test_older_and_present_in_iceberg_is_deleted(self):
-        conn = FakeConnection()
-        catalog = FakePresenceCatalog(present={1, 2, 3})
-
-        result = classify_and_delete(conn, catalog, JOB_INFO_TABLE, [1, 2, 3], _CUTOFF)
-
-        assert result == TableResult(kept=0, deleted=3, unverified=0)
-        assert conn.commits == 1
-        assert catalog.calls == [(JOB_INFO_TABLE.iceberg_table, [1, 2, 3])]
-
-    def test_older_but_missing_from_iceberg_is_kept_counted_and_logged(self, caplog):
-        conn = FakeConnection()
-        catalog = FakePresenceCatalog(present=set())
-
-        with caplog.at_level(logging.WARNING):
-            result = classify_and_delete(conn, catalog, JOB_INFO_TABLE, [10, 11], _CUTOFF)
-
-        assert result == TableResult(kept=2, deleted=0, unverified=2)
-        assert conn.executed == []  # nothing deleted
-        assert conn.commits == 0
-        assert any(
-            "unverified" in rec.message.lower() and "10" in rec.message and "11" in rec.message
-            for rec in caplog.records
-        )
-
-    def test_younger_rows_never_enter_the_candidate_set_are_untouched(self):
-        # Equivalent to "younger -> untouched" from classify_and_delete's
-        # perspective: an empty candidate list (what select_old_job_ids
-        # would return when every row is younger than cutoff) triggers no
-        # catalog lookup, no cursor use, no commit.
-        conn = FakeConnection()
-        catalog = FakePresenceCatalog(present={1, 2, 3})
-
-        result = classify_and_delete(conn, catalog, JOB_INFO_TABLE, [], _CUTOFF)
-
-        assert result == TableResult(kept=0, deleted=0, unverified=0)
-        assert catalog.calls == []
-        assert conn.executed == []
-        assert conn.commits == 0
-
-    def test_mixed_batch_deletes_verified_and_keeps_unverified_separately(self):
-        conn = FakeConnection()
-        catalog = FakePresenceCatalog(present={1, 3})
-
-        result = classify_and_delete(conn, catalog, JOB_INFO_TABLE, [1, 2, 3, 4], _CUTOFF)
-
-        assert result == TableResult(kept=2, deleted=2, unverified=2)
-
-    def test_delete_statement_carries_the_cutoff_as_its_second_parameter(self):
-        # N1 (review important, TOCTOU): the DELETE must re-assert the age
-        # predicate, not just `WHERE job_id = ANY(%s)` -- so the cutoff has
-        # to travel to the DELETE execute() call too, as a second bound
-        # parameter (never string-formatted -- same SQL discipline as the
-        # SELECT side).
-        conn = FakeConnection()
-        catalog = FakePresenceCatalog(present={1, 2})
-        cutoff = datetime(2026, 5, 1)
-
-        classify_and_delete(conn, catalog, JOB_INFO_TABLE, [1, 2], cutoff)
-
-        sql, params = conn.executed[0]
-        assert params == ([1, 2], cutoff)
-        assert "2026" not in sql  # cutoff never string-formatted into SQL text
-
-
-class TestClassifyAndDeleteBatching:
-    """Bounded transactions: one commit per <=BATCH_SIZE delete batch."""
-
-    def test_default_batch_size_is_ten_thousand(self):
-        assert BATCH_SIZE == 10_000
-
-    def test_delete_batches_and_commits_per_batch(self, monkeypatch):
-        import alice_ingest.retention as retention_module
-
-        monkeypatch.setattr(retention_module, "BATCH_SIZE", 2)
-        conn = FakeConnection()
-        catalog = FakePresenceCatalog(present={1, 2, 3, 4, 5})
-
-        result = classify_and_delete(conn, catalog, JOB_INFO_TABLE, [1, 2, 3, 4, 5], _CUTOFF)
-
-        assert result == TableResult(kept=0, deleted=5, unverified=0)
-        assert conn.commits == 3  # batches of 2, 2, 1
-        assert len(conn.executed) == 3
-
-
-class TestPerTableSqlDiscipline:
-    """No f-string interpolation (brief: 'that's a gen-1 disease') --
-    cutoff/job_id values must travel as query parameters, never formatted
-    into the SQL text."""
-
-    @pytest.mark.parametrize("table", TABLES, ids=[t.landing_table for t in TABLES])
-    def test_age_sql_is_parameterized_and_strictly_less_than(self, table):
-        assert "%s" in table.age_sql
-        assert "<" in table.age_sql
-        assert ">" not in table.age_sql  # strictly "older than", not "since"
-        assert "{" not in table.age_sql and "}" not in table.age_sql
-
-    @pytest.mark.parametrize("table", TABLES, ids=[t.landing_table for t in TABLES])
-    def test_delete_sql_is_parameterized(self, table):
-        assert "%s" in table.delete_sql
-        assert "{" not in table.delete_sql and "}" not in table.delete_sql
-
-    @pytest.mark.parametrize("table", TABLES, ids=[t.landing_table for t in TABLES])
-    def test_delete_sql_carries_exactly_two_placeholders_batch_and_cutoff(self, table):
-        # N1 (review important, TOCTOU): the pre-fix DELETE was
-        # `WHERE job_id = ANY(%s)` alone -- a row whose age-predicate column
-        # was updated (the job "revived") between the candidate SELECT and
-        # this DELETE would be removed anyway, silently losing whatever the
-        # revival wrote. Every delete_sql must now re-assert the age
-        # predicate too, which means exactly two bound parameters: the
-        # candidate batch, and the same cutoff the SELECT used.
-        assert table.delete_sql.count("%s") == 2
-
-    def test_job_info_delete_sql_reasserts_last_update_predicate(self):
-        assert "last_update" in JOB_INFO_TABLE.delete_sql
-        assert "<" in JOB_INFO_TABLE.delete_sql
-
-    def test_trace_delete_sql_reasserts_epoch_ms_predicate(self):
-        assert "laststatuschangetimestamp" in TRACE_TABLE.delete_sql
-        assert "1000" in TRACE_TABLE.delete_sql
-        assert "<" in TRACE_TABLE.delete_sql
-
-    def test_mon_jdls_delete_sql_reasserts_join_predicate_and_orphan_bound(self):
-        # Re-assert age via the same job_info-join shape the SELECT uses
-        # (N1), respecting N2's bounded-orphan condition rather than the
-        # old unconditional `OR job_id IS NULL` escape hatch.
-        assert "job_info" in MON_JDLS_TABLE.delete_sql
-        assert "last_update" in MON_JDLS_TABLE.delete_sql
-        assert "not in" in MON_JDLS_TABLE.delete_sql.lower()
-        assert "min(job_id)" in MON_JDLS_TABLE.delete_sql.lower()
-
-    def test_select_old_job_ids_passes_cutoff_as_a_param_not_interpolated(self):
-        rows = [(1,), (2,), (3,)]
-        conn = FakeSelectConnection(rows)
-        cutoff = datetime(2026, 1, 1)
-        cutoffs = {"naive": cutoff, "aware": cutoff}
-
-        result = select_old_job_ids(conn, JOB_INFO_TABLE, cutoffs)
-
-        assert result == [1, 2, 3]
-        sql, params = conn.executed[0]
-        assert params == (cutoff,)
-        assert "2026" not in sql  # cutoff never string-formatted into SQL text
-
-
-def _sqlite_delete_sql(delete_sql: str, batch: Sequence[int]) -> str:
-    """Adapt a real `RetentionTable.delete_sql` (psycopg2 `%s` paramstyle,
-    `job_id = ANY(%s)` array membership) for execution against an in-memory
-    sqlite database: sqlite has no `ANY(array)` operator, so the batch
-    membership test is rewritten as an `IN (?, ?, ...)` list of the SAME
-    job_ids (identical semantics: "job_id is one of the candidate batch"),
-    and every remaining `%s` becomes sqlite's `?` placeholder. Everything
-    else in the SQL text -- in particular the age-predicate re-assertion
-    this module's N1 fix adds -- is left byte-for-byte untouched, so a
-    passing test proves that exact clause's behavior, not a paraphrase of
-    it (same convention as TestMonJdlsOrphanEligibility below)."""
-    placeholders = ",".join("?" for _ in batch)
-    sql = delete_sql.replace("job_id = ANY(%s)", f"job_id IN ({placeholders})", 1)
-    return sql.replace("%s", "?")
-
-
-class TestDeleteReassertsAgePredicateTOCTOU:
-    """N1 (review important): a row updated between the candidate-SELECT
-    and the DELETE -- e.g. a job "revives" (its age-predicate column
-    advances past the cutoff) in that window -- must survive the DELETE,
-    even though it was collected into the candidate batch. The pre-fix
-    `WHERE job_id = ANY(%s)` alone would delete it anyway, silently losing
-    whatever new data the revival ingested. Exercised against a real
-    in-memory sqlite database (not just asserted structurally) so the fix
-    is proven behaviorally, same convention as
-    TestMonJdlsOrphanEligibility."""
-
-    def test_revived_job_info_row_survives_the_delete(self):
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE job_info (job_id INTEGER, last_update TEXT)")
-        db.execute(
-            "INSERT INTO job_info (job_id, last_update) VALUES "
-            "(1, '2020-01-01'), (2, '2020-01-01')"
-        )
-        db.commit()
-
-        # Candidate SELECT already ran and returned job_id 1 and 2 as
-        # older than the '2026-01-01' cutoff.
-        candidate_batch = [1, 2]
-
-        # TOCTOU window: job_id=1 revives (last_update advances past the
-        # cutoff) strictly AFTER the SELECT but BEFORE the DELETE below.
-        db.execute("UPDATE job_info SET last_update = '2030-01-01' WHERE job_id = 1")
-        db.commit()
-
-        sql = _sqlite_delete_sql(JOB_INFO_TABLE.delete_sql, candidate_batch)
-        db.execute(sql, (*candidate_batch, "2026-01-01"))
-        db.commit()
-
-        remaining = {row[0] for row in db.execute("SELECT job_id FROM job_info").fetchall()}
-        assert remaining == {1}  # revived row survives
-        assert 2 not in remaining  # genuinely-old row still deleted
-
-    def test_non_revived_job_info_rows_are_deleted_normally(self):
-        # Baseline: without a TOCTOU revival, the re-asserted predicate
-        # must not accidentally exclude genuinely-old rows.
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE job_info (job_id INTEGER, last_update TEXT)")
-        db.execute(
-            "INSERT INTO job_info (job_id, last_update) VALUES "
-            "(1, '2020-01-01'), (2, '2020-01-01')"
-        )
-        db.commit()
-        candidate_batch = [1, 2]
-
-        sql = _sqlite_delete_sql(JOB_INFO_TABLE.delete_sql, candidate_batch)
-        db.execute(sql, (*candidate_batch, "2026-01-01"))
-        db.commit()
-
-        remaining = {row[0] for row in db.execute("SELECT job_id FROM job_info").fetchall()}
-        assert remaining == set()
-
-    def test_revived_mon_jdls_parent_survives_the_delete(self):
-        # Same TOCTOU shape, but for mon_jdls's join-based re-assertion:
-        # the PARENT job_info row revives between SELECT and DELETE.
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE job_info (job_id INTEGER, last_update TEXT)")
-        db.execute("CREATE TABLE mon_jdls (job_id INTEGER)")
-        db.execute("INSERT INTO job_info (job_id, last_update) VALUES (1, '2020-01-01')")
-        db.execute("INSERT INTO mon_jdls (job_id) VALUES (1)")
-        db.commit()
-
-        candidate_batch = [1]  # collected while job_info(1).last_update was old
-
-        # TOCTOU: parent job_info(1) revives after SELECT, before DELETE.
-        db.execute("UPDATE job_info SET last_update = '2030-01-01' WHERE job_id = 1")
-        db.commit()
-
-        sql = _sqlite_delete_sql(MON_JDLS_TABLE.delete_sql, candidate_batch)
-        db.execute(sql, (*candidate_batch, "2026-01-01"))
-        db.commit()
-
-        remaining = {row[0] for row in db.execute("SELECT job_id FROM mon_jdls").fetchall()}
-        assert remaining == {1}  # survives -- parent revived
-
-    def test_genuinely_old_orphan_mon_jdls_row_is_still_deleted(self):
-        # Baseline positive case for the orphan branch of the re-assertion:
-        # a job_id with NO job_info parent at all, below the min surviving
-        # job_id (N2's bound), must still be deleted -- the re-assertion
-        # must not accidentally disable the orphan path entirely.
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE job_info (job_id INTEGER, last_update TEXT)")
-        db.execute("CREATE TABLE mon_jdls (job_id INTEGER)")
-        db.execute("INSERT INTO job_info (job_id, last_update) VALUES (100, '2030-01-01')")
-        db.execute("INSERT INTO mon_jdls (job_id) VALUES (1)")
-        db.commit()
-        candidate_batch = [1]
-
-        sql = _sqlite_delete_sql(MON_JDLS_TABLE.delete_sql, candidate_batch)
-        db.execute(sql, (*candidate_batch, "2026-01-01"))
-        db.commit()
-
-        remaining = {row[0] for row in db.execute("SELECT job_id FROM mon_jdls").fetchall()}
-        assert remaining == set()
-
-    def test_mon_jdls_row_whose_new_parent_appears_between_select_and_delete_survives(self):
-        # A stronger TOCTOU case, specific to the orphan path: at SELECT
-        # time job_id=150 had NO job_info parent at all (a true orphan
-        # candidate). Between SELECT and DELETE, its parent row FINALLY
-        # lands (ingestion catches up) with a fresh last_update -- the row
-        # is no longer an orphan and is no longer old, so it must survive.
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE job_info (job_id INTEGER, last_update TEXT)")
-        db.execute("CREATE TABLE mon_jdls (job_id INTEGER)")
-        db.execute("INSERT INTO mon_jdls (job_id) VALUES (150)")
-        db.commit()
-        candidate_batch = [150]  # collected as an orphan (no job_info row existed yet)
-
-        # TOCTOU: the parent row appears after SELECT, before DELETE.
-        db.execute("INSERT INTO job_info (job_id, last_update) VALUES (150, '2030-01-01')")
-        db.commit()
-
-        sql = _sqlite_delete_sql(MON_JDLS_TABLE.delete_sql, candidate_batch)
-        db.execute(sql, (*candidate_batch, "2026-01-01"))
-        db.commit()
-
-        remaining = {row[0] for row in db.execute("SELECT job_id FROM mon_jdls").fetchall()}
-        assert remaining == {150}  # survives -- no longer an orphan, not old
-
-
-class TestTraceDeleteReassertsAgePredicateTOCTOU:
-    """Same N1 behavioral proof for `trace`, adapted for sqlite: sqlite has
-    no `to_timestamp()` builtin, so a Python-callable UDF standing in for
-    Postgres's `to_timestamp(x / 1000.0)` is registered for this test only
-    (returns the same epoch-seconds float `to_timestamp` would represent as
-    a comparable value; the cutoff is supplied as the equivalent epoch-
-    seconds float rather than a `timestamptz` literal). The SQL text
-    exercised is otherwise IDENTICAL to `TRACE_TABLE.delete_sql` -- same
-    convention as `_sqlite_delete_sql` above."""
-
-    def test_revived_trace_row_survives_the_delete(self):
-        db = sqlite3.connect(":memory:")
-        db.create_function("to_timestamp", 1, lambda x: x)  # identity: already epoch seconds
-        db.execute("CREATE TABLE trace (job_id INTEGER, laststatuschangetimestamp INTEGER)")
-        # 1_700_000_000_000 ms == 1_700_000_000 s, well before the cutoff.
-        db.execute(
-            "INSERT INTO trace (job_id, laststatuschangetimestamp) VALUES "
-            "(1, 1700000000000), (2, 1700000000000)"
-        )
-        db.commit()
-        candidate_batch = [1, 2]
-
-        # TOCTOU: job_id=1 revives to a timestamp AFTER the cutoff, between
-        # SELECT and DELETE.
-        db.execute(
-            "UPDATE trace SET laststatuschangetimestamp = 1900000000000 WHERE job_id = 1"
-        )
-        db.commit()
-
-        sql = _sqlite_delete_sql(TRACE_TABLE.delete_sql, candidate_batch)
-        cutoff_epoch_seconds = 1_800_000_000.0  # between the two values above
-        db.execute(sql, (*candidate_batch, cutoff_epoch_seconds))
-        db.commit()
-
-        remaining = {row[0] for row in db.execute("SELECT job_id FROM trace").fetchall()}
-        assert remaining == {1}
-        assert 2 not in remaining
-
-
-class TestTableRegistry:
-    """Per-table cutoff wiring documented in the brief's Context section."""
-
-    def test_tables_map_landing_to_correct_iceberg_identifiers(self):
-        mapping = {t.landing_table: t.iceberg_table for t in TABLES}
-        assert mapping == {
-            "job_info": "alice.job_info",
-            "trace": "alice.trace",
-            "mon_jdls": "alice.mon_jdls_parsed",  # dlt table_name mapping (pipeline.py)
-        }
-
-    def test_job_info_uses_naive_cutoff_on_its_own_last_update_column(self):
-        assert JOB_INFO_TABLE.cutoff_kind == "naive"
-        assert "last_update" in JOB_INFO_TABLE.age_sql
-
-    def test_trace_uses_aware_cutoff_on_its_own_epoch_ms_column(self):
-        # trace has NO last_update in production -- its own
-        # laststatuschangetimestamp (epoch MILLISECONDS, verified against
-        # both the live kind fixture and documented production convention;
-        # see retention.py's module docstring) is the age signal.
-        assert TRACE_TABLE.cutoff_kind == "aware"
-        assert "laststatuschangetimestamp" in TRACE_TABLE.age_sql
-        assert "1000" in TRACE_TABLE.age_sql  # ms -> s conversion
-
-    def test_mon_jdls_has_no_timestamp_of_its_own_and_joins_to_job_info(self):
-        # mon_jdls carries no timestamp column at all (production ground
-        # truth: job_id, lpmjobtypeid, full_jdl) -- age is derived via a
-        # join to job_info.last_update on job_id (documented choice).
-        assert MON_JDLS_TABLE.cutoff_kind == "naive"
-        assert "join" in MON_JDLS_TABLE.age_sql.lower()
-        assert "job_info" in MON_JDLS_TABLE.age_sql.lower()
-        assert "last_update" in MON_JDLS_TABLE.age_sql
-
-    def test_mon_jdls_join_is_a_left_join_with_an_orphan_escape_hatch(self):
-        # Fix 2 (review, important): a plain INNER JOIN makes a mon_jdls
-        # row permanently invisible to retention once its parent job_info
-        # row has already been retained (deleted) by an earlier run -- see
-        # TestMonJdlsOrphanEligibility below for the behavioral proof.
-        assert "left join" in MON_JDLS_TABLE.age_sql.lower()
-        assert "is null" in MON_JDLS_TABLE.age_sql.lower()
-
-
-class TestRetainTableComposesSelectAndClassify:
-    def test_retain_table_end_to_end_with_fakes(self):
-        rows = [(10,), (20,)]
-        conn = FakeSelectConnection(rows)
-        catalog = FakePresenceCatalog(present={10})
-        cutoffs = {"naive": datetime(2026, 1, 1), "aware": datetime(2026, 1, 1)}
-
-        result = retain_table(conn, catalog, JOB_INFO_TABLE, cutoffs)
-
-        assert result == TableResult(kept=1, deleted=1, unverified=1)
-
-
-class _FakeMultiTableCursor:
-    """Routes SELECT results by matching the landing-table name embedded
-    in the SQL text (each age_sql references its own FROM table by name);
-    behaves like FakeCursor for DELETEs. Distinguishes mon_jdls's join SQL
-    (which also contains the substring "job_info") by checking the more
-    specific table names first."""
-
-    _TABLE_NAME_PRIORITY = ("mon_jdls", "trace", "job_info")
-
-    def __init__(self, conn):
-        self._conn = conn
-        self.rowcount = 0
-        self._rows: list[tuple] = []
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def execute(self, sql, params):
-        self._conn.executed.append((sql, params))
-        if sql.strip().upper().startswith("SELECT MIN"):
-            return  # plausibility guard's aggregate query; fetchone() answers it
-        if sql.strip().upper().startswith("SELECT"):
-            for table_name in self._TABLE_NAME_PRIORITY:
-                if table_name in sql:
-                    self._rows = self._conn.rows_by_table.get(table_name, [])
-                    return
-            self._rows = []
-        else:
-            self.rowcount = len(params[0])
-
-    def fetchone(self):
-        return self._conn.trace_min_max
-
-    def fetchall(self):
-        return self._rows
-
-
-# A plausible (2020-2035) min/max pair -- the default for fakes that don't
-# care about the plausibility guard, so existing tests can construct
-# FakeMultiTableConnection without the guard ever aborting them.
-_SANE_TRACE_MIN_MAX = (
-    datetime(2026, 5, 1, tzinfo=timezone.utc),
-    datetime(2026, 6, 1, tzinfo=timezone.utc),
-)
-
-
-class FakeMultiTableConnection:
-    """Fake connection spanning all three landing tables, used ONLY to
-    assert cross-table operation ORDERING in run_retention_pass -- a
-    single-table fake can't exercise this (see the regression test
-    below)."""
-
-    def __init__(
-        self,
-        rows_by_table: dict[str, list[tuple]],
-        trace_min_max: tuple = _SANE_TRACE_MIN_MAX,
-    ):
-        self.rows_by_table = rows_by_table
-        self.trace_min_max = trace_min_max
-        self.executed: list[tuple] = []
-        self.commits = 0
-
-    def cursor(self):
-        return _FakeMultiTableCursor(self)
-
-    def commit(self):
-        self.commits += 1
-
-
-class TestRunRetentionPassTwoPhaseOrdering:
-    """Regression for the bug found on Task 4's first live nightly
-    CronWorkflow trigger: mon_jdls's age predicate JOINs to job_info.
-    last_update (mon_jdls has no timestamp of its own). Deleting job_info's
-    old rows before mon_jdls's SELECT ran made the join lose its basis --
-    mon_jdls's candidate set silently came back empty, and its equally-old
-    rows were never deleted (nor counted as kept/unverified). Two-phase
-    execution (collect every table's candidates, THEN delete) fixes this
-    regardless of table processing order."""
-
-    def test_all_tables_selected_before_any_table_is_deleted(self):
-        rows_by_table = {
-            "job_info": [(1,), (2,)],
-            "trace": [(1,), (2,)],
-            "mon_jdls": [(1,), (2,)],
-        }
-        conn = FakeMultiTableConnection(rows_by_table)
-        catalog = FakePresenceCatalog(present={1, 2})
-        cutoffs = {"naive": datetime(2026, 1, 1), "aware": datetime(2026, 1, 1)}
-
-        results = run_retention_pass(conn, catalog, cutoffs)
-
-        assert results["job_info"] == TableResult(kept=0, deleted=2, unverified=0)
-        assert results["trace"] == TableResult(kept=0, deleted=2, unverified=0)
-        assert results["mon_jdls"] == TableResult(kept=0, deleted=2, unverified=0)
-
-        # The first 3 executed statements are all SELECTs (one per table);
-        # no DELETE appears before every table's SELECT has run.
-        is_select = [sql.strip().upper().startswith("SELECT") for sql, _ in conn.executed]
-        assert is_select[:3] == [True, True, True]
-        assert False in is_select[3:]  # the DELETEs do eventually happen
-
-    def test_mon_jdls_join_still_finds_rows_after_job_info_rows_are_gone(self):
-        # The specific failure mode: mon_jdls's SELECT must be evaluated
-        # against job_info as it stood BEFORE this pass's deletes, not
-        # after -- simulated here by mon_jdls's fake rows being populated
-        # independently of job_info's fake rows (a real join would break
-        # if job_info's matching rows were deleted first; two-phase
-        # collection means that never happens within one pass).
-        rows_by_table = {
-            "job_info": [(1,)],
-            "trace": [],
-            "mon_jdls": [(1,)],
-        }
-        conn = FakeMultiTableConnection(rows_by_table)
-        catalog = FakePresenceCatalog(present={1})
-        cutoffs = {"naive": datetime(2026, 1, 1), "aware": datetime(2026, 1, 1)}
-
-        results = run_retention_pass(conn, catalog, cutoffs)
-
-        assert results["mon_jdls"] == TableResult(kept=0, deleted=1, unverified=0)
-
-
-class _SqliteCursorAdapter:
-    """Adapts a real sqlite3 cursor to retention.py's psycopg2-shaped
-    calling convention: `%s` paramstyle -> sqlite3's `?`, and
-    `job_id = ANY(%s)` (an array-membership DELETE parameter) -> an
-    `IN (?, ?, ...)` list of the SAME job_ids. Used ONLY by
-    TestRunRetentionPassDeleteOrdering below, which reproduces a REAL
-    cross-table interaction (job_info's own DELETE consuming rows that
-    mon_jdls's re-asserted DELETE subquery still needs to see) that none
-    of this file's other fakes can exercise -- a fake keyed by canned
-    per-table rows never actually mutates cross-table state the way a
-    real relational DELETE does."""
-
-    def __init__(self, raw_cursor):
-        self._raw = raw_cursor
-        self.rowcount = 0
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def execute(self, sql, params):
-        params = tuple(params)
-        if params and isinstance(params[0], (list, tuple)):
-            batch = params[0]
-            placeholders = ",".join("?" for _ in batch)
-            sql = sql.replace("job_id = ANY(%s)", f"job_id IN ({placeholders})", 1)
-            sql = sql.replace("%s", "?")
-            params = (*batch, *params[1:])
-        else:
-            sql = sql.replace("%s", "?")
-        self._raw.execute(sql, params)
-        self.rowcount = self._raw.rowcount
-
-    def fetchall(self):
-        return self._raw.fetchall()
-
-    def fetchone(self):
-        return self._raw.fetchone()
-
-
-class _SqliteConnectionAdapter:
-    """Wraps a real sqlite3 connection to match the `conn.cursor()`/
-    `conn.commit()` interface retention.py's functions call against a
-    psycopg2 connection."""
-
-    def __init__(self, raw_conn):
-        self._raw = raw_conn
-
-    def cursor(self):
-        return _SqliteCursorAdapter(self._raw.cursor())
-
-    def commit(self):
-        self._raw.commit()
-
-
-class TestRunRetentionPassDeleteOrdering:
-    """Regression, found LIVE (Plan 2 FINAL-review wave, first live nightly
-    trigger after landing N1's per-table DELETE re-assertion): re-asserting
-    mon_jdls's age predicate at DELETE time (N1) means its DELETE statement
-    re-queries job_info's CURRENT state via a subquery. `TABLES`' DECLARED
-    order is (job_info, trace, mon_jdls) -- if the delete LOOP just walked
-    `TABLES` in that order, job_info's own DELETE (first in that order)
-    would already have removed its old, verified rows by the time
-    mon_jdls's DELETE (last) ran its re-assertion subquery against
-    job_info. Those exact job_ids would then look ABSENT from job_info
-    (not "not old enough" -- genuinely gone), which the DELETE's re-
-    assertion can't distinguish from an already-orphaned row from an
-    EARLIER run -- and the bounded-orphan branch (N2) requires
-    `job_id < MIN(job_info.job_id)`, which is false for these job_ids
-    (job_info's surviving/young rows are NOT all numerically above them
-    in this fixture's data -- job_id and age are only loosely correlated).
-    Net effect: mon_jdls's DELETE matched zero of its own genuinely-old,
-    already-verified candidates -- a silent, total loss of mon_jdls
-    retention whenever job_info happens to run first.
-
-    Exercised against a REAL sqlite database (not a fake) because this bug
-    is specifically about one DELETE's real side effect on another
-    statement's live subquery -- exactly what a static per-table fake
-    cannot model."""
-
-    # job_id and age are DELIBERATELY NOT monotonically correlated here --
-    # matching hack/seed-fixture.sh's real fixture, where age derives from
-    # `gs % 30` (a wrapping remainder), not from `gs` (job_id) directly.
-    # OLD_JOB_IDS are scattered in the MIDDLE of the job_id range, with
-    # YOUNG survivors on BOTH sides (including job_id=1, the lowest of
-    # all) -- this is what makes the bug reproducible: if age correlated
-    # cleanly with job_id (e.g. "all low job_ids are old"), job_info's
-    # surviving MINIMUM job_id would shift safely above every deleted
-    # job_id after its own delete, and N2's orphan bound
-    # (`job_id < MIN(job_info.job_id)`) would accidentally still match --
-    # masking this exact bug, which is precisely what happened in this
-    # test's first draft.
-    _OLD_JOB_IDS = (10, 11, 12, 13, 14)
-    _YOUNG_JOB_IDS = (1, 2, 20, 21, 22)
+    def __init__(self, tables, meanwhile=None):
+        self.tables = tables
+        self.meanwhile = meanwhile
+        self.calls: list[tuple[str, list[int]]] = []
 
     @classmethod
-    def _build_db(cls):
-        db = sqlite3.connect(":memory:")
-        db.create_function("to_timestamp", 1, lambda x: x)  # trace stays empty; see below
-        db.execute("CREATE TABLE job_info (job_id INTEGER, last_update TEXT)")
-        db.execute("CREATE TABLE trace (job_id INTEGER, laststatuschangetimestamp INTEGER)")
-        db.execute("CREATE TABLE mon_jdls (job_id INTEGER)")
-        rows = [(jid, "2020-01-01") for jid in cls._OLD_JOB_IDS] + [
-            (jid, "2030-01-01") for jid in cls._YOUNG_JOB_IDS
-        ]
-        db.executemany("INSERT INTO job_info (job_id, last_update) VALUES (?, ?)", rows)
-        all_job_ids = cls._OLD_JOB_IDS + cls._YOUNG_JOB_IDS
-        db.executemany("INSERT INTO mon_jdls (job_id) VALUES (?)", [(jid,) for jid in all_job_ids])
-        db.commit()
-        return db
-
-    def test_mon_jdls_delete_still_removes_its_candidates_when_job_info_deletes_first(self):
-        db = self._build_db()
-        conn = _SqliteConnectionAdapter(db)
-        all_job_ids = set(self._OLD_JOB_IDS) | set(self._YOUNG_JOB_IDS)
-        catalog = FakePresenceCatalog(present=all_job_ids)  # everything verified
-        cutoffs = {"naive": datetime(2026, 1, 1), "aware": datetime(2026, 1, 1)}
-
-        results = run_retention_pass(conn, catalog, cutoffs)
-
-        assert results["job_info"] == TableResult(kept=0, deleted=5, unverified=0)
-        assert results["mon_jdls"] == TableResult(kept=0, deleted=5, unverified=0)
-
-        remaining_job_info = {r[0] for r in db.execute("SELECT job_id FROM job_info").fetchall()}
-        remaining_mon_jdls = {r[0] for r in db.execute("SELECT job_id FROM mon_jdls").fetchall()}
-        assert remaining_job_info == set(self._YOUNG_JOB_IDS)
-        assert remaining_mon_jdls == set(self._YOUNG_JOB_IDS)
-
-
-class TestMonJdlsOrphanEligibility:
-    """Fix 2 (review, important): the pre-fix INNER JOIN made a landing
-    mon_jdls row permanently un-collectible once its parent job_info row
-    had already been retained (deleted) by an *earlier* run -- flagged as
-    Concern #2 in task-4-report.md. LEFT JOIN + `OR j.job_id IS NULL`
-    (`_MON_JDLS_AGE_SQL`, via `MON_JDLS_TABLE.age_sql`) makes an orphaned
-    row (job_id absent from job_info entirely) eligible again.
-
-    Executed against a real in-memory sqlite database rather than only
-    asserted structurally against the SQL text -- sqlite's JOIN semantics
-    match Postgres's closely enough for this predicate (no Postgres-only
-    functions used) to prove the actual behavior. psycopg2's `%s`
-    paramstyle is swapped for sqlite3's `?` only for this in-process
-    check; the SQL string exercised is otherwise IDENTICAL to
-    `MON_JDLS_TABLE.age_sql`.
-    """
-
-    def test_orphaned_mon_jdls_row_is_eligible_when_parent_job_info_is_gone(self):
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE job_info (job_id INTEGER, last_update TEXT)")
-        db.execute("CREATE TABLE mon_jdls (job_id INTEGER)")
-        # job_id=1: parent job_info row already retained (deleted) by an
-        #   earlier run -- orphaned; must now be eligible (the fix).
-        # job_id=2: parent still present and old -- ordinary eligible case.
-        # job_id=3: parent still present but young -- must stay ineligible.
-        db.execute("INSERT INTO mon_jdls (job_id) VALUES (1), (2), (3)")
-        db.execute(
-            "INSERT INTO job_info (job_id, last_update) VALUES (2, '2020-01-01'), (3, '2030-01-01')"
+    def copy_of(cls, landing, meanwhile=None):
+        by_job = lambda rows: {row["job_id"]: [row] for row in rows}  # noqa: E731
+        return cls(
+            {
+                "job_info": by_job(landing.dicts("SELECT * FROM job_info")),
+                "trace": by_job(landing.dicts("SELECT * FROM trace")),
+                "mon_jdls": by_job(served_jdl(r) for r in landing.dicts("SELECT * FROM mon_jdls ORDER BY seq")),
+            },
+            meanwhile,
         )
-        db.commit()
 
-        sqlite_sql = MON_JDLS_TABLE.age_sql.replace("%s", "?")
-        rows = db.execute(sqlite_sql, ("2026-01-01",)).fetchall()
-        candidate_job_ids = {row[0] for row in rows}
-
-        assert candidate_job_ids == {1, 2}
-        assert 3 not in candidate_job_ids
-
-    def test_inner_join_regression_baseline_would_hide_the_orphan_forever(self):
-        # Documents WHY the fix is needed: the pre-fix INNER JOIN form
-        # silently drops job_id=1 (no job_info row at all) from every
-        # candidate set, permanently.
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE job_info (job_id INTEGER, last_update TEXT)")
-        db.execute("CREATE TABLE mon_jdls (job_id INTEGER)")
-        db.execute("INSERT INTO mon_jdls (job_id) VALUES (1), (2)")
-        db.execute("INSERT INTO job_info (job_id, last_update) VALUES (2, '2020-01-01')")
-        db.commit()
-
-        pre_fix_inner_join_sql = (
-            "SELECT DISTINCT m.job_id FROM mon_jdls m "
-            "JOIN job_info j ON j.job_id = m.job_id "
-            "WHERE j.last_update < ?"
-        )
-        rows = db.execute(pre_fix_inner_join_sql, ("2026-01-01",)).fetchall()
-        assert {row[0] for row in rows} == {2}  # orphan (1) invisible -- the bug
+    def rows(self, landing_table, job_ids):
+        self.calls.append((landing_table, list(job_ids)))
+        if landing_table == "mon_jdls" and self.meanwhile:
+            meanwhile, self.meanwhile = self.meanwhile, None
+            meanwhile()
+        return {j: self.tables[landing_table][j] for j in job_ids if j in self.tables[landing_table]}
 
 
-class TestMonJdlsOrphanEligibilityBounded:
-    """N2 (review important): the pre-fix `OR j.job_id IS NULL` escape
-    hatch made ANY orphaned mon_jdls row an instant candidate, including
-    one whose parent hasn't landed YET -- a brand-new mon_jdls row racing
-    ahead of its own job_info insert during normal ingestion looks
-    identical, at the SQL level, to a row whose parent was genuinely
-    retained away by an earlier run. Bound: an orphan is only eligible
-    when `m.job_id < (SELECT COALESCE(MIN(job_id), 0) FROM job_info)` --
-    parents truly retained away are always numerically below the oldest
-    surviving job_info row, since job_id is monotonically increasing in
-    the source system (pipeline.py's module docstring).
-
-    Same sqlite-execution convention as TestMonJdlsOrphanEligibility
-    above: the SQL string exercised is IDENTICAL to `MON_JDLS_TABLE.age_sql`
-    apart from the `%s` -> `?` paramstyle swap.
-    """
-
-    def test_new_orphan_above_the_min_survivor_is_not_a_candidate(self):
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE job_info (job_id INTEGER, last_update TEXT)")
-        db.execute("CREATE TABLE mon_jdls (job_id INTEGER)")
-        # job_info's oldest surviving row is job_id=100 (older ones already
-        # retained by prior runs). mon_jdls job_id=150 has no job_info
-        # parent YET (e.g. still mid-ingest, parent insert hasn't landed)
-        # but 150 > MIN(job_id)=100 -- must NOT be retention-eligible.
-        db.execute("INSERT INTO job_info (job_id, last_update) VALUES (100, '2030-01-01')")
-        db.execute("INSERT INTO mon_jdls (job_id) VALUES (150)")
-        db.commit()
-
-        sqlite_sql = MON_JDLS_TABLE.age_sql.replace("%s", "?")
-        rows = db.execute(sqlite_sql, ("2026-01-01",)).fetchall()
-
-        assert {row[0] for row in rows} == set()
-
-    def test_old_orphan_below_the_min_survivor_is_a_candidate(self):
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE job_info (job_id INTEGER, last_update TEXT)")
-        db.execute("CREATE TABLE mon_jdls (job_id INTEGER)")
-        db.execute("INSERT INTO job_info (job_id, last_update) VALUES (100, '2030-01-01')")
-        db.execute("INSERT INTO mon_jdls (job_id) VALUES (50)")
-        db.commit()
-
-        sqlite_sql = MON_JDLS_TABLE.age_sql.replace("%s", "?")
-        rows = db.execute(sqlite_sql, ("2026-01-01",)).fetchall()
-
-        assert {row[0] for row in rows} == {50}
-
-    def test_empty_job_info_table_treats_the_minimum_as_zero_not_null(self):
-        # COALESCE(MIN(job_id), 0): an empty job_info table (e.g. right
-        # after a from-scratch reset) must not leave the bound as NULL,
-        # which would make `m.job_id < NULL` false for every row via SQL's
-        # three-valued logic -- COALESCE pins the floor at 0 instead, so
-        # nothing is spuriously treated as "below the minimum survivor"
-        # before job_info has any rows at all.
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE job_info (job_id INTEGER, last_update TEXT)")
-        db.execute("CREATE TABLE mon_jdls (job_id INTEGER)")
-        db.execute("INSERT INTO mon_jdls (job_id) VALUES (1)")
-        db.commit()
-
-        sqlite_sql = MON_JDLS_TABLE.age_sql.replace("%s", "?")
-        rows = db.execute(sqlite_sql, ("2026-01-01",)).fetchall()
-
-        assert {row[0] for row in rows} == set()
+@pytest.fixture
+def conn(landing):
+    """What run() uses: an ordinary connection, NOT in autocommit mode."""
+    connection = landing.connect()
+    connection.autocommit = False
+    yield connection
+    connection.close()
 
 
-class FakePlausibilityCursor:
-    def __init__(self, conn):
-        self._conn = conn
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def execute(self, sql, params):
-        self._conn.executed.append((sql, params))
-
-    def fetchone(self):
-        return self._conn.trace_min_max
+def left(landing) -> dict[str, list[int]]:
+    return {
+        table: [r[0] for r in landing.rows(f"SELECT job_id FROM {table} ORDER BY job_id")]
+        for table in ("job_info", "trace", "mon_jdls")
+    }
 
 
-class FakePlausibilityConnection:
-    """Fake connection for check_trace_plausibility: cursor().fetchone()
-    returns a canned (min, max) tuple regardless of the real SQL text (no
-    real DB available -- same convention as this file's other fakes)."""
+def everywhere(*job_ids) -> dict[str, list[int]]:
+    return {table: list(job_ids) for table in ("job_info", "trace", "mon_jdls")}
 
-    def __init__(self, trace_min_max):
-        self.trace_min_max = trace_min_max
-        self.executed: list[tuple] = []
 
-    def cursor(self):
-        return FakePlausibilityCursor(self)
+class TestWhatTheLakeHoldsIsDeleted:
+    def test_old_and_identical_in_the_lake_is_deleted(self, landing, conn):
+        for job_id in (1, 2, 3):
+            add_job(landing, job_id)
+
+        results = run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert results == {t: TableResult(kept=0, deleted=3, unverified=0) for t in results}
+        assert left(landing) == everywhere()
+
+    def test_young_jobs_are_untouched_and_the_lake_is_not_even_asked(self, landing, conn):
+        add_job(landing, 1, YOUNG)
+        lake = FakeLake.copy_of(landing)
+
+        results = run_retention_pass(conn, lake, CUTOFFS)
+
+        assert results == {t: TableResult(kept=0, deleted=0, unverified=0) for t in results}
+        assert left(landing) == everywhere(1)
+        assert lake.calls == []
+
+    @pytest.mark.parametrize("table", ["job_info", "trace", "mon_jdls"])
+    def test_a_row_missing_from_the_lake_keeps_the_whole_job(self, landing, conn, caplog, table):
+        add_job(landing, 1)
+        add_job(landing, 2)
+        lake = FakeLake.copy_of(landing)
+        del lake.tables[table][1]
+
+        with caplog.at_level(logging.WARNING):
+            results = run_retention_pass(conn, lake, CUTOFFS)
+
+        assert left(landing) == everywhere(1)  # and job 2 is gone
+        assert {t: r.unverified for t, r in results.items()} == {
+            t: int(t == table) for t in ("job_info", "trace", "mon_jdls")
+        }
+        assert all((r.kept, r.deleted) == (1, 1) for r in results.values())
+        assert "1 not in the lake" in caplog.text and "unverified" in caplog.text
+
+    def test_final_status_that_never_reached_the_lake_keeps_the_job(self, landing, conn, caplog):
+        # The bug this module had: the ID was in the lake, so the row with the
+        # final status was deleted while the lake said RUNNING.
+        add_job(landing, 1, status="RUNNING")
+        lake = FakeLake.copy_of(landing)
+        landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id = 1")
+
+        with caplog.at_level(logging.WARNING):
+            results = run_retention_pass(conn, lake, CUTOFFS)
+
+        assert left(landing) == everywhere(1)
+        assert results["job_info"].unverified == 1
+        assert "1 differs in status" in caplog.text
+
+    def test_two_lake_rows_for_one_job_prove_nothing(self, landing, conn):
+        add_job(landing, 1)
+        lake = FakeLake.copy_of(landing)
+        lake.tables["job_info"][1] *= 2
+
+        run_retention_pass(conn, lake, CUTOFFS)
+
+        assert left(landing) == everywhere(1)
+
+    def test_jobs_without_a_trace_or_a_jdl_are_deleted_too(self, landing, conn):
+        add_job(landing, 1, trace_time=False)
+        add_job(landing, 2, jdls=())
+
+        run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing) == everywhere()
+
+    def test_log_names_columns_never_values(self, landing, conn, caplog):
+        add_job(landing, 1, jdls=('{\\"User\\": \\"somebody\\"}',))
+        lake = FakeLake.copy_of(landing)
+        lake.tables["mon_jdls"][1][0]["jdl__user"] = "somebody else"
+
+        with caplog.at_level(logging.DEBUG):
+            run_retention_pass(conn, lake, CUTOFFS)
+
+        assert "differs in jdl__user" in caplog.text
+        assert "somebody" not in caplog.text
+
+
+class TestAge:
+    def test_trace_timestamp_is_epoch_milliseconds(self, landing, conn):
+        add_job(landing, 1, trace_time=CUTOFF - timedelta(minutes=1))
+        add_job(landing, 2, trace_time=CUTOFF + timedelta(minutes=1))
+
+        assert select_old_job_ids(conn, CUTOFFS) == [1]
+
+    def test_boundary_is_strict(self, landing, conn):
+        add_job(landing, 1, CUTOFF)
+        add_job(landing, 2, CUTOFF - timedelta(microseconds=1), trace_time=False)
+
+        assert select_old_job_ids(conn, CUTOFFS) == [2]
+
+    def test_trace_without_a_timestamp_goes_by_its_job(self, landing, conn):
+        add_job(landing, 1, trace_time=None)
+        add_job(landing, 2, YOUNG, trace_time=None)
+
+        run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing) == everywhere(2)
+
+    def test_old_trace_of_a_job_that_is_active_again_stays(self, landing, conn):
+        add_job(landing, 1, YOUNG, trace_time=OLD)
+
+        run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing) == everywhere(1)
+
+    def test_job_ids_need_not_follow_time(self, landing, conn):
+        # Found live in July: with old jobs in the MIDDLE of the job_id range,
+        # deleting job_info first made mon_jdls lose sight of its own rows.
+        old, young = (10, 11, 12, 13, 14), (1, 2, 20, 21, 22)
+        for job_id in old:
+            add_job(landing, job_id)
+        for job_id in young:
+            add_job(landing, job_id, YOUNG)
+
+        results = run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert results == {t: TableResult(kept=0, deleted=5, unverified=0) for t in results}
+        assert left(landing) == everywhere(*young)
+
+
+class TestRowsWithoutAJob:
+    """A JDL (or an undated trace) without a job_info row: old only below every
+    job_id still there (final-review N2)."""
+
+    def test_jdl_whose_job_was_retained_away_is_deleted(self, landing, conn):
+        add_job(landing, 100, YOUNG)
+        add_jdl(landing, 50)
+        add_trace(landing, 51, None)
+
+        run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing) == everywhere(100)
+
+    def test_jdl_whose_job_has_not_arrived_yet_stays(self, landing, conn):
+        add_job(landing, 100, YOUNG)
+        add_jdl(landing, 150)
+        add_trace(landing, 151, None)
+        # an old trace does not make the JDL beside it old
+        add_jdl(landing, 152)
+        add_trace(landing, 152, OLD)
+
+        assert select_old_job_ids(conn, CUTOFFS) == []
+
+    def test_empty_job_info_makes_nothing_old(self, landing, conn):
+        add_jdl(landing, 1)
+
+        assert select_old_job_ids(conn, CUTOFFS) == []
+
+    def test_a_job_that_is_held_for_ever_does_not_hold_the_orphans(self, landing, conn):
+        add_job(landing, 10)
+        add_job(landing, 100, YOUNG)
+        add_jdl(landing, 50)
+        lake = FakeLake.copy_of(landing)
+        lake.tables["job_info"][10][0]["status"] = "other"
+
+        run_retention_pass(conn, lake, CUTOFFS)
+
+        assert left(landing) == {"job_info": [10, 100], "trace": [10, 100], "mon_jdls": [10, 100]}
+
+    def test_trace_goes_by_its_own_timestamp(self, landing, conn):
+        add_job(landing, 100, YOUNG)
+        add_trace(landing, 150, OLD)
+        add_trace(landing, 151, YOUNG)
+
+        assert select_old_job_ids(conn, CUTOFFS) == [150]
+
+
+class TestWrittenBetweenComparisonAndDelete:
+    """final-review N1 (TOCTOU): what changes after it was compared is not what
+    was compared, and stays."""
+
+    def run(self, landing, conn, meanwhile):
+        return run_retention_pass(conn, FakeLake.copy_of(landing, meanwhile), CUTOFFS)
+
+    def test_job_that_comes_back_keeps_all_its_rows(self, landing, conn):
+        add_job(landing, 1)
+        add_job(landing, 2)
+
+        self.run(landing, conn, lambda: landing.execute(
+            "insert into job_info (job_id, site) values (1, 'CERN') "
+            "on conflict (job_id) do update set last_update=now()"
+        ))
+
+        assert left(landing) == everywhere(1)
+
+    def test_status_that_arrives_late_keeps_all_rows(self, landing, conn):
+        # last_update does not move, so the age alone would not notice.
+        add_job(landing, 1, status="RUNNING")
+
+        self.run(landing, conn, lambda: landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id = 1"))
+
+        assert left(landing) == everywhere(1)
+        assert landing.rows("SELECT status FROM job_info") == [("DONE",)]
+
+    def test_changed_trace_keeps_the_whole_job(self, landing, conn):
+        add_job(landing, 1)
+        add_job(landing, 2)
+
+        self.run(landing, conn, lambda: landing.execute("UPDATE trace SET host = 'other' WHERE job_id = 1"))
+
+        assert left(landing) == everywhere(1)
+
+    def test_another_jdl_copy_keeps_the_whole_job(self, landing, conn):
+        add_job(landing, 1)
+        add_job(landing, 2)
+
+        self.run(landing, conn, lambda: add_jdl(landing, 1, '{\\"TTL\\": \\"7\\"}'))
+
+        assert left(landing) == {"job_info": [1], "trace": [1], "mon_jdls": [1, 1]}
+
+    def test_job_that_comes_back_while_its_rows_are_read_is_not_a_complaint(self, landing, conn, monkeypatch):
+        """Its job_info row is read as old, and its new JDL a moment later."""
+        add_job(landing, 1)
+        add_job(landing, 2, jdls=())
+        lake = FakeLake.copy_of(landing)
+        read = retention._landing_rows
+
+        def comes_back_after_job_info(conn_, table, job_ids):
+            rows = read(conn_, table, job_ids)
+            if table == "job_info":
+                landing.execute("UPDATE job_info SET last_update = %s WHERE job_id = 2", (NOW,))
+                add_jdl(landing, 2)
+            return rows
+
+        monkeypatch.setattr(retention, "_landing_rows", comes_back_after_job_info)
+        results = run_retention_pass(conn, lake, CUTOFFS)
+
+        assert sum(r.unverified for r in results.values()) == 0
+        assert left(landing) == everywhere(2)
+
+    def test_a_collector_that_does_not_stop_writing(self, landing, conn, monkeypatch):
+        """Real concurrency: old jobs come back, at any moment of any batch, in
+        a transaction of their own. Each one either keeps all its rows or had
+        lost all of them before it came back, and no event is ever lost."""
+        monkeypatch.setattr(retention, "BATCH_SIZE", 10)
+        jobs = range(1, 601)
+        for job_id in jobs:
+            add_job(landing, job_id)
+        lake = FakeLake.copy_of(landing)
+        came_back, stop = [], threading.Event()
+
+        def collector():
+            rng = random.Random(5)
+            with contextlib.closing(landing.connect()) as writer, writer.cursor() as cur:
+                while not stop.is_set():
+                    job_id = rng.choice(jobs)
+                    cur.execute(
+                        "insert into job_info (job_id, site) values (%s, 'CERN') "
+                        "on conflict (job_id) do update set last_update=now()",
+                        (job_id,),
+                    )
+                    came_back.append(job_id)
+
+        writer = threading.Thread(target=collector)
+        writer.start()
+        try:
+            results = run_retention_pass(conn, lake, CUTOFFS)
+        finally:
+            stop.set()
+            writer.join()
+
+        assert sum(r.unverified for r in results.values()) == 0
+        rows = left(landing)
+        assert set(rows["job_info"]) == set(came_back)
+        assert rows["trace"] == rows["mon_jdls"]  # together or not at all
+        kept, lost = set(rows["trace"]), set(came_back) - set(rows["trace"])
+        assert kept and lost  # both happened, or this test proves nothing
+        bare = landing.rows("SELECT job_id FROM job_info WHERE status IS NULL")
+        assert {job_id for (job_id,) in bare} == lost
+
+    def test_job_that_comes_back_before_its_batch_is_not_a_complaint(self, landing, conn, monkeypatch):
+        """Selected as old, active again by the time its batch is read: it is
+        no longer old, and there is nothing to verify or to alert about."""
+        for job_id in (1, 2, 3):
+            add_job(landing, job_id)
+        add_job(landing, 4, trace_time=False)
+        lake = FakeLake.copy_of(landing)
+        select = retention.select_old_job_ids
+
+        def then_two_come_back(*args):
+            selected = select(*args)
+            landing.execute("UPDATE job_info SET last_update = %s WHERE job_id = 2", (NOW,))
+            landing.execute("DELETE FROM job_info WHERE job_id = 3")
+            landing.execute("INSERT INTO job_info (job_id, site) VALUES (3, 'CERN')")
+            add_trace(landing, 4, NOW)
+            return selected
+
+        monkeypatch.setattr(retention, "select_old_job_ids", then_two_come_back)
+        results = run_retention_pass(conn, lake, CUTOFFS)
+
+        assert sum(r.unverified for r in results.values()) == 0
+        assert left(landing)["job_info"] == [2, 3, 4]
+
+    def test_job_row_that_appears_for_an_orphan_keeps_it(self, landing, conn):
+        add_job(landing, 100, YOUNG)
+        add_jdl(landing, 50)
+        add_trace(landing, 50, OLD)
+
+        self.run(landing, conn, lambda: landing.execute("INSERT INTO job_info (job_id, site) VALUES (50, 'CERN')"))
+
+        assert left(landing) == everywhere(50, 100)
+
+
+class TestSeveralJdlsOfOneJob:
+    FIRST, LAST = '{\\"TTL\\": \\"1\\"}', '{\\"TTL\\": \\"2\\"}'
+
+    def test_the_last_one_counts_and_all_are_deleted(self, landing, conn, caplog):
+        add_job(landing, 1, jdls=(self.FIRST, self.LAST))
+        lake = FakeLake.copy_of(landing)
+        assert lake.tables["mon_jdls"][1][0]["jdl__ttl"] == "2"
+
+        with caplog.at_level(logging.WARNING):
+            results = run_retention_pass(conn, lake, CUTOFFS)
+
+        assert left(landing) == everywhere()
+        assert results["mon_jdls"] == TableResult(kept=0, deleted=2, unverified=0)
+        assert "older, different JDL" in caplog.text
+
+    def test_a_lake_that_holds_the_first_one_keeps_the_job(self, landing, conn):
+        add_job(landing, 1, jdls=(self.FIRST, self.LAST))
+        lake = FakeLake.copy_of(landing)
+        lake.tables["mon_jdls"][1][0]["jdl__ttl"] = "1"
+
+        run_retention_pass(conn, lake, CUTOFFS)
+
+        assert left(landing) == {"job_info": [1], "trace": [1], "mon_jdls": [1, 1]}
+
+    def test_last_means_written_last_not_stored_last(self, landing, conn):
+        # Space freed by a delete is reused: the newer copy can sit in front.
+        for job_id in range(1000, 1200):
+            add_jdl(landing, job_id)
+        add_job(landing, 1, jdls=(self.FIRST,))
+        landing.execute("DELETE FROM mon_jdls WHERE job_id >= 1000")
+        landing.execute("VACUUM (TRUNCATE false) mon_jdls")
+        add_jdl(landing, 1, self.LAST)
+        in_storage_order = [r[0] for r in landing.rows("SELECT full_jdl FROM mon_jdls ORDER BY ctid")]
+        assert in_storage_order == [self.LAST, self.FIRST]  # or this test proves nothing
+
+        rows = retention._landing_rows(conn, "mon_jdls", [1])[1]
+
+        assert [r["full_jdl"] for r in rows] == [self.LAST, self.FIRST]
+
+
+class TestBatches:
+    def test_batches_are_small_enough_for_the_pods_memory(self):
+        # Measured with 8 KB JDLs: see BATCH_SIZE.
+        assert retention.BATCH_SIZE == 2_000
+
+    def test_each_batch_is_its_own_transaction(self, landing, conn, monkeypatch):
+        monkeypatch.setattr(retention, "BATCH_SIZE", 2)
+        for job_id in (1, 2, 3, 4, 5):
+            add_job(landing, job_id)
+        lake = FakeLake.copy_of(landing)
+        rows = lake.rows
+
+        def fails_in_the_second_batch(table, job_ids):
+            if 3 in job_ids:
+                raise ConnectionError("lake gone")
+            return rows(table, job_ids)
+
+        lake.rows = fails_in_the_second_batch
+        with pytest.raises(ConnectionError):
+            run_retention_pass(conn, lake, CUTOFFS)
+
+        assert left(landing) == everywhere(3, 4, 5)
 
 
 class TestTracePlausibilityGuard:
-    """Fix 1c (review, critical): before ANY delete runs against `trace`,
-    sanity-check that laststatuschangetimestamp/1000.0 (this module's
-    ms->s conversion) decodes to timestamps inside a plausible calendar
-    window. Defense against a FUTURE unit-convention drift (e.g. a
-    fixture/migration regression reintroducing epoch seconds, or
-    production silently changing convention) silently mass-deleting rows
-    under a wrong divisor: seconds misread as milliseconds decode to a
-    1970-ish date, comfortably outside [2020-01-01, 2035-01-01)."""
+    """review Fix 1c: seconds read as milliseconds decode to 1970, and every
+    trace would look old. One bad row must not stop retention, and must not be
+    deleted either; a change of unit must stop it."""
 
-    def test_implausible_1970_scale_timestamps_abort(self):
-        conn = FakePlausibilityConnection(
-            (
-                datetime(1970, 1, 21, tzinfo=timezone.utc),
-                datetime(1970, 7, 1, tzinfo=timezone.utc),
-            )
+    def to_seconds(self, landing, *job_ids):
+        landing.execute(
+            "UPDATE trace SET laststatuschangetimestamp = laststatuschangetimestamp / 1000 WHERE job_id = ANY(%s)",
+            (list(job_ids),),
         )
-        with pytest.raises(
-            RetentionAbortError, match="RETENTION ABORT: implausible trace timestamps"
-        ):
-            check_trace_plausibility(conn, [1, 2, 3])
 
-    def test_sane_timestamps_pass_the_guard_without_raising(self):
-        conn = FakePlausibilityConnection(
-            (
-                datetime(2026, 5, 1, tzinfo=timezone.utc),
-                datetime(2026, 7, 1, tzinfo=timezone.utc),
-            )
+    @pytest.mark.parametrize("timestamp", [0, -1, 1_790_000_000, 1_790_000_000_000_000, 2**63 - 1])
+    def test_one_bad_timestamp_holds_its_own_job_only(self, landing, conn, caplog, timestamp):
+        for job_id in (1, 2, 3):
+            add_job(landing, job_id)
+        landing.execute("UPDATE trace SET laststatuschangetimestamp = %s WHERE job_id = 2", (timestamp,))
+
+        with caplog.at_level(logging.WARNING):
+            results = run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing) == everywhere(2)
+        assert results["trace"] == TableResult(kept=1, deleted=2, unverified=1)
+        assert "2 implausible timestamp" in caplog.text
+
+    def test_a_few_bad_ones_never_become_an_abort(self, landing, conn):
+        for job_id in range(1, 41):
+            add_job(landing, job_id, OLD if job_id < 10 else YOUNG)
+        self.to_seconds(landing, *range(1, 10))  # 9 of 40: many, but fewer than 10
+
+        run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing)["trace"] == list(range(1, 41))
+
+    def test_change_of_unit_aborts_before_anything_is_deleted(self, landing, conn):
+        """It shows in the young jobs first, days before one of them is old."""
+        for job_id in range(1, 101):
+            add_job(landing, job_id, OLD if job_id < 50 else YOUNG)
+        for job_id in range(101, 111):
+            add_job(landing, job_id, YOUNG)
+        self.to_seconds(landing, *range(101, 111))
+
+        with pytest.raises(RetentionAbortError, match="RETENTION ABORT: implausible trace timestamps"):
+            run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing) == everywhere(*range(1, 111))
+
+    def test_before_it_shows_in_the_numbers_nothing_wrong_is_deleted(self, landing, conn):
+        """First hours after a change of unit: too few rows to abort, each one
+        held by itself, whatever its real age."""
+        for job_id in range(1, 301):
+            add_job(landing, job_id)
+        self.to_seconds(landing, *range(1, 11))
+
+        run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing) == everywhere(*range(1, 11))
+
+    def test_held_jobs_never_add_up_to_an_abort(self, landing, conn):
+        """Bad rows that nobody has decided about, collected over months, next
+        to little traffic."""
+        for job_id in range(1, 41):
+            add_job(landing, job_id, OLD if job_id <= 30 else YOUNG)
+        self.to_seconds(landing, *range(1, 21))
+
+        run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing) == everywhere(*range(1, 21), *range(31, 41))
+
+    def test_no_traces_nothing_to_check(self, conn):
+        retention.check_trace_plausibility(conn, CUTOFFS)  # must not raise
+
+    def test_lower_bound_is_plausible_upper_bound_is_not(self):
+        inside = [PLAUSIBLE_MIN, PLAUSIBLE_MAX - timedelta(milliseconds=1)]
+        outside = [PLAUSIBLE_MIN - timedelta(milliseconds=1), PLAUSIBLE_MAX]
+        assert all(retention.is_plausible(ms(m.replace(tzinfo=None))) for m in inside)
+        assert not any(retention.is_plausible(ms(m.replace(tzinfo=None))) for m in outside)
+
+    def test_run_prints_the_abort_and_exits_1(self, landing, monkeypatch, capsys):
+        for job_id in range(20):
+            add_job(landing, job_id, YOUNG)
+        self.to_seconds(landing, *range(20))
+        monkeypatch.setattr(retention, "load_iceberg_catalog", lambda env: None)
+        monkeypatch.setattr(retention, "_now", lambda: NOW.replace(tzinfo=timezone.utc))
+
+        assert retention.run(landing.env) == 1
+        assert "RETENTION ABORT: implausible trace timestamps" in capsys.readouterr().out
+
+
+class TestSqlDiscipline:
+    """No value is ever formatted into SQL ("that's a gen-1 disease")."""
+
+    @pytest.mark.parametrize(
+        "sql", [retention._OLD_JOBS_SQL, *retention._ROWS_SQL.values(), *retention._DELETE_SQL.values()]
+    )
+    def test_statements_are_fixed_and_parameterized(self, sql):
+        assert "%" in sql and "{" not in sql and "}" not in sql
+
+    @pytest.mark.parametrize("table", ["job_info", "trace", "mon_jdls"])
+    def test_every_delete_names_the_row_version_it_compared(self, table):
+        assert "d.ctid = v.c AND d.xmin = v.x" in retention._DELETE_SQL[table]
+
+
+class TestJobInfoDifferences:
+    ROW = dict(
+        job_id=1, jdl_set=True, trace_set=True, status="DONE", job_submit_timestamp=5, last_update=OLD, site="CERN"
+    )
+
+    @pytest.mark.parametrize(
+        "column, lake_value",
+        [
+            ("status", "RUNNING"),
+            ("status", None),
+            ("job_submit_timestamp", None),
+            ("jdl_set", False),
+            ("trace_set", None),
+            ("last_update", OLD - timedelta(microseconds=1)),
+            ("last_update", None),
+            ("site", "GSI"),
+        ],
+    )
+    def test_any_difference_counts(self, column, lake_value):
+        assert job_info_differences(self.ROW, {**self.ROW, column: lake_value}) == [column]
+
+    def test_what_was_not_fetched_again_may_be_filled_in_the_lake(self):
+        bare = {**self.ROW, "status": None, "job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
+        assert job_info_differences(bare, self.ROW) == []
+        assert job_info_differences(self.ROW, bare) != []
+
+    EARLIER, LATER = OLD - timedelta(minutes=1), OLD + timedelta(minutes=1)
+
+    @pytest.mark.parametrize(
+        "landing, lake, differences",
+        [
+            # DONE is the end, whatever PostgreSQL says and whenever.
+            (("RUNNING", OLD), ("DONE", OLD), []),
+            (("RUNNING", EARLIER), ("DONE", OLD), []),
+            (("KILLED", OLD), ("DONE", OLD), []),
+            (("RUNNING", LATER), ("DONE", OLD), ["last_update"]),
+            (("DONE", OLD), ("RUNNING", OLD), ["status"]),
+            (("DONE", OLD), ("KILLED", OLD), ["status"]),
+            # No status is no news.
+            ((None, OLD), ("ERROR_E", OLD), []),
+            ((None, EARLIER), ("DONE", OLD), []),
+            # Between any two others nothing shows which one is later.
+            (("ZOMBIE", OLD), ("ERROR_E", OLD), ["status"]),
+            (("RUNNING", EARLIER), ("KILLED", OLD), ["status"]),
+            (("RUNNING", LATER), ("KILLED", OLD), ["status", "last_update"]),
+            (("ERROR_V", OLD), ("KILLED", OLD), ["status"]),
+            (("DONE_WARN", OLD), (None, OLD), ["status"]),
+        ],
+    )
+    def test_when_the_lake_knows_more(self, landing, lake, differences):
+        ours = {**self.ROW, "status": landing[0], "last_update": landing[1]}
+        theirs = {**self.ROW, "status": lake[0], "last_update": lake[1]}
+        assert job_info_differences(ours, theirs) == differences
+
+    def test_a_column_the_lake_does_not_have(self):
+        assert job_info_differences({**self.ROW, "new_column": 1}, self.ROW) == ["new_column"]
+
+
+class TestTraceDifferences:
+    ROW = dict(job_id=1, cputime=Decimal("97.531250"), host="wn1", maxrss=None)
+
+    def test_equal(self):
+        assert trace_differences(self.ROW, {**self.ROW, "cputime": Decimal("97.5312500000")}) == []
+
+    @pytest.mark.parametrize("column, value", [("host", None), ("maxrss", 5), ("cputime", Decimal("97.53125001"))])
+    def test_any_difference_counts_nulls_included(self, column, value):
+        assert trace_differences(self.ROW, {**self.ROW, column: value}) == [column]
+
+    @pytest.mark.parametrize(
+        "number, served, wrong",
+        [
+            ("0.12345678901234567", "0.1234567890", "0.1234567891"),
+            ("-0.00000000005", "-0.0000000001", "0"),  # rounds away from zero, as PostgreSQL does
+            ("99999999999999999.99999999994", "99999999999999999.9999999999", "100000000000000000"),
+        ],
+    )
+    def test_digits_beyond_the_lakes_ten_are_rounded(self, number, served, wrong):
+        assert trace_differences({"cputime": Decimal(number)}, {"cputime": Decimal(served)}) == []
+        assert trace_differences({"cputime": Decimal(number)}, {"cputime": Decimal(wrong)}) == ["cputime"]
+
+    @pytest.mark.parametrize("mangled", [1, 1.0, True, "1"])
+    def test_a_number_that_is_no_longer_a_decimal(self, mangled):
+        assert trace_differences({"cputime": Decimal("1")}, {"cputime": mangled}) == ["cputime"]
+
+    def test_numbers_the_lake_cannot_hold(self):
+        # NaN is NULL for the consumer; anything else would be a loss.
+        assert trace_differences({"cputime": Decimal("NaN")}, {"cputime": None}) == []
+        assert trace_differences({"cputime": Decimal("Infinity")}, {"cputime": None}) == ["cputime"]
+        assert trace_differences({"cputime": Decimal("1e20")}, {"cputime": None}) == ["cputime"]
+
+
+class TestJdlDifferences:
+    def row(self, jdl):
+        return {"job_id": 1, "lpmjobtypeid": "33022", "full_jdl": jdl}
+
+    def test_what_the_pipeline_serves_is_accepted(self):
+        landing = self.row(
+            '{\\"TTL\\": \\"3600\\", \\"CPUCores\\": 8, \\"Packages\\": [\\"a\\/b\\"], \\"X\\": null, '
+            '\\"Nested\\": {\\"k\\": [1, 2.5]}, \\"LPMPASSNAME\\": \\"p\\"}'
         )
-        check_trace_plausibility(conn, [1, 2, 3])  # must not raise
+        assert jdl_differences(landing, served_jdl(landing)) == []
 
-    def test_empty_candidate_set_skips_the_query_entirely(self):
-        conn = FakePlausibilityConnection((None, None))
-        check_trace_plausibility(conn, [])
-        assert conn.executed == []
+    @pytest.mark.parametrize(
+        "column, value",
+        [
+            ("jdl__ttl", "3601"),
+            ("jdl__ttl", None),
+            ("jdl__packages", '["a"]'),
+            ("jdl__packages", "not json"),
+            ("jdl__lpm_pass_name", None),
+            ("lpmjobtypeid", "1"),
+            ("lpmjobtypeid", 33022),
+            ("lpmjobtypeid", None),
+            ("jdl__left_over_from_another_jdl", "x"),
+        ],
+    )
+    def test_any_difference_counts(self, column, value):
+        landing = self.row(JDL)
+        assert jdl_differences(landing, {**served_jdl(landing), column: value}) == [column]
 
-    def test_upper_bound_is_exclusive_and_treated_as_implausible(self):
-        conn = FakePlausibilityConnection(
-            (datetime(2026, 1, 1, tzinfo=timezone.utc), PLAUSIBLE_MAX)
-        )
-        with pytest.raises(RetentionAbortError):
-            check_trace_plausibility(conn, [1])
+    @pytest.mark.parametrize(
+        "field, served, mangled",
+        [
+            ("true", "true", "1"),
+            ("0", "0", "false"),
+            ("1", "1", "1.0"),
+            ("[true, 0]", "[true,0]", "[1,false]"),
+            ('{\\"a\\": {\\"b\\": [1.5, null]}}', '{"a":{"b":[1.5,null]}}', '{"a":{"b":[1.5,0]}}'),
+            ("NaN", "NaN", None),
+            ("[NaN, 1]", "[NaN,1]", "[null,1]"),
+            ("5", "5", 5),
+            ('\\"2026-12-01T10:00:00Z\\"', "2026-12-01T10:00:00Z", datetime(2026, 12, 1, 10)),
+            ("[1]", "[1]", datetime(2026, 12, 1, 10)),
+        ],
+    )
+    def test_values_keep_their_type(self, field, served, mangled):
+        landing = self.row(f'{{\\"F\\": {field}}}')
+        lake = served_jdl(landing)
+        assert lake["jdl__f"] == served and jdl_differences(landing, lake) == []
+        assert jdl_differences(landing, {**lake, "jdl__f": mangled}) == ["jdl__f"]
 
-    def test_lower_bound_itself_is_plausible(self):
-        conn = FakePlausibilityConnection((PLAUSIBLE_MIN, PLAUSIBLE_MIN))
-        check_trace_plausibility(conn, [1])  # must not raise
+    @pytest.mark.parametrize("jdl", ['{"A": 0.12345678901234567890}', '{"A": 1e400}', '{"A": 1, "A": 2}'])
+    def test_what_python_cannot_hold_needs_the_original_text(self, jdl):
+        landing = self.row(jdl)
+        served = served_jdl(landing)
+        assert (served["jdl_parse_ok"], served["full_jdl_raw"]) == (True, jdl)
+        assert jdl_differences(landing, {**served, "full_jdl_raw": None}) != []
 
+    def test_unparseable_jdl_must_be_there_as_text(self):
+        landing = self.row('{\\"TTL\\": oops')
+        assert jdl_differences(landing, served_jdl(landing)) == []
+        assert jdl_differences(landing, {**served_jdl(landing), "full_jdl_raw": None}) == ["full_jdl_raw"]
 
-class TestRunRetentionPassAbortsBeforeAnyDelete:
-    """Integration-level proof that the plausibility guard is wired into
-    the two-phase pass BEFORE the delete loop, across every table -- not
-    just skipped/bypassed for trace itself."""
+    def test_fields_that_share_a_column_need_the_original_text(self):
+        landing = self.row('{"CPUCores": "1", "cpuCores": "2"}')
+        served = served_jdl(landing)
+        assert served["full_jdl_raw"] == landing["full_jdl"]
+        assert jdl_differences(landing, served) == []
+        assert jdl_differences(landing, {**served, "full_jdl_raw": None}) == ["full_jdl_raw"]
 
-    def test_implausible_trace_timestamps_abort_before_any_table_is_deleted(self):
-        rows_by_table = {
-            "job_info": [(1,), (2,)],
-            "trace": [(1,), (2,)],
-            "mon_jdls": [(1,), (2,)],
-        }
-        conn = FakeMultiTableConnection(
-            rows_by_table,
-            trace_min_max=(
-                datetime(1970, 1, 1, tzinfo=timezone.utc),
-                datetime(1970, 6, 1, tzinfo=timezone.utc),
-            ),
-        )
-        catalog = FakePresenceCatalog(present={1, 2})
-        cutoffs = {"naive": datetime(2026, 1, 1), "aware": datetime(2026, 1, 1)}
+    def test_a_null_does_not_hide_the_value_of_a_field_it_shares_a_column_with(self):
+        landing = self.row('{"CPUCores": "1", "cpuCores": null}')
+        assert served_jdl(landing)["full_jdl_raw"] == landing["full_jdl"]
 
-        with pytest.raises(
-            RetentionAbortError, match="RETENTION ABORT: implausible trace timestamps"
-        ):
-            run_retention_pass(conn, catalog, cutoffs)
+    @pytest.mark.parametrize("jdl", ['{"CPUCores": "1", "cpuCores": "2", "TTL": "5"}', '{"TTL": "5", "TTL": "5"}'])
+    @pytest.mark.parametrize(
+        "column, value",
+        [("jdl_parse_ok", False), ("jdl__ttl", None), ("jdl__ttl", "6"), ("jdl__cpu_cores", "3"), ("jdl__other", "x")],
+    )
+    def test_the_original_text_does_not_excuse_wrong_columns(self, jdl, column, value):
+        landing = self.row(jdl)
+        served = served_jdl(landing)
+        assert served["full_jdl_raw"] == jdl and jdl_differences(landing, served) == []
+        assert jdl_differences(landing, {**served, column: value}) == [column]
 
-        assert conn.commits == 0
-        assert not any(sql.strip().upper().startswith("DELETE") for sql, _ in conn.executed)
+    def test_columns_next_to_a_jdl_that_does_not_parse(self):
+        landing = self.row("{oops")
+        served = served_jdl(landing)
+        assert jdl_differences(landing, {**served, "jdl__ttl": "5"}) == ["jdl__ttl"]
+        assert jdl_differences(landing, {**served, "jdl_parse_ok": True}) == ["jdl_parse_ok"]
 
-    def test_sane_trace_timestamps_do_not_abort_the_pass(self):
-        rows_by_table = {
-            "job_info": [(1,), (2,)],
-            "trace": [(1,), (2,)],
-            "mon_jdls": [(1,), (2,)],
-        }
-        conn = FakeMultiTableConnection(rows_by_table)  # default sane trace_min_max
-        catalog = FakePresenceCatalog(present={1, 2})
-        cutoffs = {"naive": datetime(2026, 1, 1), "aware": datetime(2026, 1, 1)}
+    def test_text_left_over_from_another_jdl(self):
+        landing = self.row(JDL)
+        assert jdl_differences(landing, {**served_jdl(landing), "full_jdl_raw": "{oops"}) == ["full_jdl_raw"]
 
-        results = run_retention_pass(conn, catalog, cutoffs)
-
-        assert results["trace"] == TableResult(kept=0, deleted=2, unverified=0)
+    @pytest.mark.parametrize("seed", range(5))
+    def test_hostile_jdls_are_parsed_and_verified_without_an_exception(self, seed):
+        """What the pipeline makes of any text is recognized, and any single
+        change of it is noticed."""
+        rng = random.Random(seed)
+        for jdl in hostile_jdls(seed, 1500):
+            landing = self.row(jdl)
+            served = served_jdl(landing)
+            assert all(value is None or type(value) in (str, bool, int) for value in served.values())
+            json.dumps(served, ensure_ascii=False).encode()  # can be written
+            assert jdl_differences(landing, served) == []
+            column = rng.choice([name for name in served if name not in ("job_id", "full_jdl")])
+            assert jdl_differences(landing, {**served, column: "something else"}) == [column]
+            if served["full_jdl_raw"] is None and served[column] is not None:
+                assert jdl_differences(landing, {**served, column: None}) == [column]
 
 
 class TestTableResultAndSummary:
@@ -1042,3 +817,10 @@ class TestTableResultAndSummary:
     def test_exit_code_nonzero_when_unverified_present(self):
         # The alarm signal (Task 5): any unverified row must fail the job.
         assert exit_code(TableResult(kept=2, deleted=5, unverified=2)) == 1
+
+    def test_tables_map_to_the_names_dlt_writes(self):
+        assert retention.LAKE_TABLES == {
+            "job_info": "alice.job_info",
+            "trace": "alice.trace",
+            "mon_jdls": "alice.mon_jdls_parsed",
+        }

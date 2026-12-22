@@ -7,7 +7,7 @@ below is `ingest/src/alice_ingest/pipeline.py`'s module docstring plus
 does not supersede it -- if the two ever disagree, the code docstrings win
 and this file is stale.
 
-See also: `docs/runbooks/backfill.md` (bounded historical re-runs), the
+See also: `docs/runbooks/backfill.md` (re-reading rows by hand), the
 design doc (`deliverables/2026-07-12-datalake-v2-design.md`, section 4,
 "Served data contract").
 
@@ -21,7 +21,7 @@ flowchart LR
     subgraph external [external]
         SS[alimonitor.cern.ch\nSite Sonar .out.xz dumps]
     end
-    subgraph argo-workflows [argo-workflows namespace]
+    subgraph argo-workflows [datalake-orchestration namespace]
         CW1[CronWorkflow\ningest-nightly\n02:00 daily]
         CW2[CronWorkflow\ningest-sitesonar\n03:00 daily]
         CW3[CronWorkflow\ningest-maintenance\n04:00 Sunday]
@@ -128,28 +128,25 @@ Optional, with defaults:
 | `MAINTENANCE_FORCE` | unset | `maintenance.py`'s `run_trino()` -- set to `1` to skip the P3T3 review Important 1 nightly-vs-maintenance overlap guard (`check_nightly_overlap_guard()`) and proceed with Trino maintenance regardless of whether `ingest-nightly` is currently Running. An operator's explicit "I know what I'm doing" override for a manual trigger (e.g. after confirming nightly is idle, or accepting the Iceberg-OCC-mediated conflict risk for a one-off run); the guard itself already fails open (proceeds with a warning) if the Kubernetes API is unreachable, so this var is for a KNOWN-running nightly, not a broken guard. |
 | `FRESHNESS_MAX_AGE_HOURS` | `26` | `maintenance.py`'s `run_freshness_check()` (`check-freshness`, `ingest-nightly`'s third DAG step, after `run-retention` -- design D11 completion, "Data-layer freshness gate" in `maintenance.py`'s module docstring). Per-table `max(committed_at)` from `lake.alice."<table>$snapshots"` (job_info, trace, mon_jdls_parsed) is compared against `now() - FRESHNESS_MAX_AGE_HOURS`; any table older than that (or missing entirely) fails the step non-zero, which fails the owning Workflow and surfaces through the existing `WorkflowFailed` alert. Default `26` = the 24h nightly cadence plus a 2h buffer, matching `IcebergIngestStale`'s window in `chart/templates/datalake-alerts.yaml`. |
 
-Backfill overrides, all optional (Plan 2 Task 6; see `docs/runbooks/
-backfill.md` for worked examples -- listed here only for the contract):
+For a run by hand only (`docs/runbooks/backfill.md`):
 
-| Var | Overrides | Format |
+| Var | Effect | Format |
 |---|---|---|
-| `INGEST_INITIAL_JOB_INFO` | job_info's `last_update` incremental cursor start | ISO date/date-time, **naive**, e.g. `2026-03-01` or `2026-03-01T00:00:00` |
-| `INGEST_INITIAL_TRACE` | trace's `laststatuschangetimestamp` cursor start | integer, epoch **milliseconds** (same unit as the column) |
-| `INGEST_INITIAL_MON_JDLS` | mon_jdls's `job_id` cursor start | integer |
+| `INGEST_REREAD_SINCE` | this `run-nightly` also re-reads every row of jobs with `last_update` at or after this time | ISO date/date-time, **naive**, e.g. `2026-12-15` or `2026-12-15T06:00:00` |
 
 ## 3. Running each subcommand manually
 
 The image's `ENTRYPOINT` is `alice-ingest`; every subcommand below is
 `alice-ingest <command>` inside a pod with `envFrom: [{secretRef: {name:
 ingest-env}}]` under the `pipeline-runner` ServiceAccount, in the
-`argo-workflows` namespace -- same shape as `hack/run-ingest-once.sh`
+`datalake-orchestration` namespace -- same shape as `hack/run-ingest-once.sh`
 (which does exactly this for `run-nightly`) and `hack/kind-verify.sh`'s
 probes. Ad hoc example, `run-sitesonar` bounded to the single most recent
 file (the pattern used for its own e2e proof in Task 4):
 
 ```bash
-IMAGE=$(yq -r '.images.ingest' chart/values.yaml)
-kubectl -n argo-workflows create -o name -f - <<EOF
+IMAGE=$(yq -r '.images.ingest' envs/prod/orchestration/values.yaml)
+kubectl -n datalake-orchestration create -o name -f - <<EOF
 apiVersion: argoproj.io/v1alpha1
 kind: Workflow
 metadata: {generateName: ingest-manual-}
@@ -180,8 +177,8 @@ Commands:
   table. `--limit N` caps fetching to the N most-recent `.out.xz` files
   (bounded probe use; omit for the real nightly run, which uses the
   file-level high-water mark to skip already-processed archives).
-- `run-retention` -- landing-row retention against `RETENTION_DAYS`,
-  gated on Iceberg-presence verification (section 5 below).
+- `run-retention` -- landing-row retention against `RETENTION_DAYS`, gated on
+  the lake holding the same content (section 5b below).
 - `check-freshness` -- data-layer staleness gate (design D11 completion,
   Plan 3 Task 3): fails (exit 1) if any of `job_info`/`trace`/
   `mon_jdls_parsed`'s latest Iceberg snapshot (`max(committed_at)` from
@@ -237,9 +234,11 @@ warehouse/lakekeeper-warehouse`):
 s3://warehouse/lakekeeper-warehouse/alice/
   _dlt_loads/            one <schema_name>__<load_id>.jsonl per pipeline.run() call
   _dlt_pipeline_state/   one <pipeline_name>__<load_id>__<schema_hash>.jsonl per run --
-                          THIS is the incremental watermark: dlt reads the most
-                          recent state file here to resume each table's
-                          incremental cursor on the next run
+                          THIS is the incremental watermark: the most recent file
+                          holds, per table, the landing database's transaction id
+                          (`landing_position`) from which the next run reads on
+                          (`pipeline.py`'s module docstring). Written only after
+                          the table's load has completed
   _dlt_version/          schema-version bookkeeping, one file per schema change
   init                   marker object written on first pipeline init
   job_info/               } real Iceberg table dirs (data/ + metadata/),
@@ -272,7 +271,7 @@ type change is a hard failure, not a silent coercion.
 
 What it looks like: `pipeline.run()` (inside `run-nightly`'s pod logs)
 raises `dlt.common.schema.exceptions.DataValidationError` (or the DAG step
-simply shows `Failed`/`Error` in `kubectl -n argo-workflows get workflow
+simply shows `Failed`/`Error` in `kubectl -n datalake-orchestration get workflow
 ...`), e.g. (real instance hit in Task 3):
 
 ```
@@ -282,7 +281,7 @@ timestamp/timezone: True from the OLD schema, incoming bigint
 
 What to do:
 
-1. Check the pod logs (`kubectl -n argo-workflows logs <pod> -c main`) for
+1. Check the pod logs (`kubectl -n datalake-orchestration logs <pod> -c main`) for
    the exact column + old-vs-new type.
 2. Determine whether the SOURCE actually changed type (a real upstream
    schema change -- stop, this needs a design decision, do not paper over
@@ -290,9 +289,10 @@ What to do:
    fixture/schema iteration that no longer matches the source (the Task 3
    case: a fixture bug, already fixed at the source).
 3. If it's case 2 (stale frozen type, source is now correct and should
-   define the schema going forward): run `hack/reset-pipeline.sh` (section
-   6) to wipe both the catalog tables/namespace AND the bucket-side dlt
-   state, then rerun ingestion so dlt learns the type fresh. **Do not**
+   define the schema going forward): **on kind**, run
+   `hack/reset-pipeline.sh` (section 6; on production it destroys history,
+   see there) to wipe both the catalog tables/namespace AND the bucket-side
+   dlt state, then rerun ingestion so dlt learns the type fresh. **Do not**
    just drop the Iceberg tables and rerun -- section 4 explains why that
    alone doesn't work.
 4. If it's case 1 (real upstream type change), this needs a conscious
@@ -301,67 +301,90 @@ What to do:
 
 ### 5b. Retention: `unverified > 0`
 
-`run-retention`'s exit code is non-zero whenever any old landing row was
-**kept** because its `job_id` could not be verified present in the
-corresponding Iceberg table (`retention.py`'s `exit_code()`) -- this is the
-alerting signal `RetentionUnverifiedRows` (Plan 2 Task 5) consumes. The
-summary line (grep-friendly, printed on every run regardless of outcome):
+The rule (`retention.py`'s module docstring has the details): a job leaves the
+landing database as a whole or not at all. Its `job_info`, `trace` and `mon_jdls`
+rows are deleted together, when the job has been quiet for `RETENTION_DAYS`, the
+lake holds every one of them **with the values they have in PostgreSQL now**, and
+none has changed since they were compared.
+
+`run-retention` exits non-zero whenever an old job was held back. This is the
+alerting signal `RetentionUnverifiedRows` consumes. The summary line, printed on
+every run:
 
 ```
 RETENTION kept=<n> deleted=<n> unverified=<n>
 ```
 
-with a `RETENTION table=<name> kept=... deleted=... unverified=...` line
-per table above it, and a `logger.warning` listing up to 20 of the actual
-unverified `job_id`s per table.
+with a `RETENTION table=<name> ...` line per table above it. `unverified` counts
+jobs whose row in that table the lake does not hold as it is; `kept` counts all
+rows left in place, including the other rows of those jobs. A warning lists up to
+20 jobs per table with the reason: `not in the lake`, `differs in status`,
+`implausible timestamp`, ... (column names only, never values). A job that gets
+an event while retention runs is no longer old and is not counted.
 
-Investigation steps:
+After a crash or a failover PostgreSQL can have an older row than the lake, so
+three differences are accepted, by the same rules by which the nightly writes
+(`lake_status_stands` in `pipeline.py`):
 
-1. Identify which table(s) have `unverified>0` from the per-table lines.
-2. Check whether `run-nightly` has been failing or lagging (`kubectl -n
-   argo-workflows get workflow -l workflows.argoproj.io/cron-workflow=
-   ingest-nightly`) -- the far more common cause than actual data loss:
-   ingestion hasn't caught up yet, so rows genuinely aren't in Iceberg yet.
-3. If ingestion is healthy and current, spot-check a specific job_id
-   directly: run the same presence-check pattern `retention.py` uses
-   (`catalog.load_table(...).scan(row_filter=In("job_id", [...])).to_arrow()`)
-   from a throwaway pod (same shape as `hack/kind-verify.sh`'s
-   iceberg-contents-probe) to confirm it's genuinely absent.
-4. **Never manually force-delete** kept rows. The design intent (D5) is
-   that `unverified` rows stay in the landing DB until ingestion actually
-   catches up and the next scheduled retention run re-verifies and deletes
-   them on its own -- this exit code exists to page a human, not to be
-   silenced by hand.
+- the lake has `DONE`: nothing the collector writes later replaces it, because it
+  stops asking about a job once it is `DONE` (so a `DONE` job that a user
+  resubmits after retention has removed its rows stays `DONE` in the lake);
+- PostgreSQL has no status, submit time or flag (yet), and the lake has one;
+- the lake has a later `last_update`; there it never goes back.
+
+Between any other two statuses PostgreSQL's wins, so an `ERROR_*` or `KILLED` goes
+back to an older status when a failover loses the update and a nightly had read
+it in the fraction of a second before (replication lag on 2026-12-22: 0.24 s).
+
+What to do:
+
+1. Has the last `run-nightly` succeeded (`kubectl -n
+   datalake-orchestration get workflow -l workflows.argoproj.io/cron-workflow=
+   ingest-nightly`)? If not, that is the cause. Fix it; the rows wait.
+2. If it has, the nightly missed these rows. It reads them again by itself once
+   retention has refused them for two days, and the alert then clears. To repair
+   them at once, run a nightly with `INGEST_REREAD_SINCE` (`backfill.md`).
+3. If they are still held back after that, nothing repairs them by itself. Either
+   the lake cannot hold them as they are (a `trace` number outside
+   `decimal(38, 10)`), or the trace has a timestamp that cannot be one (0, for
+   example; it is never deleted), or ingest has a bug. Look at one job on both
+   sides. **Until somebody decides about such a job, retention exits 1 every
+   night and `check-freshness`, the next step, does not run.** It does not stop
+   the other jobs from being deleted.
+4. **Never delete the held-back rows by hand.** They are the only correct copy.
+
+A warning `older, different JDL, superseded by the last one` is not an error: the
+collector had inserted two different JDLs for a job, the one written last is
+served, and the older copy was deleted with the job.
 
 ### 5c. `RETENTION ABORT: implausible trace timestamps`
 
-A distinct, harder failure mode than 5b: `check_trace_plausibility()`
-sanity-checks the decoded min/max of `trace`'s **candidate** old-row set
-(`to_timestamp(laststatuschangetimestamp / 1000.0)`) against
-`[2020-01-01, 2035-01-01)` **before any table's delete runs** (not just
-`trace`'s -- the whole pass aborts). If it trips:
+`trace.laststatuschangetimestamp` is epoch milliseconds. A value that does not
+decode to a date between 2020 and 2035 cannot be one (0, -1, or a wrong unit).
+One such row holds back its own job (5b). When there are many among the recent
+jobs, at least 10 and 5% of their traces, the unit has most likely changed, and
+`check_trace_plausibility()` stops the whole run **before any table's delete**:
 
 ```
-RETENTION ABORT: implausible trace timestamps (min=..., max=...; expected
-within [...]) -- refusing to delete N candidate row(s) from `trace`. This
-is almost certainly an epoch-unit regression (seconds mistaken for
-milliseconds, or vice versa) -- investigate before rerunning retention.
+RETENTION ABORT: implausible trace timestamps in N of M rows of recent jobs
+(from ... to ...; expected epoch milliseconds between 2020-01-01 and 2035-01-01) -- refusing to
+delete anything. ...
 ```
 
-This means the `/1000.0` divisor is very likely wrong for the current data
-(production reverting to seconds, a fixture/migration regression
-reintroducing seconds -- see `hack/seed-fixture.sh`'s own unit-fix history).
-**No deletes ran for ANY table on this abort** -- fix the unit mismatch at
-its source (fixture or `retention.py`'s divisor, whichever is actually
-wrong) before rerunning; do not "fix" this by loosening the plausibility
-window.
+A change of unit reaches 5% within about a day. Until then the rows with the new
+unit are held back one by one, so nothing is deleted on a wrong age.
+
+Find out what changed at the source (the collector, or a fixture or migration
+that writes seconds) and fix it there. Do not "fix" this by widening the window.
 
 ## 6. Reset procedure
 
 `hack/reset-pipeline.sh` -- wipes the `alice` Iceberg namespace/tables AND
-the underlying S3 bucket-side dlt state (section 4) in one step. Use before
-a from-scratch backfill, or after resolving a 5a schema-freeze violation
-caused by stale frozen types. Does **not** touch the landing PostgreSQL
+the underlying S3 bucket-side dlt state (section 4) in one step. **Once
+retention has deleted anything from the landing database, this destroys history
+that exists nowhere else**: the next nightly can only reload what PostgreSQL
+still has, about 14 days (`backfill.md` section 4). It is for kind, and for a
+lake that has never been relied on. Does **not** touch the landing PostgreSQL
 tables -- reset those separately (on kind, rerun `hack/seed-fixture.sh`,
 which `TRUNCATE`s and re-seeds deterministically; note its `CREATE TABLE IF
 NOT EXISTS` does not migrate an existing table's columns, so drop the PG
@@ -384,16 +407,21 @@ absent` / `0 object(s)` if there's nothing left to wipe.
 
 **`job_info`, `trace`, and `mon_jdls_parsed`** use
 `write_disposition={"disposition": "merge", "strategy": "upsert"}` on
-`primary_key="job_id"`. A rerun over already-loaded data is a genuine
-no-op at the data level for these three: verified live in Task 3 by
-running `hack/run-ingest-once.sh` twice back to back against the same
-fixture state -- identical row counts, identical distinct-job_id counts
-(no duplicates), and **identical Iceberg snapshot IDs** on the second run
-(dlt logs "0 load package(s) ... into dataset None" for a resource whose
-incremental cursor found nothing new, and a 0-row merge commits no new
-snapshot). This is what makes `docs/runbooks/backfill.md`'s bounded-window
-re-run procedure safe for these tables: re-running a window that overlaps
-already-ingested data never duplicates or corrupts existing rows.
+`primary_key="job_id"`: one row per job, whatever is read twice replaces itself.
+A run that fails or is killed leaves the watermark where it was, and the next one
+starts from the same place. A nightly reads only rows written since the last
+successful one, plus a safety margin of a million transactions (about half an
+hour of collector traffic; `pipeline.py`, `XID_SAFETY_MARGIN`). JDL rows in that
+margin are rewritten with a new `_dlt_load_id`, so on a small database, such as
+kind's, every run commits a new `mon_jdls_parsed` snapshot.
+
+Several JDL rows of one job (the landing table has no key, and a restarted
+collector inserts a JDL twice) become one row in the lake: the one written last,
+by `mon_jdls.seq`. That column is ours, added by the collector's schema step
+(`mlclient.md`); without it `run-nightly` and `run-retention` refuse to start.
+
+Only one nightly or retention runs at a time, also when one is started by hand:
+a second one exits at once with `another nightly or retention is running`.
 
 **`site_sonar` is the one exception** (final-review N4 -- this section
 previously and incorrectly claimed "every table" uses merge/upsert;

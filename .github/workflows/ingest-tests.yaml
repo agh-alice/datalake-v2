@@ -1,0 +1,59 @@
+name: ingest-tests
+# Every pull request, no path filter: the pipeline also depends on files outside
+# ingest/ (the seed script, the chart's namespaces), and a required check that
+# is skipped by a filter blocks a merge forever.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ingest-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: unit and short simulation, args: "-m 'not slow'"}
+          - {name: 24 simulated days, args: "-m slow"}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ingest/requirements-dev.lock
+      # The image's versions (requirements.lock) plus the test tools, by hash.
+      # PostgreSQL comes with them (the pgserver wheel); a test that cannot
+      # start it fails, it does not skip.
+      - run: |
+          python -m pip install --quiet --require-hashes -r ingest/requirements-dev.lock
+          python -m pip install --quiet --no-deps -e ingest
+          python -m pip check
+      - run: python -m pytest ingest/tests -c ingest/pyproject.toml ${{ matrix.args }}
+  image:
+    # The image itself is only published from main (ingest-image.yaml). Building
+    # it here is what tells a pull request that the next one will build and start.
+    name: image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ingest
+          push: false
+          load: true
+          tags: alice-ingest:pr
+      - run: docker run --rm alice-ingest:pr --help
+      # The failure this lock exists for: SQLAlchemy could not load a driver
+      # for the plain postgresql:// URL that PG_URL is.
+      - run: |
+          docker run --rm --entrypoint python alice-ingest:pr -c \
+            "import sqlalchemy; print(sqlalchemy.create_engine('postgresql://u:p@h/d').dialect.driver)"
