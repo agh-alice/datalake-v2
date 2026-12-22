@@ -34,9 +34,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+from alice_ingest import lake as lake_tables
 from alice_ingest import pipeline, retention
 
-MINUTE, HOUR, DAY = timedelta(minutes=1), timedelta(hours=1), timedelta(days=1)
+SECOND, MINUTE, HOUR, DAY = timedelta(seconds=1), timedelta(minutes=1), timedelta(hours=1), timedelta(days=1)
 START = datetime(2026, 10, 1)
 
 #: `now()` resolves to the simulated clock, because this schema comes before
@@ -548,6 +549,9 @@ def make_jobs(seed: int, days: int, per_day: int, retention_days: int, failover:
     )
     for minute in range(33, 57, 3):  # the nightly takes 33 simulated minutes, retention starts then
         special("comes back while retention runs", [night(busy - retention_days) - 3 * HOUR, night(busy) + minute * MINUTE])
+    for minute in range(1, 33, 3):  # some of them in a slice that has been loaded
+        special("runs on while the nightly runs", [night(busy) - 5 * HOUR, night(busy) + minute * MINUTE + 30 * SECOND])
+        special("ends while the nightly runs", [night(busy) + minute * MINUTE - 5 * HOUR], status_delay=5 * HOUR)
     special("trace the lake cannot hold", [night(2) - 4 * HOUR], trace_infinite=True)
     special("trace timestamp zero", [night(2) - 4 * HOUR], trace_timestamp_zero=True)
     special("ends in an error state", [night(2) - 4 * HOUR], final_status="ERROR_E")
@@ -630,29 +634,34 @@ class Simulation:
         clock = lambda: self.collector.clock.replace(tzinfo=timezone.utc)  # noqa: E731
         setattr_(retention, "_now", clock)
         setattr_(pipeline, "_now", clock)
-        # small enough for several batches a night, and for lookups without a hit
+        # small enough for several batches and slices a night, and for lookups in
+        # several files, some of them without a hit
         setattr_(retention, "BATCH_SIZE", 7)
-        setattr_(retention, "LAKE_LOOKUP_SIZE", 5)
+        setattr_(pipeline, "SLICE_ROWS", {"job_info": 4 * per_day // 3, "trace": per_day, "mon_jdls": per_day // 2})
+        setattr_(lake_tables, "PARTITION_WIDTH", dict.fromkeys(lake_tables.PARTITION_WIDTH, 97 * 2 * per_day))
 
     def _let_the_collector_go_on(self) -> None:
         """The collector does not pause for the nightly or for retention. It
-        gets one more minute between a load's noting its position and reading
-        the rows, ten after each load, and two in retention before each
-        comparison of a table, that is between reading the rows and deleting
-        them."""
-        from dlt.pipeline.pipeline import Pipeline
+        gets one more minute between a slice's noting its position and reading
+        the rows, whatever is left of eleven for each table after its last
+        slice, and two in retention before each comparison of a table, that is
+        between reading the rows and deleting them."""
 
-        def with_more_traffic(function, before=0, after=0):
+        def with_more_traffic(function, before=0):
             def wrapped(*args, **kwargs):
                 self.collector.advance(self.collector.clock + before * MINUTE)
-                result = function(*args, **kwargs)
-                if after:
-                    self.collector.advance(self.collector.clock + after * MINUTE)
-                return result
+                return function(*args, **kwargs)
 
             return wrapped
 
-        self._setattr(Pipeline, "run", with_more_traffic(Pipeline.run, after=10))
+        load_table = pipeline._load_table
+
+        def load_one_table(*args):
+            started = self.collector.clock
+            load_table(*args)
+            self.collector.advance(max(self.collector.clock, started + 11 * MINUTE))
+
+        self._setattr(pipeline, "_load_table", load_one_table)
         self._setattr(pipeline, "_rows_to_read", with_more_traffic(pipeline._rows_to_read, before=1))
 
         compare, whole_pass = with_more_traffic(retention.find_unverified, before=2), retention.run_retention_pass

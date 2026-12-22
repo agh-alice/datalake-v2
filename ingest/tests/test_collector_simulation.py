@@ -47,7 +47,14 @@ def test_nothing_is_lost(landing, lake, monkeypatch):
             crash=10,
             busy=9,
             skipped={3},
-            killed={4: ("commit", 1), 6: ("record", 2), 8: ("commit", 3), 10: ("record", 1)},
+            killed={
+                4: ("commit", 1, "job_info"),
+                5: ("slice", 1, "job_info"),  # a run that goes on after another is killed, too
+                6: ("record", 1, "trace"),
+                7: ("slice", 1, "mon_jdls"),
+                8: ("commit", 1, "mon_jdls"),
+                10: ("record", 1, "job_info"),
+            },
             killed_retention={7: 2},
         )
     )
@@ -71,7 +78,17 @@ def test_nothing_is_lost_in_24_days(landing, lake, monkeypatch, seed, margin, fa
             crash=crash,
             busy=18,
             skipped={4, 16, 17},
-            killed={6: ("commit", 1), 9: ("record", 2), 12: ("commit", 3), 19: ("commit", 2), 21: ("record", 3)},
+            killed={
+                6: ("commit", 1, "job_info"),
+                7: ("slice", 1, "job_info"),
+                **({failover: ("slice", 2, "job_info")} if seed % 2 else {}),  # the rest comes from the new primary
+                9: ("record", 1, "trace"),
+                12: ("commit", 1, "mon_jdls"),
+                13: ("slice", 2, "mon_jdls"),
+                14: ("files", 2, "job_info"),
+                19: ("commit", 2, "trace"),
+                21: ("record", 2, "mon_jdls"),
+            },
             killed_retention={22: 5},
         )
     )

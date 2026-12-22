@@ -9,9 +9,11 @@ from decimal import Decimal
 
 import local_stack
 import pytest
+import sqlalchemy as sa
 from hostile import hostile_jdls
 from pyiceberg.expressions import EqualTo
 
+from alice_ingest import lake as lake_tables
 from alice_ingest import pipeline, retention
 from alice_ingest.contract_columns import JOB_INFO_COLUMNS, TRACE_COLUMNS
 
@@ -91,6 +93,18 @@ def test_tables_and_columns_the_consumer_relies_on(landing, lake):
     assert set(columns("job_info")) == set(JOB_INFO_COLUMNS.values())
 
 
+def test_layout_of_the_tables(landing, lake):
+    """Set when dlt creates them, and nothing would say so if it did not: nights
+    would only get slower and slower."""
+    add_job(landing, 1)
+    nightly(landing, lake)
+    for name, width in {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 500_000}.items():
+        table = lake.catalog().load_table(f"alice.{name}")
+        (field,) = table.spec().fields
+        assert (table.schema().find_column_name(field.source_id), str(field.transform)) == ("job_id", f"truncate[{width}]")
+        assert table.properties["commit.manifest-merge.enabled"] == "true"
+
+
 def test_reads_what_was_written_since_and_nothing_twice(landing, lake):
     add_job(landing, 1, status="RUNNING")
     add_job(landing, 2)
@@ -152,10 +166,10 @@ def test_columns_the_lake_got_from_a_killed_nightly(landing, lake):
     assert (row["jdl__ttl"], row["jdl__x"], row["jdl__y"], row["jdl__never_seen_again"]) == (None, "x", "y", None)
 
 
-@pytest.mark.parametrize("lookup_size", [10_000, 1])
-def test_a_bare_row_does_not_erase_what_was_fetched_before(landing, lake, monkeypatch, lookup_size):
-    # Size 1: many lookups in the lake, some of which find nothing.
-    monkeypatch.setattr(retention, "LAKE_LOOKUP_SIZE", lookup_size)
+@pytest.mark.parametrize("ids_per_file", [1_000_000, 1])
+def test_a_bare_row_does_not_erase_what_was_fetched_before(landing, lake, monkeypatch, ids_per_file):
+    # One each: a lookup in many files.
+    monkeypatch.setattr(lake_tables, "PARTITION_WIDTH", dict.fromkeys(lake_tables.PARTITION_WIDTH, ids_per_file))
     add_job(landing, 1)
     add_job(landing, 2)
     nightly(landing, lake)
@@ -285,6 +299,224 @@ def test_a_transaction_open_while_the_nightly_reads(landing, lake):
     writer.close()
     nightly(landing, lake)
     assert served(lake, "job_info", "status") == {1: "DONE", 2: "DONE"}
+
+
+class TestSlices:
+    """A nightly loads a table slice by slice, and one that is killed does not
+    start again from the beginning."""
+
+    @pytest.fixture(autouse=True)
+    def two_jobs_a_slice(self, monkeypatch):
+        monkeypatch.setattr(pipeline, "SLICE_ROWS", {"job_info": 2, "trace": 2, "mon_jdls": 2})
+        monkeypatch.setattr(lake_tables, "PARTITION_WIDTH", dict.fromkeys(lake_tables.PARTITION_WIDTH, 4))
+
+    @pytest.fixture
+    def loads(self, monkeypatch):
+        """[(lake table, its new job_ids)] for each commit."""
+        done, replace = [], lake_tables.replace_rows
+
+        def replace_rows(table, data):
+            replace(table, data)
+            if len(data):
+                done.append((table.name()[-1], sorted(data["job_id"].to_pylist())))
+
+        monkeypatch.setattr(lake_tables, "replace_rows", replace_rows)
+        return done
+
+    def killed(self, landing, lake, where, nth, table=None):
+        lake.fresh_pod()
+        assert lake.killed(landing.env, NOW.replace(tzinfo=timezone.utc), where, nth, table) is None
+
+    def test_slices_follow_job_id_and_leave_nothing_out(self, landing, lake, loads):
+        for job_id in (7, 1, 5, 2, 9):
+            add_job(landing, job_id)
+        add_jdl(landing, 2, JDL % "newer")
+        nightly(landing, lake)
+        assert [ids for table, ids in loads if table == "job_info"] == [[1, 2], [5, 7], [9]]
+        assert [ids for table, ids in loads if table == "trace"] == [[1, 2], [5, 7], [9]]
+        jdls = [ids for table, ids in loads if table == "mon_jdls_parsed"]
+        assert sorted(sum(jdls, [])) == [1, 2, 5, 7, 9]
+        assert served(lake, "mon_jdls_parsed", "jdl__ttl")[2] == "newer"
+
+        loads.clear()
+        landing.execute("UPDATE job_info SET status = 'KILLED' WHERE job_id IN (9, 1, 5)")
+        nightly(landing, lake)
+        assert loads == [("job_info", [1, 5]), ("job_info", [9])]
+
+    @pytest.mark.parametrize("where, first_left", [("slice", 5), ("files", 0), ("commit", 0), ("record", 0)])
+    def test_goes_on_after_the_last_slice_that_was_recorded(self, landing, lake, loads, where, first_left):
+        for job_id in range(1, 9):
+            add_job(landing, job_id, status="RUNNING")
+        self.killed(landing, lake, where, 2 if where == "slice" else 1)
+        # Behind its back: in a slice it has loaded, and in one it has not.
+        landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id IN (2, 8)")
+        add_job(landing, 0)
+        nightly(landing, lake)
+
+        job_info = [ids for table, ids in loads if table == "job_info"]
+        assert job_info[0][0] == first_left
+        assert sorted(served(lake, "job_info")) == list(range(9))
+        assert {j for j, status in served(lake, "job_info", "status").items() if status == "DONE"} == {0, 2, 8}
+        assert len(lake.rows("job_info")) == len(lake.rows("trace")) == len(lake.rows("mon_jdls_parsed")) == 9
+
+        # The position is the ordinary one again.
+        loads.clear()
+        landing.execute("UPDATE job_info SET status = 'KILLED' WHERE job_id = 3")
+        nightly(landing, lake)
+        assert loads == [("job_info", [3])]
+
+    def test_a_run_that_goes_on_is_killed_too(self, landing, lake, loads):
+        for job_id in range(1, 11):
+            add_job(landing, job_id, status="RUNNING")
+        self.killed(landing, lake, "slice", 1, "job_info")
+        landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id = 1")
+        self.killed(landing, lake, "slice", 2, "job_info")
+        landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id = 4")
+        self.killed(landing, lake, "slice", 1, "mon_jdls")
+        landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id = 7")
+        add_jdl(landing, 1, JDL % "newer")
+        nightly(landing, lake)
+
+        assert {j for j, status in served(lake, "job_info", "status").items() if status == "DONE"} == {1, 4, 7}
+        jdls = served(lake, "mon_jdls_parsed", "jdl__ttl")
+        assert len(jdls) == 10 and jdls[1] == "newer"
+        assert [ids for table, ids in loads if table == "mon_jdls_parsed"] == [[3, 4], [5, 6], [7, 8], [9, 10], [1]]
+
+    def test_killed_later_than_the_first_night(self, landing, lake, loads):
+        """The slices left are read by the position from before the killed run,
+        not by its own."""
+        for job_id in range(1, 7):
+            add_job(landing, job_id, status="RUNNING")
+        nightly(landing, lake)
+        landing.execute("UPDATE job_info SET status = 'ERROR_V' WHERE job_id IN (1, 2, 4, 6)")
+        self.killed(landing, lake, "slice", 1, "job_info")
+        landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id = 1")
+        loads.clear()
+        nightly(landing, lake)
+        assert loads == [("job_info", [4, 6]), ("job_info", [1])]
+        status = served(lake, "job_info", "status")
+        assert [status[j] for j in range(1, 7)] == ["DONE", "ERROR_V", "RUNNING", "ERROR_V", "RUNNING", "ERROR_V"]
+
+    def test_failover_between_a_killed_run_and_the_next(self, landing, lake):
+        """The rows of the slices it has loaded can be older again, the ones it
+        has not loaded can be lost, and all transaction ids are used twice."""
+        for job_id in range(1, 7):
+            add_job(landing, job_id, status="RUNNING")
+        nightly(landing, lake)
+        landing.server.copy_to_replica()
+        landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id IN (1, 2, 3, 5)")
+        self.killed(landing, lake, "slice", 1, "job_info")
+        landing.close()
+        landing.server.fail_over()
+        landing.execute("UPDATE job_info SET status = 'KILLED' WHERE job_id IN (3, 4)")
+        add_jdl(landing, 1, JDL % "newer")
+        for _ in range(100):  # past the lost ids
+            landing.rows("SELECT pg_current_xact_id()")
+        landing.execute("UPDATE job_info SET status = 'ERROR_V' WHERE job_id = 6")
+        nightly(landing, lake)
+
+        status = served(lake, "job_info", "status")
+        assert [status[j] for j in range(1, 7)] == ["DONE", "DONE", "KILLED", "KILLED", "RUNNING", "ERROR_V"]
+        assert served(lake, "mon_jdls_parsed", "jdl__ttl")[1] == "newer"
+
+    def test_another_database_between_a_killed_run_and_the_next(self, landing, lake, tmp_path):
+        """What the killed run has loaded says nothing about this one's rows."""
+        for job_id in range(1, 5):
+            add_job(landing, job_id)
+        self.killed(landing, lake, "slice", 1, "job_info")
+        other = local_stack.PostgresServer(tmp_path)
+        other.start()
+        try:
+            with other.database() as moved:
+                for job_id in (1, 2, 8, 9):
+                    add_job(moved, job_id, status="KILLED")
+                nightly(moved, lake)
+        finally:
+            other.stop()
+        assert served(lake, "trace").keys() == {1, 2, 8, 9}
+        assert served(lake, "job_info", "status")[8] == "KILLED"
+
+    def test_an_operators_request_covers_the_slices_of_a_killed_run(self, landing, lake, loads):
+        for job_id in range(1, 5):
+            add_job(landing, job_id)
+        nightly(landing, lake)
+        landing.execute("UPDATE job_info SET site = 'X'")
+        self.killed(landing, lake, "slice", 1, "job_info")
+        drop_from_lake(lake, 1)
+        nightly(landing, lake, INGEST_REREAD_SINCE=str(NOW - timedelta(days=2)))
+        assert set(served(lake, "job_info")) == set(served(lake, "trace")) == {1, 2, 3, 4}
+
+    def test_dlt_may_ask_twice_for_the_same_slice(self, landing, lake):
+        for job_id in range(1, 6):
+            add_job(landing, job_id)
+        engine = sa.create_engine(landing.url)
+        through, state = pipeline._Pass(), {}
+        with engine.connect() as conn:
+            first = through.begin("job_info", conn, state, landing.env)
+            assert through.begin("job_info", conn, state, landing.env) == first
+            assert state["unfinished"]["up_to"] == 2
+            through.loaded()
+            assert through.begin("job_info", conn, state, landing.env) != first
+            assert state["unfinished"]["up_to"] == 4
+        engine.dispose()
+
+    def test_a_slice_that_was_never_read_is_not_taken_for_loaded(self):
+        with pytest.raises(RuntimeError, match="without reading"):
+            pipeline._Pass().loaded()
+
+
+def test_the_weekly_maintenance_commits_at_the_same_moment(landing, lake, monkeypatch):
+    """The commit is refused, and dlt does the load again on the table as it is
+    then: nothing of the other commit is undone, and the night succeeds."""
+    for job_id in (1, 2):
+        add_job(landing, job_id, status="RUNNING")
+    nightly(landing, lake)
+    snapshot, attempts = lake_tables._snapshot, []
+
+    def with_competition(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            lake.catalog().load_table("alice.job_info").delete(EqualTo("job_id", 2))
+        return snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(lake_tables, "_snapshot", with_competition)
+    landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id = 1")
+    nightly(landing, lake)
+    assert len(attempts) == 2
+    assert served(lake, "job_info", "status") == {1: "DONE"}
+
+
+def test_records_of_old_loads_are_removed(landing, lake, monkeypatch):
+    records = lake.root / "warehouse" / "alice" / "_dlt_loads"
+    add_job(landing, 1)
+    monkeypatch.setattr(pipeline, "_now", lambda: datetime.now(timezone.utc))
+    nightly(landing, lake)
+    first = set(records.iterdir())
+    assert len(first) == 3
+    monkeypatch.setattr(pipeline, "_now", lambda: datetime.now(timezone.utc) + timedelta(days=29))
+    nightly(landing, lake)
+    assert first < set(records.iterdir())
+    monkeypatch.setattr(pipeline, "_now", lambda: datetime.now(timezone.utc) + timedelta(days=31))
+    nightly(landing, lake)
+    assert list(records.iterdir()) == []
+    # Nothing depends on them.
+    add_job(landing, 2)
+    nightly(landing, lake)
+    assert set(served(lake, "trace")) == {1, 2}
+
+
+def test_the_collectors_own_tables_stay_out(landing, lake):
+    """mon_data also has some twenty tables of the MonALISA library. None of
+    them is loaded, or even looked at."""
+    landing.execute('CREATE TABLE monitor_s_3hour (rectime bigint, mval double precision, "odd name" point)')
+    landing.execute("CREATE TABLE abping (mfarm text, job_id bigint)")
+    landing.execute("INSERT INTO abping VALUES ('x', 1)")
+    add_job(landing, 1)
+    for source in (pipeline.build_job_info_source(landing.url, {}), pipeline.build_trace_source(landing.url, {})):
+        assert len(source.resources) == 1
+    nightly(landing, lake)
+    tables = {name for _, name in lake.catalog().list_tables("alice")}
+    assert {t for t in tables if not t.startswith("_dlt")} == {"job_info", "trace", "mon_jdls_parsed"}
 
 
 class TestFailover:
@@ -528,7 +760,7 @@ class TestOneRunAtATime:
 
     def test_the_lock_goes_with_the_process(self, landing, lake):
         add_job(landing, 1)
-        lake.killed(landing.env, NOW.replace(tzinfo=timezone.utc), "commit", 1)
+        assert lake.killed(landing.env, NOW.replace(tzinfo=timezone.utc), "commit", 1) is None
         nightly(landing, lake)
 
 

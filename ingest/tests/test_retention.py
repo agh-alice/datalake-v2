@@ -99,7 +99,11 @@ class FakeLake:
             meanwhile,
         )
 
+    def expect(self, job_ids):
+        self.expected = list(job_ids)
+
     def rows(self, landing_table, job_ids):
+        assert set(job_ids) <= set(self.expected)
         self.calls.append((landing_table, list(job_ids)))
         if landing_table == "mon_jdls" and self.meanwhile:
             meanwhile, self.meanwhile = self.meanwhile, None
@@ -799,6 +803,24 @@ class TestJdlDifferences:
             assert jdl_differences(landing, {**served, column: "something else"}) == [column]
             if served["full_jdl_raw"] is None and served[column] is not None:
                 assert jdl_differences(landing, {**served, column: None}) == [column]
+
+
+def test_lake_rows_as_dictionaries():
+    import pyarrow as pa
+
+    texts = [None, "", "a", "a", "é \x00", None, "b"] * 200
+    rows = pa.table(
+        {
+            "job_id": pa.array(range(1400), pa.int64()),
+            "text": pa.array(texts, pa.string()),
+            "large": pa.array(texts[::-1], pa.large_string()),
+            "same": pa.array(["x"] * 1400),
+            "none": pa.nulls(1400, pa.string()),
+            "number": pa.array([None, Decimal("1.5")] * 700, pa.decimal128(38, 10)),
+        }
+    )
+    for part in (rows, rows.slice(3, 11), pa.concat_tables([rows.slice(700, 5), rows.slice(1, 2)]), rows.slice(0, 0)):
+        assert list(retention._as_dicts(part)) == part.to_pylist()
 
 
 class TestTableResultAndSummary:

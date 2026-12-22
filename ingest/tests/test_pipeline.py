@@ -81,16 +81,16 @@ class TestRowsToRead:
     )
     def test_when_ids_do_not_tell_it_goes_by_time_from_two_days_before_the_load(self, then, by_id_too):
         wanted = self.rows(**then)
-        assert _job_active_since("trace", datetime(2026, 11, 17, 2, 0)) in wanted
+        assert _job_active_since(datetime(2026, 11, 17, 2, 0)) in wanted
         assert ("age(trace.xmin)" in wanted) is by_id_too
 
     def test_rows_retention_has_refused_for_two_days(self):
-        assert f"NOT {_job_active_since('trace', datetime(2026, 11, 4, 2, 0))}" in self.rows()
-        assert f"NOT {_job_active_since('trace', datetime(2026, 11, 14, 2, 0))}" in self.rows({"RETENTION_DAYS": "4"})
+        assert f"NOT {_job_active_since(datetime(2026, 11, 4, 2, 0))}" in self.rows()
+        assert f"NOT {_job_active_since(datetime(2026, 11, 14, 2, 0))}" in self.rows({"RETENTION_DAYS": "4"})
 
     def test_rows_an_operator_asks_for(self):
         assert self.rows({"INGEST_REREAD_SINCE": "2026-11-10"}).endswith(
-            " OR " + _job_active_since("trace", datetime(2026, 11, 10))
+            " OR " + _job_active_since(datetime(2026, 11, 10))
         )
 
 

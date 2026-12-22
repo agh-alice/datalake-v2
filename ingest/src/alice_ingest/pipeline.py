@@ -52,12 +52,31 @@ nightly notes the oldest transaction still running when it starts, and the next
 one reads every row version from that transaction on. That holds whatever the
 collector's rules are or become, and an unchanged row is not read again (except
 for the two small overlaps below). Re-reading the last two days by
-`last_update` instead would also work, but triples the JDL leg, which already
-takes hours.
+`last_update` instead would also work, but triples the JDL leg, by far the
+longest.
+
+Slices: a killed run does not start again from zero
+---------------------------------------------------
+A table is not read in one go. The first run has weeks to load, and even one
+night's JDLs do not fit in memory. `_Pass` cuts what is to be read into slices
+of SLICE_ROWS rows, by job_id, and loads one after the other, each with its own
+commit. By job_id, because that is how the lake's files are laid out (lake.py),
+and because all JDLs of one job are then in the same slice, whichever is last.
 
 The position is kept per table, in dlt's state, which is stored in the lake
-only after that table's load has completed. A run that fails or is killed
-changes nothing, and the next one starts from the same place.
+only after the slice's load has completed:
+
+  - `landing_position`: every row version from before it is in the lake. It is
+    noted when a pass begins, before anything is read, and becomes the table's
+    position only with the last slice.
+  - `unfinished`: the position noted by a pass that is not through yet, and the
+    job_id up to which it is. The next run reads on from there, by the old
+    position, and takes over the noted one at the end; then it makes a pass of
+    its own. Whatever is written behind the back of a pass, in slices it has
+    done, carries a later transaction id than the noted one.
+
+So a run that is killed loses at most the slice it was working on, and that one
+is loaded again: loading a row twice changes nothing.
 
 (VACUUM "freezing" old rows is no problem: since PostgreSQL 9.4 it sets a mark
 in the row's header and leaves `xmin` as it was. test_ingest.py checks it.)
@@ -78,6 +97,8 @@ Where transaction ids can mislead, and what covers it:
     read instead of one.
   - Another database altogether (a different system identifier): the ids mean
     nothing, and neither does the time. The nightly reads everything.
+  - Any of these between a killed run and the next one: that one's own pass goes
+    by the position the killed one noted, so it notices, too.
   - Whatever is missed all the same stays in PostgreSQL: retention compares
     contents before it deletes. Rows it has refused for REREAD_GRACE_DAYS are
     read again by every nightly, so a miss repairs itself.
@@ -90,6 +111,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
+import functools
 import logging
 import os
 import sys
@@ -98,8 +121,10 @@ from typing import Mapping
 
 import dlt
 import sqlalchemy as sa
+from dlt.destinations.impl.filesystem.iceberg_adapter import PARTITION_HINT, TABLE_PROPERTIES_HINT, iceberg_partition
 from dlt.sources.sql_database import sql_database, sql_table
 
+from alice_ingest import lake
 from alice_ingest.jdl import parse_jdl
 
 logger = logging.getLogger(__name__)
@@ -133,6 +158,14 @@ CATCH_UP_DAYS = 2
 # Retention runs right after the nightly, so a row this much older than the
 # retention period is one that retention has already refused to delete.
 REREAD_GRACE_DAYS = 2
+
+# Rows per slice (module docstring). Every slice costs a few seconds of its own
+# (a commit in the lake, dlt's bookkeeping), and its rows are held in memory:
+# 50,000 JDLs of 3.9 KB are 200 MB, 500,000 rows of the other two far less.
+SLICE_ROWS = {"job_info": 500_000, "trace": 500_000, "mon_jdls": 50_000}
+
+# How long dlt's record of each load is kept, for looking things up.
+LOAD_RECORDS_DAYS = 30
 
 # Which of several JDL rows of one job is served: the one written last. The
 # table has no key, so a collector that restarts between inserting a JDL and
@@ -312,18 +345,41 @@ _POSITION_SQL = sa.text(
 
 def _written_since(table: str, xid: int) -> str:
     """SQL condition: transaction `xid` or a later one wrote this row version."""
+    # A subquery, so that it is worked out once and not for each of 14 million rows.
     return (
         f"age({table}.xmin) BETWEEN 0 AND "
-        f"CAST(CAST(pg_snapshot_xmax(pg_current_snapshot()) AS text) AS bigint) - ({xid})"
+        f"(SELECT CAST(CAST(pg_snapshot_xmax(pg_current_snapshot()) AS text) AS bigint)) - ({xid})"
     )
 
 
-def _job_active_since(table: str, moment: datetime) -> str:
-    """SQL condition: the row's job has had an event at or after `moment`."""
+def _job_active_since(moment: datetime) -> str:
+    """SQL condition: the row's job has had an event at or after `moment`. In
+    terms of the job's row in job_info, which `_slice` joins; it can be missing."""
     return (
-        f"EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = {table}.job_id "
-        f"AND (j.last_update IS NULL OR j.last_update >= TIMESTAMP '{moment.isoformat(sep=' ')}'))"
+        "(job_info.job_id IS NOT NULL AND "
+        f"(job_info.last_update IS NULL OR job_info.last_update >= TIMESTAMP '{moment.isoformat(sep=' ')}'))"
     )
+
+
+def _in_range(table: str, after: int | None, up_to: int | None) -> list[str]:
+    bounds = ((">", after), ("<=", up_to))
+    return [f"{table}.job_id {operator} {bound}" for operator, bound in bounds if bound is not None]
+
+
+def _slice(table: str, wanted: str | None, after: int | None = None, up_to: int | None = None) -> str:
+    """SQL condition: the row's job is in this range and has a `wanted` row
+    (`_rows_to_read`). With a join, because PostgreSQL would look up the job of
+    every row by itself for a plain subquery: two minutes for 13 million rows,
+    instead of seconds."""
+    conditions = _in_range(table, after, up_to)
+    if wanted is not None:
+        join = ""
+        if table != "job_info":
+            matching = [f"job_info.job_id = {table}.job_id", *_in_range("job_info", after, up_to)]
+            join = f" LEFT JOIN job_info ON {' AND '.join(matching)}"
+        where = " AND ".join([f"({wanted})", *conditions])
+        conditions.append(f"{table}.job_id IN (SELECT {table}.job_id FROM {table}{join} WHERE {where})")
+    return " AND ".join(conditions) or "TRUE"
 
 
 def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[str, str]) -> str | None:
@@ -350,44 +406,97 @@ def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[st
             current.timeline,
             since,
         )
-        conditions.append(_job_active_since(table, since))
+        conditions.append(_job_active_since(since))
 
     # What retention keeps refusing, or cannot date because its job is gone.
     retention_days = int(env.get("RETENTION_DAYS", DEFAULT_RETENTION_DAYS))
     overdue = _now().replace(tzinfo=None) - timedelta(days=retention_days + REREAD_GRACE_DAYS)
-    conditions.append(f"NOT {_job_active_since(table, overdue)}")
+    conditions.append(f"NOT {_job_active_since(overdue)}")
     if since := _reread_since(env):
-        conditions.append(_job_active_since(table, since))
+        conditions.append(_job_active_since(since))
     return " OR ".join(conditions)
 
 
-def _changed_rows(env: Mapping[str, str], shape=lambda query, table: query):
-    """dlt `query_adapter_callback`: select what a nightly has to read (module
-    docstring) and note the position for the next one. `shape` is the table's
-    own adjustment of the query."""
+class _Pass:
+    """One way through one table, slice by slice (module docstring). Each slice
+    is a dlt load of its own; `begin` is called when its query is made, `loaded`
+    after it has completed."""
 
-    def adapt(query, table, incremental, engine):
+    def __init__(self):
+        self.done = False
+        #: whether it goes on where a run that was killed has stopped
+        self.resumed = False
+        #: no job in the lake had a later event when the pass began
+        self.latest_event = None
+        self._bounds: list[int] | None = None
+        self._state: dict | None = None
+
+    def begin(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
+        """SQL condition for the rows of the next slice. Puts into `state` what
+        will be true once they are loaded."""
         at = _now().replace(tzinfo=None)
-        with engine.connect() as conn:
-            # Before the rows are read, so whatever is written meanwhile is
-            # read twice rather than never.
-            current = conn.execute(_POSITION_SQL).one()
-        state = dlt.current.resource_state()
-        wanted = _rows_to_read(table.name, state.get("landing_position"), current, env)
-        if wanted is not None:
-            query = query.where(sa.text(f"({wanted})"))
-        state["landing_position"] = {
+        # Before the rows are read, so whatever is written meanwhile is read
+        # twice rather than never.
+        current = conn.execute(_POSITION_SQL).one()
+        # dlt may ask for the query more than once: always the same slice.
+        if self._state is None:
+            self._state = copy.deepcopy(dict(state))
+        unfinished = self._state.get("unfinished")
+        if self._bounds is None and unfinished:
+            self.resumed = True
+            logger.warning("%s: a run has stopped after job %s, going on there", table, unfinished["up_to"])
+        noted = {
             "system": current.system,
             "timeline": current.timeline,
             "xid": current.oldest_running,
             "at": at.isoformat(),
         }
-        return shape(query, table)
+
+        after = None
+        if unfinished:
+            noted, after = unfinished["position"], unfinished["up_to"]
+        wanted = _rows_to_read(table, self._state.get("landing_position"), current, env)
+        if self._bounds is None:
+            self._bounds = list(conn.execute(_last_of_each_slice(table, _slice(table, wanted, after))).scalars())
+            logger.info("%s: %d slice(s)", table, len(self._bounds) + 1)
+        up_to = next((bound for bound in self._bounds if after is None or bound > after), None)
+
+        self.done = up_to is None
+        if up_to is None:
+            # Not bounded above: a job that has appeared since is read, too.
+            state["landing_position"] = noted
+            state.pop("unfinished", None)
+        else:
+            state["unfinished"] = {"position": noted, "up_to": up_to}
+        return _slice(table, wanted, after, up_to)
+
+    def loaded(self) -> None:
+        if self._state is None:
+            raise RuntimeError("alice-ingest: dlt has completed a load without reading the landing table")
+        self._state = None
+
+
+def _last_of_each_slice(table: str, wanted: str):
+    """SQL for the last job_id of each slice but the last one."""
+    return sa.text(
+        "SELECT job_id FROM (SELECT job_id, row_number() OVER (ORDER BY job_id) AS n, count(*) OVER () AS total "
+        f"FROM {table} WHERE {wanted}) numbered WHERE n % {SLICE_ROWS[table]} = 0 AND n < total ORDER BY job_id"
+    )
+
+
+def _next_slice(env: Mapping[str, str], through: _Pass, shape=lambda query, table: query):
+    """dlt `query_adapter_callback`: select what the pass has to read next.
+    `shape` is the table's own adjustment of the query."""
+
+    def adapt(query, table, incremental, engine):
+        with engine.connect() as conn:
+            slice_ = through.begin(table.name, conn, dlt.current.resource_state(), env)
+        return shape(query.where(sa.text(slice_)), table)
 
     return adapt
 
 
-def _keep_what_the_lake_knows(env: Mapping[str, str]):
+def _keep_what_the_lake_knows(env: Mapping[str, str], through: _Pass):
     """Map over job_info batches: PostgreSQL's row is not always the last word
     (`lake_status_stands`). Three things do not go back in the lake:
 
@@ -400,33 +509,35 @@ def _keep_what_the_lake_knows(env: Mapping[str, str]):
 
     def fill(batch):
         import pyarrow as pa
+        import pyarrow.compute as pc
 
         from alice_ingest import retention
 
-        lake = retention.open_lake_table(retention.load_iceberg_catalog(env), f"{DATASET_NAME}.job_info")
-        if lake is None or not batch.num_rows:
+        table = lake.open_table(retention.load_iceberg_catalog(env), f"{DATASET_NAME}.job_info")
+        if table is None or not batch.num_rows:
             return batch
-        columns = {name: batch.column(name).to_pylist() for name in ("job_id", "status", "last_update", *empty)}
-        rows = range(batch.num_rows)
 
         # The lake cannot know more about a job that is DONE, complete, and has
-        # had an event later than any in the lake: most jobs of a night.
-        latest = retention.upper_bound(lake, "last_update")
-        doubtful = [
-            i
-            for i in rows
-            if columns["status"][i] != "DONE"
-            or any(columns[name][i] in (None, blank) for name, blank in empty.items())
-            or latest is None
-            or columns["last_update"][i] is None
-            or columns["last_update"][i] <= latest
-        ]
-        known = {
-            row["job_id"]: row
-            for row in retention.read_lake_rows(lake, [columns["job_id"][i] for i in doubtful], tuple(columns))
-        }
-        for i in doubtful:
-            row = known.get(columns["job_id"][i])
+        # had an event later than any in the lake: most jobs of a night. "In the
+        # lake" as of the beginning of the pass: a slice brings no job of another
+        # one, and with the new rows there every job would look doubtful.
+        if through.latest_event is None:
+            through.latest_event = lake.latest(table, "last_update")
+        blank = [pc.is_null(batch[name]) if empty[name] is None else pc.equal(batch[name], empty[name]) for name in empty]
+        doubts = [pc.not_equal(batch["status"], "DONE"), *blank]
+        if through.latest_event is not None:
+            doubts.append(pc.less_equal(batch["last_update"], pa.scalar(through.latest_event, batch["last_update"].type)))
+            doubtful = batch.filter(functools.reduce(pc.or_, [pc.fill_null(doubt, True) for doubt in doubts]))
+        else:
+            doubtful = batch
+        names = ("job_id", "status", "last_update", *empty)
+        known = {row["job_id"]: row for row in retention.read_lake_rows(table, doubtful["job_id"].to_pylist(), names)}
+        if not known:
+            return batch
+
+        columns = {name: batch[name].to_pylist() for name in names}
+        for i, job_id in enumerate(columns["job_id"]):
+            row = known.get(job_id)
             if row is None:
                 continue
             ours, theirs = columns["last_update"][i], row["last_update"]
@@ -434,10 +545,10 @@ def _keep_what_the_lake_knows(env: Mapping[str, str]):
                 columns["status"][i] = row["status"]
             if theirs is not None and (ours is None or ours < theirs):
                 columns["last_update"][i] = theirs
-            for name, blank in empty.items():
-                if row[name] is not None and columns[name][i] in (None, blank):
+            for name, nothing in empty.items():
+                if row[name] is not None and columns[name][i] in (None, nothing):
                     columns[name][i] = row[name]
-        for name in ("status", "last_update", *empty):
+        for name in names[1:]:
             position = batch.schema.get_field_index(name)
             field = batch.schema.field(position)
             batch = batch.set_column(position, field, pa.array(columns[name], type=field.type))
@@ -486,44 +597,52 @@ def _hide_seq(table) -> None:
     table._columns.remove(table.c.seq)  # as dlt's own default_table_adapter does
 
 
-_UPSERT_HINTS = dict(
-    primary_key="job_id",
-    write_disposition={"disposition": "merge", "strategy": "upsert"},
-    schema_contract={"columns": "evolve", "data_type": "freeze"},
-    table_format="iceberg",
-)
+def _upsert_hints(lake_table: str) -> dict:
+    return dict(
+        primary_key="job_id",
+        write_disposition={"disposition": "merge", "strategy": "upsert"},
+        schema_contract={"columns": "evolve", "data_type": "freeze"},
+        table_format="iceberg",
+        additional_table_hints={
+            # Both only take effect when dlt creates the table: lake.py.
+            PARTITION_HINT: [iceberg_partition.truncate(lake.PARTITION_WIDTH[lake_table], "job_id").to_dict()],
+            TABLE_PROPERTIES_HINT: {"commit.manifest-merge.enabled": "true"},
+        },
+    )
 
 
-def build_job_info_source(pg_url: str, env: Mapping[str, str] | None = None):
-    """job_info: connectorx backend (fast, columnar)."""
-    env = env if env is not None else os.environ
-    source = sql_database(
+def _build_arrow_source(pg_url: str, table: str, env: Mapping[str, str], through: _Pass, shape):
+    """connectorx backend (fast, columnar): a whole slice as one Arrow table."""
+    return sql_database(
         credentials=pg_url,
+        # Without it dlt reflects the whole schema, which has some twenty tables
+        # of the collector's own library in it.
+        table_names=[table],
         backend="connectorx",
-        chunk_size=100_000,
-        query_adapter_callback=_changed_rows(env),
-    ).with_resources("job_info")
-    source.job_info.add_map(_keep_what_the_lake_knows(env))
-    source.job_info.apply_hints(**_UPSERT_HINTS)
+        chunk_size=SLICE_ROWS[table],
+        query_adapter_callback=_next_slice(env, through, shape),
+    )
+
+
+def build_job_info_source(pg_url: str, env: Mapping[str, str] | None = None, through: _Pass | None = None):
+    env, through = env if env is not None else os.environ, through or _Pass()
+    source = _build_arrow_source(pg_url, "job_info", env, through, lambda query, table: query)
+    source.job_info.add_map(_keep_what_the_lake_knows(env, through))
+    source.job_info.apply_hints(**_upsert_hints("job_info"))
     return source
 
 
-def build_trace_source(pg_url: str, env: Mapping[str, str] | None = None):
-    """trace: connectorx backend. All 18 columns as production has them; there
-    is no `last_update` among them (research/2026-07-12_ml-consumer-data-
-    contract.md, "Production schema ground truth")."""
-    env = env if env is not None else os.environ
-    source = sql_database(
-        credentials=pg_url,
-        backend="connectorx",
-        chunk_size=100_000,
-        query_adapter_callback=_changed_rows(env, _storable_numbers),
-    ).with_resources("trace")
-    source.trace.apply_hints(**_UPSERT_HINTS)
+def build_trace_source(pg_url: str, env: Mapping[str, str] | None = None, through: _Pass | None = None):
+    """All 18 columns as production has them; there is no `last_update` among
+    them (research/2026-07-12_ml-consumer-data-contract.md, "Production schema
+    ground truth")."""
+    env, through = env if env is not None else os.environ, through or _Pass()
+    source = _build_arrow_source(pg_url, "trace", env, through, _storable_numbers)
+    source.trace.apply_hints(**_upsert_hints("trace"))
     return source
 
 
-def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None):
+def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None, through: _Pass | None = None):
     """mon_jdls -> mon_jdls_parsed: MUST use the sqlalchemy backend.
 
     add_map(parse_jdl) requires row dicts; connectorx/pyarrow backends yield
@@ -546,18 +665,18 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None):
     too (collapses the whole `jdl` field into one JSON column), which is
     NOT what's wanted here.
     """
-    env = env if env is not None else os.environ
+    env, through = env if env is not None else os.environ, through or _Pass()
     resource = sql_table(
         credentials=pg_url,
         table="mon_jdls",
         backend="sqlalchemy",
-        chunk_size=20_000,
+        chunk_size=5_000,
         table_adapter_callback=_hide_seq,
-        query_adapter_callback=_changed_rows(env, _last_copy_per_job),
+        query_adapter_callback=_next_slice(env, through, _last_copy_per_job),
     )
     resource.add_map(parse_jdl)
     resource.apply_hints(
-        **_UPSERT_HINTS,
+        **_upsert_hints("mon_jdls_parsed"),
         table_name="mon_jdls_parsed",
         columns={
             # NOT NULL in the landing table, and always NULL in the lake:
@@ -577,46 +696,28 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None):
     return resource
 
 
-def _allow_updates_after_new_columns() -> None:
-    """Work around pyiceberg (0.11.1; the code is the same in 0.12.0), whose
-    `Table.upsert` can only update existing rows when the batch has exactly the
-    columns, in the same order, of the table as of its last SNAPSHOT. JDLs bring
-    new fields all the time, and then that does not hold:
-
-      - dlt adds the new column to the table first, so the batch has a column
-        that the last snapshot has not;
-      - after a nightly that died in between, the lake has a column dlt does not
-        know, or knows in another place.
-
-    Either way the first batch that meets an existing row fails ("Target
-    schema's field names are not matching"), on that night and every later one.
-    So: commit the new columns with an empty append, and line the batch up with
-    the table. dlt has no hook for it, so this wraps the function that its load
-    job calls.
-    """
+def _load_job_tables_in_one_commit() -> None:
+    """Make dlt load our tables with `lake.replace_rows`. Its own merge hands
+    1,000 rows at a time to pyiceberg's `Table.upsert`, which reads every file
+    of the table for each of them (lake.py), and refuses to update a row at all
+    when a new column has been added since the last commit, which JDLs do all
+    the time. dlt has no hook for it, so this wraps the function that its load
+    job calls."""
     from dlt.common.libs import pyiceberg as dlt_pyiceberg
 
     merge = dlt_pyiceberg.merge_iceberg_table
-    if getattr(merge, "lines_up_columns", False):
+    if getattr(merge, "in_one_commit", False):
         return
 
     def merge_iceberg_table(table, data, schema, load_table_name):
-        import pyarrow as pa
-
+        if load_table_name not in lake.PARTITION_WIDTH:
+            return merge(table=table, data=data, schema=schema, load_table_name=load_table_name)
+        data = dlt_pyiceberg.ensure_iceberg_compatible_arrow_data(data)
         with table.update_schema() as update:
-            update.union_by_name(dlt_pyiceberg.ensure_iceberg_compatible_arrow_schema(data.schema))
-        columns = table.schema().as_arrow()
-        snapshot = table.current_snapshot()
-        if snapshot is not None and snapshot.schema_id != table.schema().schema_id:
-            table.append(columns.empty_table())
-        fields = {field.name: field for field in data.schema}
-        data = pa.table(
-            [data[f.name] if f.name in fields else pa.nulls(len(data), f.type) for f in columns],
-            schema=pa.schema([fields.get(f.name, f) for f in columns]),
-        )
-        merge(table=table, data=data, schema=schema, load_table_name=load_table_name)
+            update.union_by_name(data.schema)
+        lake.replace_rows(table, data)
 
-    merge_iceberg_table.lines_up_columns = True
+    merge_iceberg_table.in_one_commit = True
     dlt_pyiceberg.merge_iceberg_table = merge_iceberg_table
 
 
@@ -651,7 +752,7 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
     env = env if env is not None else os.environ
     _check_required_env(env)
     configure_dlt(env)
-    _allow_updates_after_new_columns()
+    _load_job_tables_in_one_commit()
     with exclusive_run(env["PG_URL"]):
         return _load_all_tables(env)
 
@@ -665,21 +766,36 @@ def _load_all_tables(env: Mapping[str, str]) -> int:
         dataset_name=DATASET_NAME,
     )
 
-    # Built first: it refuses a mon_jdls without `seq` before anything is loaded.
-    mon_jdls_resource = build_mon_jdls_resource(pg_url, env)
+    # Refuses a mon_jdls without `seq`, before anything is loaded.
+    build_mon_jdls_resource(pg_url, env)
 
-    job_info_source = build_job_info_source(pg_url, env)
-    load_info = pipeline.run(job_info_source)
-    print(load_info)
-
-    trace_source = build_trace_source(pg_url, env)
-    load_info = pipeline.run(trace_source)
-    print(load_info)
-
-    load_info = pipeline.run(mon_jdls_resource)
-    print(load_info)
-
+    for build in (build_job_info_source, build_trace_source, build_mon_jdls_resource):
+        _load_table(pipeline, build, pg_url, env)
+    _remove_old_load_records(pipeline)
     return 0
+
+
+def _remove_old_load_records(pipeline) -> None:
+    """dlt writes one small object into `_dlt_loads` for every slice, reads none
+    of them and removes none, thousands a year in a bucket that should not have
+    more than 50,000 objects."""
+    with pipeline.destination_client() as client:
+        oldest = (_now() - timedelta(days=LOAD_RECORDS_DAYS)).timestamp()
+        for path in client.list_table_files(client.schema.loads_table_name):
+            # <schema>__<load id>.jsonl; the load id is the time it began.
+            if float(path.rsplit("__", 1)[1].removesuffix(".jsonl")) < oldest:
+                client.fs_client.rm_file(path)
+
+
+def _load_table(pipeline, build, pg_url: str, env: Mapping[str, str]) -> None:
+    """One pass, or two: what a killed run has left, then this one's own."""
+    while True:
+        through = _Pass()
+        while not through.done:
+            print(pipeline.run(build(pg_url, env, through)))
+            through.loaded()
+        if not through.resumed:
+            return
 
 
 def run_sitesonar(env: Mapping[str, str] | None = None, limit: int | None = None) -> int:
