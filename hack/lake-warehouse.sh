@@ -10,7 +10,7 @@
 #
 # Uses the current kubectl context. The settings are `global.lake` in
 # envs/prod/compute/values.yaml, the same that configure Trino; the key is `lake-s3`
-# in the `datalake` store. How the key gets to the pod and what is cleaned up:
+# in the `datalake` store. How the key gets to the pod and how it is removed again:
 # hack/lib/s3-pod.sh. The image is the ingest's: it is pinned here already, and its
 # S3 client is the one that will write the lake.
 #
@@ -54,31 +54,31 @@ S3_POD_TITLE=lake-warehouse S3_POD_KEY=lake-s3
 # shellcheck source=lib/s3-pod.sh
 . hack/lib/s3-pod.sh
 
-s3_pod_script() { cat hack/lake_warehouse.py; }
+s3_pod_files() { echo hack/lake_warehouse.py hack/s3_keys.py; }
 
 s3_pod_container() {
   cat <<YAML
-      image: "$image"
-      command: [python3, /script/run.py, $command]
-      env:
-        - {name: LAKEKEEPER_URI, value: "http://lakekeeper.datalake-storage.svc:8181"}
-        - {name: LAKE_ENDPOINT, value: "$endpoint"}
-        - {name: LAKE_REGION, value: "$region"}
-        - {name: LAKE_BUCKET, value: "$bucket"}
-        - {name: LAKE_KEY_PREFIX, value: "$key_prefix"}
-        - {name: LAKE_WAREHOUSE, value: "$warehouse"}
-        - {name: LAKE_LEGACY_MD5, value: "$legacy_md5"}
-        - {name: LAKE_SOFT_DELETE_DAYS, value: "$soft_delete_days"}
-        - {name: LAKE_KEYS_DIR, value: /keys}
-        - {name: TRINO_URI, value: "$trino_uri"}
-        - {name: TRINO_READ_ONLY, value: "$read_only"}
-        # The same guard the ingest has against S3 servers that reject
-        # botocore's newer checksum headers.
-        - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
-        - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
-      resources:
-        requests: {cpu: 250m, memory: 512Mi}
-        limits: {memory: 1Gi}
+          image: "$image"
+          command: [python3, /script/lake_warehouse.py, $command]
+          env:
+            - {name: LAKEKEEPER_URI, value: "http://lakekeeper.datalake-storage.svc:8181"}
+            - {name: LAKE_ENDPOINT, value: "$endpoint"}
+            - {name: LAKE_REGION, value: "$region"}
+            - {name: LAKE_BUCKET, value: "$bucket"}
+            - {name: LAKE_KEY_PREFIX, value: "$key_prefix"}
+            - {name: LAKE_WAREHOUSE, value: "$warehouse"}
+            - {name: LAKE_LEGACY_MD5, value: "$legacy_md5"}
+            - {name: LAKE_SOFT_DELETE_DAYS, value: "$soft_delete_days"}
+            - {name: LAKE_KEYS_DIR, value: /keys}
+            - {name: TRINO_URI, value: "$trino_uri"}
+            - {name: TRINO_READ_ONLY, value: "$read_only"}
+            # The same guard the ingest has against S3 servers that reject
+            # botocore's newer checksum headers.
+            - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
+            - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 1Gi}
 YAML
 }
 
@@ -86,5 +86,5 @@ if [ -n "$print" ]; then
   s3_pod_manifests
   exit 0
 fi
-echo "$command: s3://$bucket/$key_prefix at $endpoint"
+echo "$command: s3://$bucket/$key_prefix at $endpoint, kubectl context $(kubectl config current-context)"
 s3_pod_run
