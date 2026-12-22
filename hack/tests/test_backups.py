@@ -52,10 +52,10 @@ def wave(doc):
 
 
 class Off(unittest.TestCase):
-    def test_production_is_pinned_off(self):
-        # The one test that changes with step 9a of the runbook. Directories, stops and
-        # recoveries come and go without a change here.
-        self.assertIs(r.values_of("storage", ["values.yaml"])["backups"]["enabled"], False)
+    def test_production_is_pinned_on(self):
+        # Step 9a of the runbook, 2026-12-22. Switching it off restarts every instance.
+        # Directories, stops and recoveries come and go without a change here.
+        self.assertIs(r.values_of("storage", ["values.yaml"])["backups"]["enabled"], True)
 
     def test_off_renders_nothing_of_it(self):
         for env in set(r.ENVIRONMENTS) - {ON}:

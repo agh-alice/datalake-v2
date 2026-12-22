@@ -218,8 +218,20 @@ YAML
 
 # -- verify -------------------------------------------------------------------
 
+ask_for_base_backup() { # ask_for_base_backup <cluster> <directory>
+  k create -o name -f - <<YAML
+apiVersion: postgresql.cnpg.io/v1
+kind: Backup
+metadata: {generateName: $2-verify-, namespace: $NS}
+spec:
+  cluster: {name: $1}
+  method: plugin
+  pluginConfiguration: {name: barman-cloud.cloudnative-pg.io}
+YAML
+}
+
 verify() {
-  local used store i wal phases asked=""
+  local used store i round wal phases asked=""
   used="$(yq -r ".backups.$database.directory" "$VALUES")" store="backup-$used"
   [ -n "$used" ] || fail "$VALUES gives $database no directory: there is nothing to verify"
   echo "$database: directory $used"
@@ -231,8 +243,7 @@ verify() {
     sleep 5
   done
   ! is_stopped "$store" || fail "$used was stopped by hand. It has a gap now and must not be used again: put the stop into Git, then give a new directory"
-  # 2. A base backup. The directory is new, so any one in it was started after the
-  #    archiving was switched on. The ScheduledBackup makes one at once.
+  # 2. A base backup. The ScheduledBackup makes one at once.
   finish_wal_file "$cluster" >/dev/null
   echo "waiting for a base backup in $used (the size of the database decides how long; it is safe to start this again)"
   for ((i = 0; ; i++)); do
@@ -241,16 +252,7 @@ verify() {
     # After 2 minutes, unless one is on its way. "completed" is none of them: it may
     # be from an older directory.
     if [ "$i" -ge 12 ] && [ -z "$asked" ] && ! grep -q -v -x -e completed -e failed -e '' <<<"$phases"; then
-      asked="$(k create -o name -f - <<YAML
-apiVersion: postgresql.cnpg.io/v1
-kind: Backup
-metadata: {generateName: $used-verify-, namespace: $NS}
-spec:
-  cluster: {name: $cluster}
-  method: plugin
-  pluginConfiguration: {name: barman-cloud.cloudnative-pg.io}
-YAML
-)"
+      asked="$(ask_for_base_backup "$cluster" "$used")"
       echo "asked for one: $asked"
     fi
     if [ -n "$asked" ] && [ "$(k get "$asked" -o jsonpath='{.status.phase}')" = failed ]; then
@@ -262,8 +264,24 @@ YAML
   echo "base backup complete: $(last_backup "$store" "$used")"
   # 3. A WAL file finished after it, and the way from the one to the other without a
   #    gap: looked up in the bucket, because nobody else would notice.
-  wal="$(finish_wal_file "$cluster")"
-  bucket_pod chain "$used" "$wal" || return 1
+  #    The first base backups after the switch usually fail this: they begin at the
+  #    last checkpoint, which is up to ten minutes old, before the archive's first
+  #    file (seen on both databases, 2026-12-22). So ask for newer ones.
+  for ((round = 1; ; round++)); do
+    wal="$(finish_wal_file "$cluster")"
+    if ( bucket_pod chain "$used" "$wal" ); then break; fi
+    [ "$round" -lt 4 ] || return 1
+    asked="$(ask_for_base_backup "$cluster" "$used")"
+    echo "asked for a newer base backup ($round of 3): $asked"
+    for ((i = 0; ; i++)); do
+      case "$(k get "$asked" -o jsonpath='{.status.phase}')" in
+        completed) break ;;
+        failed) fail "$asked failed: $(k get "$asked" -o jsonpath='{.status.error}')" ;;
+      esac
+      [ "$i" -lt "${BASE_BACKUP_TRIES:-2160}" ] || fail "$asked is not complete after 6 hours"
+      sleep 10
+    done
+  done
   # 4. What a stop by hand has left behind.
   k delete prometheusrule "wal-archiving-stopped-$cluster" --ignore-not-found >/dev/null
   k annotate cluster.postgresql.cnpg.io "$cluster" cnpg.io/skipEmptyWalArchiveCheck- >/dev/null

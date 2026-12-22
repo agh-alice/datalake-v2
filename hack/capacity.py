@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""What fills up first, and when? (docs/capacity/README.md)
+
+    hack/capacity.py                                  today's load
+    hack/capacity.py --v1x 5                          five times V1, the planning target
+    hack/capacity.py --add-field mon_jdls=400         400 more bytes in every job description
+    hack/capacity.py --add-table cpu_samples=50,120   a new table: 50 rows a second of 120 bytes
+    hack/capacity.py --add-table x=50,120,300         ... of which rows are updated 300 times a second
+    hack/capacity.py --no-ingest                      nothing is moved to the lake or deleted
+    hack/capacity.py measure                          today's real numbers, for model.yaml
+
+The options can be combined and repeated. Bytes are what a row takes in PostgreSQL,
+its index entries included; a new field takes roughly the length of its text.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+DAY, GB = 86400, 1e9
+
+
+def gb(size: str) -> float:
+    """'100Gi' or '20GB' (PostgreSQL's GB are 1024-based too) in units of 1e9 bytes."""
+    number, unit = re.fullmatch(r"([\d.]+)\s*([A-Za-z]+)", size).groups()
+    return float(number) * {"M": 2**20, "G": 2**30, "T": 2**40}[unit[0].upper()] / GB
+
+
+def limits() -> dict:
+    """The limits as they are in the charts."""
+    values = lambda tier: yaml.safe_load((ROOT / f"envs/prod/{tier}/values.yaml").read_text())  # noqa: E731
+    storage, orchestration = values("storage"), values("orchestration")
+    landing, backups = storage["landingDb"], storage["backups"]
+    return {
+        "disk": gb(landing["storageSize"]) * 0.98,  # the file system's own share
+        "wal": gb(landing["parameters"]["max_slot_wal_keep_size"]) + gb(landing["parameters"]["max_wal_size"]),
+        "connections": int(landing["maxConnections"]),
+        "retention_days": int(orchestration["ingest"]["retentionDays"]),
+        "backup_days": int(backups["landing"]["retention"].rstrip("d")),
+    }
+
+
+def load(model: dict, args) -> dict:
+    """Rates and bytes of one scenario."""
+    column, times = ("v1", args.v1x) if args.v1x else ("now", 1.0)
+    tables = {n: [t[column] * times, float(t["bytes"])] for n, t in model["tables"].items()}
+    events = model["events_per_s"][column] * times
+    for name, extra in args.add_field:
+        if name not in tables:
+            sys.exit(f"--add-field: no table {name}; there are {', '.join(tables)}")
+        tables[name][1] += extra
+    for name, rows, size, updates in args.add_table:
+        tables[name] = [rows, size]
+        events += updates
+    return {"tables": tables, "events": events, "monalisa": model["monalisa_gb"][column] * times}
+
+
+def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
+    """All results in GB, GB a day, days. Kept apart from the printing for the tests."""
+    new = sum(rows * size for rows, size in scenario["tables"].values())  # bytes a second
+    per_day = new * DAY / GB
+    wal = (scenario["events"] * model["wal_bytes_per_event"] + new * model["wal_bytes_per_new_byte"]) * DAY / GB
+    room = limit["disk"] - limit["wal"] - scenario["monalisa"]
+    kept = per_day * limit["retention_days"] * model["table_bloat"]
+    size = scenario["monalisa"] + kept
+    # Deleted backup files stay as old versions for another week (bucket rule).
+    days = limit["backup_days"] + 7
+    backups = (wal + size) * model["gzip_ratio"] * days
+    lake = per_day * model["lake_bytes_per_db_byte"] * model["lake_overhead"]
+    details = scenario["tables"]["mon_jdls"][0]
+    collectors = max(1, -(-details // model["collector"]["details_per_s"]))
+    return {
+        "per_day": per_day,
+        "wal": wal,
+        "tables": kept,
+        "room": room,
+        "days_without_ingest": room / per_day,
+        "days_after_ingest_fails": max(0.0, (room - kept) / per_day),
+        "backups": backups,
+        "backup_objects": (wal * GB / 2**24) * days,
+        "lake_per_year": lake * 365,
+        "years_of_s3": max(0.0, (model["limits"]["s3_gb"] - backups) / (lake * 365)),
+        "collectors": collectors,
+        "connections": collectors * model["collector"]["connections"] + 30,  # Trino 20, ingest and system 10
+        "jalien": collectors * model["collector"]["jalien_requests_per_s"],
+        "ingest": ingest,
+    }
+
+
+def report(f: dict, model: dict, limit: dict) -> list[tuple[str, str, str, str]]:
+    """(state, what, figures, what to do) per resource."""
+    state = lambda use, warn=0.7: "FULL" if use > 1 else "tight" if use > warn else "ok"  # noqa: E731
+    rows = []
+    if f["ingest"]:
+        rows.append((state(f["tables"] / f["room"]), "landing database, disk",
+                     f"{f['tables']:.0f} of {f['room']:.0f} GB for {limit['retention_days']} days of rows",
+                     "fewer retentionDays first; then a larger volume, which means a new cluster (the class cannot grow)"))
+        left = f["days_after_ingest_fails"]
+        rows.append(("FULL" if left < 3 else "tight" if left < 14 else "ok", "... if the nightly ingest stops",
+                     f"full {left:.0f} days later", "that is how long a broken ingest may stay unnoticed"))
+    else:
+        left = f["days_without_ingest"]
+        rows.append(("FULL" if left < 14 else "tight" if left < 60 else "ok", "landing database, disk",
+                     f"+{f['per_day']:.1f} GB a day, full in {left:.0f} days", "switch on ingest and retention before that"))
+    peak = f["connections"] / limit["connections"]
+    rows.append((state(peak, 0.8), "landing database, connections", f"{f['connections']:.0f} of {limit['connections']}",
+                 "raise maxConnections together with the memory limit (hack/tests/test_postgres_sizing.py)"))
+    rows.append((state(f["collectors"] / model["limits"]["collectors_that_fit"], 1.0), "collectors needed for all details",
+                 f"{f['collectors']:.0f}, {model['limits']['collectors_that_fit']} fit; {f['jalien']:.0f} requests/s to CERN",
+                 "ask CERN first; then split the sites, lower the CPU request to what is used, or add a worker"))
+    rows.append((state(f["backup_objects"] / model["limits"]["s3_objects_per_bucket"]), "S3, files in the backup bucket",
+                 f"{f['backup_objects']:,.0f} of {model['limits']['s3_objects_per_bucket']:,} recommended",
+                 "shorter backup retention, or ask Cyfronet for a higher limit"))
+    rows.append((state(f["backups"] / model["limits"]["s3_gb"]), "S3, database backups", f"{f['backups']:.0f} GB, constant",
+                 "shorter backup retention for landing"))
+    years = f["years_of_s3"]
+    rows.append(("FULL" if years < 0.5 else "tight" if years < 1.5 else "ok", "S3, the lake",
+                 f"+{f['lake_per_year']:.0f} GB a year, room for {years:.1f} years", "ask for more space in time"))
+    return rows
+
+
+def show(args) -> None:
+    model = yaml.safe_load((ROOT / "docs/capacity/model.yaml").read_text())
+    limit = limits()
+    scenario = load(model, args)
+    f = forecast(model, limit, scenario, not args.no_ingest)
+    print(f"Measured {model['measured']}.\n")
+    for name, (rows, size) in scenario["tables"].items():
+        print(f"  {name:<14}{rows:>8.1f} rows/s x {size:>6.0f} bytes = {rows * size * DAY / GB:6.2f} GB/day")
+    print(f"  {'change log':<14}{scenario['events']:>8.0f} events/s{'':<16}= {f['wal']:6.1f} GB/day\n")
+    rows = report(f, model, limit)
+    for state, what, figures, todo in rows:
+        print(f"  {state:<6}{what:<36}{figures}")
+        if state != "ok":
+            print(f"        -> {todo}")
+    print("\nNot modelled yet: how long the nightly takes, Trino's memory, the catalog database.")
+
+
+PROM = "/api/v1/namespaces/monitoring/services/monitoring-kube-prometheus-prometheus:9090/proxy/api/v1/query?query="
+
+
+def measure() -> None:
+    """Read-only, with the current kubectl context."""
+    def run(*command: str) -> str:
+        return subprocess.run(["kubectl", *command], check=True, capture_output=True, text=True, timeout=60).stdout
+
+    def prom(query: str) -> list:
+        from urllib.parse import quote
+        return json.loads(run("get", "--raw", PROM + quote(query)))["data"]["result"]
+
+    primary = run("-n", "datalake-storage", "get", "cluster", "landing", "-o", "jsonpath={.status.currentPrimary}")
+    sql = ("select relname, pg_total_relation_size(relid) / greatest(n_live_tup, 1), pg_size_pretty(pg_total_relation_size(relid)) "
+           "from pg_stat_user_tables where n_live_tup > 1000 order by pg_total_relation_size(relid) desc")
+    print("table | bytes per row | size")
+    print(run("-n", "datalake-storage", "exec", primary, "-c", "postgres", "--", "psql", "-U", "postgres", "-d", "mon_data", "-Atc", sql))
+    span = "1d"
+    print("Rates are averages over the last day: too low if the collector has run for less.")
+    for kind in ("ins", "upd"):
+        for x in prom(f"sum by (relname) (rate(cnpg_landing_tables_n_tup_{kind}[{span}])) > 0.05"):
+            print(f"{x['metric']['relname']}: {float(x['value'][1]):.1f} rows/s {'new' if kind == 'ins' else 'updated'} (last {span})")
+    for x in prom('kubelet_volume_stats_used_bytes{namespace=~"datalake-.*"} / kubelet_volume_stats_capacity_bytes'):
+        print(f"disk {x['metric']['persistentvolumeclaim']}: {100 * float(x['value'][1]):.0f}% used")
+
+
+def field(text: str) -> tuple[str, float]:
+    name, size = text.split("=")
+    return name, float(size)
+
+
+def table(text: str) -> tuple[str, float, float, float]:
+    name, numbers = text.split("=")
+    rows, size, *updates = (float(n) for n in numbers.split(","))
+    return name, rows, size, rows + (updates[0] if updates else 0.0)
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", nargs="?", choices=["measure"])
+    p.add_argument("--v1x", type=float, metavar="N", help="N times V1 instead of today's load")
+    p.add_argument("--add-field", type=field, action="append", default=[], metavar="TABLE=BYTES")
+    p.add_argument("--add-table", type=table, action="append", default=[], metavar="NAME=ROWS/S,BYTES[,UPDATES/S]")
+    p.add_argument("--no-ingest", action="store_true")
+    args = p.parse_args(argv)
+    measure() if args.command else show(args)
+
+
+if __name__ == "__main__":
+    main()

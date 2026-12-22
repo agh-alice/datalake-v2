@@ -29,6 +29,8 @@ runbook (name kept for link stability; the content is the tenant runbook).
   nightly/sitesonar/retention/maintenance/views/freshness subcommands).
 - `tools/` — standalone consumer-side scripts, not part of the ingest image
   (the DuckDB extraction recipe).
+- `docs/capacity/` — before more data is collected: what fills up first,
+  and when (`hack/capacity.py`)
 - `docs/runbooks/` — operator guides (ingestion, backfill, tenant
   deployment, ML extraction, the MLClient collector, XID wraparound, adding a
   component, first-month right-sizing review).
@@ -78,7 +80,7 @@ admission at sync time).
 | `datalake-compute` chart | Trino placement, resources, catalog config, `ExternalSecret`s | `envs/prod/compute/` |
 | Trino | SQL query layer, chart **dependency** of `datalake-compute`; catalogs `lake` (Iceberg REST; off until the S3 bucket exists, `global.lake.enabled`) and `landing` (PostgreSQL federation, read-only `landing_ro` role, created by the landing Cluster itself) | `envs/prod/compute/Chart.yaml` |
 | `datalake-orchestration` chart | Ingest CronWorkflows (nightly/sitesonar/maintenance; `ingest.enabled`), workflow RBAC, orchestration-tier alert rules, kind-only `hello` canary and `echoReceiver`, `ExternalSecret`s | `envs/prod/orchestration/` |
-| MLClient collector | The generation-1 MonALISA/JAliEn collector, ported as-is: Deployment + daily restarter in `datalake-orchestration`, the database owner role in the storage tier's landing `Cluster`; **off** (`mlclient.enabled: false` in both charts) until the owner renews the grid certificate | `envs/prod/orchestration/templates/mlclient*.yaml`, `envs/prod/storage/templates/{landing-db,external-secrets}.yaml`, `docs/runbooks/mlclient.md` |
+| MLClient collector | The generation-1 MonALISA/JAliEn collector, ported as-is: Deployment + daily restarter in `datalake-orchestration`, the database owner role in the storage tier's landing `Cluster`; **on** in production since 2026-12-22, in parallel with generation 1; off on kind | `envs/prod/orchestration/templates/mlclient*.yaml`, `envs/prod/storage/templates/{landing-db,external-secrets}.yaml`, `docs/runbooks/mlclient.md` |
 | `alice-ingest` (ingest image) | `run-nightly`, `run-sitesonar`, `run-retention`, `check-freshness`, `run-maintenance`, `run-trino-maintenance`, `apply-views` | `ingest/`, `docs/runbooks/ingestion-pipeline.md` |
 | `tools/extract_training_data.py` | Consumer-side DuckDB extraction recipe: reads `lake.contract.*` (falls back to `lake.alice.*` with a disambiguated reason — DuckDB's Iceberg extension can't read REST-catalog views), writes Parquet + a provenance manifest | `tools/`, `docs/runbooks/ml-extraction.md` |
 
