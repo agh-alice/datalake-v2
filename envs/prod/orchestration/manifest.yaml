@@ -82,6 +82,24 @@ metadata:
   name: mlclient-jdbc
   namespace: datalake-orchestration
 ---
+apiVersion: v1
+data:
+  watch.sh: |
+    # See the container `watch` in the Deployment mlclient.
+    export PGCONNECT_TIMEOUT=5 PGOPTIONS='-c statement_timeout=5s'
+    trap 'exit 0' TERM
+    last=
+    while true; do
+      now=$(psql -XAtc "select n_tup_ins + n_tup_upd from pg_stat_user_tables where relname = 'job_info'" 2>/dev/null)
+      if [ -z "$now" ] || [ "$now" != "$last" ]; then touch /watch/rows-arriving; fi
+      last=$now
+      sleep 10 & wait $!
+    done
+kind: ConfigMap
+metadata:
+  name: mlclient-watch
+  namespace: datalake-orchestration
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -303,10 +321,11 @@ spec:
               command:
                 - sh
                 - -c
-                - grep -q ':1538 01 ' /proc/net/tcp /proc/net/tcp6
-            failureThreshold: 6
+                - test $(( $(date +%s) - $(stat -c %Y /watch/rows-arriving) )) -lt 60
+            failureThreshold: 2
             initialDelaySeconds: 180
-            periodSeconds: 30
+            periodSeconds: 15
+            terminationGracePeriodSeconds: 5
             timeoutSeconds: 5
           name: client
           resources:
@@ -322,6 +341,49 @@ spec:
             - mountPath: /app/bin/org/postgresql/driverconfig.properties
               name: jdbc-defaults
               subPath: driverconfig.properties
+            - mountPath: /watch
+              name: watch-state
+              readOnly: true
+        - command:
+            - bash
+            - /script/watch.sh
+          env:
+            - name: PGHOST
+              value: landing-rw.datalake-storage.svc
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              value: mon_user
+            - name: PGDATABASE
+              value: mon_data
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: landing-mon-user
+          image: ghcr.io/cloudnative-pg/postgresql:16.6@sha256:53be6d727c7b3cf0df2b147f7ce7cdd31d37fd285314294871a4ccc3837b6872
+          imagePullPolicy: IfNotPresent
+          name: watch
+          resources:
+            limits:
+              memory: 64Mi
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 26
+          volumeMounts:
+            - mountPath: /watch
+              name: watch-state
+            - mountPath: /script
+              name: watch-script
+              readOnly: true
       initContainers:
         - args:
             - --command=CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)
@@ -362,6 +424,13 @@ spec:
             runAsNonRoot: true
             runAsUser: 26
       volumes:
+        - emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+          name: watch-state
+        - configMap:
+            name: mlclient-watch
+          name: watch-script
         - configMap:
             name: mlclient-jdbc
           name: jdbc-defaults

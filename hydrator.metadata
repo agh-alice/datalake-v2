@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "9d893548858c2123bb9c9d5ecc5036bceceb24ef",
+  "drySha": "041e89de873f6bcb7fdfe1e089b23054d572032e",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T14:02:24Z",
-  "subject": "Merge: restart a collector that has lost its database (PR #14)",
-  "body": "fix: restart a collector that has lost its database; plain password again\n"
+  "date": "2026-12-22T14:27:03Z",
+  "subject": "Merge: restart the collector when rows stop arriving (PR #15)",
+  "body": "fix: restart the collector when rows stop arriving; fail over in seconds\n"
 }

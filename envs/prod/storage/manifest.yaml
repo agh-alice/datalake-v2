@@ -574,6 +574,7 @@ spec:
     requests:
       cpu: 500m
       memory: 4Gi
+  smartShutdownTimeout: 15
   storage:
     size: 100Gi
     storageClass: cinder-perf
