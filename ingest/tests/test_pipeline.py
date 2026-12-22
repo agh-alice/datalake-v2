@@ -10,7 +10,13 @@ from types import SimpleNamespace
 import pytest
 
 from alice_ingest import pipeline as pipeline_module
-from alice_ingest.pipeline import _check_required_env, _read_again, _reread_since, _written_since
+from alice_ingest.pipeline import (
+    _check_required_env,
+    _job_active_since,
+    _reread_since,
+    _rows_to_read,
+    _written_since,
+)
 
 
 class TestRereadSince:
@@ -40,36 +46,56 @@ class TestRereadSince:
             _check_required_env({**env, name: "0"})
 
 
-class TestWrittenSince:
-    """The condition that picks the rows written since the last load; None means
-    the whole table."""
+class TestRowsToRead:
+    """Which rows a nightly reads (None: all), and which of them are certainly
+    newer than the last load."""
 
-    HERE = SimpleNamespace(system="7", next=5_000_000_000)
+    HERE = SimpleNamespace(system="7", timeline="00000001", next=5_000_000_000)
+    THEN = {"system": "7", "timeline": "00000001", "xid": 4_990_000_000, "at": "2026-11-19T02:00:00"}
+    EVERYTHING = (None, "FALSE")
+
+    @pytest.fixture(autouse=True)
+    def clock(self, monkeypatch):
+        now = datetime(2026, 11, 20, 2, 0, tzinfo=timezone.utc)
+        monkeypatch.setattr(pipeline_module, "_now", lambda: now)
+
+    def rows(self, env={}, **then):
+        return _rows_to_read("trace", {**self.THEN, **then}, self.HERE, env)
 
     def test_first_run_reads_everything(self):
-        assert _written_since("trace", None, self.HERE) is None
+        assert _rows_to_read("trace", None, self.HERE, {}) == self.EVERYTHING
+
+    def test_another_database_reads_everything(self):
+        assert self.rows(system="8") == self.EVERYTHING
 
     def test_reads_from_the_position_minus_the_margin(self):
-        condition = _written_since("trace", {"system": "7", "xid": 4_990_000_000}, self.HERE)
-        assert condition.startswith("age(trace.xmin) BETWEEN 0 AND ")
-        assert condition.endswith(f"- ({4_990_000_000 - pipeline_module.XID_SAFETY_MARGIN})")
+        wanted, newer = self.rows()
+        assert _written_since("trace", 4_990_000_000 - pipeline_module.XID_SAFETY_MARGIN) in wanted
+        assert newer == _written_since("trace", 4_990_000_000)
+        assert "2026-11-17" not in wanted
 
     @pytest.mark.parametrize(
-        "position",
+        "then, by_id_too",
         [
-            {"system": "8", "xid": 4_990_000_000},  # another database server
-            {"system": "7", "xid": 5_000_000_001},  # restored to an earlier point
-            {"system": "7", "xid": 5_000_000_000 - 2**31},  # age() has wrapped
+            ({"timeline": "00000002"}, True),  # failed over, and the count has passed the position again
+            ({"xid": 5_000_000_001}, False),  # not yet passed it
+            ({"xid": 5_000_000_000 - 2**31}, False),  # 32 bits no longer tell how far back
         ],
     )
-    def test_a_position_that_means_nothing_here_reads_everything(self, position):
-        assert _written_since("trace", position, self.HERE) is None
+    def test_when_ids_do_not_tell_it_goes_by_time_from_two_days_before_the_load(self, then, by_id_too):
+        wanted, newer = self.rows(**then)
+        assert _job_active_since("trace", datetime(2026, 11, 17, 2, 0)) in wanted
+        assert ("age(trace.xmin)" in wanted) is by_id_too
+        assert newer == "FALSE"
 
+    def test_rows_retention_has_refused_for_two_days(self):
+        assert f"NOT {_job_active_since('trace', datetime(2026, 11, 4, 2, 0))}" in self.rows()[0]
+        assert f"NOT {_job_active_since('trace', datetime(2026, 11, 14, 2, 0))}" in self.rows({"RETENTION_DAYS": "4"})[0]
 
-def test_overdue_rows_are_those_retention_has_already_refused(monkeypatch):
-    monkeypatch.setattr(pipeline_module, "_now", lambda: datetime(2026, 11, 20, 2, 0, tzinfo=timezone.utc))
-    assert "TIMESTAMP '2026-11-04 02:00:00'" in _read_again("trace", {})  # 14 + 2 days
-    assert "TIMESTAMP '2026-11-14 02:00:00'" in _read_again("trace", {"RETENTION_DAYS": "4"})
+    def test_rows_an_operator_asks_for(self):
+        assert self.rows({"INGEST_REREAD_SINCE": "2026-11-10"})[0].endswith(
+            " OR " + _job_active_since("trace", datetime(2026, 11, 10))
+        )
 
 
 # ---------------------------------------------------------------------------

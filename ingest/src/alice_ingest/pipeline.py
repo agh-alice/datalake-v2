@@ -59,19 +59,30 @@ The position is kept per table, in dlt's state, which is stored in the lake
 only after that table's load has completed. A run that fails or is killed
 changes nothing, and the next one starts from the same place.
 
+(VACUUM "freezing" old rows is no problem: since PostgreSQL 9.4 it sets a mark
+in the row's header and leaves `xmin` as it was. test_ingest.py checks it.)
+
 Where transaction ids can mislead, and what covers it:
 
-  - After a crash or a failover, PostgreSQL can reuse the last few ids it had
-    handed out but not yet written to disk (`synchronous_commit` is off on the
-    landing database): XID_SAFETY_MARGIN re-reads that much extra.
-  - Another database, or one restored to an earlier point, counts differently:
-    the position stores the server's system identifier, and a different one, or
-    an id that went backwards, means "read everything".
-  - A restored database that has already counted past the old position looks
-    normal. After a restore, run once with INGEST_REREAD_SINCE.
+  - After a crash, PostgreSQL can use the last few ids again that it had handed
+    out but not yet written to disk (`synchronous_commit` is off on the landing
+    database): XID_SAFETY_MARGIN re-reads that much extra.
+  - After a failover to a replica, or a restore from a backup, everything the
+    new primary had not received is gone, and its ids are used again, however
+    many they are. PostgreSQL then counts a new timeline, which the position
+    notes. When it has changed, the nightly also goes by time: whatever carries
+    a reused id was written after the last load, and the collector only writes
+    about jobs that had an event within the day before, so it re-reads every
+    job with a `last_update` from CATCH_UP_DAYS before that load on. A planned
+    switchover looks the same. That one nightly has about three days of JDLs to
+    read instead of one.
+  - Another database altogether (a different system identifier): the ids mean
+    nothing, and neither does the time. The nightly reads everything.
   - Whatever is missed all the same stays in PostgreSQL: retention compares
     contents before it deletes. Rows it has refused for REREAD_GRACE_DAYS are
     read again by every nightly, so a miss repairs itself.
+
+A failover can also leave PostgreSQL BEHIND the lake: `_keep_what_the_lake_knows`.
 """
 
 from __future__ import annotations
@@ -109,9 +120,13 @@ ENV_REREAD_SINCE = "INGEST_REREAD_SINCE"
 _REMOVED_ENV_VARS = ("INGEST_INITIAL_JOB_INFO", "INGEST_INITIAL_TRACE", "INGEST_INITIAL_MON_JDLS")
 
 # Module docstring, "Where transaction ids can mislead". The collector commits
-# about 530 transactions a second, so this is roughly the last half hour, far
-# more than an asynchronous replica or an unflushed WAL buffer can be behind.
+# about 530 transactions a second, so this is roughly the last half hour; an
+# unflushed WAL buffer is behind by less than a second.
 XID_SAFETY_MARGIN = 1_000_000
+
+# Module docstring. One day is the collector's own limit; the second one is for
+# a fetch that took long and for `last_update` being in the collector's time zone.
+CATCH_UP_DAYS = 2
 
 # Retention runs right after the nightly, so a row this much older than the
 # retention period is one that retention has already refused to delete.
@@ -255,87 +270,124 @@ def configure_dlt(env: Mapping[str, str]) -> None:
     dlt.config["destination.filesystem.iceberg_use_catalog_purge"] = False
 
 
+# The timeline comes from the WAL position, which is right from the moment of a
+# promotion; pg_control_checkpoint() only follows with the next checkpoint.
 _POSITION_SQL = sa.text(
     "SELECT (SELECT system_identifier FROM pg_control_system())::text AS system, "
+    "substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) AS timeline, "
     "CAST(CAST(pg_snapshot_xmin(pg_current_snapshot()) AS text) AS bigint) AS oldest_running, "
     "CAST(CAST(pg_snapshot_xmax(pg_current_snapshot()) AS text) AS bigint) AS next"
 )
 
 
-def _written_since(table: str, position: Mapping | None, current) -> str | None:
-    """SQL condition for "this row version was written at or after `position`",
-    or None when everything has to be read."""
-    if position is None:
-        return None
-    if position["system"] != current.system or position["xid"] > current.next:
-        logger.warning(
-            "%s: the landing database is not the one of the last load, or was rolled back "
-            "(then: %s, now: system %s, next transaction %s) -- reading the whole table",
-            table,
-            dict(position),
-            current.system,
-            current.next,
-        )
-        return None
-    since = position["xid"] - XID_SAFETY_MARGIN
-    if current.next - since >= 2**31:
-        # age() is a 32-bit distance: beyond that it says nothing any more.
-        return None
+def _written_since(table: str, xid: int) -> str:
+    """SQL condition: transaction `xid` or a later one wrote this row version."""
     return (
         f"age({table}.xmin) BETWEEN 0 AND "
-        f"CAST(CAST(pg_snapshot_xmax(pg_current_snapshot()) AS text) AS bigint) - ({since})"
+        f"CAST(CAST(pg_snapshot_xmax(pg_current_snapshot()) AS text) AS bigint) - ({xid})"
     )
 
 
-def _read_again(table: str, env: Mapping[str, str]) -> str:
-    """SQL condition for the rows to read even though they did not change: what
-    retention keeps refusing (or cannot date, its job being gone), and what an
-    operator asks for with INGEST_REREAD_SINCE."""
+def _job_active_since(table: str, moment: datetime) -> str:
+    """SQL condition: the row's job has had an event at or after `moment`."""
+    return (
+        f"EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = {table}.job_id "
+        f"AND (j.last_update IS NULL OR j.last_update >= TIMESTAMP '{moment.isoformat(sep=' ')}'))"
+    )
+
+
+def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[str, str]) -> tuple[str | None, str]:
+    """Two SQL conditions (module docstring): the rows this nightly has to read,
+    None for all of them; and, among those, the rows that are certainly NEWER
+    than what the last load has put into the lake."""
+    if position is None:
+        return None, "FALSE"
+    if position["system"] != current.system:
+        logger.warning("%s: this is not the database of the last load, reading the whole table", table)
+        return None, "FALSE"
+
+    conditions, newer = [], "FALSE"
+    distance = current.next - position["xid"]
+    # age() is a 32-bit distance: beyond that it says nothing any more.
+    if comparable := 0 <= distance < 2**31 - XID_SAFETY_MARGIN:
+        conditions.append(_written_since(table, position["xid"] - XID_SAFETY_MARGIN))
+    if comparable and position["timeline"] == current.timeline:
+        newer = _written_since(table, position["xid"])
+    else:
+        since = datetime.fromisoformat(position["at"]) - timedelta(days=CATCH_UP_DAYS)
+        logger.warning(
+            "%s: the landing database has been failed over or restored since the last load "
+            "(timeline %s, now %s), reading every job active since %s again",
+            table,
+            position["timeline"],
+            current.timeline,
+            since,
+        )
+        conditions.append(_job_active_since(table, since))
+
+    # What retention keeps refusing, or cannot date because its job is gone.
     retention_days = int(env.get("RETENTION_DAYS", DEFAULT_RETENTION_DAYS))
     overdue = _now().replace(tzinfo=None) - timedelta(days=retention_days + REREAD_GRACE_DAYS)
-    condition = (
-        f"NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = {table}.job_id "
-        f"AND (j.last_update IS NULL OR j.last_update >= TIMESTAMP '{overdue.isoformat(sep=' ')}'))"
-    )
-    since = _reread_since(env)
-    if since is not None:
-        condition += (
-            f" OR EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = {table}.job_id "
-            f"AND j.last_update >= TIMESTAMP '{since.isoformat(sep=' ')}')"
-        )
-    return condition
+    conditions.append(f"NOT {_job_active_since(table, overdue)}")
+    if since := _reread_since(env):
+        conditions.append(_job_active_since(table, since))
+    return " OR ".join(conditions), newer
 
 
-def _changed_rows(env: Mapping[str, str], shape=lambda query, table: query):
+def _changed_rows(env: Mapping[str, str], shape=lambda query, table, newer: query):
     """dlt `query_adapter_callback`: select what a nightly has to read (module
     docstring) and note the position for the next one. `shape` is the table's
     own adjustment of the query."""
 
     def adapt(query, table, incremental, engine):
+        at = _now().replace(tzinfo=None)
         with engine.connect() as conn:
             # Before the rows are read, so whatever is written meanwhile is
             # read twice rather than never.
             current = conn.execute(_POSITION_SQL).one()
         state = dlt.current.resource_state()
-        written = _written_since(table.name, state.get("landing_position"), current)
-        if written is not None:
-            query = query.where(sa.text(f"({written} OR {_read_again(table.name, env)})"))
-        state["landing_position"] = {"system": current.system, "xid": current.oldest_running}
-        return shape(query, table)
+        wanted, newer = _rows_to_read(table.name, state.get("landing_position"), current, env)
+        if wanted is not None:
+            query = query.where(sa.text(f"({wanted})"))
+        state["landing_position"] = {
+            "system": current.system,
+            "timeline": current.timeline,
+            "xid": current.oldest_running,
+            "at": at.isoformat(),
+        }
+        return shape(query, table, newer)
 
     return adapt
 
 
-def _keep_fetched_values(env: Mapping[str, str]):
-    """Map over job_info batches: a value the collector has not fetched YET
-    must not erase one it fetched before.
+# job_info only: a helper column between the query and _keep_what_the_lake_knows.
+_NEWER = "newer_than_the_last_load"
 
-    A job that sends an event after retention has removed its rows gets a new,
-    bare row: no status, no submit time, both flags false. The collector then
-    asks for the status again, and gets no answer if the job is no longer
-    known. Upserted as it is, that row would turn a DONE job into one without a
-    status, for good, since the lake has the only other copy. So where such a
-    column is still empty here and filled in the lake, the lake's value stays.
+
+def _mark_newer_rows(query, table, newer: str):
+    return query.add_columns(sa.literal_column(f"({newer})").label(_NEWER))
+
+
+def _keep_what_the_lake_knows(env: Mapping[str, str]):
+    """Map over job_info batches: PostgreSQL's row is not always the last word.
+
+    NOT FETCHED YET. A job that sends an event after retention has removed its
+    rows gets a new, bare row: no status, no submit time, both flags false. The
+    collector then asks for the status again, and gets no answer if the job is
+    no longer known. Upserted as it is, that row would turn a DONE job into one
+    without a status, for good, since the lake has the only other copy. So where
+    such a column is still empty here and filled in the lake, the lake's value
+    stays.
+
+    LOST AGAIN. After a failover PostgreSQL can have an older version of a row
+    than the lake: the update was loaded, then lost with the old primary. The
+    collector does not repeat it when the job is more than a day old. A row that
+    may be such a leftover (it is not known to be newer than the last load, and
+    its last_update is not later than the lake's) does not take the lake's
+    last_update back, nor a DONE: the collector never asks again about a job it
+    has seen DONE, so nothing it writes can replace one with something else. For
+    another status there is no telling which of the two is later, and
+    PostgreSQL's is taken.
     """
     empty = {"status": None, "job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
 
@@ -344,27 +396,35 @@ def _keep_fetched_values(env: Mapping[str, str]):
 
         from alice_ingest import retention
 
-        columns = {name: batch.column(name).to_pylist() for name in ("job_id", *empty)}
-        unfilled = [
+        newer = batch.column(_NEWER).to_pylist()
+        batch = batch.drop_columns([_NEWER])
+        columns = {name: batch.column(name).to_pylist() for name in ("job_id", "last_update", *empty)}
+        doubtful = [
             i
             for i in range(batch.num_rows)
-            if any(columns[name][i] is None or columns[name][i] == blank for name, blank in empty.items())
+            if not newer[i] or any(columns[name][i] in (None, blank) for name, blank in empty.items())
         ]
-        if not unfilled:
+        if not doubtful:
             return batch
         served = retention.read_lake_rows(
-            retention.load_iceberg_catalog(env),
-            f"{DATASET_NAME}.job_info",
-            [columns["job_id"][i] for i in unfilled],
-            ("job_id", *empty),
+            retention.open_lake_table(retention.load_iceberg_catalog(env), f"{DATASET_NAME}.job_info"),
+            [columns["job_id"][i] for i in doubtful],
+            tuple(columns),
         )
-        known = {row["job_id"]: row for row in served.to_pylist()} if served is not None else {}
-        for i in unfilled:
+        known = {row["job_id"]: row for row in served}
+        for i in doubtful:
             row = known.get(columns["job_id"][i])
+            if row is None:
+                continue
             for name, blank in empty.items():
-                if row and row[name] is not None and columns[name][i] in (None, blank):
+                if row[name] is not None and columns[name][i] in (None, blank):
                     columns[name][i] = row[name]
-        for name in empty:
+            ours, theirs = columns["last_update"][i], row["last_update"]
+            if not newer[i] and ours is not None and theirs is not None and ours <= theirs:
+                columns["last_update"][i] = theirs
+                if row["status"] == "DONE":
+                    columns["status"][i] = "DONE"
+        for name in ("last_update", *empty):
             position = batch.schema.get_field_index(name)
             field = batch.schema.field(position)
             batch = batch.set_column(position, field, pa.array(columns[name], type=field.type))
@@ -373,15 +433,19 @@ def _keep_fetched_values(env: Mapping[str, str]):
     return fill
 
 
-def _without_unstorable_numbers(query, table):
+def _storable_numbers(query, table, newer: str):
     """trace's two `decimal` columns land as decimal(38, 10). One value that
     does not fit (NaN, Infinity, 19 or more digits before the point) makes the
     reader fail, and with it every nightly from then on. Such a value becomes
     NULL here; for NaN that is what the consumer reads either way, and for the
-    others retention sees that the lake lacks the number and keeps the row."""
+    others retention sees that the lake lacks the number and keeps the row.
+    Rounded here because the reader rounds very long numbers twice, which can
+    change the tenth decimal place."""
     return query.with_only_columns(
         *(
-            sa.case((sa.func.abs(column) < sa.text("1e18"), column)).label(column.name)
+            sa.case(
+                (sa.func.abs(sa.func.round(column, 10)) < sa.text("1e18"), sa.func.round(column, 10))
+            ).label(column.name)
             if isinstance(column.type, sa.Numeric)
             else column
             for column in table.columns
@@ -389,7 +453,7 @@ def _without_unstorable_numbers(query, table):
     )
 
 
-def _last_copy_per_job(query, table):
+def _last_copy_per_job(query, table, newer: str):
     """One JDL per job, the one written last (NEWEST_JDL_FIRST). Two rows of one
     job in a batch abort the Iceberg upsert, every night, until someone cleans
     the table."""
@@ -416,9 +480,9 @@ def build_job_info_source(pg_url: str, env: Mapping[str, str] | None = None):
         credentials=pg_url,
         backend="connectorx",
         chunk_size=100_000,
-        query_adapter_callback=_changed_rows(env),
+        query_adapter_callback=_changed_rows(env, _mark_newer_rows),
     ).with_resources("job_info")
-    source.job_info.add_map(_keep_fetched_values(env))
+    source.job_info.add_map(_keep_what_the_lake_knows(env))
     source.job_info.apply_hints(**_UPSERT_HINTS)
     return source
 
@@ -432,7 +496,7 @@ def build_trace_source(pg_url: str, env: Mapping[str, str] | None = None):
         credentials=pg_url,
         backend="connectorx",
         chunk_size=100_000,
-        query_adapter_callback=_changed_rows(env, _without_unstorable_numbers),
+        query_adapter_callback=_changed_rows(env, _storable_numbers),
     ).with_resources("trace")
     source.trace.apply_hints(**_UPSERT_HINTS)
     return source

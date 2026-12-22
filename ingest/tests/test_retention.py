@@ -273,6 +273,17 @@ class TestRowsWithoutAJob:
 
         assert select_old_job_ids(conn, CUTOFFS) == []
 
+    def test_a_job_that_is_held_for_ever_does_not_hold_the_orphans(self, landing, conn):
+        add_job(landing, 10)
+        add_job(landing, 100, YOUNG)
+        add_jdl(landing, 50)
+        lake = FakeLake.copy_of(landing)
+        lake.tables["job_info"][10][0]["status"] = "other"
+
+        run_retention_pass(conn, lake, CUTOFFS)
+
+        assert left(landing) == {"job_info": [10, 100], "trace": [10, 100], "mon_jdls": [10, 100]}
+
     def test_trace_goes_by_its_own_timestamp(self, landing, conn):
         add_job(landing, 100, YOUNG)
         add_trace(landing, 150, OLD)
@@ -308,19 +319,44 @@ class TestWrittenBetweenComparisonAndDelete:
         assert left(landing) == everywhere(1)
         assert landing.rows("SELECT status FROM job_info") == [("DONE",)]
 
-    def test_changed_trace_stays(self, landing, conn):
+    def test_changed_trace_keeps_the_whole_job(self, landing, conn):
         add_job(landing, 1)
+        add_job(landing, 2)
 
         self.run(landing, conn, lambda: landing.execute("UPDATE trace SET host = 'other' WHERE job_id = 1"))
 
-        assert left(landing)["trace"] == [1]
+        assert left(landing) == everywhere(1)
 
-    def test_another_jdl_copy_stays(self, landing, conn):
+    def test_another_jdl_copy_keeps_the_whole_job(self, landing, conn):
         add_job(landing, 1)
+        add_job(landing, 2)
 
         self.run(landing, conn, lambda: add_jdl(landing, 1, '{\\"TTL\\": \\"7\\"}'))
 
-        assert landing.rows("SELECT full_jdl FROM mon_jdls") == [('{\\"TTL\\": \\"7\\"}',)]
+        assert left(landing) == {"job_info": [1], "trace": [1], "mon_jdls": [1, 1]}
+
+    def test_job_that_comes_back_before_its_batch_is_not_a_complaint(self, landing, conn, monkeypatch):
+        """Selected as old, active again by the time its batch is read: it is
+        no longer old, and there is nothing to verify or to alert about."""
+        for job_id in (1, 2, 3):
+            add_job(landing, job_id)
+        add_job(landing, 4, trace_time=False)
+        lake = FakeLake.copy_of(landing)
+        select = retention.select_old_job_ids
+
+        def then_two_come_back(*args):
+            selected = select(*args)
+            landing.execute("UPDATE job_info SET last_update = %s WHERE job_id = 2", (NOW,))
+            landing.execute("DELETE FROM job_info WHERE job_id = 3")
+            landing.execute("INSERT INTO job_info (job_id, site) VALUES (3, 'CERN')")
+            add_trace(landing, 4, NOW)
+            return selected
+
+        monkeypatch.setattr(retention, "select_old_job_ids", then_two_come_back)
+        results = run_retention_pass(conn, lake, CUTOFFS)
+
+        assert sum(r.unverified for r in results.values()) == 0
+        assert left(landing)["job_info"] == [2, 3, 4]
 
     def test_job_row_that_appears_for_an_orphan_keeps_it(self, landing, conn):
         add_job(landing, 100, YOUNG)
@@ -373,8 +409,9 @@ class TestSeveralJdlsOfOneJob:
 
 
 class TestBatches:
-    def test_default_batch_size_is_ten_thousand(self):
-        assert retention.BATCH_SIZE == 10_000
+    def test_batches_are_small_enough_for_the_pods_memory(self):
+        # Measured with 8 KB JDLs: see BATCH_SIZE.
+        assert retention.BATCH_SIZE == 2_000
 
     def test_each_batch_is_its_own_transaction(self, landing, conn, monkeypatch):
         monkeypatch.setattr(retention, "BATCH_SIZE", 2)
@@ -397,45 +434,75 @@ class TestBatches:
 
 class TestTracePlausibilityGuard:
     """review Fix 1c: seconds read as milliseconds decode to 1970, and every
-    trace would look old."""
+    trace would look old. One bad row must not stop retention, and must not be
+    deleted either; a change of unit must stop it."""
 
-    def add(self, landing, *moments):
-        for job_id, moment in enumerate(moments, start=1):
-            add_job(landing, job_id, trace_time=moment)
+    def to_seconds(self, landing, *job_ids):
+        landing.execute(
+            "UPDATE trace SET laststatuschangetimestamp = laststatuschangetimestamp / 1000 WHERE job_id = ANY(%s)",
+            (list(job_ids),),
+        )
 
-    def test_seconds_abort_before_anything_is_deleted(self, landing, conn):
-        add_job(landing, 1)
-        add_job(landing, 2)
-        landing.execute("UPDATE trace SET laststatuschangetimestamp = laststatuschangetimestamp / 1000 WHERE job_id = 2")
+    @pytest.mark.parametrize("timestamp", [0, -1, 1_790_000_000, 1_790_000_000_000_000, 2**63 - 1])
+    def test_one_bad_timestamp_holds_its_own_job_only(self, landing, conn, caplog, timestamp):
+        for job_id in (1, 2, 3):
+            add_job(landing, job_id)
+        landing.execute("UPDATE trace SET laststatuschangetimestamp = %s WHERE job_id = 2", (timestamp,))
+
+        with caplog.at_level(logging.WARNING):
+            results = run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing) == everywhere(2)
+        assert results["trace"] == TableResult(kept=1, deleted=2, unverified=1)
+        assert "2 implausible timestamp" in caplog.text
+
+    def test_a_few_bad_ones_never_become_an_abort(self, landing, conn):
+        for job_id in range(1, 41):
+            add_job(landing, job_id, OLD if job_id < 10 else YOUNG)
+        self.to_seconds(landing, *range(1, 10))  # 9 of 40: many, but fewer than 10
+
+        run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing)["trace"] == list(range(1, 41))
+
+    @pytest.mark.parametrize("jobs", [OLD, YOUNG])
+    def test_change_of_unit_aborts_before_anything_is_deleted(self, landing, conn, jobs):
+        """Also while every job with the new unit is still young."""
+        for job_id in range(1, 101):
+            add_job(landing, job_id)
+        for job_id in range(101, 111):
+            add_job(landing, job_id, jobs)
+        self.to_seconds(landing, *range(101, 111))
 
         with pytest.raises(RetentionAbortError, match="RETENTION ABORT: implausible trace timestamps"):
             run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
 
-        assert left(landing) == everywhere(1, 2)
+        assert left(landing) == everywhere(*range(1, 111))
 
-    def test_seconds_abort_even_while_every_job_is_young(self, landing, conn):
-        add_job(landing, 1, YOUNG)
-        landing.execute("UPDATE trace SET laststatuschangetimestamp = laststatuschangetimestamp / 1000")
+    def test_before_it_shows_in_the_numbers_nothing_wrong_is_deleted(self, landing, conn):
+        """First hours after a change of unit: too few rows to abort, each one
+        held by itself, whatever its real age."""
+        for job_id in range(1, 301):
+            add_job(landing, job_id)
+        self.to_seconds(landing, *range(1, 11))
 
-        with pytest.raises(RetentionAbortError):
-            run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+        run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
 
-    def test_no_old_trace_nothing_to_check(self, landing, conn):
-        add_job(landing, 1, YOUNG)
-        retention.check_trace_plausibility(conn, CUTOFFS["aware"])  # must not raise
+        assert left(landing) == everywhere(*range(1, 11))
 
-    def test_lower_bound_is_plausible_upper_bound_is_not(self, landing, conn):
-        far = datetime(2040, 1, 1, tzinfo=timezone.utc)
-        self.add(landing, PLAUSIBLE_MIN.replace(tzinfo=None))
-        retention.check_trace_plausibility(conn, far)  # must not raise
+    def test_no_traces_nothing_to_check(self, conn):
+        retention.check_trace_plausibility(conn)  # must not raise
 
-        landing.execute("UPDATE trace SET laststatuschangetimestamp = %s", (ms(PLAUSIBLE_MAX.replace(tzinfo=None)),))
-        with pytest.raises(RetentionAbortError):
-            retention.check_trace_plausibility(conn, far)
+    def test_lower_bound_is_plausible_upper_bound_is_not(self):
+        inside = [PLAUSIBLE_MIN, PLAUSIBLE_MAX - timedelta(milliseconds=1)]
+        outside = [PLAUSIBLE_MIN - timedelta(milliseconds=1), PLAUSIBLE_MAX]
+        assert all(retention.is_plausible(ms(m.replace(tzinfo=None))) for m in inside)
+        assert not any(retention.is_plausible(ms(m.replace(tzinfo=None))) for m in outside)
 
     def test_run_prints_the_abort_and_exits_1(self, landing, monkeypatch, capsys):
-        add_job(landing, 1)
-        landing.execute("UPDATE trace SET laststatuschangetimestamp = 1790000000")
+        for job_id in range(20):
+            add_job(landing, job_id)
+        self.to_seconds(landing, *range(20))
         monkeypatch.setattr(retention, "load_iceberg_catalog", lambda env: None)
         monkeypatch.setattr(retention, "_now", lambda: NOW.replace(tzinfo=timezone.utc))
 
@@ -471,6 +538,7 @@ class TestJobInfoDifferences:
             ("jdl_set", False),
             ("trace_set", None),
             ("last_update", OLD - timedelta(microseconds=1)),
+            ("last_update", None),
             ("site", "GSI"),
         ],
     )
@@ -481,6 +549,17 @@ class TestJobInfoDifferences:
         bare = {**self.ROW, "status": None, "job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
         assert job_info_differences(bare, self.ROW) == []
         assert job_info_differences(self.ROW, bare) != []
+
+    def test_done_that_postgresql_lost_is_no_difference(self):
+        """After a failover PostgreSQL can be behind the lake (pipeline.py)."""
+        behind = {**self.ROW, "status": "RUNNING"}
+        earlier = {**behind, "last_update": OLD - timedelta(minutes=1)}
+        later = {**behind, "last_update": OLD + timedelta(minutes=1)}
+        assert job_info_differences(behind, self.ROW) == []
+        assert job_info_differences(earlier, self.ROW) == []
+        assert job_info_differences(later, self.ROW) == ["status", "last_update"]
+        assert job_info_differences(behind, {**self.ROW, "status": "KILLED"}) == ["status"]
+        assert job_info_differences(self.ROW, behind) == ["status"]
 
     def test_a_column_the_lake_does_not_have(self):
         assert job_info_differences({**self.ROW, "new_column": 1}, self.ROW) == ["new_column"]
@@ -496,10 +575,17 @@ class TestTraceDifferences:
     def test_any_difference_counts_nulls_included(self, column, value):
         assert trace_differences(self.ROW, {**self.ROW, column: value}) == [column]
 
-    def test_digits_beyond_the_lakes_ten_are_no_difference(self):
-        landing = {"cputime": Decimal("0.12345678901234567")}
-        assert trace_differences(landing, {"cputime": Decimal("0.1234567890")}) == []
-        assert trace_differences(landing, {"cputime": Decimal("0.1234567880")}) == ["cputime"]
+    @pytest.mark.parametrize(
+        "number, served, wrong",
+        [
+            ("0.12345678901234567", "0.1234567890", "0.1234567891"),
+            ("-0.00000000005", "-0.0000000001", "0"),  # rounds away from zero, as PostgreSQL does
+            ("99999999999999999.99999999994", "99999999999999999.9999999999", "100000000000000000"),
+        ],
+    )
+    def test_digits_beyond_the_lakes_ten_are_rounded(self, number, served, wrong):
+        assert trace_differences({"cputime": Decimal(number)}, {"cputime": Decimal(served)}) == []
+        assert trace_differences({"cputime": Decimal(number)}, {"cputime": Decimal(wrong)}) == ["cputime"]
 
     def test_numbers_the_lake_cannot_hold(self):
         # NaN is NULL for the consumer; anything else would be a loss.
@@ -534,6 +620,34 @@ class TestJdlDifferences:
     def test_any_difference_counts(self, column, value):
         landing = self.row(JDL)
         assert jdl_differences(landing, {**served_jdl(landing), column: value}) == [column]
+
+    @pytest.mark.parametrize(
+        "field, served, mangled",
+        [
+            ("true", "true", "1"),
+            ("0", "0", "false"),
+            ("1", "1", "1.0"),
+            ("[true, 0]", "[true,0]", "[1,false]"),
+            ('{\\"a\\": {\\"b\\": [1.5, null]}}', '{"a":{"b":[1.5,null]}}', '{"a":{"b":[1.5,0]}}'),
+            ("NaN", "NaN", None),
+            ("[NaN, 1]", "[NaN,1]", "[null,1]"),
+            ("5", "5", 5),
+            ('\\"2026-12-01T10:00:00Z\\"', "2026-12-01T10:00:00Z", datetime(2026, 12, 1, 10)),
+            ("[1]", "[1]", datetime(2026, 12, 1, 10)),
+        ],
+    )
+    def test_values_keep_their_type(self, field, served, mangled):
+        landing = self.row(f'{{\\"F\\": {field}}}')
+        lake = served_jdl(landing)
+        assert lake["jdl__f"] == served and jdl_differences(landing, lake) == []
+        assert jdl_differences(landing, {**lake, "jdl__f": mangled}) == ["jdl__f"]
+
+    @pytest.mark.parametrize("jdl", ['{"A": 0.12345678901234567890}', '{"A": 1e400}', '{"A": 1, "A": 2}'])
+    def test_what_python_cannot_hold_needs_the_original_text(self, jdl):
+        landing = self.row(jdl)
+        served = served_jdl(landing)
+        assert (served["jdl_parse_ok"], served["full_jdl_raw"]) == (True, jdl)
+        assert jdl_differences(landing, {**served, "full_jdl_raw": None}) != []
 
     def test_unparseable_jdl_must_be_there_as_text(self):
         landing = self.row('{\\"TTL\\": oops')

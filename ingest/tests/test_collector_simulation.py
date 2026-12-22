@@ -22,14 +22,15 @@ def check(sim: Simulation) -> None:
     print(report.summary())
     assert report.lost == []
     assert report.deleted_early == []
+    assert report.torn == []
     assert report.wrong == []
     assert report.nightly_failures == {}
     # Liveness. Without it, a retention that never deletes anything would pass.
     assert min(report.deleted[t] for t in ("job_info", "mon_jdls", "trace")) > 0
-    assert report.left_behind == {"job_info": 0, "mon_jdls": 0, "trace": 0}
-    # Retention may only complain on a day whose nightly did not finish.
-    complained = {n for n, code in report.retention_exits.items() if code}
-    assert complained <= sim.skipped | set(sim.killed)
+    assert report.left_behind == []
+    # Retention may only complain about the jobs nobody can help, except on a
+    # day whose nightly did not finish.
+    assert report.complaints == {}
 
 
 def test_nothing_is_lost(landing, lake, monkeypatch):
@@ -42,15 +43,18 @@ def test_nothing_is_lost(landing, lake, monkeypatch):
             days=11,
             retention_days=4,
             per_day=6,
+            failover=5,
+            busy=9,
             skipped={3},
-            killed={4: 1, 6: 2, 8: 3},
+            killed={4: ("commit", 1), 6: ("record", 2), 8: ("commit", 3)},
+            killed_retention={7: 2},
         )
     )
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("seed, margin", [(2, 0), (3, 500)])
-def test_nothing_is_lost_in_24_days(landing, lake, monkeypatch, seed, margin):
+@pytest.mark.parametrize("seed, margin, failover", [(2, 0, 10), (3, 500, 20)])
+def test_nothing_is_lost_in_24_days(landing, lake, monkeypatch, seed, margin, failover):
     # A margin (pipeline.py) makes every nightly read some rows a second time.
     monkeypatch.setattr(pipeline, "XID_SAFETY_MARGIN", margin)
     check(
@@ -62,7 +66,10 @@ def test_nothing_is_lost_in_24_days(landing, lake, monkeypatch, seed, margin):
             days=24,
             retention_days=14,
             per_day=25,
+            failover=failover,
+            busy=18,
             skipped={4, 16, 17},
-            killed={6: 1, 9: 2, 12: 3, 19: 2, 21: 1},
+            killed={6: ("commit", 1), 9: ("record", 2), 12: ("commit", 3), 19: ("commit", 2), 21: ("record", 3)},
+            killed_retention={22: 5},
         )
     )

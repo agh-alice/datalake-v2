@@ -7,9 +7,9 @@
   Lakekeeper. Only the two functions that build the connection settings are
   replaced.
 
-Run as a script, this module executes one nightly and kills its own process
-part-way through (`LocalLake.killed_nightly`): the way a pod dies, with no
-exception handler and no cleanup.
+Run as a script, this module executes one nightly or one retention and kills
+its own process part-way through (`LocalLake.killed`): the way a pod dies, with
+no exception handler and no cleanup.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from datetime import datetime
 from pathlib import Path
 
 import psycopg2
+import psycopg2.extensions
 
 SCHEMA_SQL = Path(__file__).parent / "fixtures" / "collector_schema.sql"
 
@@ -56,31 +57,45 @@ class PostgresServer:
             self.port = probe.getsockname()[1]
 
     def start(self) -> None:
-        data = self.root / "data"
-        subprocess.run(
-            [self.bin / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "--no-sync"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
-        options = (
-            f"-p {self.port} -c listen_addresses=127.0.0.1 -c unix_socket_directories= "
-            "-c fsync=off -c synchronous_commit=off -c full_page_writes=off"
-        )
-        subprocess.run(
-            [self.bin / "pg_ctl", "-D", data, "-w", "-l", self.root / "log", "-o", options, "start"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
+        self.data = self.root / "data-1"
+        self._run("initdb", "-D", self.data, "-U", "postgres", "-A", "trust", "--no-sync")
+        self._serve()
         with contextlib.closing(self.connect("postgres", "postgres")) as admin:
             # NOT a superuser: production's mon_user is an ordinary owner role,
             # so anything the pipeline does must work without privileges.
             admin.cursor().execute("CREATE ROLE mon_user LOGIN")
 
-    def stop(self) -> None:
-        subprocess.run(
-            [self.bin / "pg_ctl", "-D", self.root / "data", "-m", "immediate", "stop"],
-            stdout=subprocess.DEVNULL,
+    def _run(self, program: str, *args) -> None:
+        subprocess.run([self.bin / program, *args], check=True, stdout=subprocess.DEVNULL)
+
+    def _serve(self) -> None:
+        options = (
+            f"-p {self.port} -c listen_addresses=127.0.0.1 -c unix_socket_directories= "
+            "-c fsync=off -c synchronous_commit=off -c full_page_writes=off"
         )
+        self._run("pg_ctl", "-D", self.data, "-w", "-l", self.root / "log", "-o", options, "start")
+
+    def stop(self) -> None:
+        self._run("pg_ctl", "-D", self.data, "-m", "immediate", "stop")
+
+    def copy_to_replica(self) -> None:
+        """What an asynchronous replica has at this moment."""
+        self.replica = self.data.with_name(f"data-{int(self.data.name.split('-')[1]) + 1}")
+        self._run(
+            "pg_basebackup", "-D", self.replica, "-h", "127.0.0.1", "-p", str(self.port), "-U", "postgres",
+            "-X", "stream", "-c", "fast", "--no-sync",
+        )  # fmt: skip
+
+    def fail_over(self) -> None:
+        """The primary dies and the replica is promoted: a real promotion, so
+        the system identifier stays, the timeline changes, everything written
+        since `copy_to_replica` is gone, and its transaction ids are used again.
+        Open connections are dead afterwards."""
+        self.stop()
+        self.data = self.replica
+        (self.data / "standby.signal").touch()
+        self._serve()
+        self._run("pg_ctl", "-D", self.data, "-w", "promote")
 
     def connect(self, dbname: str, user: str = "mon_user"):
         conn = psycopg2.connect(host="127.0.0.1", port=self.port, dbname=dbname, user=user)
@@ -191,11 +206,16 @@ class LocalLake:
         watermark comes back from the lake or not at all."""
         shutil.rmtree(os.environ["DLT_DATA_DIR"], ignore_errors=True)
 
-    def killed_nightly(self, env: dict, now: datetime, die_in_upsert: int) -> str | None:
-        """Run a nightly in its own process that dies inside its n-th Iceberg
-        commit, with half of that commit's rows written. Returns None, or the
-        error when the nightly failed by itself before it got that far."""
-        args = {"root": str(self.root), "env": env, "now": now.isoformat(), "die": die_in_upsert}
+    def killed(self, env: dict, now: datetime, where: str, nth: int) -> str | None:
+        """Run a nightly or retention in its own process that dies at the n-th
+        time it gets to `where`:
+
+        - "commit": inside an Iceberg commit, with half of its rows written;
+        - "record": after a table's load, before dlt has recorded it;
+        - "delete": in retention, after a DELETE, before its transaction ends.
+
+        Returns None, or the error when the run ended by itself before that."""
+        args = {"root": str(self.root), "env": env, "now": now.isoformat(), "where": where, "nth": nth}
         proc = subprocess.run(
             [sys.executable, str(Path(__file__)), json.dumps(args)],
             capture_output=True,
@@ -210,24 +230,45 @@ KILLED = 137
 
 
 def _die_part_way(args: dict) -> None:
+    from dlt.destinations.impl.filesystem.filesystem import FilesystemClient
     from pyiceberg.table import Table
 
-    from alice_ingest import pipeline
+    from alice_ingest import pipeline, retention
 
     LocalLake(Path(args["root"])).install(setattr)
-    pipeline._now = lambda: datetime.fromisoformat(args["now"])
-    real_upsert, calls = Table.upsert, 0
+    pipeline._now = retention._now = lambda: datetime.fromisoformat(args["now"])
+    reached = 0
+
+    def is_the_moment(where: str) -> bool:
+        nonlocal reached
+        reached += where == args["where"]
+        return where == args["where"] and reached == args["nth"]
+
+    real_upsert, real_complete, real_connect = Table.upsert, FilesystemClient.complete_load, psycopg2.connect
 
     def upsert(self, df, *a, **kw):
-        nonlocal calls
-        calls += 1
-        if calls == args["die"]:
+        if is_the_moment("commit"):
             real_upsert(self, df.slice(0, max(1, len(df) // 2)), *a, **kw)
             os._exit(KILLED)
         return real_upsert(self, df, *a, **kw)
 
-    Table.upsert = upsert
-    pipeline.run_nightly(args["env"])
+    def complete_load(self, load_id):
+        if is_the_moment("record"):
+            os._exit(KILLED)
+        return real_complete(self, load_id)
+
+    class Cursor(psycopg2.extensions.cursor):
+        def execute(self, sql, params=None):
+            super().execute(sql, params)
+            if str(sql).startswith("DELETE") and is_the_moment("delete"):
+                os._exit(KILLED)
+
+    Table.upsert, FilesystemClient.complete_load = upsert, complete_load
+    psycopg2.connect = lambda *a, **kw: real_connect(*a, cursor_factory=Cursor, **kw)
+    if args["where"] == "delete":
+        retention.run(args["env"])
+    else:
+        pipeline.run_nightly(args["env"])
 
 
 if __name__ == "__main__":

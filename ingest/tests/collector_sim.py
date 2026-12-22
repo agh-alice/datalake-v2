@@ -13,7 +13,9 @@ verbatim, against a real PostgreSQL whose `now()` is the simulated clock:
 - the trace fetcher, likewise.
 
 Each fetch succeeds only once the job's answer is available, which can take up
-to a day, so status, JDL and trace arrive late and in any order.
+to a day, so status, JDL and trace arrive late and in any order. The collector
+does not pause for the pipeline: it writes between the nightly's noting its
+position and reading the rows, between its loads, and all through retention.
 
 `Ledger` records what the collector last WROTE to every column, from the
 model's own point of view. It knows nothing about the pipeline, which is what
@@ -24,6 +26,7 @@ inserts a bare row, whose empty status is "not fetched yet", not a value.
 
 from __future__ import annotations
 
+import copy
 import json
 import random
 from collections import defaultdict
@@ -43,9 +46,23 @@ SIMULATED_NOW = """
 CREATE SCHEMA sim;
 CREATE FUNCTION sim.now() RETURNS timestamptz LANGUAGE sql STABLE
   AS $$ SELECT current_setting('sim.clock')::timestamptz $$;
+"""
+SESSION = """
 SET search_path = public, sim, pg_catalog;
 SET TimeZone = 'UTC';
+"""
+#: What retention does to the landing tables, as PostgreSQL itself sees it.
+AUDIT = """
 ALTER TABLE job_info ALTER COLUMN last_update SET DEFAULT now();
+CREATE TABLE sim.deleted (tbl text, job_id bigint, last_update timestamp, txid bigint DEFAULT txid_current());
+CREATE FUNCTION sim.log_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+  INSERT INTO sim.deleted (tbl, job_id, last_update)
+  VALUES (TG_TABLE_NAME, OLD.job_id, (to_jsonb(OLD) ->> 'last_update')::timestamp);
+  RETURN OLD;
+END $$;
+CREATE TRIGGER log_delete AFTER DELETE ON job_info FOR EACH ROW EXECUTE FUNCTION sim.log_delete();
+CREATE TRIGGER log_delete AFTER DELETE ON mon_jdls FOR EACH ROW EXECUTE FUNCTION sim.log_delete();
+CREATE TRIGGER log_delete AFTER DELETE ON trace FOR EACH ROW EXECUTE FUNCTION sim.log_delete();
 """
 
 UPSERT_EVENT = (
@@ -72,6 +89,37 @@ TRACE_COLUMNS = (
 ).split()
 
 
+#: Values as they appear in a JDL's JSON text, and the text the lake must serve
+#: for them. Written out by hand: a value that changes its type, its digits or
+#: its spelling on the way is a wrong value.
+ODD_FIELDS = [
+    ("Flag", "true", "jdl__flag", "true"),
+    ("Mixed", "[true, 0, 1.0, null, false]", "jdl__mixed", "[true,0,1.0,null,false]"),
+    ("Ratio", "0.1", "jdl__ratio", "0.1"),
+    ("Tiny", "1e-7", "jdl__tiny", "1e-07"),
+    ("NoNumber", "NaN", "jdl__no_number", "NaN"),
+    ("Nested", '{"b": {"k": [1, "x"]}, "n": NaN}', "jdl__nested", '{"b":{"k":[1,"x"]},"n":NaN}'),
+    ("When", '"2026-12-01T10:00:00Z"', "jdl__when", "2026-12-01T10:00:00Z"),
+    ("When", '"not yet"', "jdl__when", "not yet"),
+    ("Path", '"/alice/cern.ch"', "jdl__path", "/alice/cern.ch"),
+]
+#: Fields of which the columns cannot hold everything: the text itself must be
+#: in the lake as well.
+LOSSY_FIELDS = [
+    ("Digits", "0.12345678901234567890", "jdl__digits", "0.12345678901234568"),
+    ("Twice", '"x", "Twice": "y"', "jdl__twice", "y"),
+]
+#: Numbers as written to trace, and as served (ten decimal places).
+ODD_NUMBERS = [
+    ("97.531250", "97.53125"),
+    ("NaN", None),
+    ("-1.0", "-1"),
+    ("0.000000000000000000000000000001", "0"),
+    ("100000000000000000.000000000001", "100000000000000000"),
+    ("0.12345678905", "0.1234567891"),
+]
+
+
 def ms(moment: datetime) -> int:
     return int(moment.replace(tzinfo=timezone.utc).timestamp() * 1000)
 
@@ -95,9 +143,17 @@ class Job:
     #: the source answers nothing at all from this moment on
     forgotten_from: datetime | None = None
     trace_without_timestamp: bool = False
+    #: the lake cannot hold this trace, or cannot date it: retention has to
+    #: keep the job, and complain about it, for ever
+    trace_infinite: bool = False
+    trace_timestamp_zero: bool = False
     note: str = ""
     jdl_fetches: int = 0
     trace_fetches: int = 0
+
+    @property
+    def held(self) -> bool:
+        return self.trace_infinite or self.trace_timestamp_zero
 
     @property
     def site(self) -> str:
@@ -119,37 +175,52 @@ class Job:
             return self.final_status, submitted
         return "RUNNING", submitted
 
-    def next_jdl(self, now: datetime) -> tuple[str, str]:
-        """(LPMJobTypeID, full_jdl) in production's encoding: the BODY of a
-        JSON string literal, i.e. with every quote and slash escaped. Now and
-        then a field turns up that no JDL had before."""
+    def next_jdl(self, now: datetime) -> tuple[str, str, dict]:
+        """(LPMJobTypeID, full_jdl, the row the lake must serve). full_jdl is in
+        production's encoding: the BODY of a JSON string literal, i.e. with every
+        quote and slash escaped. Now and then a field turns up that no JDL had
+        before."""
         self.jdl_fetches += 1
-        if self.jdl_corrupt:
-            return "33022", '{\\"TTL\\": \\"3600\\", \\"CPUCores\\": not json'
+        served = {"job_id": self.job_id, "lpmjobtypeid": "33022", "jdl_parse_ok": True, "full_jdl_raw": None}
         version = self.jdl_fetches if self.jdl_changes else 1
-        document = {
-            "TTL": str(3600 + self.job_id % 7),
-            "CPUCores": 1 + self.job_id % 8,
+        n = self.job_id
+        fields = [
+            ("TTL", f'"{3600 + n % 7}"', "jdl__ttl", str(3600 + n % 7)),
+            ("CPUCores", str(1 + n % 8), "jdl__cpu_cores", str(1 + n % 8)),
             # the documented quality defect: two spellings of one key
-            "LPMPassName" if self.job_id % 2 else "LPMPASSNAME": f"pass{self.job_id % 3}",
-            "Packages": ["VO_ALICE@O2::1", f"VO_ALICE@AliPhysics::v{version}"],
-            "JobTag": f'comment: "try {version}"',
-        }
-        if self.job_id % 5 == 0:
-            document["MemorySize"] = None
-        if self.job_id % 3 == 0 or self.note:
-            document[f"Era{(now - START).days // 2}Field"] = str(version)
-        return "33022", json.dumps(json.dumps(document))[1:-1].replace("/", "\\/")
+            ("LPMPassName" if n % 2 else "LPMPASSNAME", f'"pass{n % 3}"', "jdl__lpm_pass_name", f"pass{n % 3}"),
+            ("Packages", f'["O2::1", "Phys::v{version}"]', "jdl__packages", f'["O2::1","Phys::v{version}"]'),
+            ("JobTag", f'"comment: \\"try {version}\\""', "jdl__job_tag", f'comment: "try {version}"'),
+            ODD_FIELDS[n % len(ODD_FIELDS)],
+        ]
+        if n % 5 == 0:
+            fields.append(("MemorySize", "null", "jdl__memory_size", None))
+        if n % 3 == 0 or self.note:
+            era = (now - START).days // 2
+            fields.append((f"Era{era}Field", f'"{version}"', f"jdl__era{era}_field", str(version)))
+        if n % 7 == 0:
+            fields.append(LOSSY_FIELDS[n % len(LOSSY_FIELDS)])
+        text = "{" + ", ".join(f'"{key}": {value}' for key, value, _, _ in fields) + "}"
+        if self.jdl_corrupt:
+            text = '{"TTL": "3600", "CPUCores": not json'
+        raw = json.dumps(text)[1:-1].replace("/", "\\/")
+        if self.jdl_corrupt:
+            return "33022", raw, {**served, "jdl_parse_ok": False, "full_jdl_raw": raw}
+        if n % 7 == 0:
+            served["full_jdl_raw"] = raw
+        return "33022", raw, {**served, **{column: value for _, _, column, value in fields}}
 
-    def next_trace(self, now: datetime) -> dict:
+    def next_trace(self, now: datetime) -> tuple[dict, dict]:
+        """(the row as written, the row the lake must serve)"""
         self.trace_fetches += 1
         end = self.last_event(now)
         n = self.job_id + self.trace_fetches
-        row = dict.fromkeys(TRACE_COLUMNS)
-        row.update(
+        number = ("Infinity", None) if self.trace_infinite else ODD_NUMBERS[n % len(ODD_NUMBERS)]
+        timestamp = 0 if self.trace_timestamp_zero else None if self.trace_without_timestamp else ms(end)
+        row = dict(
             job_id=self.job_id,
-            aliencpuefficiency=Decimal(n % 10_000_000) / Decimal(100_000),
-            cputime=Decimal("-1.0") if n % 11 == 0 else Decimal(n % 90_000) + Decimal("0.123456"),
+            aliencpuefficiency=number[0],
+            cputime=f"{n % 90_000}.123456",
             host=f"wn{n % 200:04d}.site.alice",
             maxrss=n * 1000,
             cpuefficiency=f"{n % 100}.5",
@@ -164,44 +235,63 @@ class Job:
             walltime=n % 80_000,
             maxvirt=n * 4000,
             site=self.site,
-            laststatuschangetimestamp=None if self.trace_without_timestamp else ms(end),
+            laststatuschangetimestamp=timestamp,
         )
-        return row
+        served = {**row, "cputime": Decimal(row["cputime"])}
+        served["aliencpuefficiency"] = None if number[1] is None else Decimal(number[1])
+        return row, served
 
 
 @dataclass
 class Ledger:
-    job_info: dict[int, dict] = field(default_factory=lambda: defaultdict(dict))
-    mon_jdls: dict[int, tuple[str, str]] = field(default_factory=dict)
+    """{table: {job_id: {column: the value the lake must serve in the end}}}"""
+
+    job_info: dict[int, dict] = field(default_factory=dict)
+    mon_jdls: dict[int, dict] = field(default_factory=dict)
     trace: dict[int, dict] = field(default_factory=dict)
 
-    def expected_job_info(self, job_id: int) -> dict:
+    def write_job_info(self, job_id: int, **values) -> None:
         blank = {"jdl_set": False, "trace_set": False, "status": None, "job_submit_timestamp": None}
-        return {"job_id": job_id, **blank, **self.job_info[job_id]}
+        self.job_info.setdefault(job_id, {"job_id": job_id, **blank}).update(values)
 
-    def expected_jdl(self, job_id: int) -> dict:
-        """The served columns, spelled out by hand rather than with the
-        pipeline's own parser."""
-        job_type, raw = self.mon_jdls[job_id]
-        served = {"job_id": job_id, "lpmjobtypeid": job_type}
-        try:
-            document = json.loads(json.loads(f'"{raw}"'))
-        except ValueError:
-            return {**served, "jdl_parse_ok": False, "full_jdl_raw": raw}
-        names = {
-            "TTL": "jdl__ttl",
-            "CPUCores": "jdl__cpu_cores",
-            "LPMPassName": "jdl__lpm_pass_name",
-            "LPMPASSNAME": "jdl__lpm_pass_name",
-            "Packages": "jdl__packages",
-            "JobTag": "jdl__job_tag",
-            "MemorySize": "jdl__memory_size",
-        }
-        for key, value in document.items():
-            if value is not None and not isinstance(value, str):
-                value = json.dumps(value, separators=(",", ":"))
-            served[names.get(key) or f"jdl__era{key[3:-5]}_field"] = value
-        return {**served, "jdl_parse_ok": True, "full_jdl_raw": None}
+    def after_failover(self, replica: "Ledger", served) -> "Ledger":
+        """What can still be expected when the primary has died and `replica` is
+        what the new one started from: what was already in the lake must stay
+        there, what was only in PostgreSQL is lost with it (the price of
+        `synchronous_commit = off`, landing-db.yaml).
+
+        One loss is not avoidable: when the lake had read a status other than
+        DONE, or a second JDL, and the new primary has an older one, nothing
+        tells which came later, and PostgreSQL's is served again."""
+        kept = Ledger()
+        for table in ("job_info", "mon_jdls", "trace"):
+            now, before, result = getattr(self, table), getattr(replica, table), getattr(kept, table)
+            for job_id, row in now.items():
+                lake = served[table].get(job_id, [{}])[0]
+                older = before.get(job_id)
+                if table != "job_info":
+                    if older or not differences(row, lake):
+                        result[job_id] = older or row
+                    continue
+                older = older or {}
+                merged = {
+                    name: value
+                    if same(value, lake.get(name)) and (name != "status" or value == "DONE" or not older.get(name))
+                    else older.get(name)
+                    for name, value in row.items()
+                }
+                if merged["job_id"] is not None:
+                    result[job_id] = merged
+        return kept
+
+
+def same(a, b) -> bool:
+    """Equal and of the same type: True is not 1."""
+    return type(a) is type(b) and a == b
+
+
+def differences(expected: dict, served: dict) -> list[str]:
+    return [name for name, value in expected.items() if not same(served.get(name), value)]
 
 
 class Collector:
@@ -210,8 +300,16 @@ class Collector:
         self.ledger = Ledger()
         self.clock = START
         self._pending = sorted((event, job.job_id) for job in jobs for event in job.events)
+        self._landing = landing
         self._conn = landing.connect()
         self._run(SIMULATED_NOW)
+        self._run(SESSION)
+        self._run(AUDIT)
+
+    def reconnect(self) -> None:
+        self._conn.close()
+        self._conn = self._landing.connect()
+        self._run(SESSION)
 
     def close(self) -> None:
         self._conn.close()
@@ -231,7 +329,7 @@ class Collector:
             moment, job_id = self._pending.pop(0)
             self._at(moment)
             self._run(UPSERT_EVENT, (job_id, self.jobs[job_id].site))
-            self.ledger.job_info[job_id].update(last_update=moment, site=self.jobs[job_id].site)
+            self.ledger.write_job_info(job_id, last_update=moment, site=self.jobs[job_id].site)
         self._at(to)
         self._fetch_statuses()
         self._fetch_traces()
@@ -243,35 +341,37 @@ class Collector:
             if answer is None:
                 continue
             self._run("update job_info set status = %s, job_submit_timestamp = %s where job_id = %s", (*answer, job_id))
-            self.ledger.job_info[job_id].update(status=answer[0], job_submit_timestamp=answer[1])
+            self.ledger.write_job_info(job_id, status=answer[0], job_submit_timestamp=answer[1])
 
     def _fetch_jdls(self) -> None:
         for (job_id,) in self._run(SELECT_JDL):
             job = self.jobs[job_id]
             if not job.answers(job.jdl_delay, self.clock):
                 continue
-            copy = job.next_jdl(self.clock)
-            self._run("insert into mon_jdls (job_id, LPMJobTypeID, full_jdl) values (%s, %s, %s)", (job_id, *copy))
-            self.ledger.mon_jdls[job_id] = copy
+            job_type, raw, served = job.next_jdl(self.clock)
+            self._run(
+                "insert into mon_jdls (job_id, LPMJobTypeID, full_jdl) values (%s, %s, %s)", (job_id, job_type, raw)
+            )
+            self.ledger.mon_jdls[job_id] = served
             if job.jdl_crashes > 0:
                 job.jdl_crashes -= 1
                 continue
             self._run("update job_info set jdl_set = true where job_id = %s", (job_id,))
-            self.ledger.job_info[job_id]["jdl_set"] = True
+            self.ledger.write_job_info(job_id, jdl_set=True)
 
     def _fetch_traces(self) -> None:
         for (job_id,) in self._run(SELECT_TRACE):
             job = self.jobs[job_id]
             if not job.answers(job.trace_delay, self.clock):
                 continue
-            row = job.next_trace(self.clock)
+            row, served = job.next_trace(self.clock)
             self._run(
                 f"insert into trace ({', '.join(TRACE_COLUMNS)}) values ({', '.join(['%s'] * len(TRACE_COLUMNS))})",
                 [row[c] for c in TRACE_COLUMNS],
             )
             self._run("update job_info set trace_set = true where job_id = %s", (job_id,))
-            self.ledger.trace[job_id] = row
-            self.ledger.job_info[job_id]["trace_set"] = True
+            self.ledger.trace[job_id] = served
+            self.ledger.write_job_info(job_id, trace_set=True)
 
 
 def night(n: int) -> datetime:
@@ -279,7 +379,7 @@ def night(n: int) -> datetime:
     return START + n * DAY + 2 * HOUR
 
 
-def make_jobs(seed: int, days: int, per_day: int, retention_days: int) -> list[Job]:
+def make_jobs(seed: int, days: int, per_day: int, retention_days: int, failover: int, busy: int) -> list[Job]:
     """Ordinary random traffic plus one job for each awkward history that must
     be present whatever the seed. The last two days only settle."""
     rng = random.Random(seed)
@@ -339,6 +439,13 @@ def make_jobs(seed: int, days: int, per_day: int, retention_days: int) -> list[J
     special("quiet for days, then alive again", [first, night(retention_days) - 20 * MINUTE])
     special("comes back after retention, answered", [first, gone - 10 * MINUTE], jdl_changes=True)
     special("comes back after retention, source forgot it", [first, gone - 6 * HOUR], forgotten_from=night(3))
+    # The last status fetch of its day, minutes before the nightly; both are
+    # older than the replica that takes over, and a day later nobody asks again.
+    special("DONE is lost with the primary", [night(failover) - DAY + 5 * MINUTE], status_delay=23 * HOUR)
+    for minute in range(33, 57, 3):  # the nightly takes 33 simulated minutes, retention starts then
+        special("comes back while retention runs", [night(busy - retention_days) - 3 * HOUR, night(busy) + minute * MINUTE])
+    special("trace the lake cannot hold", [night(2) - 4 * HOUR], trace_infinite=True)
+    special("trace timestamp zero", [night(2) - 4 * HOUR], trace_timestamp_zero=True)
     special("ends in an error state", [night(2) - 4 * HOUR], final_status="ERROR_E")
     special("no JDL, no trace, ever", [night(2) - 4 * HOUR], jdl_delay=None, trace_delay=None)
     special("JDL that does not parse", [night(2) - 4 * HOUR], jdl_corrupt=True)
@@ -350,6 +457,10 @@ def make_jobs(seed: int, days: int, per_day: int, retention_days: int) -> list[J
 class Report:
     nightly_failures: dict[int, str] = field(default_factory=dict)
     retention_exits: dict[int, int] = field(default_factory=dict)
+    #: nights on which retention complained about more jobs than it had to
+    complaints: dict[int, str] = field(default_factory=dict)
+    #: jobs of which one transaction deleted some rows and left others
+    torn: list[str] = field(default_factory=list)
     #: rows that left PostgreSQL while the lake did not hold their final values
     lost: list[str] = field(default_factory=list)
     #: rows the lake lacks, or holds with other than final values, at the end
@@ -357,14 +468,15 @@ class Report:
     deleted: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     #: rows whose job had been quiet for less than the retention period
     deleted_early: list[str] = field(default_factory=list)
-    left_behind: dict[str, int] = field(default_factory=dict)
+    left_behind: list[int] = field(default_factory=list)
 
     def summary(self) -> str:
         return (
             f"nightly failures: {self.nightly_failures}\nretention exits: {self.retention_exits}\n"
             f"deleted from PostgreSQL: {dict(self.deleted)}, still there past retention: {self.left_behind}\n"
             f"deleted before the lake had the final values: {len(self.lost)}\n  " + "\n  ".join(self.lost[:12]) + "\n"
-            f"deleted too early: {len(self.deleted_early)}\n"
+            f"deleted too early: {len(self.deleted_early)}, torn apart: {len(self.torn)}, "
+            f"complaints without a reason: {self.complaints}\n"
             f"wrong or missing in the lake at the end: {len(self.wrong)}\n  " + "\n  ".join(self.wrong[:12])
         )
 
@@ -372,47 +484,100 @@ class Report:
 class Simulation:
     """Weeks of collector traffic with the real nightly and retention at 02:00.
 
-    `skipped` nights do not run at all; `killed` maps a night to the Iceberg
-    commit it dies in (1 = job_info, 2 = trace, 3 = mon_jdls). Retention runs
-    every day, also after a night that failed: in production the workflow would
-    not start it, so this is stricter.
+    `skipped` nights do not run at all; `killed` maps a night to the point at
+    which it dies (LocalLake.killed), `killed_retention` a night to the DELETE
+    after which retention dies. In the night `failover` the primary is lost
+    right after the nightly, and a replica three hours behind takes over; in the
+    night `busy` old jobs come back while retention runs. Every night all tables
+    are vacuumed and frozen, before the nightly and again during retention.
+    Retention runs every day, also after a night that failed: in production the
+    workflow would not start it, so this is stricter.
     """
 
-    def __init__(self, landing, lake, setattr_, *, seed, days, retention_days, per_day, skipped=(), killed=None):
+    def __init__(
+        self,
+        landing,
+        lake,
+        setattr_,
+        *,
+        seed,
+        days,
+        retention_days,
+        per_day,
+        failover,
+        busy,
+        skipped=(),
+        killed=None,
+        killed_retention=None,
+    ):
         self.landing, self.lake = landing, lake
         self.days, self.tick = days, 2 * HOUR
-        self.retention_days = retention_days
+        self.retention_days, self.failover = retention_days, failover
         self.skipped, self.killed = set(skipped), dict(killed or {})
-        self.collector = Collector(landing, make_jobs(seed, days, per_day, retention_days))
-        self.ledger = self.collector.ledger
+        self.killed_retention = dict(killed_retention or {})
+        self.collector = Collector(landing, make_jobs(seed, days, per_day, retention_days, failover, busy))
         self.report = Report()
         self.env = {**landing.env, "RETENTION_DAYS": str(retention_days)}
         self._setattr = setattr_
-        self._interleave_collector_with_loads()
+        self._let_the_collector_go_on()
         clock = lambda: self.collector.clock.replace(tzinfo=timezone.utc)  # noqa: E731
         setattr_(retention, "_now", clock)
-        setattr_(pipeline, "_now", clock, raising=False)
+        setattr_(pipeline, "_now", clock)
+        # small enough for several batches a night, and for lookups without a hit
+        setattr_(retention, "BATCH_SIZE", 7)
+        setattr_(retention, "LAKE_LOOKUP_SIZE", 5)
 
-    def _interleave_collector_with_loads(self) -> None:
-        """The collector does not pause for the nightly: it gets ten more
-        minutes after each of the three loads."""
+    def _let_the_collector_go_on(self) -> None:
+        """The collector does not pause for the nightly or for retention. It
+        gets one more minute between a load's noting its position and reading
+        the rows, ten after each load, and two in retention before each
+        comparison of a table, that is between reading the rows and deleting
+        them."""
         from dlt.pipeline.pipeline import Pipeline
 
-        load = Pipeline.run
+        def with_more_traffic(function, before=0, after=0):
+            def wrapped(*args, **kwargs):
+                self.collector.advance(self.collector.clock + before * MINUTE)
+                result = function(*args, **kwargs)
+                if after:
+                    self.collector.advance(self.collector.clock + after * MINUTE)
+                return result
 
-        def run(pipeline_, *args, **kwargs):
-            result = load(pipeline_, *args, **kwargs)
-            self.collector.advance(self.collector.clock + 10 * MINUTE)
-            return result
+            return wrapped
 
-        self._setattr(Pipeline, "run", run)
+        self._setattr(Pipeline, "run", with_more_traffic(Pipeline.run, after=10))
+        self._setattr(pipeline, "_rows_to_read", with_more_traffic(pipeline._rows_to_read, before=1))
+
+        compare, whole_pass = with_more_traffic(retention.find_unverified, before=2), retention.run_retention_pass
+
+        def find_unverified(*args):
+            self._freeze()
+            return compare(*args)
+
+        def run_retention_pass(*args):
+            self._results = whole_pass(*args)
+            return self._results
+
+        self._setattr(retention, "find_unverified", find_unverified)
+        self._setattr(retention, "run_retention_pass", run_retention_pass)
+
+    def _freeze(self) -> None:
+        self.landing.execute("VACUUM (FREEZE) job_info")
+        self.landing.execute("VACUUM (FREEZE) mon_jdls")
+        self.landing.execute("VACUUM (FREEZE) trace")
 
     def run(self) -> Report:
         for n in range(1, self.days + 1):
             while self.collector.clock + self.tick < night(n):
                 self.collector.advance(self.collector.clock + self.tick)
+                if n == self.failover and self.collector.clock + 3 * HOUR > night(n) and not hasattr(self, "_replica"):
+                    self.landing.server.copy_to_replica()
+                    self._replica = copy.deepcopy(self.collector.ledger)
             self.collector.advance(night(n))
+            self._freeze()
             self._nightly(n)
+            if n == self.failover:
+                self._fail_over()
             self._retention(n)
         self._final_check()
         self.collector.close()
@@ -423,7 +588,7 @@ class Simulation:
         if n in self.skipped:
             return
         if n in self.killed:
-            if error := self.lake.killed_nightly(self.env, self.collector.clock, self.killed[n]):
+            if error := self.lake.killed(self.env, self.collector.clock, *self.killed[n]):
                 self.report.nightly_failures[n] = error[:200]
             return
         try:
@@ -433,51 +598,64 @@ class Simulation:
                 exc = exc.__cause__
             self.report.nightly_failures[n] = f"{type(exc).__name__}: {' '.join(str(exc).split())[:300]}"
 
-    def _landing_rows(self) -> dict[str, dict[int, int]]:
-        return {
-            table: dict(self.landing.rows(f"select job_id, count(*) from {table} group by job_id"))
-            for table in ("job_info", "mon_jdls", "trace")
-        }
+    def _fail_over(self) -> None:
+        self.landing.close()
+        self.landing.server.fail_over()
+        self.collector.reconnect()
+        self.collector.ledger = self.collector.ledger.after_failover(self._replica, self._served())
 
     def _retention(self, n: int) -> None:
-        before = self._landing_rows()
-        try:
-            self.report.retention_exits[n] = retention.run(self.env)
-        except Exception as exc:  # noqa: BLE001
-            self.report.retention_exits[n] = -1
-            if any(before.values()) and n > self.retention_days:
-                self.report.nightly_failures.setdefault(n, f"retention: {type(exc).__name__}")
-        after = self._landing_rows()
-        served = None
-        for table, jobs in before.items():
-            for job_id, count in jobs.items():
-                removed = count - after[table].get(job_id, 0)
-                if not removed:
-                    continue
-                served = served or self._served()
-                self.report.deleted[table] += removed
-                self.report.lost += [f"night {n}: {p}" for p in self._compare(table, job_id, served)]
-                quiet = self.collector.clock - self.ledger.job_info[job_id]["last_update"]
-                if quiet <= self.retention_days * DAY:
-                    self.report.deleted_early.append(f"night {n}: {table} {job_id}, quiet for {quiet}")
+        tables = ("job_info", "mon_jdls", "trace")
+        before = {t: {j for (j,) in self.landing.rows(f"select job_id from {t}")} for t in tables}
+        # What a deleted row must have in the lake is what was written by now:
+        # a job may come back later in the same retention, with a new row.
+        ledger = copy.deepcopy(self.collector.ledger)
+        cutoff = self.collector.clock - self.retention_days * DAY
+        self._results = {}
+        if n in self.killed_retention:
+            if error := self.lake.killed(self.env, self.collector.clock, "delete", self.killed_retention[n]):
+                self.report.nightly_failures[n] = f"retention: {error[:200]}"
+        else:
+            try:
+                self.report.retention_exits[n] = retention.run(self.env)
+            except Exception as exc:  # noqa: BLE001
+                self.report.nightly_failures.setdefault(n, f"retention: {type(exc).__name__}: {exc}"[:200])
+
+        has_to_be_held = sum(
+            job.held and job_id in ledger.job_info and ledger.job_info[job_id]["last_update"] < cutoff
+            for job_id, job in self.collector.jobs.items()
+        )
+        unverified = sum(result.unverified for result in self._results.values())
+        if unverified != has_to_be_held and self._results and n not in self.skipped | set(self.killed):
+            self.report.complaints[n] = f"{unverified} instead of {has_to_be_held}"
+
+        gone = defaultdict(lambda: defaultdict(set))
+        deleted = self.landing.rows("delete from sim.deleted returning tbl, job_id, last_update, txid")
+        served = self._served() if deleted else None
+        for table, job_id, last_update, txid in deleted:
+            self.report.deleted[table] += 1
+            gone[txid][job_id].add(table)
+            if last_update and last_update >= cutoff:
+                self.report.deleted_early.append(f"night {n}: {table} {job_id}, last event {last_update}")
+        for jobs in gone.values():
+            for job_id, from_tables in jobs.items():
+                if from_tables != {t for t in tables if job_id in before[t]}:
+                    self.report.torn.append(f"night {n}: {job_id} left {sorted(from_tables)}")
+                for table in from_tables:
+                    self.report.lost += [f"night {n}: {p}" for p in self._compare(table, job_id, served, ledger)]
 
     def _served(self) -> dict[str, dict[int, list[dict]]]:
         tables = {"job_info": "job_info", "mon_jdls": "mon_jdls_parsed", "trace": "trace"}
         out = {}
         for landing_table, lake_table in tables.items():
-            by_job = out[landing_table] = defaultdict(list)
+            by_job = out[landing_table] = {}
             for row in self.lake.rows(lake_table):
-                by_job[row["job_id"]].append(row)
+                by_job.setdefault(row["job_id"], []).append(row)
         return out
 
-    def _compare(self, table: str, job_id: int, served) -> list[str]:
+    def _compare(self, table: str, job_id: int, served, ledger: Ledger) -> list[str]:
         """Differences between the lake and what the collector last wrote."""
-        if table == "job_info":
-            expected = self.ledger.expected_job_info(job_id)
-        elif table == "mon_jdls":
-            expected = self.ledger.expected_jdl(job_id)
-        else:
-            expected = self.ledger.trace[job_id]
+        expected = getattr(ledger, table)[job_id]
         label = f"{table} {job_id}"
         if note := self.collector.jobs[job_id].note:
             label += f" ({note})"
@@ -485,20 +663,22 @@ class Simulation:
         if len(rows) != 1:
             return [f"{label}: {len(rows)} rows in the lake"]
         return [
-            f"{label}: {column} is {rows[0].get(column)!r}, last written {value!r}"
-            for column, value in expected.items()
-            if rows[0].get(column) != value
+            f"{label}: {column} is {rows[0].get(column)!r}, last written {expected[column]!r}"
+            for column in differences(expected, rows[0])
         ]
 
     def _final_check(self) -> None:
-        served = self._served()
-        written = {"job_info": self.ledger.job_info, "mon_jdls": self.ledger.mon_jdls, "trace": self.ledger.trace}
-        for table, jobs in written.items():
-            for job_id in list(jobs):
-                self.report.wrong += self._compare(table, job_id, served)
-            unknown = set(served[table]) - set(jobs)
+        served, ledger = self._served(), self.collector.ledger
+        for table in ("job_info", "mon_jdls", "trace"):
+            written = getattr(ledger, table)
+            for job_id in written:
+                self.report.wrong += self._compare(table, job_id, served, ledger)
+            unknown = set(served[table]) - set(written)
             self.report.wrong += [f"{table} {j}: in the lake, never written" for j in unknown]
         cutoff = self.collector.clock - self.retention_days * DAY
-        for table in written:
-            old = [j for j in self._landing_rows()[table] if self.ledger.job_info[j]["last_update"] < cutoff]
-            self.report.left_behind[table] = len(old)
+        here = "select job_id from job_info union select job_id from mon_jdls union select job_id from trace"
+        self.report.left_behind = [
+            job_id
+            for (job_id,) in self.landing.rows(here)
+            if ledger.job_info[job_id]["last_update"] < cutoff and not self.collector.jobs[job_id].held
+        ]
