@@ -12,7 +12,7 @@ CERN (MonALISA, JAliEn) -> MLClient -> landing (PostgreSQL) -> ingest -> lake (I
 - **V2 is in development. Its data may be wiped at any time**: generation 1 is the
   production system and collects the same jobs. Break, reset and repeat freely here, and
   never touch generation 1.
-- Everything runs, the nightly included (02:00 UTC). The first full load took two
+- Everything runs, the nightly included (02:00 UTC), except Site Sonar (below). The first full load took two
   minutes; every job in it was compared with the database.
 - Merging to `main` deploys to the real cluster within minutes. This repository is
   public: no addresses, keys or job data in it.
@@ -75,6 +75,12 @@ namespaces.
 
 ## Known, and left for you
 
+- **Site Sonar does not load yet, and its schedule is suspended.** The import keeps a column's
+  type for good (`schema_contract` in `sitesonar.py`), and CERN sends
+  `percentage_pinned_cpus` as a whole number in some rows and a decimal in others. Try it with
+  `hack/try-ingest.sh -e SITESONAR_LIMIT=2 run-sitesonar`; then set
+  `ingest.sitesonarSuspended: false`. Only the newest files are fetched; the history since
+  2021 (1,903 files, about 300 GB unpacked) has to be loaded in portions, if it is needed.
 - `ingest.allowUnseenFields` is on while rare JDL fields have not appeared yet. Off again
   when the nightly's log names none (`bootstrap-cyfronet.md`, 8.7).
 - The collector fetches JDL and trace of only part of the jobs. Which ones are missing,

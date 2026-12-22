@@ -58,6 +58,7 @@ class IngestGate(unittest.TestCase):
                         if step["args"] == ["run-sitesonar"]:
                             limit = {e["name"]: e["value"] for e in step["env"]}["SITESONAR_LIMIT"]
                             self.assertLessEqual(int(limit), 30, env)
+                            self.assertIs(workflow["spec"]["suspend"], env == "prod", "values.yaml says why")
 
     def test_the_gate_is_one_value(self):
         vals = r.values_of("orchestration", ["values.yaml"])

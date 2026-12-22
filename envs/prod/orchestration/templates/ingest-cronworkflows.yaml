@@ -121,6 +121,7 @@ metadata:
   namespace: datalake-orchestration
 spec:
   schedules: [{{ .Values.ingest.schedules.sitesonar | quote }}]
+  suspend: {{ .Values.ingest.sitesonarSuspended }}
   concurrencyPolicy: Forbid
   workflowSpec:
     serviceAccountName: pipeline-runner
