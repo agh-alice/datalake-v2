@@ -318,8 +318,13 @@ RETENTION kept=<n> deleted=<n> unverified=<n>
 with a `RETENTION table=<name> ...` line per table above it. `unverified` counts
 jobs whose row in that table the lake does not hold as it is; `kept` counts all
 rows left in place, including the other rows of those jobs. A warning lists up to
-20 jobs per table with the reason: `not in the lake`, `differs in status`, ...
-(column names only, never values).
+20 jobs per table with the reason: `not in the lake`, `differs in status`,
+`implausible timestamp`, ... (column names only, never values). A job that gets
+an event while retention runs is no longer old and is not counted.
+
+After a failover PostgreSQL can have an older row than the lake. Retention accepts
+two such differences: an earlier `last_update`, and another status where the lake
+has `DONE`.
 
 What to do:
 
@@ -329,9 +334,13 @@ What to do:
 2. If it has, the nightly missed these rows. It reads them again by itself once
    retention has refused them for two days, and the alert then clears. To repair
    them at once, run a nightly with `INGEST_REREAD_SINCE` (`backfill.md`).
-3. If they are still held back after that, the lake cannot hold them as they are
-   (for example a `trace` number outside `decimal(38, 10)`), or ingest has a bug.
-   Look at one job on both sides.
+3. If they are still held back after that, nothing repairs them by itself. Either
+   the lake cannot hold them as they are (a `trace` number outside
+   `decimal(38, 10)`), or the trace has a timestamp that cannot be one (0, for
+   example; it is never deleted), or ingest has a bug. Look at one job on both
+   sides. **Until somebody decides about such a job, retention exits 1 every
+   night and `check-freshness`, the next step, does not run.** It does not stop
+   the other jobs from being deleted.
 4. **Never delete the held-back rows by hand.** They are the only correct copy.
 
 A warning `older, different JDL, superseded by the last one` is not an error: the
@@ -340,26 +349,23 @@ served, and the older copy was deleted with the job.
 
 ### 5c. `RETENTION ABORT: implausible trace timestamps`
 
-A distinct, harder failure mode than 5b: `check_trace_plausibility()`
-sanity-checks the decoded min/max of all `trace` rows older than the cutoff
-(`to_timestamp(laststatuschangetimestamp / 1000.0)`) against
-`[2020-01-01, 2035-01-01)` **before any table's delete runs** (not just
-`trace`'s -- the whole pass aborts). If it trips:
+`trace.laststatuschangetimestamp` is epoch milliseconds. A value that does not
+decode to a date between 2020 and 2035 cannot be one (0, -1, or a wrong unit).
+One such row holds back its own job (5b). When there are many, at least 10 and 5%
+of all traces, the unit has most likely changed, and `check_trace_plausibility()`
+stops the whole run **before any table's delete**:
 
 ```
-RETENTION ABORT: implausible trace timestamps (min=..., max=...; expected
-within [...]) -- refusing to delete anything (N trace row(s) look old). This
-is almost certainly an epoch-unit regression (seconds mistaken for
-milliseconds, or vice versa) -- investigate before rerunning retention.
+RETENTION ABORT: implausible trace timestamps in N of M rows (from ... to ...;
+expected epoch milliseconds between 2020-01-01 and 2035-01-01) -- refusing to
+delete anything. ...
 ```
 
-This means the `/1000.0` divisor is very likely wrong for the current data
-(production reverting to seconds, a fixture/migration regression
-reintroducing seconds -- see `hack/seed-fixture.sh`'s own unit-fix history).
-**No deletes ran for ANY table on this abort** -- fix the unit mismatch at
-its source (fixture or `retention.py`'s divisor, whichever is actually
-wrong) before rerunning; do not "fix" this by loosening the plausibility
-window.
+A change of unit reaches 5% within about a day. Until then the rows with the new
+unit are held back one by one, so nothing is deleted on a wrong age.
+
+Find out what changed at the source (the collector, or a fixture or migration
+that writes seconds) and fix it there. Do not "fix" this by widening the window.
 
 ## 6. Reset procedure
 

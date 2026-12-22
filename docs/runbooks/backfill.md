@@ -17,12 +17,15 @@ that succeeded, however long ago that was (`pipeline.py`'s module docstring), so
 skipped or failed nights need nothing. Rows that retention has refused to delete
 for two days are also read again by every nightly.
 
+A failover, a planned switchover or a restore from a backup needs nothing either.
+The nightly notices it (a new PostgreSQL timeline) and re-reads, once, every job
+active since two days before its last load. **That one run has about three days
+of JDLs to parse instead of one**, so watch it against its 6-hour limit
+(`ingest.activeDeadlineSeconds.nightly`). If the landing database is replaced by
+a different one, the nightly reads all of it.
+
 Do it by hand in these cases:
 
-- **The landing database was restored from a backup** (to a point in time), or
-  replaced by a copy. The nightly notices most such changes by itself and then
-  reads everything. It cannot notice when the restored database has already
-  written more transactions than were rolled back.
 - **Retention reports `unverified` rows** and you do not want to wait for the
   nightly to repair them (`ingestion-pipeline.md` section 5b).
 - **A bug in the parsing was fixed** and the rows still in the landing database
