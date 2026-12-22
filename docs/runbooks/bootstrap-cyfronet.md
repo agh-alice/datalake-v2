@@ -490,6 +490,8 @@ kubectl -n eso-secret-source-datalake get secret lakekeeper-pg-encryption \
   -o jsonpath='{.data.encryptionKey}' | base64 -d      # into the password manager
 ```
 
+(This prints it: on the owner's own terminal only.)
+
 - Check, with the value pasted back from there; both lines have to be equal:
   ```bash
   read -rs k; printf %s "$k" | sha256sum; unset k
@@ -566,29 +568,44 @@ hack/check-backup-store.sh
 - Check: a WAL file was written, read back and deleted, by the plugin's own image.
 - Rollback: delete the Secret, revert.
 
-**9. Switch the backups on** — us, pull request: `backups.enabled: true`, and the pin
-in `hack/tests/test_backups.py`. **This restarts every instance of both databases,
-one after the other, with a switchover each**, and the collector writes to one of
-them: choose a quiet hour. If the key is missing, Argo CD stops before it touches the
-databases.
+**9. Switch the backups on, in two merges.** Argo CD gives a sync up when a database is
+in the middle of a switchover, tries again for about three minutes, and after that
+waits for another commit. So the restart comes first and alone; the second merge
+restarts nothing and gets through.
 
-- Check:
+**9a, the sidecars** — us, pull request: `backups.enabled: true`, and the pin in
+`hack/tests/test_backups.py`. **This restarts every instance of both databases, one
+after the other, with a switchover each**, and the collector writes to one of them:
+choose a quiet hour. Nothing is archived yet. If the key is missing, Argo CD stops
+before it touches the databases.
+
+- Check: both Clusters healthy, and every instance has the sidecar:
   ```bash
-  kubectl -n datalake-storage get cluster,scheduledbackup,backup
-  hack/check-backup-store.sh --archiving
+  kubectl -n datalake-storage get cluster
+  kubectl -n datalake-storage get pod -l cnpg.io/podRole=instance \
+    -o custom-columns='POD:.metadata.name,SIDECARS:.spec.initContainers[*].name'
   ```
-  Both Clusters healthy; both ScheduledBackups there and a first `Backup` `completed`
-  within the hour; both databases have archived a file finished just now. No
-  ScheduledBackup after 15 minutes: the sync gave up during a switchover, which Argo
-  CD counts as degraded. Any later sync creates them.
 - Check that **the collector** came back: `last_update` in `mlclient.md` §6 is seconds
   old. Its driver does not reconnect by itself; it is restarted after a minute without
   new rows. `catalog` still waits up to three minutes for its clients at a switchover.
+- `DatabaseBackupTooOld` fires after an hour: there is no backup yet. Go on with 9b.
+- Rollback: `backups.enabled: false`. That restarts every instance once more.
+
+**9b, the archiving** — us, pull request: `archiving: true` for both databases.
+
+- Check:
+  ```bash
+  hack/check-backup-store.sh --archiving
+  kubectl -n datalake-storage get scheduledbackup,backup
+  ```
+  Both databases have archived a file finished just now; two ScheduledBackups, and for
+  each a first `Backup`, `completed` within the hour. If the ScheduledBackups are
+  missing, this sync has failed too: someone with access to the Argo CD hub has to
+  start it again, or any change of the rendered manifests does.
 - Check the metrics: in Prometheus none of the four new alerts is pending after an
   hour. They were written from the sources and have never seen the live metrics;
   `DatabaseBackupNotMonitored` fires if one of them does not exist.
-- Rollback: `backups.enabled: false`. That restarts every instance once more. It is
-  the rollback for a quiet day only; when S3 refuses writes, use 8.4.
+- Rollback: `archiving: false`. Restarts nothing.
 
 **10. Restore once** — us. A backup that was never restored is a guess. Restore
 `catalog` next to the real one, look at it, delete the copy:
@@ -723,9 +740,10 @@ The old key stays valid until everything is proven to use the new one.
 `lake-s3-ro`: `put`, `sync`, `verify --trino`, revoke, `verify --trino`.
 
 `db-backup-s3`: `put`; `hack/check-backup-store.sh` tries the new key without a
-database; `hack/s3-key.sh sync db-backup-s3` waits for the Secret, then makes both
-databases finish a WAL file and waits until those very files are in S3; revoke; then
-`hack/check-backup-store.sh --archiving`. Do not go by `ContinuousArchiving=True`: it
+database; `hack/s3-key.sh sync db-backup-s3` waits for the Secret and for the sidecars'
+10-second memory of it, then makes both databases finish a WAL file and waits until
+those very files are in S3; revoke; then `hack/check-backup-store.sh --archiving`, which
+is the real proof. Do not go by `ContinuousArchiving=True`: it
 was true before, and stays so until the next file fails.
 
 ### 8.6 Recovery
@@ -736,19 +754,23 @@ brought back: `GET deleted-tabulars`, then `POST deleted-tabulars/undrop` with
 `/management/v1/warehouse/<warehouse id>/`.
 
 **A lost database.** The Cluster is made again under its own name, from the backup.
-Rendered and schema-checked, but never done in a cluster; the restore itself was (8.8).
+The manifests are checked against the schemas, but this was never done in a cluster;
+the restore itself was (8.8).
 
 1. If the whole cluster was lost: `lakekeeper-pg-encryption` back into the store first,
    from the copy of step 4.
-2. Git: `backups.catalog.restoreFrom: catalog` and `backups.catalog.serverName:
-   catalog-2` (Barman refuses to write into a directory that is in use). Merge
-   **before** the next step: Argo CD would otherwise make an empty database within
-   minutes.
+2. Git, in one commit: `backups.catalog.restoreFrom: catalog`, `serverName: catalog-2`
+   (Barman refuses a directory that is in use) and `archiving: false` (an old primary
+   that still runs would otherwise write into the new directory, and it would be in use
+   too). Merge **before** the next step: Argo CD would otherwise make an empty database
+   within minutes. If the old primary still works, save its last WAL first:
+   `hack/check-backup-store.sh --archiving`.
 3. Owner's consent, then `kubectl -n datalake-storage delete cluster catalog`. Its
    volumes stay (`cinder-perf`). Argo CD creates it again, from the backup.
 4. `kubectl -n datalake-storage rollout restart deployment/lakekeeper`: the
    database has a new password. For `landing`: check the collector (step 9).
-5. Check: `hack/lake-warehouse.sh verify --trino`, `hack/check-backup-store.sh --archiving`.
+5. Check: `hack/lake-warehouse.sh verify --trino`.
+6. Archiving on again as in 8.4, with a base backup by hand.
 
 Restored to the latest moment, the lake is complete. A `catalog` restored to an
 earlier one also needs the data files of that time, and the weekly maintenance deletes

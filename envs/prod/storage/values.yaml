@@ -222,9 +222,10 @@ backups:
   region: us-east-1
   bucket: ""  # not known yet; the render fails if the gate is on without it
   # Per database:
-  #   archiving   false = the emergency stop. PostgreSQL throws its WAL away again
-  #               and no base backup is made. Restarts nothing; the sidecar, the
-  #               store and the alerts stay. templates/db-backups.yaml says how.
+  #   archiving   the second switch, after `enabled`, in a merge of its own. false:
+  #               PostgreSQL throws its WAL away as it does today, and no base backup
+  #               is made. Changing it restarts nothing, so false is also the
+  #               emergency stop. templates/db-backups.yaml says how it works.
   #   schedule    six fields, seconds first (CloudNativePG's format), in UTC.
   #   retention   the recovery window in days: any moment in it can be restored.
   #   waitingWal  WALArchivingFailing also fires when more 16 MB files than this
@@ -234,7 +235,7 @@ backups:
   #   restoreFrom a serverName. A Cluster that does not exist yet is then created
   #               from that backup instead of empty. Only for a recovery.
   landing:
-    archiving: true
+    archiving: false
     schedule: "0 30 0 * * *"
     # Everything in it can be fetched from JAliEn again and is moved to the lake
     # after 14 days; a base backup is a full copy. Hence one week, not a month.
@@ -243,7 +244,7 @@ backups:
     serverName: landing
     restoreFrom: ""
   catalog:
-    archiving: true
+    archiving: false
     schedule: "0 15 0 * * *"
     # Small, and the only record of which files make up the lake's tables. Dropped
     # tables keep their files as long (global.lake.softDeleteDays, compute chart).

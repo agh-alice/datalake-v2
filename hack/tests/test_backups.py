@@ -45,7 +45,10 @@ def wave(doc):
 
 class Off(unittest.TestCase):
     def test_production_is_pinned_off(self):
-        self.assertIs(r.values_of("storage", ["values.yaml"])["backups"]["enabled"], False)
+        backups = r.values_of("storage", ["values.yaml"])["backups"]
+        self.assertIs(backups["enabled"], False)
+        # On in a second merge, after the restart that `enabled` causes.
+        self.assertEqual((backups["landing"]["archiving"], backups["catalog"]["archiving"]), (False, False))
 
     def test_off_renders_nothing_of_it(self):
         for env in set(r.ENVIRONMENTS) - {ON}:
@@ -156,7 +159,13 @@ class EmergencyStop(unittest.TestCase):
 
 class Recovery(unittest.TestCase):
     def test_a_new_cluster_is_made_from_the_old_ones_backup(self):
-        docs = on("backups.landing.restoreFrom=landing", "backups.landing.serverName=landing-2")
+        # `archiving: false` belongs to it: the old primary, if it still runs, reads
+        # the new serverName too, and a directory it had written to would be refused.
+        docs = on(
+            "backups.landing.restoreFrom=landing", "backups.landing.serverName=landing-2", "backups.landing.archiving=false"
+        )
+        store = by_name(docs, "ObjectStore")["landing-backup"]["spec"]["configuration"]
+        self.assertEqual(store["wal"]["archiveAdditionalCommandArgs"], ["--version"])
         before, after = (by_name(d, "Cluster")["landing"]["spec"] for d in (on(), docs))
         self.assertEqual(after["plugins"][0]["parameters"]["serverName"], "landing-2")
         (source,) = after["externalClusters"]
