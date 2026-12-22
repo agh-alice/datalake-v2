@@ -230,10 +230,22 @@ spec:
               is written now cannot be restored. How to go on: section 8.4 of the runbook.
             runbook_url: docs/runbooks/bootstrap-cyfronet.md
         {{- else }}
-        # Also until the first base backup in a new directory is complete: the metric
-        # is 0 then.
+        # From the moment a database gets a new directory until the first base backup in
+        # it is complete. The metric is 0 then.
+        - alert: DatabaseHasNoBackup
+          expr: max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{ {{- $job -}} }) == 0
+          labels:
+            severity: warning
+            cluster: {{ $cluster }}
+          annotations:
+            summary: Database {{ $cluster }} has no base backup in {{ $backup.directory }} yet
+            description: >-
+              Normal for as long as the first one takes. Until then nothing written now can
+              be restored, although the WAL is archived. When it is over:
+              hack/db-backups.sh verify.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
         - alert: DatabaseBackupTooOld
-          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{ {{- $job -}} }) > 129600
+          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{ {{- $job -}} } > 0) > 129600
           for: 1h
           labels:
             severity: warning
@@ -241,8 +253,8 @@ spec:
           annotations:
             summary: Database {{ $cluster }} has no backup younger than 36 hours
             description: >-
-              A base backup is due every day, and one right after the archiving is
-              switched on. WAL without a base backup before it cannot be restored.
+              A base backup is due every day; the last ones failed. A restore still works,
+              but takes longer with every day of WAL.
             runbook_url: docs/runbooks/bootstrap-cyfronet.md
         {{- end }}
         # Without this one a renamed metric would silence the others for good.

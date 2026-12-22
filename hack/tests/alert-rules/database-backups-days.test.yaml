@@ -4,8 +4,7 @@
 rule_files: [rules.yaml]
 evaluation_interval: 30m
 tests:
-  # The last base backup is at t=0; the WAL is fine. After a switched-off archiving it
-  # looks the same: this is the alert that then reminds.
+  # The last base backup is at t=1s; the WAL is fine.
   - name: no-new-backup
     interval: 5m
     input_series:
@@ -13,7 +12,7 @@ tests:
       - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+300x540'}
       - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '1x540'}
       - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x540'}
-      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x540'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '1x540'}
       - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+300x540'}
       - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x540'}
       - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+300x540'}

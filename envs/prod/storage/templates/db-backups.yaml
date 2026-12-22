@@ -7,11 +7,13 @@ s3://<bucket>/<directory>/{base,wals}.
 One directory is one unbroken chain of WAL. Off, on, and on again after a gap are
 therefore different OBJECTS, `backup-off-<cluster>` and `backup-<directory>`, and what
 switches is one change of the Cluster. That settles a number of things at once:
-- There is no moment with the new settings half in place.
+- There is no moment with the new settings half in place. PruneLast keeps the store
+  that is given up until the Cluster has let go of it: Argo CD would otherwise delete it
+  one wave earlier, and an archiver without a store fails.
 - Whatever hack/db-backups.sh stop did to the old store by hand goes with that store.
   (A field that kubectl added is not removed by Argo CD's server-side apply.)
 - The plugin's metrics belong to the store: a new one has no backup until a base
-  backup has been completed in it, and DatabaseBackupTooOld says so.
+  backup has been completed in it, and DatabaseHasNoBackup says so.
 - The ScheduledBackup is new as well, so its `immediate` backup is made at once.
 
 `backup-off-*` makes Barman do nothing: `archiveAdditionalCommandArgs: ["--version"]`
@@ -84,8 +86,15 @@ spec:
 {{- if and $backup.directory (not (regexMatch "^[a-z][a-z0-9-]*$" $backup.directory)) }}
 {{- fail (printf "backups: directory of %s must consist of a-z, 0-9 and -" $cluster) }}
 {{- end }}
-{{- if and $backup.directory (eq $.Values.backups.landing.directory $.Values.backups.catalog.directory) }}
-{{- fail "backups: the two databases cannot share a directory" }}
+{{- if $backup.directory }}
+{{- $other := ternary $.Values.backups.catalog $.Values.backups.landing (eq $cluster $.Values.landingDb.name) }}
+{{- $others := list $other.directory }}
+{{- range $other.closed }}
+{{- $others = append $others .directory }}
+{{- end }}
+{{- if has $backup.directory $others }}
+{{- fail (printf "backups: the two databases cannot share a directory, not even a closed one: %s" $backup.directory) }}
+{{- end }}
 {{- end }}
 {{- if and $backup.restoreFrom (not (has $backup.restoreFrom $closed)) }}
 {{- fail (printf "backups: restoreFrom of %s must be one of its `closed` directories" $cluster) }}
@@ -101,6 +110,7 @@ metadata:
   namespace: datalake-storage
   annotations:
     argocd.argoproj.io/sync-wave: "-1"
+    argocd.argoproj.io/sync-options: PruneLast=true
 spec:
   retentionPolicy: {{ $backup.retention }}
   configuration:

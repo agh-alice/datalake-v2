@@ -159,6 +159,8 @@ class OneDirectoryIsOneChain(unittest.TestCase):
         # The default overlay archives to `catalog`.
         with self.assertRaisesRegex(AssertionError, "directory catalog of catalog.* is closed"):
             on(CLOSED)
+        with self.assertRaisesRegex(AssertionError, "cannot share a directory, not even a closed one"):
+            on(CLOSED, "backups.catalog.directory=catalog-2", "backups.landing.directory=catalog")
         with self.assertRaisesRegex(AssertionError, "needs directory, until and why"):
             on("backups.catalog.directory=", "backups.catalog.closed[0].directory=catalog")
 
@@ -170,7 +172,11 @@ class OneDirectoryIsOneChain(unittest.TestCase):
         self.assertRegex(used["off"]["barmanObjectName"], "^backup-off-catalog")
         for name, docs in self.states.items():
             # The store of another state would be one that kubectl may have changed.
-            self.assertEqual(set(by_name(docs, "ObjectStore")) - {"backup-landing"}, {used[name]["barmanObjectName"]})
+            stores = by_name(docs, "ObjectStore")
+            self.assertEqual(set(stores) - {"backup-landing"}, {used[name]["barmanObjectName"]})
+            # Argo CD deletes a store only after the Cluster has let go of it.
+            for store in stores.values():
+                self.assertEqual(store["metadata"]["annotations"]["argocd.argoproj.io/sync-options"], "PruneLast=true")
 
     def test_only_off_makes_barman_do_nothing(self):
         for name, docs in self.states.items():
@@ -219,6 +225,7 @@ class OneDirectoryIsOneChain(unittest.TestCase):
             else:
                 self.assertNotIn("WALArchivingOff", alerts)
                 self.assertIn("DatabaseBackupTooOld", alerts)
+                self.assertNotIn("for", alerts["DatabaseHasNoBackup"], "no gap between the two")
             self.assertIn("WALArchivingFailing", alerts)
 
     def test_a_directory_may_look_like_a_boolean(self):

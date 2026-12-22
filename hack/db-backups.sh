@@ -117,11 +117,13 @@ stop() {
   # same directory.
   at="$(k get prometheusrule "$alert" -o jsonpath='{.metadata.annotations.directory} {.metadata.annotations.good-until}' 2>/dev/null || true)"
   case "$at" in "$used "?*) at="${at#* }" ;; *) at="" ;; esac
-  at="${at:-$(sql "$cluster" "select to_char(coalesce(last_archived_time, now()) at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI\"Z\"') from pg_stat_archiver")}"
+  at="${at:-$(sql "$cluster" "select to_char(coalesce(last_archived_time, now()) at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI\"Z\"') from pg_stat_archiver" || true)}"
+  # Nothing before the stop itself may keep it from happening: the disk is filling.
+  at="${at:-unknown}"
 
   # 1. An alert for as long as this lasts, first of all: from here on the database
   #    looks healthy to everybody else. `verify` removes it.
-  k apply -f - >/dev/null <<YAML
+  k apply -f - >/dev/null <<YAML || echo "WARNING: no alert says that the backups are off. Put the stop into Git at once" >&2
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -143,38 +145,41 @@ spec:
               go on: docs/runbooks/bootstrap-cyfronet.md, section 8.4.
 YAML
   # 2. No base backup from now on: one without its WAL is worthless but looks complete.
-  k patch scheduledbackup.postgresql.cnpg.io "$used" --type=merge -p '{"spec":{"suspend":true}}' >/dev/null
+  k patch scheduledbackup.postgresql.cnpg.io "$used" --type=merge -p '{"spec":{"suspend":true}}' >/dev/null ||
+    echo "WARNING: ScheduledBackup $used is not suspended (not there?). A base backup made from now on is worthless" >&2
   # 3. A database that has never archived anything asks S3 first whether the directory
   #    is empty, and would go on failing there.
   if k exec "$(primary_of "$cluster")" -c postgres -- test -e /var/lib/postgresql/data/pgdata/.check-empty-wal-archive 2>/dev/null; then
-    k annotate cluster.postgresql.cnpg.io "$cluster" cnpg.io/skipEmptyWalArchiveCheck=enabled --overwrite >/dev/null
+    k annotate cluster.postgresql.cnpg.io "$cluster" cnpg.io/skipEmptyWalArchiveCheck=enabled --overwrite >/dev/null ||
+      echo "WARNING: the annotation cnpg.io/skipEmptyWalArchiveCheck could not be set; the archiving may go on failing" >&2
   fi
   # 4. The stop. Part of no pod, so nothing restarts (templates/db-backups.yaml).
   k patch "$STORE" "$store" --type=merge \
     -p '{"spec":{"configuration":{"wal":{"archiveAdditionalCommandArgs":["--version"]}}}}' >/dev/null
   echo "stopped; $used is good until $at. Waiting for PostgreSQL to notice, which can take minutes"
   for ((i = 0; i < 120; i++)); do
-    left="$(waiting_files "$cluster")"
+    left="$(waiting_files "$cluster" || true)"
     [ "$left" != 0 ] || break
     sleep 5
   done
-  is_stopped "$store" || fail "the stop is gone again, somebody or something has undone it: put it into Git now (below) and look at the disk"
-  [ "$left" = 0 ] || fail "$left WAL files are still waiting after 10 minutes: kubectl -n $NS logs $(primary_of "$cluster") -c plugin-barman-cloud --tail=50"
+  cat <<TEXT
+
+PUT IT INTO GIT NOW, in $VALUES, and merge:
+
+  $database:
+    directory: ""
+    closed:   # add to what is there
+      - {directory: $used, until: "$at", why: "$why"}
+
+TEXT
+  is_stopped "$store" || fail "the stop is gone again, somebody or something has undone it. Look at the disk, and start this again"
+  [ "$left" = 0 ] || fail "${left:-unknown how many} WAL files are still waiting after 10 minutes: kubectl -n $NS logs $(primary_of "$cluster") -c plugin-barman-cloud --tail=50"
   # Files that are done with go at the next checkpoint.
   sql "$cluster" checkpoint >/dev/null
   status_disk="$(k exec "$(primary_of "$cluster")" -c postgres -- df -h /var/lib/postgresql/data | tail -1 | awk '{print $4 " free, " $5 " used"}')"
   echo "no WAL file is waiting any more; disk: $status_disk"
   k get backup.postgresql.cnpg.io -o jsonpath='{range .items[?(@.spec.cluster.name=="'"$cluster"'")]}{.metadata.name} {.status.phase}{"\n"}{end}' |
     awk '$2 != "completed" && $2 != "failed" && NF {print "a base backup is running and will be worthless, whatever it says: " $1}'
-  cat <<TEXT
-
-NOW PUT IT INTO GIT, in $VALUES, and merge:
-
-  $database:
-    directory: ""
-    closed:   # add to what is there
-      - {directory: $used, until: "$at", why: "$why"}
-TEXT
 }
 
 # -- pods that look into the bucket -------------------------------------------

@@ -34,6 +34,18 @@ tests:
       - {eval_time: 180m, alertname: DatabaseBackupTooOld, exp_alerts: []}
       - {eval_time: 180m, alertname: DatabaseBackupNotMonitored, exp_alerts: []}
       - {eval_time: 180m, alertname: OldBackupsNotDeleted, exp_alerts: []}
+  # A new directory: from the first minute until the first base backup is complete.
+  - name: no-base-backup-yet
+    interval: 1m
+    input_series:
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x20 1200x160'}
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: DatabaseHasNoBackup
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}
+      - {eval_time: 180m, alertname: DatabaseHasNoBackup, exp_alerts: []}
+      - {eval_time: 180m, alertname: DatabaseBackupTooOld, exp_alerts: []}
   # A failure that a later success has overtaken is over.
   - name: one-failure-then-success
     interval: 1m

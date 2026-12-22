@@ -102,6 +102,7 @@ class Chain(unittest.TestCase):
 KUBECTL = r"""#!/bin/bash
 # Stand-in for kubectl: writes down its arguments, answers from files in $STUB.
 echo "$*" >> "$STUB/calls"
+if [ -e "$STUB/fails" ] && grep -q -F -f "$STUB/fails" <<<"$*"; then echo "Error from server" >&2; exit 1; fi
 case "$*" in
   *" -f -"*) cat >> "$STUB/stdin"; echo --- >> "$STUB/stdin"; [[ "$*" != *"-o name"* ]] || echo backup.postgresql.cnpg.io/x ;;
   *currentPrimary*) echo db-1 ;;
@@ -184,11 +185,28 @@ class Order(unittest.TestCase):
         self.assertEqual(self.run_it("stop", "catalog", "x").returncode, 0)
         self.assertLess(self.at("skipEmptyWalArchiveCheck=enabled"), self.at("patch objectstore"))
 
+    def test_nothing_keeps_the_stop_from_happening(self):
+        # The disk is filling. A sync that gave up early has not made the ScheduledBackup.
+        for broken, warning in (
+            ("patch scheduledbackup", "is not suspended"),
+            ("apply -f -", "no alert says"),
+            ("to_char", 'until: "unknown"'),
+            ("patch scheduledbackup\napply -f -\nto_char\nget prometheusrule", "is not suspended"),
+        ):
+            self.answer(fails=broken + "\n", args="")
+            run = self.run_it("stop", "catalog", "x")
+            self.assertEqual(run.returncode, 0, broken + run.stderr)
+            self.at("patch objectstore")
+            self.assertIn(warning, run.stdout + run.stderr)
+        self.answer(fails="patch objectstore\n", args="")
+        self.assertNotEqual(self.run_it("stop", "catalog", "x").returncode, 0)
+
     def test_a_stop_that_does_not_hold_is_a_failure(self):
         self.answer(undone="")
         run = self.run_it("stop", "catalog", "x")
         self.assertEqual(run.returncode, 1)
         self.assertIn("undone it", run.stderr)
+        self.assertIn("- {directory: catalog, until:", run.stdout, "what belongs into Git is said all the same")
 
     def test_nothing_to_stop(self):
         self.answer(store="backup-off-catalog", directory="none")
