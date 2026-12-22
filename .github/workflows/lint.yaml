@@ -41,7 +41,20 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --quiet 'pyyaml>=6'
+      # promtool for hack/tests/test_alert_rules.py (unit tests of the alert
+      # expressions). Same version as production's Prometheus
+      # (quay.io/prometheus/prometheus:v3.13.2-distroless, read off the live
+      # pod 2026-12-23) and checked against the release's published SHA-256,
+      # not trusted on download. REQUIRE_PROMTOOL=1 turns the test's local
+      # skip-when-absent into a failure here, so CI can never pass by skipping.
+      - run: |
+          curl -sfL -o prom.tgz https://github.com/prometheus/prometheus/releases/download/v3.13.2/prometheus-3.13.2.linux-amd64.tar.gz
+          echo "0e8c4d46101bd025ea8265e377d2caabc57f488fc1be1c367f37db69ea41be6f  prom.tgz" | sha256sum -c -
+          tar -xzf prom.tgz --strip-components=1 prometheus-3.13.2.linux-amd64/promtool && sudo mv promtool /usr/local/bin/ && rm prom.tgz
+          promtool --version
       - run: make lint
+        env:
+          REQUIRE_PROMTOOL: "1"
   shellcheck:
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,91 @@
+# promtool unit tests for the orchestration tier's workflow-failure alerts.
+# Run by hack/tests/test_alert_rules.py, which renders the PRODUCTION chart,
+# writes its rules (annotations stripped, expressions untouched) to rules.yaml
+# next to a copy of this file, and runs `promtool test rules`.
+#
+# The counter shapes are the ones Argo Workflows actually produces: the
+# Failed/Error series does not exist until the first failure and is BORN AT 1
+# (verified on production 2026-12-23: raw /metrics showed
+# argo_workflows_total_count{namespace="datalake-orchestration",phase="Failed"} 1
+# right after the first failed Workflow, and no zero-valued series before it).
+rule_files: [rules.yaml]
+evaluation_interval: 1m
+tests:
+  # A. First failure after the controller starts: Argo creates the Failed series AT 1.
+  - name: first-failure-after-controller-start
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_total_count{exported_namespace="datalake-orchestration",phase="Failed",pod="c1"}'
+        values: '_x30 1x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: WorkflowFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, exported_namespace: datalake-orchestration, phase: Failed, pod: c1}
+      - eval_time: 45m
+        alertname: RetentionUnverifiedRows
+        exp_alerts:
+          - exp_labels: {severity: warning, exported_namespace: datalake-orchestration, phase: Failed, pod: c1}
+  # B. Long-lived series, a new failure: must fire exactly once.
+  - name: existing-series-increments
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_total_count{exported_namespace="datalake-orchestration",phase="Failed",pod="c1"}'
+        values: '1x180 2x60'
+    alert_rule_test:
+      - eval_time: 190m
+        alertname: WorkflowFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, exported_namespace: datalake-orchestration, phase: Failed, pod: c1}
+  # C. Series appears AND increments inside the window: both branches of an `or` would return it.
+  - name: new-series-incrementing-no-duplicate
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_total_count{exported_namespace="datalake-orchestration",phase="Failed",pod="c1"}'
+        values: '_x30 1x5 2x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: WorkflowFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, exported_namespace: datalake-orchestration, phase: Failed, pod: c1}
+  # D. Failure long ago, nothing since: must be quiet.
+  - name: old-failure-stays-quiet
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_total_count{exported_namespace="datalake-orchestration",phase="Failed",pod="c1"}'
+        values: '1x300'
+    alert_rule_test:
+      - eval_time: 250m
+        alertname: WorkflowFailed
+        exp_alerts: []
+  # E. Three failures on a fresh series within the week: chronic.
+  - name: chronic-three-failures-fresh-series
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_total_count{exported_namespace="datalake-orchestration",phase="Failed",pod="c1"}'
+        values: '_x30 1x10 2x10 3x200'
+    alert_rule_test:
+      - eval_time: 200m
+        alertname: WorkflowChronicFailure
+        exp_alerts:
+          - exp_labels: {severity: critical, exported_namespace: datalake-orchestration, phase: Failed, pod: c1}
+  # F. Two failures only: not chronic.
+  - name: chronic-two-failures-quiet
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_total_count{exported_namespace="datalake-orchestration",phase="Failed",pod="c1"}'
+        values: '_x30 1x10 2x200'
+    alert_rule_test:
+      - eval_time: 200m
+        alertname: WorkflowChronicFailure
+        exp_alerts: []
+  # G. Successes only: quiet.
+  - name: successes-only-quiet
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_total_count{exported_namespace="datalake-orchestration",phase="Succeeded",pod="c1"}'
+        values: '_x30 1x5 2x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: WorkflowFailed
+        exp_alerts: []
