@@ -49,10 +49,11 @@ None of the three tables has a column that says when a row was written:
 PostgreSQL itself does record it. Every inserted or updated row version carries
 the transaction that wrote it (`xmin`), and transaction ids only go up. So a
 nightly notes the oldest transaction still running when it starts, and the next
-one reads every row version from that transaction on. That is exact, whatever
-the collector's rules are or become, and it reads nothing twice. (Re-reading
-the last two days by `last_update` instead would also work, but triples the JDL
-leg, which already takes hours.)
+one reads every row version from that transaction on. That holds whatever the
+collector's rules are or become, and an unchanged row is not read again (except
+for the two small overlaps below). Re-reading the last two days by
+`last_update` instead would also work, but triples the JDL leg, which already
+takes hours.
 
 The position is kept per table, in dlt's state, which is stored in the lake
 only after that table's load has completed. A run that fails or is killed
@@ -491,32 +492,45 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None):
 
 
 def _allow_updates_after_new_columns() -> None:
-    """Work around a pyiceberg bug (0.11.1; the code is the same in 0.12.0):
-    `Table.upsert` looks existing rows up with the schema of the table's last
-    SNAPSHOT, not the table's schema. When a load brings a new column, dlt adds
-    it to the table first, and the first batch that then meets an existing row
-    fails ("Target schema's field names are not matching") -- on that night and
-    on every later one, because nothing ever gets committed under the new
-    schema. JDLs bring new fields all the time.
+    """Work around pyiceberg (0.11.1; the code is the same in 0.12.0), whose
+    `Table.upsert` can only update existing rows when the batch has exactly the
+    columns, in the same order, of the table as of its last SNAPSHOT. JDLs bring
+    new fields all the time, and then that does not hold:
 
-    An empty commit after the column has been added is all it takes. dlt has no
-    hook between the two steps, so this wraps the function its load job calls.
+      - dlt adds the new column to the table first, so the batch has a column
+        that the last snapshot has not;
+      - after a nightly that died in between, the lake has a column dlt does not
+        know, or knows in another place.
+
+    Either way the first batch that meets an existing row fails ("Target
+    schema's field names are not matching"), on that night and every later one.
+    So: commit the new columns with an empty append, and line the batch up with
+    the table. dlt has no hook for it, so this wraps the function that its load
+    job calls.
     """
     from dlt.common.libs import pyiceberg as dlt_pyiceberg
 
     merge = dlt_pyiceberg.merge_iceberg_table
-    if getattr(merge, "commits_new_columns", False):
+    if getattr(merge, "lines_up_columns", False):
         return
 
     def merge_iceberg_table(table, data, schema, load_table_name):
+        import pyarrow as pa
+
         with table.update_schema() as update:
             update.union_by_name(dlt_pyiceberg.ensure_iceberg_compatible_arrow_schema(data.schema))
+        columns = table.schema().as_arrow()
         snapshot = table.current_snapshot()
         if snapshot is not None and snapshot.schema_id != table.schema().schema_id:
-            table.append(table.schema().as_arrow().empty_table())
+            table.append(columns.empty_table())
+        fields = {field.name: field for field in data.schema}
+        data = pa.table(
+            [data[f.name] if f.name in fields else pa.nulls(len(data), f.type) for f in columns],
+            schema=pa.schema([fields.get(f.name, f) for f in columns]),
+        )
         merge(table=table, data=data, schema=schema, load_table_name=load_table_name)
 
-    merge_iceberg_table.commits_new_columns = True
+    merge_iceberg_table.lines_up_columns = True
     dlt_pyiceberg.merge_iceberg_table = merge_iceberg_table
 
 

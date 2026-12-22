@@ -7,10 +7,13 @@ when it is first imported: a private data directory (never the developer's
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
 import tempfile
 
-os.environ.setdefault("DLT_DATA_DIR", tempfile.mkdtemp(prefix="alice-ingest-dlt-"))
+os.environ["DLT_DATA_DIR"] = tempfile.mkdtemp(prefix="alice-ingest-dlt-")
+atexit.register(shutil.rmtree, os.environ["DLT_DATA_DIR"], ignore_errors=True)
 os.environ.setdefault("RUNTIME__DLTHUB_TELEMETRY", "false")
 
 import pytest

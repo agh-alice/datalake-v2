@@ -124,6 +124,25 @@ def test_the_last_jdl_of_a_job_is_served(landing, lake):
     assert served(lake, "mon_jdls_parsed", "jdl__other") == {1: "third", 2: None}
 
 
+def test_columns_the_lake_got_from_a_killed_nightly(landing, lake):
+    """A nightly that dies after adding a column leaves the lake with one that
+    dlt does not know, and dlt then learns the same fields in another order.
+    pyiceberg insists on equal columns in equal order to update a row."""
+    from pyiceberg.types import StringType
+
+    add_job(landing, 1)
+    nightly(landing, lake)
+    with lake.catalog().load_table("alice.mon_jdls_parsed").update_schema() as update:
+        update.add_column("jdl__x", StringType())
+        update.add_column("jdl__never_seen_again", StringType())
+
+    landing.execute("INSERT INTO mon_jdls VALUES (1, '1', %s)", ('{"Y": "y", "X": "x"}',))
+    nightly(landing, lake)
+
+    (row,) = lake.rows("mon_jdls_parsed")
+    assert (row["jdl__ttl"], row["jdl__x"], row["jdl__y"], row["jdl__never_seen_again"]) == (None, "x", "y", None)
+
+
 def test_a_bare_row_does_not_erase_what_was_fetched_before(landing, lake):
     add_job(landing, 1)
     add_job(landing, 2)
