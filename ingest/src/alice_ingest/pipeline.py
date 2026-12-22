@@ -153,8 +153,8 @@ NO_SEQ = (
 )
 
 # JAliEn's own list: alien.taskQueue.JobStatus.finalStates(), the range DONE to
-# KILLED of that enum (alisw/jalien, commit a28e0251 of 2026-04-29). ZOMBIE is
-# not in it.
+# KILLED of that enum (read in its source at commit a28e0251, 2026-04-29).
+# ZOMBIE is not in it.
 FINAL_STATUSES = frozenset(
     "DONE DONE_WARN ERROR_A ERROR_I ERROR_E ERROR_IB ERROR_S ERROR_SV ERROR_V ERROR_VN ERROR_VT ERROR_EW "
     "ERROR_W ERROR_SPLT ERROR_VER FAULTY INCORRECT EXPIRED KILLED".split()
