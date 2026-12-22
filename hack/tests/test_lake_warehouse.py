@@ -55,6 +55,8 @@ class FakeLakekeeper(BaseHTTPRequestHandler):
             return self.answer(200, {"bootstrapped": self.state["bootstrapped"], "lakekeeper-version": "0.12.2"})
         if self.path == "/management/v1/warehouse":
             return self.answer(200, {"warehouses": self.state["warehouses"]})
+        if self.path == "/management/v1/warehouse/w1/deleted-tabulars":
+            return self.answer(200, {"tabulars": self.state["dropped"]})
         self.answer(404, {})
 
     def do_POST(self):
@@ -85,6 +87,10 @@ class FakeLakekeeper(BaseHTTPRequestHandler):
         if self.path == "/management/v1/warehouse/w1/delete-profile":
             self.state["warehouses"][0]["delete-profile"] = body["delete-profile"]
             return self.answer(200, {"id": "w1"})
+        if self.path == "/management/v1/warehouse/w1/deleted-tabulars/undrop":
+            if body["targets"][0]["id"] in self.state["in_use"]:
+                return self.answer(409, {"error": {"message": "name in use", "code": 409}})
+            return self.answer(204)
         if self.path == "/management/v1/warehouse/w1/storage-credential":
             return self.answer(200, {"id": "w1"})
         self.answer(404, {})
@@ -92,7 +98,7 @@ class FakeLakekeeper(BaseHTTPRequestHandler):
 
 class Script(unittest.TestCase):
     def setUp(self):
-        self.state = {"bootstrapped": False, "warehouses": [], "posts": []}
+        self.state = {"bootstrapped": False, "warehouses": [], "posts": [], "dropped": [], "in_use": []}
         handler = type("Handler", (FakeLakekeeper,), {"state": self.state})
         self.server = HTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -193,6 +199,22 @@ class Script(unittest.TestCase):
         path, body = self.state["posts"][-1]
         self.assertEqual(path, "/management/v1/warehouse/w1/storage-credential")
         self.assertEqual(body["new-storage-credential"]["secret-access-key"], "newsecret")
+
+    def test_undrop_brings_back_all_it_can(self):
+        self.run_script("ensure")
+        self.assertIn("nothing to bring back", self.run_script("undrop")[1])
+        # The fields as Lakekeeper 0.12.2 really sends them (`typ`, not `type`).
+        self.state["dropped"] = [
+            {"typ": "table", "id": "t1", "namespace": ["alice"], "name": "job_info", "deleted-at": "2026-12-22T19:02:20Z"},
+            {"typ": "table", "id": "t2", "namespace": ["alice"], "name": "trace", "deleted-at": "2026-12-22T19:02:20Z"},
+            {"typ": "view", "id": "v1", "namespace": ["contract"], "name": "trace", "deleted-at": "2026-12-22T19:02:20Z"},
+        ]
+        self.state["in_use"] = ["t2"]
+        code, out = self.run_script("undrop")
+        self.assertEqual(code, 1)
+        self.assertIn("table alice.job_info is back", out)
+        self.assertIn("view contract.trace is back", out)
+        self.assertIn("not brought back: table alice.trace", out)
 
     def test_rotation_without_a_warehouse_fails(self):
         code, out = self.run_script("rotate-keys")

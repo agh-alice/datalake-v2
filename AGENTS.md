@@ -31,11 +31,12 @@ CERN (MonALISA, JAliEn) -> MLClient -> landing (PostgreSQL) -> ingest -> lake (I
 hack/try-ingest.sh run-nightly                         # your checkout, real data, real S3
 hack/try-ingest.sh apply-views
 hack/try-ingest.sh -e RETENTION_DAYS=1 run-retention   # deletes from landing what the lake has
-hack/try-ingest.sh --reset run-nightly                 # empty the lake, load everything again
+hack/reset-pipeline.sh --yes --force-context           # empty the lake: the next run loads everything
 ```
 
 It needs kubectl on the tenant cluster. Not beside the scheduled nightly: both take the
-same lock. A change of the Python packages needs a new image: merge, take the digest from
+same lock. Tables dropped by mistake can be brought back for 30 days
+(`docs/runbooks/backfill.md`, section 5). A change of the Python packages needs a new image: merge, take the digest from
 the workflow "ingest-image", put it into `images.ingest` in
 `envs/prod/orchestration/values.yaml`.
 

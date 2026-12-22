@@ -14,6 +14,8 @@ pod; the runbook is docs/runbooks/bootstrap-cyfronet.md. Commands:
                does, and see that Lakekeeper really removes its files. With
                TRINO_URI set, also read it through Trino's `lake` catalog and
                check whether Trino's key can write.
+  undrop       bring back every table and view that was dropped and is still
+               kept (LAKE_SOFT_DELETE_DAYS), with its contents.
 
 Three different S3 clients take part, and one of them working says nothing about
 the others: `ensure` and `rotate-keys` use Lakekeeper's (Rust), `verify` adds
@@ -27,7 +29,7 @@ Settings come from environment variables. The keys are read from two FILES in
 LAKE_KEYS_DIR (a mounted Secret), so they are in no command line and no
 environment, and nothing that this process prints shows them (s3_keys.py).
 
-`ensure` and `rotate-keys` need only the standard library; `verify` uses
+`ensure`, `rotate-keys` and `undrop` need only the standard library; `verify` uses
 pyiceberg, which the ingest image has.
 """
 
@@ -264,6 +266,25 @@ class Warehouse:
         )
         self.say(f"warehouse {self.s.warehouse!r} now uses the key in LAKE_KEYS_DIR")
 
+    def undrop(self) -> None:
+        self.wait()
+        path = f"/warehouse/{self.existing()['id']}/deleted-tabulars"
+        dropped = self._management("GET", path)["tabulars"]
+        if not dropped:
+            self.say("nothing to bring back: no dropped table or view is kept")
+        failed = []
+        # One by one: a name that is in use again must not keep the others away.
+        for one in dropped:
+            name = f"{one['typ']} {'.'.join([*one['namespace'], one['name']])}"
+            target = {"targets": [{"type": one["typ"], "id": one["id"]}]}
+            try:
+                self._management("POST", f"{path}/undrop", target, expect=(204,))
+                self.say(f"{name} is back (dropped {one['deleted-at']})")
+            except Failure as exc:
+                failed.append(f"{name}: {exc}")
+        if failed:
+            raise Failure("not brought back: " + "; ".join(failed))
+
     # -- verify --------------------------------------------------------------
 
     def verify(self) -> None:
@@ -439,7 +460,7 @@ class TrinoError(Exception):
     pass
 
 
-COMMANDS = {"ensure": Warehouse.ensure, "rotate-keys": Warehouse.rotate_keys, "verify": Warehouse.verify}
+COMMANDS = {"ensure": Warehouse.ensure, "rotate-keys": Warehouse.rotate_keys, "undrop": Warehouse.undrop, "verify": Warehouse.verify}
 
 
 def main(argv: list[str], env: Mapping[str, str]) -> int:
