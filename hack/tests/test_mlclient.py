@@ -12,11 +12,12 @@ line, `mlclient.enabled: true`, in both charts) is the `prod+mlclient`
 environment of hack/tests/_render.py, so the enabled state goes through the
 same render tests, kubeconform and seam gate as every deployed state.
 
-What gen-1 expects of the image (read off its Helm templates; values are never
-read here): env PEM_PASSPHRASE, SITES, POSTGRES_HOST/PORT/USER/PASSWORD/DB;
-a Secret volume at /root/certs holding usercert.pem and userkey.pem; command
-`/bin/bash -c "sleep 10; yes $PEM_PASSPHRASE | ./run.sh"`. Gen-1 put the
-database password and the passphrase into rendered values; here both come from
+The reference is the Deployment that RUNS on gen-1 (mlclient-site-all, read live
+2026-12-22), not the Helm chart in agh-alice/MLClient_postgres, which is stale:
+a first port built from that chart had the wrong sites, a quarter of the memory
+the JVM is told to use, and a start script the live collector bypasses. The
+constants below were read off the live object. Gen-1 has the database password
+as a literal in the Deployment; here it and the passphrase come from
 Secrets that ExternalSecrets materialise, and no secret value exists anywhere
 in this repository.
 """
@@ -38,7 +39,22 @@ NS_STORAGE = "datalake-storage"
 # groundnuty/mlclient:66ff27d (Docker Hub, pushed 2025-10-29, linux/amd64),
 # the build gen-1 ran in production; digest resolved from the registry API.
 MLCLIENT_DIGEST = "sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d"
-SITES = "CERN-ZENITH;CERN-SIRIUS;CERN-TRITON;CERN-CORONA;CERN-MIRAGE;CERN-AURORA"
+SITES = "*"
+# Lines of the live command that decide what the collector does. `-Xmx16G` is
+# also what the memory limit has to leave room for.
+LIVE_COMMAND_LINES = [
+    "cp /root/certs/..data/userkey.pem /root/.globus/",
+    "cp -r /root/certs/..data/usercert.pem /root/.globus/",
+    'echo "$PEM_PASSPHRASE" | java',
+    '-Dsites="${SITES}"',
+    "-Xmx16G",
+    "-Xms16G",
+    "-XX:ActiveProcessorCount=32",
+    "SimpleClient",
+]
+# CPUs a worker node can allocate in total (live, 2026-12-22): a request at or
+# above this can never be scheduled.
+WORKER_ALLOCATABLE_CPU = 16
 
 DIGEST_PINNED = re.compile(r"^[\w./-]+@sha256:[0-9a-f]{64}$")
 
@@ -145,13 +161,32 @@ class Collector(unittest.TestCase):
         self.assertRegex(img, DIGEST_PINNED)
         self.assertEqual(img, f"groundnuty/mlclient@{MLCLIENT_DIGEST}")
 
-    def test_command_is_gen1s_verbatim(self):
+    def test_command_is_the_live_collectors(self):
         c = container(deployment())
-        self.assertEqual(c["command"], ["/bin/bash"])
-        self.assertEqual(c["args"], ["-c", "sleep 10; yes $PEM_PASSPHRASE | ./run.sh"])
+        self.assertEqual(c["command"][:2], ["/bin/sh", "-c"])
+        self.assertNotIn("args", c)
+        for line in LIVE_COMMAND_LINES:
+            self.assertIn(line, c["command"][2])
+        self.assertNotIn("run.sh", c["command"][2], "the live collector bypasses run.sh")
 
-    def test_sites_are_gen1s_single_entry(self):
-        self.assertEqual(env_of(container(deployment()))["SITES"]["value"], SITES)
+    def test_sites_and_apmon_are_the_live_collectors(self):
+        e = env_of(container(deployment()))
+        self.assertEqual(e["SITES"]["value"], SITES)
+        self.assertEqual(e["APMON_CONFIG"]["value"], "alice-box.grid.cyfronet.pl")
+
+    def test_schema_step_gives_mon_jdls_the_index_retention_needs(self):
+        (init,) = deployment()["spec"]["template"]["spec"]["initContainers"]
+        sql = " ".join(init["args"])
+        self.assertIn("CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)", sql)
+        self.assertIn("CREATE INDEX IF NOT EXISTS mon_jdls_job_id_idx ON mon_jdls (job_id)", sql)
+        self.assertNotIn("last_update", sql, "indexing job_info.last_update would disable HOT updates on the ~530/s upsert path")
+        e = env_of(init)
+        collector = env_of(container(deployment()))
+        for init_key, key in (("PGHOST", "POSTGRES_HOST"), ("PGPORT", "POSTGRES_PORT"), ("PGUSER", "POSTGRES_USER"),
+                              ("PGDATABASE", "POSTGRES_DB")):
+            self.assertEqual(e[init_key]["value"], collector[key]["value"], init_key)
+        self.assertEqual(e["PGPASSWORD"], {"name": "PGPASSWORD", "valueFrom": collector["POSTGRES_PASSWORD"]["valueFrom"]})
+        self.assertEqual(init["image"], landing_cluster(r.render_env(ON, "storage"))["spec"]["imageName"])
 
     def test_database_target_is_derived_from_the_landing_cluster_name(self):
         landing = landing_cluster(r.render_env(ON, "storage"))["metadata"]["name"]
@@ -188,15 +223,20 @@ class Collector(unittest.TestCase):
         (vol,) = dep["spec"]["template"]["spec"]["volumes"]
         self.assertEqual(vol["name"], mount["name"])
         self.assertEqual(vol["secret"]["secretName"], "mlclient-grid")
-        # only the two PEMs are projected: run.sh copies /root/certs wholesale
-        # into /root/.globus, and the passphrase must not land there
+        # only the two PEMs are projected: the passphrase has no business as a file
+        # in a container that gets it through its environment
         self.assertEqual(vol["secret"]["items"], [{"key": "usercert.pem", "path": "usercert.pem"},
                                                   {"key": "userkey.pem", "path": "userkey.pem"}])
 
-    def test_resources_are_gen1s_and_every_container_has_requests(self):
-        res = container(deployment())["resources"]
-        self.assertEqual(res["requests"], {"cpu": "500m", "memory": "256Mi"})
-        self.assertEqual(res["limits"], {"cpu": "2", "memory": "4096Mi"})
+    def test_resources_fit_the_heap_and_a_worker_node(self):
+        c = container(deployment())
+        heap = r.k8s_bytes(re.search(r"-Xmx(\d+)G", c["command"][2]).group(1) + "Gi")
+        self.assertEqual(c["resources"]["limits"], {"cpu": "16", "memory": "26Gi"})  # gen-1's, live
+        self.assertGreater(r.k8s_bytes(c["resources"]["limits"]["memory"]), heap * 1.25, "no room beside the Java heap")
+        self.assertGreaterEqual(r.k8s_bytes(c["resources"]["requests"]["memory"]), heap)
+        cpu = float(c["resources"]["requests"]["cpu"])
+        self.assertGreater(cpu, 8.1, "below the measured 43.7 h average")
+        self.assertLess(cpu, WORKER_ALLOCATABLE_CPU - 1, "would never schedule on a worker node")
 
     def test_general_purpose_placement_no_selector_no_tolerations(self):
         spec = deployment()["spec"]["template"]["spec"]

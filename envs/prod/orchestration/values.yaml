@@ -49,7 +49,7 @@ externalSecrets:
 landingDbCluster: landing
 
 # MLClient -- the generation-1 collector (MonALISA Jini subscription + JAliEn
-# fetchers writing mon_jobs_data_v3, mon_jdls, job_info and trace into the
+# fetchers writing mon_jdls, job_info and trace into the
 # landing database), run here beside gen-1 with the same image build, command,
 # environment contract, certificate layout and daily restart. Runbook:
 # docs/runbooks/mlclient.md. Templates: mlclient.yaml,
@@ -65,9 +65,12 @@ landingDbCluster: landing
 # grid certificate there). With it false nothing below renders.
 mlclient:
   enabled: false
-  # One Deployment, one replica, gen-1's single `sites` entry: the six CERN
-  # farms, semicolon-separated, handed to the collector as -Dsites.
-  sites: "CERN-ZENITH;CERN-SIRIUS;CERN-TRITON;CERN-CORONA;CERN-MIRAGE;CERN-AURORA"
+  # Every site, as the live gen-1 collector subscribes (its Helm chart in Git
+  # still lists six CERN farms; that is not what runs). Handed over as -Dsites.
+  sites: "*"
+  # Where the collector reports its own metrics (ApMon), as on gen-1. It reports
+  # under its pod name, so the two parallel collectors stay distinguishable.
+  apmonConfig: alice-box.grid.cyfronet.pl
   # Database target. Host = <landingDbCluster>-rw.datalake-storage.svc. `user`
   # MUST equal storage's `landingDb.owner` (the role CNPG creates at bootstrap
   # and the managed role the storage chart declares); the password is never a
@@ -77,15 +80,17 @@ mlclient:
     port: "5432"
     database: mon_data
     user: mon_user
-  # Gen-1's own figures (helm/mlclient/templates/clients.yaml), kept as they
-  # were: requests 0.5 CPU / 256Mi, limits 2 CPU / 4096Mi. The image's run.sh
-  # sets no -Xmx, so the JVM sizes its heap from the 4096Mi limit (a quarter of
-  # it). The CPU limit departs from this repo's memory-limit-only convention on
-  # purpose: it is what the collector was tuned and ran under.
+  # Measured on the live gen-1 pod over 43.7 h (2026-12-22): 8.1 cores on
+  # average, bursts throttled at its 16-CPU limit, 10.7 GiB peak with a 16 GiB
+  # maximum heap (-Xmx16G in the command line). Limits are gen-1's. The request
+  # sits above the average and must stay below 16: a worker node has 16
+  # allocatable CPUs in total. Revisit in the first-month right-sizing review.
   resources:
-    requests: {cpu: 500m, memory: 256Mi}
-    limits: {cpu: "2", memory: 4096Mi}
-  # Daily restart, gen-1's schedule (midnight; the controller's time zone).
+    requests: {cpu: "10", memory: 20Gi}
+    limits: {cpu: "16", memory: 26Gi}
+  # Daily restart at midnight (controller's time zone): design decision D8, a
+  # guard against the DB-writer hang that silently stopped gen-1 in May 2026.
+  # Gen-1 itself no longer runs its restarter.
   restart:
     schedule: "0 0 * * *"
     resources:
@@ -153,6 +158,9 @@ images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
   ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:898ae4ee94a4a255ee8e973dce1a3fe65a226f2d08cb0b25a243862e06948767"
   mlclient: "groundnuty/mlclient@sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d"
+  # psql: the landing cluster's own PostgreSQL image (client and server cannot
+  # drift; hack/tests/test_mlclient.py asserts it equals the storage chart's).
+  psql: "ghcr.io/cloudnative-pg/postgresql:16.6@sha256:53be6d727c7b3cf0df2b147f7ce7cdd31d37fd285314294871a4ccc3837b6872"
   kubectl: "registry.k8s.io/kubectl@sha256:b0d792e0d8dfb9bb1b922b78b23137e2a34bb6f9667640353a9d2aadd1fd7761"
   # certExporter: enix/x509-certificate-exporter v4.2.7 (released 2026-12-18),
   # the default `scratch` variant (no shell), multi-arch index digest.

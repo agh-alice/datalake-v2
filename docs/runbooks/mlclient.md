@@ -1,9 +1,10 @@
 # Runbook: the MLClient collector (generation 1, ported)
 
 The MLClient is the Java collector that fills the landing tables: it subscribes
-to MonALISA (Jini) for the ALICE farms, fetches job details from JAliEn, and
-writes `mon_jobs_data_v3`, `mon_jdls`, `job_info` and `trace` into PostgreSQL
-(it creates them itself with `CREATE TABLE IF NOT EXISTS`). Generation 1 has run
+to MonALISA (Jini) for **every** ALICE site, fetches job details from JAliEn, and
+writes `mon_jdls`, `job_info` and `trace` into PostgreSQL (it creates them itself
+with `CREATE TABLE IF NOT EXISTS`; the running image does not create
+`mon_jobs_data_v3`, and nothing in this repo reads it). Generation 1 has run
 it on its own cluster for years. This repo carries the **same collector, same
 image build, same behaviour** inside the datalake-v2 cluster, so the new
 infrastructure runs in parallel with gen-1 and its own landing database fills
@@ -40,24 +41,43 @@ provisions the remote secrets).
 
 What the image expects, unchanged from gen-1 (names only):
 
-- environment: `PEM_PASSPHRASE`, `SITES`, `POSTGRES_HOST`, `POSTGRES_PORT`,
-  `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`
+- environment: `PEM_PASSPHRASE`, `SITES`, `APMON_CONFIG`, `POSTGRES_HOST`,
+  `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`
 - a Secret volume at `/root/certs` with the files `usercert.pem` and
-  `userkey.pem` (`run.sh` copies it to `/root/.globus`)
-- command `/bin/bash -c "sleep 10; yes $PEM_PASSPHRASE | ./run.sh"`; the
-  passphrase reaches the key loader on stdin
+  `userkey.pem` (the command copies them to `/root/.globus`)
+- the live Deployment's own command line, verbatim; it bypasses the image's
+  `run.sh`, and the passphrase reaches the key loader on stdin
 - database `mon_data` on `landing-rw.datalake-storage.svc:5432`, user
   `mon_user` (`<landing cluster name>-rw`, from `landingDbCluster`)
 
-Resources are gen-1's: request 0.5 CPU / 256Mi, limit 2 CPU / 4096Mi (the JVM
-sets no `-Xmx`, so the heap is a quarter of the limit).
+**The reference is the Deployment running on gen-1, not its Helm chart.** The
+chart in `agh-alice/MLClient_postgres` is stale (six CERN farms, 2 CPUs, 4 GiB,
+`run.sh`), and that repository does not contain the source of image `66ff27d`.
+Everything here was read off the live object and the image on 2026-12-22.
+
+Measured on gen-1 (2026-12-22, 43.7 h of uptime): 8.1 CPU cores on average,
+bursts throttled at 16; 10.7 GiB peak memory with a 16 GiB maximum heap. Limits
+are gen-1's (16 CPU / 26 GiB); the request is 10 CPU / 20 GiB, because a worker
+node has 16 allocatable CPUs in total.
+
+What it does to the database, same measurement: ~530 upserts a second into
+`job_info`, and **up to 43 connections at once** (median 10). Check
+`landingDb.maxConnections` in the storage chart leaves room for ingest, Trino
+and monitoring beside that.
+
+The init container `schema` creates `mon_jdls` with an index on `job_id` before
+the collector starts. The image creates that table without one; gen-1's was
+added by hand. Retention deletes by `job_id` and would otherwise scan the whole
+table for every batch.
 
 ## 2. The parallel run, and what it costs the other side
 
 - **Same grid identity.** The new collector authenticates to JAliEn with the
   same certificate as gen-1's. Both sessions are valid at once, but every query
   gen-1 makes is now made twice: **JAliEn API load doubles** for as long as both
-  run. Tell the people who run the ALICE central services before switching it
+  run. Gen-1 makes about **10 JAliEn requests a second** (JDL, status and trace,
+  roughly 3 each; its own metrics, 2026-12-22), so expect about 20 in total.
+  Tell the people who run the ALICE central services before switching it
   on, and plan to stop gen-1's collector when gen-1 retires.
 - **Separate database.** Gen-1 keeps writing its own PostgreSQL. The new landing
   database starts empty and fills from the moment the collector starts; the
@@ -220,18 +240,17 @@ collector's first successful connection):
 ```bash
 PRIMARY=$(kubectl -n datalake-storage get cluster landing -o jsonpath='{.status.currentPrimary}')
 kubectl -n datalake-storage exec "$PRIMARY" -c postgres -- psql -d mon_data -c "
-  SELECT 'mon_jobs_data_v3' AS t, count(*) FROM mon_jobs_data_v3
-  UNION ALL SELECT 'mon_jdls', count(*) FROM mon_jdls
+  SELECT 'mon_jdls' AS t, count(*) FROM mon_jdls
   UNION ALL SELECT 'job_info', count(*) FROM job_info
   UNION ALL SELECT 'trace', count(*) FROM trace;"
 kubectl -n datalake-storage exec "$PRIMARY" -c postgres -- psql -d mon_data -c \
-  "SELECT * FROM mon_jobs_data_v3 ORDER BY timestamp DESC LIMIT 3;"
+  "SELECT job_id, site, status, last_update FROM job_info ORDER BY last_update DESC LIMIT 3;"
 ```
 
 Run the count twice a few minutes apart: it must grow, and the newest
-`timestamp` must be recent. `mon_jobs_data_v3` grows first (MonALISA pushes);
-`mon_jdls`, `job_info` and `trace` follow as the JAliEn fetchers catch up. All
-four at zero after ten minutes with the pod `Running` means the collector is up
+`last_update` must be seconds old. `job_info` grows first (MonALISA pushes);
+`mon_jdls` and `trace` follow as the JAliEn fetchers catch up. All
+three at zero after ten minutes with the pod `Running` means the collector is up
 and failing: read the logs (certificate, passphrase, DNS or egress to
 CERN, authentication to the database).
 
