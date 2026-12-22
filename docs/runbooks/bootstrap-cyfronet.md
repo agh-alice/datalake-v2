@@ -603,6 +603,7 @@ hack/db-backups.sh verify landing
   first base backup, has the database finish another WAL file, and then looks into the
   bucket whether there is an unbroken way from the one to the other. **Until it says so
   there is no backup**, whatever else looks green. It can be started again at any time.
+  `DatabaseHasNoBackup` fires until the first base backup is complete.
 - Check the metrics: in Prometheus none of the backup alerts is pending after an hour.
   They were written from the sources and have never seen the live metrics;
   `DatabaseBackupNotMonitored` fires if one of them does not exist.
@@ -670,11 +671,12 @@ hack/db-backups.sh stop catalog "S3 refused writes"
 ```
 
 It switches an alert on, suspends the base backups, makes Barman do nothing and report
-success, and waits until the disk is free again. Then it prints the lines for **Git**:
+success, and waits until no WAL file is left over. It prints the lines for **Git**:
 `directory: ""` and the old directory under `closed`, with the moment up to which it is
-good. Merge them the same day; until then Argo CD leaves the stop alone (tried with a
-real API server and server-side apply). `WALArchivingOff` fires until the archiving is
-proven again.
+good. Merge them the same day; until then Argo CD leaves the stop alone (tried with
+server-side apply on a real API server). `WALArchivingOff` fires until the archiving is
+proven again. A warning about the alert or the schedule does not mean that the stop has
+failed: that happens in any case.
 
 If the script cannot be used, this is the heart of it, for the store that
 `kubectl -n datalake-storage get cluster catalog -o jsonpath='{.spec.plugins[0].parameters}'`
@@ -767,10 +769,11 @@ it fails while the Cluster is broken. If it has to be:
    `kubectl -n datalake-storage get pod,pvc -l cnpg.io/cluster=catalog` is empty.
 3. On the hub, if the operation is still running:
    `argocd app terminate-op datalake-storage` (*Terminate* in the UI). Then
-   `argocd app sync datalake-storage`, or
+   `argocd app sync datalake-storage`. With kubectl alone the operation has to carry the
+   sync options itself; it does not take them from the Application:
    ```bash
    kubectl -n argocd patch applications.argoproj.io datalake-storage --type merge \
-     -p '{"operation":{"initiatedBy":{"username":"recovery"},"sync":{"syncStrategy":{"hook":{}}}}}'
+     -p '{"operation":{"initiatedBy":{"username":"recovery"},"sync":{"syncOptions":["ServerSideApply=true"]}}}'
    ```
 
 Restored to the latest moment, the lake is complete. A `catalog` restored to an
@@ -816,8 +819,9 @@ Kubernetes API server (1.36) with the real CRDs, and the plugin's own archiving 
 PostgreSQL's `archive_command`: on, an S3 that answers every write with 403, the stop,
 Argo CD's server-side apply against it, more writes, the stop in Git, on again in a new
 directory, more writes, the Cluster lost, recovery under a new name, its own backups
-verified. The contents were the same to the last row. What stood in for the rest: a small
-program did the work of CloudNativePG, External Secrets and the kubelet. The changes of
+verified. The contents were the same to the last row. Small programs stood in for the
+rest: Argo CD (render, server-side apply in waves, prune), CloudNativePG, External
+Secrets and the kubelet. The changes of
 the Cluster went through CloudNativePG's own webhook code, and the plugin's own code
 gives the same pod in every state.
 
