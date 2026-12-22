@@ -64,7 +64,7 @@ landingDbCluster: landing
 # password): switch both in the same change. Not enabled on kind either (no
 # grid certificate there). With it false nothing below renders.
 mlclient:
-  enabled: false
+  enabled: true
   # Every site, as the live gen-1 collector subscribes (its Helm chart in Git
   # still lists six CERN farms; that is not what runs). Handed over as -Dsites.
   sites: "*"

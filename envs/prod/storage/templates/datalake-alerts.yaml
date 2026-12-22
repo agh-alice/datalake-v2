@@ -111,6 +111,27 @@ spec:
         # static `cluster` label (the cluster's name) so a human
         # reading the alert in Slack doesn't have to parse a job string to
         # know which database degraded. Selectors themselves are unchanged.
+        {{- if .Values.mlclient.enabled }}
+        # The collector can hang while its pod stays Running: on gen-1 that went
+        # unnoticed for weeks (May 2026). So this watches the RESULT, rows
+        # written to mon_data, not the pod. Normal is ~530/s, measured on gen-1
+        # 2026-12-22. Replicas report 0, hence the sum.
+        {{- $sel := printf "{namespace=\"datalake-storage\", job=\"datalake-storage/%s\", datname=\"mon_data\"}" .Values.landingDb.name }}
+        - alert: LandingWritesStalled
+          expr: sum by (namespace, job) (rate(cnpg_pg_stat_database_tup_inserted{{ $sel }}[10m]) + rate(cnpg_pg_stat_database_tup_updated{{ $sel }}[10m])) < 50 or absent(cnpg_pg_stat_database_tup_updated{{ $sel }})
+          for: 15m
+          labels:
+            severity: critical
+            cluster: {{ .Values.landingDb.name }}
+          annotations:
+            summary: The MLClient collector has almost or entirely stopped writing to {{ .Values.landingDb.name }}
+            description: >-
+              Fewer than 50 rows a second were written to mon_data for 15
+              minutes (normal is about 530), or the metric is gone. Job data is
+              not stored in V2 while this lasts. Check the pod and its log in
+              datalake-orchestration, then the grid certificate, then the
+              database (docs/runbooks/mlclient.md, sections 5 and 6).
+        {{- end }}
         {{- if gt (int .Values.landingDb.instances) 1 }}
         - alert: CNPGClusterUnhealthy
           expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/{{ .Values.landingDb.name }}"}) < {{ sub (int .Values.landingDb.instances) 1 }}

@@ -94,14 +94,11 @@ class Gate(unittest.TestCase):
     (docs/runbooks/mlclient.md section 5), and that commit must leave lint
     green except for the one deliberate pin below."""
 
-    def test_production_is_pinned_off(self):
-        # PIN. Production keeps the collector off until the owner has renewed
-        # the grid certificate and provisioned `mlclient-grid` and
-        # `landing-mon-user`. The switch-on commit flips BOTH values.yaml gates
-        # and edits this test in the same change -- it is the one test that is
-        # supposed to fail then.
+    def test_production_is_on_in_both_charts(self):
+        # Switched on 2026-12-22, on the owner's word. Both gates or neither:
+        # the collector without its database half cannot log in.
         for chart in ("storage", "orchestration"):
-            self.assertIs(r.values_of(chart, ["values.yaml"])["mlclient"]["enabled"], False, chart)
+            self.assertIs(r.values_of(chart, ["values.yaml"])["mlclient"]["enabled"], True, chart)
 
     def test_kind_states_are_always_off(self):
         # no grid certificate on kind, and hack/kind-up.sh provisions neither
