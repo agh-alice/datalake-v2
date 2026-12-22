@@ -218,10 +218,8 @@ class Collector(unittest.TestCase):
     def test_certificate_volume_is_gen1s_mount_path_and_file_names(self):
         dep = deployment()
         c = container(dep)
-        (mount,) = c["volumeMounts"]
-        self.assertEqual(mount["mountPath"], "/root/certs")
-        (vol,) = dep["spec"]["template"]["spec"]["volumes"]
-        self.assertEqual(vol["name"], mount["name"])
+        (mount,) = [m for m in c["volumeMounts"] if m["mountPath"] == "/root/certs"]
+        (vol,) = [v for v in dep["spec"]["template"]["spec"]["volumes"] if v["name"] == mount["name"]]
         self.assertEqual(vol["secret"]["secretName"], "mlclient-grid")
         # only the two PEMs are projected: the passphrase has no business as a file
         # in a container that gets it through its environment
@@ -238,6 +236,28 @@ class Collector(unittest.TestCase):
         cpu = float(c["resources"]["requests"]["cpu"])
         self.assertGreater(cpu, 8.1, "below the measured 43.7 h average")
         self.assertLess(cpu, WORKER_ALLOCATABLE_CPU - 1, "would never schedule on a worker node")
+
+    def test_opening_a_connection_is_cheap(self):
+        """With TLS on this link the collector cannot keep up."""
+        docs = r.render_env(ON, "orchestration")
+        dep = by_name(docs, "Deployment")["mlclient"]["spec"]["template"]["spec"]
+        (mount,) = [m for m in dep["containers"][0]["volumeMounts"] if m["mountPath"].endswith(".properties")]
+        # where the driver looks: org/postgresql/ on the class path "bin:lib/*", from /app
+        self.assertEqual(mount["mountPath"], "/app/bin/org/postgresql/driverconfig.properties")
+        (vol,) = [v for v in dep["volumes"] if v["name"] == mount["name"]]
+        self.assertEqual(by_name(docs, "ConfigMap")[vol["configMap"]["name"]]["data"][mount["subPath"]].strip(), "sslmode=disable")
+
+    def test_a_collector_without_a_database_connection_is_restarted(self):
+        probe = container(deployment())["livenessProbe"]
+        pattern = re.search(r"grep -q '([^']+)'", probe["exec"]["command"][2]).group(1)
+        # /proc/net/tcp: sl, local address, remote address, state
+        established = "   7: 0100007F:9C40 0A2E0105:1538 01 00000000:00000000 00:00000000 00000000     0        0 1 1"
+        closing = established.replace(" 01 ", " 06 ")
+        elsewhere = established.replace(":1538", ":1FA2")
+        self.assertRegex(established, pattern)
+        self.assertNotRegex(closing, pattern)
+        self.assertNotRegex(elsewhere, pattern)
+        self.assertGreaterEqual(probe["periodSeconds"] * probe["failureThreshold"], 120, "a failover must not count")
 
     def test_general_purpose_placement_no_selector_no_tolerations(self):
         spec = deployment()["spec"]["template"]["spec"]

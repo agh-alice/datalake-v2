@@ -128,14 +128,14 @@ password, hex only: the collector passes it through `envsubst` into a Java
 ```bash
 kubectl -n eso-secret-source-datalake create secret generic landing-mon-user \
   --from-literal=username=mon_user \
-  --from-literal=password="$(openssl rand -hex 24)"
+  --from-literal=password="$(openssl rand -hex 32)"
 ```
 
-`username` documents the identity; the charts take the role name from values and
-read only `password`. If either secret changes later, replace it the same way
-(`kubectl ... delete secret`, then `create`); ESO refreshes hourly, and the
-collector picks the new value up at its next daily restart (or restart it by
-hand, section 8).
+After changing either secret, refresh all ExternalSecrets that read it (they do
+it by themselves within an hour), then restart the collector: it reads them only
+at start. **A failed login silences it for good**: it stops trying and logs
+nothing. The liveness probe restarts it after three minutes without a database
+connection, so a mismatch heals once both sides have the new password.
 
 ## 4. Certificate expiry: the check, and the alarm
 
