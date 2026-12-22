@@ -73,6 +73,15 @@ metadata:
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 ---
+apiVersion: v1
+data:
+  driverconfig.properties: |
+    sslmode=disable
+kind: ConfigMap
+metadata:
+  name: mlclient-jdbc
+  namespace: datalake-orchestration
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -300,6 +309,9 @@ spec:
           volumeMounts:
             - mountPath: /root/certs
               name: cern-certificate-volume
+            - mountPath: /app/bin/org/postgresql/driverconfig.properties
+              name: jdbc-defaults
+              subPath: driverconfig.properties
       initContainers:
         - args:
             - --command=CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)
@@ -340,6 +352,9 @@ spec:
             runAsNonRoot: true
             runAsUser: 26
       volumes:
+        - configMap:
+            name: mlclient-jdbc
+          name: jdbc-defaults
         - name: cern-certificate-volume
           secret:
             items:

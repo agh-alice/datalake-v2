@@ -551,6 +551,8 @@ spec:
   monitoring:
     customQueriesConfigMap:
       - key: queries
+        name: cnpg-default-monitoring
+      - key: queries
         name: landing-metrics
     disableDefaultQueries: false
     enablePodMonitor: false
@@ -646,7 +648,7 @@ spec:
         decodingStrategy: None
         key: landing-mon-user
         metadataPolicy: None
-        property: password
+        property: password-scram
       secretKey: password
   refreshInterval: 1h
   secretStoreRef:

@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "ff802f89477d158a70c106d3271b18fae3ff472a",
+  "drySha": "2fb6eed672382fd4281c986d29095208e897ab55",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T13:23:58Z",
-  "subject": "Merge: running number on mon_jdls (PR #11)",
-  "body": "feat: a running number on mon_jdls, to know which JDL copy came last\n"
+  "date": "2026-12-22T13:46:50Z",
+  "subject": "Merge: cheap database logins for the collector (PR #13)",
+  "body": "fix: make database logins cheap for the collector\n"
 }
