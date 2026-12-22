@@ -25,33 +25,8 @@ echoReceiver:
 # check-freshness only touch the in-cluster landing DB + Iceberg/MinIO,
 # no external network call, no unbounded-fetch risk.
 #
-# sitesonar: LEFT AT PROD'S DEFAULT (unset here -- inherits values.yaml's
-# `0 3 * * *`), not restored to the historical `30 */6 * * *`. Tightening
-# the cadence back is safe now that sitesonarLimit (below) bounds every
-# tick to 5 files regardless of schedule -- deliberately not done here to
-# keep this fix's diff to the actual safety gap, not a cosmetic cadence
-# change; a future task can tighten it if kind-cluster sitesonar
-# observability within a working session is worth it.
-#
-# Independent-review finding (2026-08-07, resolved): the historical
-# tightened sitesonar schedule was only ever safe because hack/kind-up.sh
-# (pre-ESO) set `SITESONAR_LIMIT=5` directly in the plaintext `ingest-env`
-# Secret it created by hand -- `alice_ingest.sitesonar._resolve_limit()`'s
-# only bound on a FIRST-EVER run (no dlt high-water-mark state yet)
-# against the real, live alimonitor.cern.ch backlog (verified reachable
-# from this host, 2026-08-06 -- 1740+ files, tens of GB decompressed per
-# sitesonar.py's own module docstring). Task 3 moved `ingest-env` onto a
-# real ExternalSecret (templates/external-secrets.yaml) whose `data:` list
-# did not include SITESONAR_LIMIT at all, and Task 4's file scope didn't
-# extend to that template -- so kind was left inheriting prod's daily
-# schedule with NO bound: a kind cluster left running past 03:00 would
-# fire an unbounded first-ever sitesonar tick against the live CERN
-# endpoint. Closed: `sitesonarLimit` below is a values-gated 11th
-# ExternalSecret data: entry (templates/external-secrets.yaml,
-# `.Values.ingest.sitesonarLimit`), empty/unset on prod so its
-# ExternalSecret is unchanged; hack/kind-up.sh provisions the matching
-# remote-secret literal so kind's ESO sync actually has SITESONAR_LIMIT to
-# resolve.
+# sitesonar: production's schedule, and a smaller `sitesonarLimit`: a run here
+# fetches from the real server at CERN.
 #
 # `enabled` and `allowUnseenFields` are stated, so that production's values do
 # not decide them here: without MinIO there is nothing to write to

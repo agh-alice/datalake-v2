@@ -126,9 +126,7 @@ spec:
     serviceAccountName: pipeline-runner
     entrypoint: main
     ttlStrategy: {secondsAfterCompletion: 86400}
-    # Final-review N5 -- see ingest-nightly's activeDeadlineSeconds comment
-    # above; sitesonar's unbounded real-cyfronet backlog (sitesonar.py's
-    # module docstring) makes a hang here at least as plausible as nightly.
+    # See ingest-nightly's activeDeadlineSeconds comment above.
     activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.sitesonar }}
     templates:
       - name: main
@@ -138,6 +136,8 @@ spec:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            - name: SITESONAR_LIMIT
+              value: {{ required "ingest.sitesonarLimit: without a limit the first run fetches five years" .Values.ingest.sitesonarLimit | quote }}
           args: ["run-sitesonar"]
           resources:
             {{- toYaml .Values.ingest.resources.sitesonar | nindent 12 }}

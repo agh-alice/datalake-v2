@@ -45,6 +45,20 @@ class IngestGate(unittest.TestCase):
         # Workflows / Alertmanager pipeline is still verified without S3.
         self.assertIn("hello", names(docs, "CronWorkflow"))
 
+    def test_no_step_can_fill_its_node(self):
+        """A run writes what it loads to the node's disk first, and the collector
+        may live on the same node."""
+        for env in ("prod", "kind"):
+            for workflow in r.of_kind(r.render_env(env, "orchestration"), "CronWorkflow"):
+                if workflow["metadata"]["name"] not in CRON_NAMES:
+                    continue
+                for template in workflow["spec"]["workflowSpec"]["templates"]:
+                    if step := template.get("container"):
+                        self.assertIn("ephemeral-storage", step["resources"]["limits"], (env, template["name"]))
+                        if step["args"] == ["run-sitesonar"]:
+                            limit = {e["name"]: e["value"] for e in step["env"]}["SITESONAR_LIMIT"]
+                            self.assertLessEqual(int(limit), 30, env)
+
     def test_the_gate_is_one_value(self):
         vals = r.values_of("orchestration", ["values.yaml"])
         self.assertIs(vals["ingest"]["enabled"], True)
