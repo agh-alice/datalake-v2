@@ -1,120 +1,75 @@
-"""Unit tests for pipeline.py's env-var driven incremental `initial_value`
-overrides (Plan 2 Task 6; mechanism documented in docs/runbooks/backfill.md).
-
-Exercises only the pure resolution helpers (`_resolve_naive_initial_value`,
-`_resolve_int_initial_value`) -- NOT `build_job_info_source`/
-`build_trace_source`/`build_mon_jdls_resource` themselves, which call dlt's
-`sql_database`/`sql_table` and need a live PG connection for reflection
-(no fake-able seam for that here).
-
-The env hook threading through those three end to end (env var -> pod ->
-`_resolve_naive_initial_value`/`_resolve_int_initial_value` -> dlt
-incremental cursor -> actual row filtering) is NOT exercised by
-`hack/run-ingest-once.sh` (that script never sets an `INGEST_INITIAL_*`
-var, only the default/unset path) -- it was instead verified live,
-one-off, in Plan 2 Task 6: `hack/reset-pipeline.sh`, then a manual
-Workflow with `INGEST_INITIAL_JOB_INFO=2030-01-01` against the freshly
-reset kind fixture, then an Iceberg-scan probe. Result: `job_info
-count=0` (every fixture row's `last_update` is well before 2030, so the
-override correctly excluded all of them) while `trace count=1000` and
-`mon_jdls_parsed count=1000` loaded normally on their (also freshly reset)
-defaults -- confirming the override reaches dlt's cursor and actually
-changes what gets fetched, not just that the value parses. Not repeatable
-as an automated test here (needs the live cluster); see
-docs/runbooks/backfill.md for the reusable manual procedure.
-"""
+"""Unit tests for pipeline.py's pieces that need neither a database nor a lake.
+What the nightly does to real tables is in test_ingest.py."""
 
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
-import pendulum
 import pytest
 
-from alice_ingest.pipeline import (
-    _resolve_int_initial_value,
-    _resolve_naive_initial_value,
-)
+from alice_ingest import pipeline as pipeline_module
+from alice_ingest.pipeline import _check_required_env, _read_again, _reread_since, _written_since
 
 
-class TestResolveNaiveInitialValue:
-    """job_info's `INGEST_INITIAL_JOB_INFO` cursor override -- naive
-    (production's `last_update` is `timestamp WITHOUT time zone`, see
-    pipeline.py's module docstring on why aware-vs-naive is load-bearing,
-    not cosmetic)."""
+class TestRereadSince:
+    """INGEST_REREAD_SINCE: naive, because job_info.last_update is."""
 
-    def test_default_when_env_var_absent(self):
-        default = pendulum.naive(2026, 1, 1)
-        assert _resolve_naive_initial_value({}, "INGEST_INITIAL_JOB_INFO", default) == default
+    @pytest.mark.parametrize("env", [{}, {"INGEST_REREAD_SINCE": ""}])
+    def test_absent_or_empty_is_none(self, env):
+        assert _reread_since(env) is None
 
-    def test_default_when_env_var_empty_string(self):
-        default = pendulum.naive(2026, 1, 1)
-        env = {"INGEST_INITIAL_JOB_INFO": ""}
-        assert _resolve_naive_initial_value(env, "INGEST_INITIAL_JOB_INFO", default) == default
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [("2026-03-01", datetime(2026, 3, 1)), ("2026-03-01T12:30:45", datetime(2026, 3, 1, 12, 30, 45))],
+    )
+    def test_parses_date_and_date_time(self, raw, expected):
+        assert _reread_since({"INGEST_REREAD_SINCE": raw}) == expected
 
-    def test_parses_date_only(self):
-        env = {"INGEST_INITIAL_JOB_INFO": "2026-03-01"}
-        result = _resolve_naive_initial_value(env, "INGEST_INITIAL_JOB_INFO", pendulum.naive(2026, 1, 1))
-        assert result == pendulum.naive(2026, 3, 1)
+    @pytest.mark.parametrize("raw", ["2026-03-01T00:00:00+02:00", "2026-03-01T00:00:00Z", "not-a-date"])
+    def test_rejects_offsets_and_nonsense(self, raw):
+        with pytest.raises(SystemExit, match="INGEST_REREAD_SINCE"):
+            _reread_since({"INGEST_REREAD_SINCE": raw})
 
-    def test_parses_date_and_time(self):
-        env = {"INGEST_INITIAL_JOB_INFO": "2026-03-01T12:30:45"}
-        result = _resolve_naive_initial_value(env, "INGEST_INITIAL_JOB_INFO", pendulum.naive(2026, 1, 1))
-        assert result == pendulum.naive(2026, 3, 1, 12, 30, 45)
-
-    def test_result_has_no_tzinfo(self):
-        env = {"INGEST_INITIAL_JOB_INFO": "2026-03-01"}
-        result = _resolve_naive_initial_value(env, "INGEST_INITIAL_JOB_INFO", pendulum.naive(2026, 1, 1))
-        assert result.tzinfo is None
-
-    def test_rejects_offset_aware_input(self):
-        # An aware literal pushed down against job_info's naive `last_update`
-        # column forces a session-timezone cast in SQL, silently shifting the
-        # cursor -- the exact bug class pipeline.py's module docstring warns
-        # about (mirror image of the one fixed in a610069). Refuse loudly
-        # instead of silently dropping the offset.
-        env = {"INGEST_INITIAL_JOB_INFO": "2026-03-01T00:00:00+02:00"}
-        with pytest.raises(SystemExit, match="INGEST_INITIAL_JOB_INFO"):
-            _resolve_naive_initial_value(env, "INGEST_INITIAL_JOB_INFO", pendulum.naive(2026, 1, 1))
-
-    def test_rejects_malformed_input(self):
-        env = {"INGEST_INITIAL_JOB_INFO": "not-a-date"}
-        with pytest.raises(SystemExit, match="INGEST_INITIAL_JOB_INFO"):
-            _resolve_naive_initial_value(env, "INGEST_INITIAL_JOB_INFO", pendulum.naive(2026, 1, 1))
+    @pytest.mark.parametrize("name", ["INGEST_INITIAL_JOB_INFO", "INGEST_INITIAL_TRACE", "INGEST_INITIAL_MON_JDLS"])
+    def test_the_variables_it_replaces_are_refused_not_ignored(self, name):
+        env = dict.fromkeys(pipeline_module._REQUIRED_ENV_VARS, "x")
+        _check_required_env(env)  # must not raise
+        with pytest.raises(SystemExit, match=f"{name}.*INGEST_REREAD_SINCE"):
+            _check_required_env({**env, name: "0"})
 
 
-class TestResolveIntInitialValue:
-    """trace's `INGEST_INITIAL_TRACE` (epoch-ms `laststatuschangetimestamp`)
-    and mon_jdls's `INGEST_INITIAL_MON_JDLS` (`job_id`) cursor overrides --
-    both plain integers, no unit conversion (pipeline.py never converts
-    units; it hands the literal straight to dlt's incremental cursor)."""
+class TestWrittenSince:
+    """The condition that picks the rows written since the last load; None means
+    the whole table."""
 
-    def test_default_when_env_var_absent(self):
-        assert _resolve_int_initial_value({}, "INGEST_INITIAL_TRACE", 0) == 0
+    HERE = SimpleNamespace(system="7", next=5_000_000_000)
 
-    def test_default_when_env_var_empty_string(self):
-        env = {"INGEST_INITIAL_TRACE": ""}
-        assert _resolve_int_initial_value(env, "INGEST_INITIAL_TRACE", 0) == 0
+    def test_first_run_reads_everything(self):
+        assert _written_since("trace", None, self.HERE) is None
 
-    def test_parses_integer(self):
-        env = {"INGEST_INITIAL_TRACE": "1700000000000"}
-        assert _resolve_int_initial_value(env, "INGEST_INITIAL_TRACE", 0) == 1700000000000
+    def test_reads_from_the_position_minus_the_margin(self):
+        condition = _written_since("trace", {"system": "7", "xid": 4_990_000_000}, self.HERE)
+        assert condition.startswith("age(trace.xmin) BETWEEN 0 AND ")
+        assert condition.endswith(f"- ({4_990_000_000 - pipeline_module.XID_SAFETY_MARGIN})")
 
-    def test_default_preserved_when_nonzero(self):
-        assert _resolve_int_initial_value({}, "INGEST_INITIAL_MON_JDLS", 501) == 501
+    @pytest.mark.parametrize(
+        "position",
+        [
+            {"system": "8", "xid": 4_990_000_000},  # another database server
+            {"system": "7", "xid": 5_000_000_001},  # restored to an earlier point
+            {"system": "7", "xid": 5_000_000_000 - 2**31},  # age() has wrapped
+        ],
+    )
+    def test_a_position_that_means_nothing_here_reads_everything(self, position):
+        assert _written_since("trace", position, self.HERE) is None
 
-    def test_rejects_non_integer(self):
-        env = {"INGEST_INITIAL_MON_JDLS": "not-an-int"}
-        with pytest.raises(SystemExit, match="INGEST_INITIAL_MON_JDLS"):
-            _resolve_int_initial_value(env, "INGEST_INITIAL_MON_JDLS", 0)
 
-    def test_rejects_float_string(self):
-        # int("500.0") raises ValueError -- must not silently truncate a
-        # fractional job_id/epoch, which would be nonsensical for either
-        # cursor type.
-        env = {"INGEST_INITIAL_TRACE": "500.0"}
-        with pytest.raises(SystemExit, match="INGEST_INITIAL_TRACE"):
-            _resolve_int_initial_value(env, "INGEST_INITIAL_TRACE", 0)
+def test_overdue_rows_are_those_retention_has_already_refused(monkeypatch):
+    monkeypatch.setattr(pipeline_module, "_now", lambda: datetime(2026, 11, 20, 2, 0, tzinfo=timezone.utc))
+    assert "TIMESTAMP '2026-11-04 02:00:00'" in _read_again("trace", {})  # 14 + 2 days
+    assert "TIMESTAMP '2026-11-14 02:00:00'" in _read_again("trace", {"RETENTION_DAYS": "4"})
 
 
 # ---------------------------------------------------------------------------
@@ -128,16 +83,8 @@ class TestResolveIntInitialValue:
 class FakeSqlTableResource:
     """Stands in for the object `dlt.sources.sql_database.sql_table(...)`
     returns, recording exactly what `build_mon_jdls_resource()` does to it
-    -- without needing a live PostgreSQL connection for schema reflection.
-    `sql_table()` reflects EAGERLY at construction time (confirmed against
-    the pinned dlt 1.28.2: calling it with an unreachable PG URL raises
-    `sqlalchemy.exc.OperationalError` immediately, before any resource
-    object exists) -- this file's module docstring's "no fake-able seam"
-    note is about exercising the actual incremental-cursor/row-filtering
-    behavior end to end, which is true; monkeypatching the module-level
-    `sql_table` NAME `pipeline.py` imports is a real, separate seam for
-    testing what `build_mon_jdls_resource` does to whatever `sql_table`
-    returns, used here."""
+    -- without needing a live PostgreSQL connection for schema reflection
+    (`sql_table()` reflects EAGERLY at construction time)."""
 
     def __init__(self):
         self.mapped: list = []

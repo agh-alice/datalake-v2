@@ -25,60 +25,70 @@ Env-var contract (brief, Task 2 Interfaces):
                          non-empty string satisfies the S3 SDK -- documented
                          here rather than silently hardcoded)
 
-    Backfill overrides (Plan 2 Task 6; all optional, absent = unchanged
-    default behavior; mechanism + worked examples in docs/runbooks/
-    backfill.md, this is the env-var contract only):
-    INGEST_INITIAL_JOB_INFO  overrides job_info's `last_update` incremental
-                         cursor start (default pendulum.naive(2026, 1, 1)).
-                         ISO date (`2026-03-01`) or date-time
-                         (`2026-03-01T00:00:00`) -- NAIVE only, no UTC
-                         offset (SystemExit if one is given; see the
-                         aware/naive warning above -- an offset here would
-                         reproduce the exact bug this module already had to
-                         fix once).
-    INGEST_INITIAL_TRACE  overrides trace's `laststatuschangetimestamp`
-                         incremental cursor start (default 0). Plain integer,
-                         same epoch-MILLISECONDS unit as the column itself
-                         (retention.py's module docstring) -- pipeline.py
-                         does no unit conversion, the value is handed to
-                         dlt's incremental cursor as-is.
-    INGEST_INITIAL_MON_JDLS  overrides mon_jdls's `job_id` incremental
-                         cursor start (default 0). Plain integer.
+    INGEST_REREAD_SINCE  optional, for one run by hand (docs/runbooks/
+                         backfill.md): also re-read every row of every job
+                         whose `job_info.last_update` is at or after this ISO
+                         date or date-time. NAIVE only, no UTC offset: the
+                         column is `timestamp WITHOUT time zone`, and an aware
+                         literal compared with it is silently shifted by the
+                         session's time zone. (Replaces INGEST_INITIAL_*,
+                         which only ever worked on a pipeline's first run.)
 
-Watermark note (per-table, corrected against production ground truth --
-research/2026-07-12_ml-consumer-data-contract.md, "Production schema ground
-truth", verified live against information_schema on mon_data 2026-07-12):
+What a nightly reads: every row written since the last one that succeeded
+-------------------------------------------------------------------------
+None of the three tables has a column that says when a row was written:
 
-  - `job_info`: HAS `last_update`, but production's column is
-    `timestamp WITHOUT time zone` (naive), not `timestamptz`. The incremental
-    initial value must therefore be a NAIVE `pendulum.naive(...)` literal --
-    a tz-aware literal pushed down against a naive column forces a
-    session-timezone cast in the SQL comparison, silently shifting the
-    cursor (the mirror-image bug of the one fixed in a610069, which was for
-    a timestamptz column).
-  - `trace`: has NO `last_update` column in production (an earlier fixture
-    incorrectly added one; corrected in Task 3's review). Its incremental
-    cursor is `laststatuschangetimestamp` (bigint epoch), initial_value=0.
-  - `mon_jdls`: no `last_update` column either. `job_id` is monotonically
-    increasing in the source system, so incremental extraction on `job_id`
-    (instead of a timestamp cursor) is the correct and only viable watermark
-    for this table. Recorded per the brief's explicit instruction to
-    document this choice.
+  - `job_info.last_update` moves with every monitoring event, but NOT when the
+    collector fills in `status`, `job_submit_timestamp` and the two flags, from
+    15 minutes to a day later. A cursor on it never saw the final status.
+  - `trace` rows are inserted up to a day after the job's last event, carrying
+    the source's own `laststatuschangetimestamp`, which may be older than ones
+    already read, or NULL.
+  - `mon_jdls` has no timestamp, and JDLs do not arrive in `job_id` order.
+
+PostgreSQL itself does record it. Every inserted or updated row version carries
+the transaction that wrote it (`xmin`), and transaction ids only go up. So a
+nightly notes the oldest transaction still running when it starts, and the next
+one reads every row version from that transaction on. That is exact, whatever
+the collector's rules are or become, and it reads nothing twice. (Re-reading
+the last two days by `last_update` instead would also work, but triples the JDL
+leg, which already takes hours.)
+
+The position is kept per table, in dlt's state, which is stored in the lake
+only after that table's load has completed. A run that fails or is killed
+changes nothing, and the next one starts from the same place.
+
+Where transaction ids can mislead, and what covers it:
+
+  - After a crash or a failover, PostgreSQL can reuse the last few ids it had
+    handed out but not yet written to disk (`synchronous_commit` is off on the
+    landing database): XID_SAFETY_MARGIN re-reads that much extra.
+  - Another database, or one restored to an earlier point, counts differently:
+    the position stores the server's system identifier, and a different one, or
+    an id that went backwards, means "read everything".
+  - A restored database that has already counted past the old position looks
+    normal. After a restore, run once with INGEST_REREAD_SINCE.
+  - Whatever is missed all the same stays in PostgreSQL: retention compares
+    contents before it deletes. Rows it has refused for REREAD_GRACE_DAYS are
+    read again by every nightly, so a miss repairs itself.
 """
 
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Mapping
 
 import dlt
-import pendulum
+import sqlalchemy as sa
 from dlt.sources.sql_database import sql_database, sql_table
 
 from alice_ingest.jdl import parse_jdl
+
+logger = logging.getLogger(__name__)
 
 DATASET_NAME = "alice"  # Iceberg namespace served to the ML consumer (design D-served-contract)
 DEFAULT_RETENTION_DAYS = "14"  # owner decision 2026-07-12; consumed by retention.py (Task 4)
@@ -94,13 +104,35 @@ _REQUIRED_ENV_VARS = (
     "LAKEKEEPER_WAREHOUSE",
 )
 
-# Backfill initial_value overrides (Plan 2 Task 6, docs/runbooks/
-# backfill.md) -- optional, never required/validated by _check_required_env;
-# absence means "use the table's normal default" (see build_job_info_source/
-# build_trace_source/build_mon_jdls_resource below).
-ENV_INITIAL_JOB_INFO = "INGEST_INITIAL_JOB_INFO"
-ENV_INITIAL_TRACE = "INGEST_INITIAL_TRACE"
-ENV_INITIAL_MON_JDLS = "INGEST_INITIAL_MON_JDLS"
+ENV_REREAD_SINCE = "INGEST_REREAD_SINCE"
+_REMOVED_ENV_VARS = ("INGEST_INITIAL_JOB_INFO", "INGEST_INITIAL_TRACE", "INGEST_INITIAL_MON_JDLS")
+
+# Module docstring, "Where transaction ids can mislead". The collector commits
+# about 530 transactions a second, so this is roughly the last half hour, far
+# more than an asynchronous replica or an unflushed WAL buffer can be behind.
+XID_SAFETY_MARGIN = 1_000_000
+
+# Retention runs right after the nightly, so a row this much older than the
+# retention period is one that retention has already refused to delete.
+REREAD_GRACE_DAYS = 2
+
+# Which of several JDL rows of one job is served: the one written last. The
+# table has no key, so a collector that restarts between inserting a JDL and
+# marking it fetched inserts it again. The last copy is what the collector
+# knew last; it is also what the consumer's own `drop_duplicates(keep="last")`
+# picks, and what the upsert does when the copies arrive on different nights.
+# Order of writing is the age of the writing transaction, then the position in
+# the table for rows of one transaction (position alone is not enough: space
+# freed by retention is reused). A negative age is a row from more than 2^31
+# transactions ago. Used by retention.py too: both must pick the same row.
+NEWEST_JDL_FIRST = (
+    "CASE WHEN age(mon_jdls.xmin) < 0 THEN 2147483647 ELSE age(mon_jdls.xmin) END, mon_jdls.ctid DESC"
+)
+
+
+def _now() -> datetime:
+    """Seam for tests to move the clock, same as maintenance.py's."""
+    return datetime.now(timezone.utc)
 
 
 def _require_env(env: Mapping[str, str], name: str) -> str:
@@ -116,71 +148,32 @@ def _check_required_env(env: Mapping[str, str]) -> None:
         raise SystemExit(
             "alice-ingest: missing required env var(s): " + ", ".join(missing)
         )
+    removed = [name for name in _REMOVED_ENV_VARS if env.get(name)]
+    if removed:
+        raise SystemExit(
+            f"alice-ingest: {', '.join(removed)} no longer exist(s); use "
+            f"{ENV_REREAD_SINCE} (docs/runbooks/backfill.md)"
+        )
 
 
-def _resolve_naive_initial_value(
-    env: Mapping[str, str], var_name: str, default: "pendulum.DateTime"
-) -> "pendulum.DateTime":
-    """Backfill env-var hook (docs/runbooks/backfill.md): override a
-    naive-cursor table's dlt incremental `initial_value` from an ISO
-    date/date-time string, no code edit required. Falls back to `default`
-    when `var_name` is unset or empty.
-
-    Parses with stdlib `datetime.fromisoformat`, NOT `pendulum.parse` --
-    pendulum.parse's default `tz='UTC'` would silently attach a timezone to
-    a value meant for a `timestamp WITHOUT time zone` column (see this
-    module's docstring on why an aware literal against a naive column is a
-    real bug, not a style choice: it forces a session-timezone cast in SQL
-    pushdown and silently shifts the cursor -- the exact class of bug fixed
-    once already in a610069). An explicit UTC offset in the input is
-    therefore refused (SystemExit) rather than silently dropped or honored.
-    """
-    raw = env.get(var_name)
+def _reread_since(env: Mapping[str, str]) -> datetime | None:
+    """INGEST_REREAD_SINCE as a naive datetime (module docstring)."""
+    raw = env.get(ENV_REREAD_SINCE)
     if not raw:
-        return default
+        return None
     try:
         parsed = datetime.fromisoformat(raw)
     except ValueError as exc:
         raise SystemExit(
-            f"alice-ingest: invalid {var_name}={raw!r}: expected an ISO "
+            f"alice-ingest: invalid {ENV_REREAD_SINCE}={raw!r}: expected an ISO "
             f"date (2026-03-01) or date-time (2026-03-01T00:00:00): {exc}"
         ) from exc
     if parsed.tzinfo is not None:
         raise SystemExit(
-            f"alice-ingest: invalid {var_name}={raw!r}: must be naive (no "
-            f"UTC offset) -- this cursor's column is `timestamp WITHOUT "
-            f"time zone`; an aware literal would silently shift it "
-            f"(see pipeline.py's module docstring)"
+            f"alice-ingest: invalid {ENV_REREAD_SINCE}={raw!r}: must be naive (no "
+            f"UTC offset), job_info.last_update is `timestamp WITHOUT time zone`"
         )
-    return pendulum.naive(
-        parsed.year,
-        parsed.month,
-        parsed.day,
-        parsed.hour,
-        parsed.minute,
-        parsed.second,
-        parsed.microsecond,
-    )
-
-
-def _resolve_int_initial_value(env: Mapping[str, str], var_name: str, default: int) -> int:
-    """Backfill env-var hook (docs/runbooks/backfill.md): override an
-    integer-cursor table's (trace's epoch-ms `laststatuschangetimestamp`,
-    mon_jdls's `job_id`) dlt incremental `initial_value` from a plain
-    integer string. Falls back to `default` when `var_name` is unset or
-    empty. No unit conversion is performed -- the parsed integer is handed
-    straight to dlt's incremental cursor, same as the hardcoded defaults it
-    replaces.
-    """
-    raw = env.get(var_name)
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError as exc:
-        raise SystemExit(
-            f"alice-ingest: invalid {var_name}={raw!r}: must be an integer"
-        ) from exc
+    return parsed
 
 
 def iceberg_catalog_properties(env: Mapping[str, str]) -> dict[str, str]:
@@ -261,64 +254,186 @@ def configure_dlt(env: Mapping[str, str]) -> None:
     dlt.config["destination.filesystem.iceberg_use_catalog_purge"] = False
 
 
-def build_job_info_source(pg_url: str, env: Mapping[str, str] | None = None):
-    """job_info: connectorx backend (fast, columnar; no per-row transform needed).
+_POSITION_SQL = sa.text(
+    "SELECT (SELECT system_identifier FROM pg_control_system())::text AS system, "
+    "CAST(CAST(pg_snapshot_xmin(pg_current_snapshot()) AS text) AS bigint) AS oldest_running, "
+    "CAST(CAST(pg_snapshot_xmax(pg_current_snapshot()) AS text) AS bigint) AS next"
+)
 
-    Incremental cursor is `last_update`. Production's column is `timestamp
-    WITHOUT time zone` (naive) -- research/2026-07-12_ml-consumer-data-
-    contract.md, "Production schema ground truth" (verified live against
-    information_schema on mon_data). `pendulum.naive(...)` (naive factory),
-    NOT the tz-aware `pendulum.datetime(...)`: an aware literal pushed down
-    against a naive `timestamp` column forces a session-timezone cast in the
-    SQL comparison, which silently shifts the incremental cursor.
 
-    `initial_value` defaults to `pendulum.naive(2026, 1, 1)` but is
-    overridable via `INGEST_INITIAL_JOB_INFO` (docs/runbooks/backfill.md,
-    Plan 2 Task 6) -- `_resolve_naive_initial_value` above.
+def _written_since(table: str, position: Mapping | None, current) -> str | None:
+    """SQL condition for "this row version was written at or after `position`",
+    or None when everything has to be read."""
+    if position is None:
+        return None
+    if position["system"] != current.system or position["xid"] > current.next:
+        logger.warning(
+            "%s: the landing database is not the one of the last load, or was rolled back "
+            "(then: %s, now: system %s, next transaction %s) -- reading the whole table",
+            table,
+            dict(position),
+            current.system,
+            current.next,
+        )
+        return None
+    since = position["xid"] - XID_SAFETY_MARGIN
+    if current.next - since >= 2**31:
+        # age() is a 32-bit distance: beyond that it says nothing any more.
+        return None
+    return (
+        f"age({table}.xmin) BETWEEN 0 AND "
+        f"CAST(CAST(pg_snapshot_xmax(pg_current_snapshot()) AS text) AS bigint) - ({since})"
+    )
+
+
+def _read_again(table: str, env: Mapping[str, str]) -> str:
+    """SQL condition for the rows to read even though they did not change: what
+    retention keeps refusing (or cannot date, its job being gone), and what an
+    operator asks for with INGEST_REREAD_SINCE."""
+    retention_days = int(env.get("RETENTION_DAYS", DEFAULT_RETENTION_DAYS))
+    overdue = _now().replace(tzinfo=None) - timedelta(days=retention_days + REREAD_GRACE_DAYS)
+    condition = (
+        f"NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = {table}.job_id "
+        f"AND (j.last_update IS NULL OR j.last_update >= TIMESTAMP '{overdue.isoformat(sep=' ')}'))"
+    )
+    since = _reread_since(env)
+    if since is not None:
+        condition += (
+            f" OR EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = {table}.job_id "
+            f"AND j.last_update >= TIMESTAMP '{since.isoformat(sep=' ')}')"
+        )
+    return condition
+
+
+def _changed_rows(env: Mapping[str, str], shape=lambda query, table: query):
+    """dlt `query_adapter_callback`: select what a nightly has to read (module
+    docstring) and note the position for the next one. `shape` is the table's
+    own adjustment of the query."""
+
+    def adapt(query, table, incremental, engine):
+        with engine.connect() as conn:
+            # Before the rows are read, so whatever is written meanwhile is
+            # read twice rather than never.
+            current = conn.execute(_POSITION_SQL).one()
+        state = dlt.current.resource_state()
+        written = _written_since(table.name, state.get("landing_position"), current)
+        if written is not None:
+            query = query.where(sa.text(f"({written} OR {_read_again(table.name, env)})"))
+        state["landing_position"] = {"system": current.system, "xid": current.oldest_running}
+        return shape(query, table)
+
+    return adapt
+
+
+def _keep_fetched_values(env: Mapping[str, str]):
+    """Map over job_info batches: a value the collector has not fetched YET
+    must not erase one it fetched before.
+
+    A job that sends an event after retention has removed its rows gets a new,
+    bare row: no status, no submit time, both flags false. The collector then
+    asks for the status again, and gets no answer if the job is no longer
+    known. Upserted as it is, that row would turn a DONE job into one without a
+    status, for good, since the lake has the only other copy. So where such a
+    column is still empty here and filled in the lake, the lake's value stays.
     """
+    empty = {"status": None, "job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
+
+    def fill(batch):
+        import pyarrow as pa
+
+        from alice_ingest import retention
+
+        columns = {name: batch.column(name).to_pylist() for name in ("job_id", *empty)}
+        unfilled = [
+            i
+            for i in range(batch.num_rows)
+            if any(columns[name][i] is None or columns[name][i] == blank for name, blank in empty.items())
+        ]
+        if not unfilled:
+            return batch
+        served = retention.read_lake_rows(
+            retention.load_iceberg_catalog(env),
+            f"{DATASET_NAME}.job_info",
+            [columns["job_id"][i] for i in unfilled],
+            ("job_id", *empty),
+        )
+        known = {row["job_id"]: row for row in served.to_pylist()} if served is not None else {}
+        for i in unfilled:
+            row = known.get(columns["job_id"][i])
+            for name, blank in empty.items():
+                if row and row[name] is not None and columns[name][i] in (None, blank):
+                    columns[name][i] = row[name]
+        for name in empty:
+            position = batch.schema.get_field_index(name)
+            field = batch.schema.field(position)
+            batch = batch.set_column(position, field, pa.array(columns[name], type=field.type))
+        return batch
+
+    return fill
+
+
+def _without_unstorable_numbers(query, table):
+    """trace's two `decimal` columns land as decimal(38, 10). One value that
+    does not fit (NaN, Infinity, 19 or more digits before the point) makes the
+    reader fail, and with it every nightly from then on. Such a value becomes
+    NULL here; for NaN that is what the consumer reads either way, and for the
+    others retention sees that the lake lacks the number and keeps the row."""
+    return query.with_only_columns(
+        *(
+            sa.case((sa.func.abs(column) < sa.text("1e18"), column)).label(column.name)
+            if isinstance(column.type, sa.Numeric)
+            else column
+            for column in table.columns
+        )
+    )
+
+
+def _last_copy_per_job(query, table):
+    """One JDL per job, the one written last (NEWEST_JDL_FIRST). Two rows of one
+    job in a batch abort the Iceberg upsert, every night, until someone cleans
+    the table."""
+    # Everything in a JDL is served as text (jdl.py). dlt would otherwise guess
+    # from the first value it sees: a string that looks like an ISO date-time
+    # makes a timestamp column, and the first one that does not then breaks the
+    # frozen schema contract.
+    dlt.current.source_schema().remove_type_detection("iso_timestamp")
+    return query.distinct(table.c.job_id).order_by(table.c.job_id, sa.text(NEWEST_JDL_FIRST))
+
+
+_UPSERT_HINTS = dict(
+    primary_key="job_id",
+    write_disposition={"disposition": "merge", "strategy": "upsert"},
+    schema_contract={"columns": "evolve", "data_type": "freeze"},
+    table_format="iceberg",
+)
+
+
+def build_job_info_source(pg_url: str, env: Mapping[str, str] | None = None):
+    """job_info: connectorx backend (fast, columnar)."""
     env = env if env is not None else os.environ
-    initial_value = _resolve_naive_initial_value(
-        env, ENV_INITIAL_JOB_INFO, pendulum.naive(2026, 1, 1)
-    )
     source = sql_database(
-        credentials=pg_url, backend="connectorx", chunk_size=100_000
+        credentials=pg_url,
+        backend="connectorx",
+        chunk_size=100_000,
+        query_adapter_callback=_changed_rows(env),
     ).with_resources("job_info")
-    source.job_info.apply_hints(
-        incremental=dlt.sources.incremental("last_update", initial_value=initial_value),
-        primary_key="job_id",
-        write_disposition={"disposition": "merge", "strategy": "upsert"},
-        schema_contract={"columns": "evolve", "data_type": "freeze"},
-        table_format="iceberg",
-    )
+    source.job_info.add_map(_keep_fetched_values(env))
+    source.job_info.apply_hints(**_UPSERT_HINTS)
     return source
 
 
 def build_trace_source(pg_url: str, env: Mapping[str, str] | None = None):
-    """trace: connectorx backend. Production has NO `last_update` column on
-    `trace` (research/2026-07-12_ml-consumer-data-contract.md, "Production
-    schema ground truth" -- all 18 production columns enumerated there, none
-    named `last_update`; an earlier fixture incorrectly added one, corrected
-    in Task 3's review). Incremental cursor is `laststatuschangetimestamp`
-    (bigint epoch, not a timestamp type), initial_value=0.
-
-    `initial_value` is overridable via `INGEST_INITIAL_TRACE` (docs/
-    runbooks/backfill.md, Plan 2 Task 6) -- `_resolve_int_initial_value`
-    above.
-    """
+    """trace: connectorx backend. All 18 columns as production has them; there
+    is no `last_update` among them (research/2026-07-12_ml-consumer-data-
+    contract.md, "Production schema ground truth")."""
     env = env if env is not None else os.environ
-    initial_value = _resolve_int_initial_value(env, ENV_INITIAL_TRACE, 0)
     source = sql_database(
-        credentials=pg_url, backend="connectorx", chunk_size=100_000
+        credentials=pg_url,
+        backend="connectorx",
+        chunk_size=100_000,
+        query_adapter_callback=_changed_rows(env, _without_unstorable_numbers),
     ).with_resources("trace")
-    source.trace.apply_hints(
-        incremental=dlt.sources.incremental(
-            "laststatuschangetimestamp", initial_value=initial_value
-        ),
-        primary_key="job_id",
-        write_disposition={"disposition": "merge", "strategy": "upsert"},
-        schema_contract={"columns": "evolve", "data_type": "freeze"},
-        table_format="iceberg",
-    )
+    source.trace.apply_hints(**_UPSERT_HINTS)
     return source
 
 
@@ -327,12 +442,7 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None):
 
     add_map(parse_jdl) requires row dicts; connectorx/pyarrow backends yield
     pyarrow.Table items and silently skip per-row maps (verified 2026-07-12,
-    research doc). Watermark is `job_id` (see module docstring): mon_jdls has
-    no last_update column in the gen-1 schema.
-
-    `initial_value` is overridable via `INGEST_INITIAL_MON_JDLS` (docs/
-    runbooks/backfill.md, Plan 2 Task 6) -- `_resolve_int_initial_value`
-    above.
+    research doc).
 
     `max_table_nesting = 1` (final-review N3, controller decision): without
     it, dlt spins JDL list fields (e.g. `Packages`) off into a CHILD TABLE
@@ -351,37 +461,70 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None):
     NOT what's wanted here.
     """
     env = env if env is not None else os.environ
-    initial_value = _resolve_int_initial_value(env, ENV_INITIAL_MON_JDLS, 0)
     resource = sql_table(
-        credentials=pg_url, table="mon_jdls", backend="sqlalchemy", chunk_size=20_000
+        credentials=pg_url,
+        table="mon_jdls",
+        backend="sqlalchemy",
+        chunk_size=20_000,
+        query_adapter_callback=_changed_rows(env, _last_copy_per_job),
     )
     resource.add_map(parse_jdl)
     resource.apply_hints(
+        **_UPSERT_HINTS,
         table_name="mon_jdls_parsed",
-        incremental=dlt.sources.incremental("job_id", initial_value=initial_value),
-        primary_key="job_id",
-        write_disposition={"disposition": "merge", "strategy": "upsert"},
-        schema_contract={"columns": "evolve", "data_type": "freeze"},
-        table_format="iceberg",
-        # full_jdl_raw is parse_jdl's never-drop-a-row audit column: it only
-        # materializes on rows whose JDL FAILS to parse. The dress-rehearsal
-        # production window parsed 146,896/146,896, the column never
-        # evolved, and the contract view's DDL became un-appliable
-        # (subtractive drift, research/2026-07-13_production-data-dress-
-        # rehearsal.md). Declaring it here makes the audit surface exist
-        # deterministically, corrupt rows present or not -- the same
-        # deterministic-schema principle as jdl.py's value canonicalization.
-        # (jdl_parse_ok needs no hint: parse_jdl sets it on EVERY record.)
-        columns={"full_jdl_raw": {"data_type": "text", "nullable": True}},
+        columns={
+            # NOT NULL in the landing table, and always NULL in the lake:
+            # parse_jdl takes it apart. The column stays because the contract
+            # view selects it; without this hint dlt copies the NOT NULL and
+            # refuses every row.
+            "full_jdl": {"data_type": "text", "nullable": True},
+            # The original text, only for JDLs whose fields do not hold all of
+            # it (parse_jdl). Declared so the column exists whether or not such
+            # a row has been seen: the contract view selects it, too (research/
+            # 2026-07-13_production-data-dress-rehearsal.md, subtractive drift).
+            # (jdl_parse_ok needs no hint: parse_jdl sets it on EVERY record.)
+            "full_jdl_raw": {"data_type": "text", "nullable": True},
+        },
     )
     resource.max_table_nesting = 1
     return resource
+
+
+def _allow_updates_after_new_columns() -> None:
+    """Work around a pyiceberg bug (0.11.1; the code is the same in 0.12.0):
+    `Table.upsert` looks existing rows up with the schema of the table's last
+    SNAPSHOT, not the table's schema. When a load brings a new column, dlt adds
+    it to the table first, and the first batch that then meets an existing row
+    fails ("Target schema's field names are not matching") -- on that night and
+    on every later one, because nothing ever gets committed under the new
+    schema. JDLs bring new fields all the time.
+
+    An empty commit after the column has been added is all it takes. dlt has no
+    hook between the two steps, so this wraps the function its load job calls.
+    """
+    from dlt.common.libs import pyiceberg as dlt_pyiceberg
+
+    merge = dlt_pyiceberg.merge_iceberg_table
+    if getattr(merge, "commits_new_columns", False):
+        return
+
+    def merge_iceberg_table(table, data, schema, load_table_name):
+        with table.update_schema() as update:
+            update.union_by_name(dlt_pyiceberg.ensure_iceberg_compatible_arrow_schema(data.schema))
+        snapshot = table.current_snapshot()
+        if snapshot is not None and snapshot.schema_id != table.schema().schema_id:
+            table.append(table.schema().as_arrow().empty_table())
+        merge(table=table, data=data, schema=schema, load_table_name=load_table_name)
+
+    merge_iceberg_table.commits_new_columns = True
+    dlt_pyiceberg.merge_iceberg_table = merge_iceberg_table
 
 
 def run_nightly(env: Mapping[str, str] | None = None) -> int:
     env = env if env is not None else os.environ
     _check_required_env(env)
     configure_dlt(env)
+    _allow_updates_after_new_columns()
     pg_url = env["PG_URL"]
 
     pipeline = dlt.pipeline(

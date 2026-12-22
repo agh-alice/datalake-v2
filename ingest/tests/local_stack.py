@@ -157,6 +157,10 @@ class LocalLake:
         from alice_ingest import pipeline, retention
 
         setattr_(pipeline, "configure_dlt", self._configure_dlt)
+        # With the production margin every test database is smaller than the
+        # margin, so every nightly would re-read all of it and no test could
+        # tell a working cursor from a broken one.
+        setattr_(pipeline, "XID_SAFETY_MARGIN", 0)
         setattr_(retention, "load_iceberg_catalog", lambda env: self.catalog())
 
     def _configure_dlt(self, env) -> None:

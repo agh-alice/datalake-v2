@@ -1,6 +1,34 @@
+import functools
 import json
 
 _LPM_CANONICAL_KEY = "LPMPassName"
+
+
+@functools.lru_cache(maxsize=4096)
+def column_name(key: str) -> str:
+    """The `mon_jdls_parsed` column that serves JDL field `key`: dlt's own
+    naming (as its normalizer applies it to a nested key), after the
+    LPMPassName spellings have been merged."""
+    from dlt.common.normalizers.naming.snake_case import NamingConvention
+
+    naming = NamingConvention()
+    if key.casefold() == _LPM_CANONICAL_KEY.casefold():
+        key = _LPM_CANONICAL_KEY
+    # "_empty" is the normalizer's EMPTY_KEY_IDENTIFIER for a blank key
+    normalized = naming.normalize_identifier(key) if key.strip() else "_empty"
+    return naming.shorten_fragments("jdl", normalized)
+
+
+def values_by_column(document: dict) -> dict[str, list]:
+    """The distinct non-null values each column would have to hold. More than
+    one means that fields which differ only in spelling (`CPUCores`,
+    `cpuCores`) share a column, and one row cannot serve them all."""
+    columns: dict[str, list] = {}
+    for key, value in document.items():
+        values = columns.setdefault(column_name(key), [])
+        if value is not None and value not in values:
+            values.append(value)
+    return columns
 
 
 def _merge_lpm_casing(jdl: dict) -> None:
@@ -66,6 +94,11 @@ def _decode_jdl_object(raw: str) -> dict:
         parsed = json.loads(text)
     if not isinstance(parsed, dict):
         raise ValueError("JDL root is not an object")
+    if isinstance(raw, str) and ("\\ud" in raw or "\\uD" in raw):
+        # Half of a surrogate pair is legal in a JSON escape and impossible in
+        # UTF-8: it cannot be written to the lake, and trying aborts the load.
+        # (UnicodeEncodeError is a ValueError.)
+        json.dumps(parsed, ensure_ascii=False).encode()
     return parsed
 
 
@@ -106,7 +139,10 @@ def parse_jdl(record: dict) -> dict:
 
     Requires the sqlalchemy backend (row dicts): arrow backends yield
     pyarrow.Table items and silently skip per-row maps (verified 2026-07-12).
-    Unparseable JDLs are preserved raw + flagged, never dropped. Handles
+    Unparseable JDLs are preserved raw + flagged, never dropped. A JDL that
+    parses but has two fields with different values for one column keeps its
+    original text as well (`full_jdl_raw`, with `jdl_parse_ok` true), because
+    the columns alone would lose one of them. Handles
     both plain-JSON and production's escaped-JSON encodings (see
     `_decode_jdl_object`); on failure, `full_jdl_raw` always preserves the
     ORIGINAL landing value, never a half-decoded intermediate. Parsed
@@ -135,6 +171,8 @@ def parse_jdl(record: dict) -> dict:
         return record
     try:
         parsed = _decode_jdl_object(raw)
+        if any(len(values) > 1 for values in values_by_column(parsed).values()):
+            record["full_jdl_raw"] = raw
         _merge_lpm_casing(parsed)
         record["jdl"] = _canonicalize_values(parsed)
         record["jdl_parse_ok"] = True

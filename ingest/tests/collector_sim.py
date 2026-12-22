@@ -119,9 +119,10 @@ class Job:
             return self.final_status, submitted
         return "RUNNING", submitted
 
-    def next_jdl(self) -> tuple[str, str]:
+    def next_jdl(self, now: datetime) -> tuple[str, str]:
         """(LPMJobTypeID, full_jdl) in production's encoding: the BODY of a
-        JSON string literal, i.e. with every quote and slash escaped."""
+        JSON string literal, i.e. with every quote and slash escaped. Now and
+        then a field turns up that no JDL had before."""
         self.jdl_fetches += 1
         if self.jdl_corrupt:
             return "33022", '{\\"TTL\\": \\"3600\\", \\"CPUCores\\": not json'
@@ -136,6 +137,8 @@ class Job:
         }
         if self.job_id % 5 == 0:
             document["MemorySize"] = None
+        if self.job_id % 3 == 0 or self.note:
+            document[f"Era{(now - START).days // 2}Field"] = str(version)
         return "33022", json.dumps(json.dumps(document))[1:-1].replace("/", "\\/")
 
     def next_trace(self, now: datetime) -> dict:
@@ -197,7 +200,7 @@ class Ledger:
         for key, value in document.items():
             if value is not None and not isinstance(value, str):
                 value = json.dumps(value, separators=(",", ":"))
-            served[names[key]] = value
+            served[names.get(key) or f"jdl__era{key[3:-5]}_field"] = value
         return {**served, "jdl_parse_ok": True, "full_jdl_raw": None}
 
 
@@ -247,7 +250,7 @@ class Collector:
             job = self.jobs[job_id]
             if not job.answers(job.jdl_delay, self.clock):
                 continue
-            copy = job.next_jdl()
+            copy = job.next_jdl(self.clock)
             self._run("insert into mon_jdls (job_id, LPMJobTypeID, full_jdl) values (%s, %s, %s)", (job_id, *copy))
             self.ledger.mon_jdls[job_id] = copy
             if job.jdl_crashes > 0:

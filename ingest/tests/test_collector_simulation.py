@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import pytest
 
+from alice_ingest import pipeline
 from collector_sim import Simulation
 
 
@@ -48,8 +49,10 @@ def test_nothing_is_lost(landing, lake, monkeypatch):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("seed", [2, 3])
-def test_nothing_is_lost_in_24_days(landing, lake, monkeypatch, seed):
+@pytest.mark.parametrize("seed, margin", [(2, 0), (3, 500)])
+def test_nothing_is_lost_in_24_days(landing, lake, monkeypatch, seed, margin):
+    # A margin (pipeline.py) makes every nightly read some rows a second time.
+    monkeypatch.setattr(pipeline, "XID_SAFETY_MARGIN", margin)
     check(
         Simulation(
             landing,
