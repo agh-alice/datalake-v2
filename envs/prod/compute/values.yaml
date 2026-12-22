@@ -54,9 +54,14 @@ global:
     # Only if creating the warehouse fails over a checksum or Content-MD5: some S3
     # servers want that header on deletes (Lakekeeper: `legacy-md5-behavior`).
     legacyMd5: false
+    # A dropped table keeps its files this long and can be brought back. As long as
+    # the catalog database's backups are kept (`backups.catalog.retention`, storage
+    # chart): a catalog restored to before the drop needs those files.
+    softDeleteDays: 30
     # true: Trino gets `lake-s3-ro` instead of `lake-s3`. For when Cyfronet gives
     # us a key that can only read. The weekly compaction (run-trino-maintenance)
     # writes through Trino and stops working then: read the runbook first.
+    # Changing it gives Trino another Secret by name, and so a restart.
     readOnlyKey: false
 
 trino:
@@ -173,14 +178,15 @@ trino:
   # no plaintext in Git); this task only keeps the mechanism and the
   # secret name.
   #
-  # With `global.lake.enabled` the name becomes `landing-ro-and-lake`: the same
-  # two keys plus the S3 key of the `lake` catalog. A different Secret on purpose,
+  # With `global.lake.enabled` the name becomes `landing-ro-and-lake` (or
+  # `-and-lake-ro` with the read-only key): the same two keys plus the S3 key of
+  # the `lake` catalog. A different Secret on purpose,
   # instead of adding to `landing-ro`: if the S3 key is missing from the store the
   # new pod waits for its Secret while the old one keeps serving `landing`.
   # Trino's chart runs `tpl` over this list; `global` is what it can see.
   envFrom:
     - secretRef:
-        name: landing-ro{{ if .Values.global.lake.enabled }}-and-lake{{ end }}
+        name: landing-ro{{ if .Values.global.lake.enabled }}-and-lake{{ if .Values.global.lake.readOnlyKey }}-ro{{ end }}{{ end }}
 
   # Catalog property names re-verified against the PINNED chart/Trino
   # version's OWN docs (480, not /current/ and not memory) -- the
