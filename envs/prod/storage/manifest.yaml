@@ -349,7 +349,10 @@ metadata:
 spec:
   data:
     - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
         key: lakekeeper-pg-encryption
+        metadataPolicy: None
         property: encryptionKey
       secretKey: encryptionKey
   refreshInterval: 1h
@@ -357,6 +360,7 @@ spec:
     kind: ClusterSecretStore
     name: datalake
   target:
+    creationPolicy: Owner
     deletionPolicy: Delete
     name: lakekeeper-pg-encryption
 ---

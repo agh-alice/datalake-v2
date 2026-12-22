@@ -258,11 +258,17 @@ metadata:
 spec:
   data:
     - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
         key: landing-ro
+        metadataPolicy: None
         property: username
       secretKey: LANDING_RO_USER
     - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
         key: landing-ro
+        metadataPolicy: None
         property: password
       secretKey: LANDING_RO_PASSWORD
   refreshInterval: 1h
@@ -270,6 +276,7 @@ spec:
     kind: ClusterSecretStore
     name: datalake
   target:
+    creationPolicy: Owner
     deletionPolicy: Delete
     name: landing-ro
 ---
