@@ -236,7 +236,7 @@ backups:
   #   waitingWal  WALArchivingFailing also fires when more 16 MB files than this
   #               wait for 15 minutes. About 5% of catalog's volume, 1% of landing's.
   landing:
-    directory: ""
+    directory: landing
     closed: []  # - {directory: landing, until: "2027-01-03T02:10Z", why: "S3 refused writes"}
     restoreFrom: ""
     schedule: "0 30 0 * * *"
@@ -245,7 +245,7 @@ backups:
     retention: 7d
     waitingWal: 64
   catalog:
-    directory: ""
+    directory: catalog
     closed: []
     restoreFrom: ""
     schedule: "0 15 0 * * *"
