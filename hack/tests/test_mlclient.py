@@ -69,7 +69,7 @@ def by_name(docs, kind):
 
 
 def landing_cluster(docs):
-    found = [c for c in r.of_kind(docs, "Cluster") if c["spec"]["bootstrap"]["initdb"]["database"] == "mon_data"]
+    found = [c for c in r.of_kind(docs, "Cluster") if r.bootstrap(c)["database"] == "mon_data"]
     assert len(found) == 1
     return found[0]
 
@@ -141,7 +141,7 @@ class Gate(unittest.TestCase):
             cluster = landing_cluster(storage)
             roles = [x["name"] for x in cluster["spec"]["managed"]["roles"]]
             self.assertEqual(roles, ["landing_ro", "mon_user"] if on else ["landing_ro"], env)
-            self.assertEqual("secret" in cluster["spec"]["bootstrap"]["initdb"], on, env)
+            self.assertEqual("secret" in r.bootstrap(cluster), on, env)
 
     def test_enabled_without_external_secrets_fails_the_render(self):
         # a Deployment whose Secrets nothing materialises would crash-loop
@@ -528,8 +528,8 @@ class OwnerRole(unittest.TestCase):
 
     def test_role_is_the_bootstrap_owner(self):
         c = self.cluster()
-        self.assertEqual(self.role()["name"], c["spec"]["bootstrap"]["initdb"]["owner"])
-        self.assertEqual(c["spec"]["bootstrap"]["initdb"]["owner"], "mon_user")
+        self.assertEqual(self.role()["name"], r.bootstrap(c)["owner"])
+        self.assertEqual(r.bootstrap(c)["owner"], "mon_user")
 
     def test_one_password_source_for_both_cnpg_writers(self):
         # CNPG has TWO writers for the owner's password: the role synchronizer
@@ -541,7 +541,7 @@ class OwnerRole(unittest.TestCase):
         # resets the password to the stale `<cluster>-app` one.
         c = self.cluster()
         self.assertEqual(self.role()["passwordSecret"], {"name": "landing-mon-user"})
-        self.assertEqual(c["spec"]["bootstrap"]["initdb"]["secret"], {"name": "landing-mon-user"})
+        self.assertEqual(r.bootstrap(c)["secret"], {"name": "landing-mon-user"})
 
     def test_landing_ro_is_untouched(self):
         ro = {x["name"]: x for x in self.cluster()["spec"]["managed"]["roles"]}["landing_ro"]

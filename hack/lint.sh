@@ -52,12 +52,9 @@ echo "== hack/ unit + render tests =="
 python3 -m unittest discover -s hack/tests
 
 echo "== seam gate: every namespaced object, every deployed render state (Global Constraints) =="
-# compute:values-lake.yaml is a distinct RENDER STATE, not a fourth chart --
-# the conditional `lake` catalog (values-lake.yaml, Task 3 Decision 2) only
-# exists once that file is layered on top of values.yaml, and that's the
-# state prod actually runs once G2 (S3 creds) lands. The bare
-# envs/prod/compute pass above never renders it, so without this second
-# pass the gate never proves the render prod will really use is seam-clean.
+# values-lake.yaml, values-backups.yaml and values-mlclient.yaml are distinct
+# RENDER STATES, not charts: gates that production still has off, switched on by
+# an overlay. Production will run those states, so they pass this gate first.
 #
 # Independent-review finding (2026-08-07): this gate used to run ONLY on
 # the three prod defaults plus compute:values-lake.yaml -- never on any
@@ -69,6 +66,7 @@ echo "== seam gate: every namespaced object, every deployed render state (Global
 # now goes through the same gate.
 hack/check-seam.sh envs/prod/storage envs/prod/compute envs/prod/orchestration \
   "envs/prod/compute:values-lake.yaml" \
+  envs/prod/storage:values-backups.yaml \
   envs/prod/storage:values-mlclient.yaml \
   envs/prod/orchestration:values-mlclient.yaml \
   envs/prod/storage:values-kind.yaml \
@@ -119,10 +117,11 @@ for tier in "${TIERS[@]}"; do
     echo "== helm template + kubeconform ($tier, mlclient overlay -- the opt-in collector state) =="
     helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-mlclient.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
   fi
-  if [ -f "$chart_dir/values-lake.yaml" ]; then
-    echo "== helm template + kubeconform ($tier, lake values -- the conditional G2 state) =="
-    helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-lake.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
-  fi
+  for overlay in lake backups; do
+    [ -f "$chart_dir/values-$overlay.yaml" ] || continue
+    echo "== helm template + kubeconform ($tier, $overlay overlay -- a gate still off in production) =="
+    helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-$overlay.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
+  done
 done
 
 echo "== kubeconform: Application/AppProject manifests =="

@@ -21,7 +21,7 @@ ALLOWED_ROLE_FIELDS = {"name", "ensure", "comment", "login", "inherit", "connect
 
 class LandingRoRole(unittest.TestCase):
     def role(self, env):
-        landing = [c for c in r.of_kind(r.render_env(env, "storage"), "Cluster") if c["spec"]["bootstrap"]["initdb"]["database"] == "mon_data"][0]
+        landing = [c for c in r.of_kind(r.render_env(env, "storage"), "Cluster") if r.bootstrap(c)["database"] == "mon_data"][0]
         roles = {x["name"]: x for x in landing["spec"]["managed"]["roles"]}
         # `mon_user` (the database owner) is added only where the MLClient gate
         # is on (hack/tests/test_mlclient.py owns that role's tests); every

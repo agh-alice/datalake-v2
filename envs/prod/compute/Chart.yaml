@@ -28,3 +28,11 @@ dependencies:
   - name: trino
     version: "1.42.2"
     repository: https://trinodb.github.io/charts
+  # The `lake` catalog, present only when the gate is on. In this repository
+  # (charts/lake-catalog, no `repository:`), so nothing is fetched for it.
+  - name: lake-catalog
+    version: "0.1.0"
+    condition: global.lake.enabled
+    import-values:
+      - child: trino.catalogs
+        parent: trino.catalogs

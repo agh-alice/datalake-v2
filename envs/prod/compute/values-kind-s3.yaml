@@ -13,20 +13,9 @@
 # value; expected string; got interface {}", reproduced 2026-12-22 with
 # helm 4.2.3). Absence is the only reliable "off".
 #
-# The `lake` catalog: values.yaml deliberately omits this key (Decision
-# 2 -- conditional on real Cyfronet S3 values via values-lake.yaml, not
-# yet known). Kind has its own S3 stand-in (MinIO, environments/kind/
-# infra/minio.yaml) and a real end-to-end ingestion proof needs a `lake`
-# catalog to write to -- added here instead of layering values-lake.yaml
-# (whose `<cyfronet-s3-endpoint>`/`<cyfronet-s3-region>` placeholders
-# would fail every query, and whose real values are still TO VERIFY per
-# Plan 4 gate G2). Content restored from the pre-split chart/
-# values-kind.yaml lineage (apps/infra/trino.yaml, commit dc1c0ab^),
-# lakekeeper URI's namespace updated `lakekeeper.lakekeeper.svc` ->
-# `lakekeeper.datalake-storage.svc` for Plan 5 Task 1's namespace merge
-# (matches envs/prod/storage/values.yaml's `lakekeeper.fullnameOverride:
-# lakekeeper` + this same chart's own `catalogs.landing` block, already
-# retargeted the same way).
+# This is NOT production's `lake` catalog (`global.lake.enabled`, static keys,
+# charts/lake-catalog): MinIO has STS, so here Lakekeeper vends the credentials
+# and Trino holds no key. Cyfronet's S3 is not known to have STS.
 #
 # Rendered catalog set with this file: {lake, landing, system} -- no demo
 # catalogs (values.yaml's `catalogs:` comment has the tpch/tpcds mechanism).

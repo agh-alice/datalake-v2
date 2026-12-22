@@ -33,13 +33,13 @@ def clusters(env: str) -> dict[str, dict]:
 
 
 def landing(env: str) -> dict:
-    found = [c for c in clusters(env).values() if c["spec"]["bootstrap"]["initdb"]["database"] == "mon_data"]
+    found = [c for c in clusters(env).values() if r.bootstrap(c)["database"] == "mon_data"]
     assert len(found) == 1, f"{env}: expected exactly one landing (mon_data) Cluster, got {len(found)}"
     return found[0]
 
 
 def catalog(env: str) -> dict:
-    found = [c for c in clusters(env).values() if c["spec"]["bootstrap"]["initdb"]["database"] == "lakekeeper"]
+    found = [c for c in clusters(env).values() if r.bootstrap(c)["database"] == "lakekeeper"]
     assert len(found) == 1, f"{env}: expected exactly one catalog (lakekeeper) Cluster, got {len(found)}"
     return found[0]
 
@@ -99,11 +99,11 @@ class SharedBuffersFitInThePod(unittest.TestCase):
         # (what a careless edit looks like) must fail it, as must a limit
         # shrunk under an unchanged shared_buffers.
         docs = r.render("storage", ("values.yaml",), sets=("landingDb.parameters.shared_buffers=7GB",))
-        oversized = [c for c in r.of_kind(docs, "Cluster") if c["metadata"]["name"] == "landing"][0]
+        oversized = [c for c in r.of_kind(docs, "Cluster") if r.bootstrap(c)["database"] == "mon_data"][0]
         with self.assertRaises(AssertionError):
             assert_shared_buffers_fit(self, "negative-control", oversized)
         docs = r.render("storage", ("values.yaml",), sets=("landingDb.resources.limits.memory=3Gi",))
-        shrunk = [c for c in r.of_kind(docs, "Cluster") if c["metadata"]["name"] == "landing"][0]
+        shrunk = [c for c in r.of_kind(docs, "Cluster") if r.bootstrap(c)["database"] == "mon_data"][0]
         with self.assertRaises(AssertionError):
             assert_shared_buffers_fit(self, "negative-control", shrunk)
 
@@ -208,7 +208,7 @@ class LandingHeadroom(unittest.TestCase):
 
     def landing(self):
         return next(c for c in r.of_kind(r.render_env("prod", "storage"), "Cluster")
-                    if c["spec"]["bootstrap"]["initdb"]["database"] == "mon_data")
+                    if r.bootstrap(c)["database"] == "mon_data")
 
     def test_a_dead_replica_cannot_fill_the_primary(self):
         c = self.landing()
@@ -236,13 +236,14 @@ class LandingHeadroom(unittest.TestCase):
         self.assertGreaterEqual(int(c["postgresql"]["parameters"]["max_connections"]) - ro["connectionLimit"], 43 + 20)
 
     def test_catalog_spreads_over_nodes_and_physical_hosts(self):
-        cat = next(c for c in r.of_kind(r.render_env("prod", "storage"), "Cluster") if c["metadata"]["name"] == "catalog")["spec"]
+        cluster = catalog("prod")
+        cat = cluster["spec"]
         a = cat["affinity"]
         # setting these would replace or disable the operator's own per-node rule
         self.assertNotIn("topologyKey", a)
         self.assertNotIn("enablePodAntiAffinity", a)
         (rule,) = a["additionalPodAntiAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
         self.assertEqual(rule["podAffinityTerm"]["topologyKey"], "datalake.agh.edu.pl/hypervisor")
-        self.assertEqual(rule["podAffinityTerm"]["labelSelector"]["matchLabels"], {"cnpg.io/cluster": "catalog", "cnpg.io/podRole": "instance"})
+        self.assertEqual(rule["podAffinityTerm"]["labelSelector"]["matchLabels"], {"cnpg.io/cluster": cluster["metadata"]["name"], "cnpg.io/podRole": "instance"})
         cap = r.pg_bytes(cat["postgresql"]["parameters"]["max_slot_wal_keep_size"])
         self.assertTrue(0 < cap < r.k8s_bytes(cat["storage"]["size"]) * 0.3)

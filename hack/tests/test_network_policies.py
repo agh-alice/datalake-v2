@@ -32,7 +32,7 @@ def pod_labels(tier: str, kind: str, name: str) -> dict:
 def instance_of(database: str) -> dict:
     """What CloudNativePG puts on the pods of the cluster holding `database`."""
     (found,) = [c for c in r.of_kind(r.render_env(ON, "storage"), "Cluster")
-                if c["spec"]["bootstrap"]["initdb"]["database"] == database]
+                if r.bootstrap(c)["database"] == database]
     return {"cnpg.io/cluster": found["metadata"]["name"]}
 
 

@@ -21,14 +21,19 @@ from pathlib import Path
 
 import yaml
 
-from _render import of_kind, render_env
+from _render import ENVIRONMENTS, of_kind, render
 
 TESTS_DIR = Path(__file__).resolve().parent / "alert-rules"
 
 
-def production_rule_groups(chart: str, env: str = "prod", keep_annotations: bool = False) -> list[dict]:
+# The series in the test files carry these names. A recovery gives a database another one
+# (hack/recover_database.py); test_cluster_names.py checks that the selectors follow.
+FIRST_NAMES = {"storage": ("landingDb.name=landing", "lakekeeperDb.name=catalog")}
+
+
+def production_rule_groups(chart: str, env: str = "prod", keep_annotations: bool = False, sets: tuple[str, ...] = ()) -> list[dict]:
     groups = []
-    for rule_obj in of_kind(render_env(env, chart), "PrometheusRule"):
+    for rule_obj in of_kind(render(chart, tuple(ENVIRONMENTS[env][chart]), FIRST_NAMES.get(chart, ()) + sets), "PrometheusRule"):
         for group in rule_obj["spec"]["groups"]:
             rules = []
             for rule in group["rules"]:

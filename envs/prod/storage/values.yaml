@@ -194,6 +194,74 @@ landingDb:
     name: landing_ro
     secret: landing-ro
 
+# Backups of both databases to S3 with CloudNativePG's Barman Cloud plugin: WAL
+# continuously, a base backup every day (templates/db-backups.yaml, and
+# `spec.plugins` on the two Clusters). The plugin, not `spec.backup
+# .barmanObjectStore`: CloudNativePG 1.30 deprecates that one and 1.32 removes it
+# (docs/src/backup.md at release-1.30).
+#
+# OFF, and it must stay off until the platform team has installed the plugin in
+# cnpg-system: the Cluster's CRD calls it "a plugin that need to be loaded for
+# this cluster to be reconciled", so expect the operator to stop looking after a
+# Cluster that names a missing one.
+# `enabled` restarts every instance once (a sidecar comes or goes). Archiving has a
+# hazard of its own: PostgreSQL keeps every WAL file it could not archive, so an S3
+# that refuses writes fills the primary's volume, and `catalog` has only 5Gi. The way
+# out of that is hack/db-backups.sh stop, NOT `enabled: false`. Everything else, too:
+# docs/runbooks/bootstrap-cyfronet.md, section 8.
+#
+# The bucket is a separate one, with a separate key (remote Secret `db-backup-s3`,
+# properties `access-key-id` and `secret-access-key`): whoever holds the lake's
+# key must not be able to delete the backups. `catalog` holds the lake's S3 key
+# too, encrypted with `lakekeeper-pg-encryption`; a restore needs that Secret, and
+# it is not in the backup.
+backups:
+  enabled: false
+  endpoint: https://s3p.cloud.cyfronet.pl
+  region: us-east-1
+  bucket: ""  # not known yet; the render fails if the gate is on without it
+  # Per database:
+  #   directory   where in the bucket its WAL and base backups go now. Empty: nowhere;
+  #               PostgreSQL throws its WAL away, as it does today. The second switch,
+  #               after `enabled`, in a merge of its own; changing it restarts nothing.
+  #   closed      the directories that are finished: {directory, until, why}. ONE
+  #               DIRECTORY IS ONE UNBROKEN CHAIN: after any interruption the next one
+  #               gets a new name, and the render fails if an old one is used again. A
+  #               restore from a directory with a gap would stop at the gap, without an
+  #               error, and miss everything after it.
+  #   restoreFrom one of `closed`. A Cluster that does not exist yet is then created
+  #               from its newest backup instead of empty (hack/recover_database.py).
+  #   schedule    six fields, seconds first (CloudNativePG's format), in UTC.
+  #   retention   the recovery window in days: any moment in it can be restored.
+  #   waitingWal  WALArchivingFailing also fires when more 16 MB files than this
+  #               wait for 15 minutes. About 5% of catalog's volume, 1% of landing's.
+  landing:
+    directory: ""
+    closed: []  # - {directory: landing, until: "2027-01-03T02:10Z", why: "S3 refused writes"}
+    restoreFrom: ""
+    schedule: "0 30 0 * * *"
+    # Everything in it can be fetched from JAliEn again and is moved to the lake
+    # after 14 days; a base backup is a full copy. Hence one week, not a month.
+    retention: 7d
+    waitingWal: 64
+  catalog:
+    directory: ""
+    closed: []
+    restoreFrom: ""
+    schedule: "0 15 0 * * *"
+    # Small, and the only record of which files make up the lake's tables. Dropped
+    # tables keep their files as long (global.lake.softDeleteDays, compute chart).
+    retention: 30d
+    waitingWal: 16
+  # Per sidecar, one in every instance pod. Requests and limits because the
+  # platform's ResourceQuota wants them on every container.
+  # Measured with Barman 3.20.1: 78 MiB for a WAL upload, of which four run at once
+  # after an S3 outage, and 253 MiB for a base backup. Together with a deletion of
+  # old backups about 700 MiB, the plugin itself not counted.
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 2Gi}
+
 # MLClient collector (docs/runbooks/mlclient.md): the database half. The
 # collector (envs/prod/orchestration) writes the landing tables as the
 # database owner `landingDb.owner`; this gate puts that bootstrap-created role

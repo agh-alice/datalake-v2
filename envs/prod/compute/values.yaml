@@ -32,6 +32,38 @@ externalSecrets:
 global:
   landingDbCluster: landing
 
+  # THE gate for the lake: Trino's `lake` catalog (Iceberg tables in Lakekeeper
+  # on Cyfronet's S3) and the Secret with its S3 key. Off until the bucket exists.
+  # Order on the day, with checks and rollback: docs/runbooks/bootstrap-cyfronet.md.
+  # The warehouse must exist BEFORE this is switched on.
+  #
+  # The same block is what hack/lake-warehouse.sh creates the warehouse from, so
+  # Trino and Lakekeeper cannot be given different settings. Nothing here is
+  # secret: the keys are in the `datalake` store, under `lake-s3` (read-write) and
+  # `lake-s3-ro`, each with the properties `access-key-id` and `secret-access-key`.
+  #
+  # NOT gated here: the ingest (envs/prod/orchestration, `ingest.enabled`).
+  lake:
+    enabled: false
+    endpoint: https://s3p.cloud.cyfronet.pl
+    region: us-east-1
+    # `bucket` and `keyPrefix` cannot be changed once the warehouse exists.
+    bucket: ""  # not known yet; the render fails if the gate is on without it
+    keyPrefix: warehouse
+    warehouse: default
+    # Only if creating the warehouse fails over a checksum or Content-MD5: some S3
+    # servers want that header on deletes (Lakekeeper: `legacy-md5-behavior`).
+    legacyMd5: false
+    # A dropped table keeps its files this long and can be brought back. As long as
+    # the catalog database's backups are kept (`backups.catalog.retention`, storage
+    # chart): a catalog restored to before the drop needs those files.
+    softDeleteDays: 30
+    # true: Trino gets `lake-s3-ro` instead of `lake-s3`. For when Cyfronet gives
+    # us a key that can only read. The weekly compaction (run-trino-maintenance)
+    # writes through Trino and stops working then: read the runbook first.
+    # Changing it gives Trino another Secret by name, and so a restart.
+    readOnlyKey: false
+
 trino:
   # fullnameOverride pins the in-cluster Service name to a short,
   # predictable "trino" regardless of whatever Helm release name Task 4/5
@@ -145,9 +177,16 @@ trino:
   # it (Global Constraints: secrets via the platform's ClusterSecretStore,
   # no plaintext in Git); this task only keeps the mechanism and the
   # secret name.
+  #
+  # With `global.lake.enabled` the name becomes `landing-ro-and-lake` (or
+  # `-and-lake-ro` with the read-only key): the same two keys plus the S3 key of
+  # the `lake` catalog. A different Secret on purpose,
+  # instead of adding to `landing-ro`: if the S3 key is missing from the store the
+  # new pod waits for its Secret while the old one keeps serving `landing`.
+  # Trino's chart runs `tpl` over this list; `global` is what it can see.
   envFrom:
     - secretRef:
-        name: landing-ro
+        name: landing-ro{{ if .Values.global.lake.enabled }}-and-lake{{ if .Values.global.lake.readOnlyKey }}-ro{{ end }}{{ end }}
 
   # Catalog property names re-verified against the PINNED chart/Trino
   # version's OWN docs (480, not /current/ and not memory) -- the
@@ -170,52 +209,9 @@ trino:
   #     `${ENV:VAR}` substitution in catalog properties files confirmed
   #     unchanged, no extra config flag.
   catalogs:
-    # Iceberg REST catalog -> Lakekeeper's in-cluster service, namespace
-    # retargeted from the old `lakekeeper.lakekeeper.svc` to
-    # `lakekeeper.datalake-storage.svc` (Plan 5 Task 1's namespace merge;
-    # `lakekeeper` short name comes from this chart's own
-    # `lakekeeper.fullnameOverride`, envs/prod/storage/values.yaml).
-    # warehouse `default`, OAUTH2 + a static `dummy` token, and
-    # vended-credentials-enabled=true are all UNCHANGED from the retired
-    # Application (Lakekeeper's open-auth mode accepts any bearer token;
-    # not a real secret, same convention hack/lakekeeper-warehouse.sh
-    # already uses) -- porting values, not redesigning auth (flagged in
-    # task-2-report.md for the controller, same as the storage tier's
-    # lakekeeper auth note).
-    #
-    # s3.endpoint / s3.region / s3.path-style-access: prod uses EXTERNAL
-    # Cyfronet S3, not the kind MinIO stand-in
-    # (http://minio.minio.svc:9000, region local-01) the retired
-    # Application pointed at -- but the real Cyfronet S3 endpoint/region
-    # and its path-style-vs-virtual-hosted addressing ("storage-profile
-    # flavor") are not yet known (CLAUDE.md open items: "Cyfronet S3
-    # credentials pending"; Plan 4 gate G2: "flavor TO-VERIFY against real
-    # S3 -- s3-compat vs aws"). Vended STS credentials mean Trino never
-    # holds a static S3 access/secret key here (same as kind) -- only
-    # these three connection-shape properties are unresolved.
-    #
-    # Plan 5 Task 3 Decision 2: the `lake` catalog is CONDITIONAL, not
-    # defined in this file at all -- see values-lake.yaml, a values file
-    # layered in ONLY once real S3 values exist (Plan 4 gate G2). Rendering
-    # `helm template envs/prod/compute -f values.yaml` alone (no
-    # values-lake.yaml) gives a coordinator serving `landing` (+ system,
-    # +tpch/tpcds per the helm/helm#9027 note below) with no `lake` catalog
-    # at all -- which is what Plan 4's dual-run comparison needs anyway.
-    # This replaces the prior design (a `lake` catalog defined here with
-    # live `<cyfronet-s3-endpoint>`/`<cyfronet-s3-region>` placeholder
-    # strings that would fail every `lake.*` query on a real sync): a red
-    # Application on first deploy trains people to ignore red, whereas a
-    # Trino that is honestly missing one catalog is discoverable and safe.
-    # Content-level conditionals inside the catalog string were considered
-    # and rejected: the trino chart's configmap-catalog.yaml does run
-    # `tpl` on each catalog value (so `{{ if }}` inside the string IS
-    # possible, verified against the pulled chart's own template), but
-    # that only controls the catalog's CONTENTS, not whether the `lake`
-    # KEY exists in `.Values.catalogs` at all -- an empty/malformed
-    # `lake.properties` file would still render and break coordinator
-    # startup for every catalog, not just `lake`. Only omitting the key
-    # -- which values.yaml, being plain (non-templated) data, cannot do
-    # conditionally on its own -- actually avoids that.
+    # `lake` (Iceberg, through Lakekeeper) is not listed here: it is added by
+    # `global.lake.enabled` above. The definition, and why it is not in this
+    # file, are in charts/lake-catalog/values.yaml.
     #
     # PostgreSQL federation -> the CNPG landing cluster (named by
     # `global.landingDbCluster` below = envs/prod/storage's `landingDb.name`;
@@ -280,7 +276,7 @@ trino:
     #
     # Consequence: only a bare, no-`-f` render carries `tpch`/`tpcds` into
     # trino-catalog's ConfigMap. Every render this repo actually performs
-    # (prod's `-f values.yaml` [+ values-lake.yaml once G2 closes], kind's
+    # (prod's `-f values.yaml`, kind's
     # `-f values.yaml -f values-kind.yaml`) renders `landing`(+`lake` on
     # kind)/`system` only -- no demo catalogs, matching the intent above.
     # hack/kind-verify.sh's SHOW CATALOGS gate uses an allowlist admitting

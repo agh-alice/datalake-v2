@@ -1,5 +1,12 @@
 # environment: kind -- Task 4 population.
 
+# Never through the production gate: kind's own `lake` catalog (MinIO, with STS)
+# is in values-kind-s3.yaml, and hack/kind-up.sh puts no `lake-s3` in the store.
+# Said explicitly so that switching production on cannot switch it on here.
+global:
+  lake:
+    enabled: false
+
 trino:
   # Image digest override (NOT a values.yaml bug -- a genuine, verified
   # hardware constraint). values.yaml pins Trino 480 (appVersion 480,

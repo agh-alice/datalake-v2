@@ -1,0 +1,74 @@
+# The backup alerts that count in days (see database-backups.test.yaml, which has the
+# metric shapes). A file of its own for the coarser evaluation interval: 40 days
+# minute by minute take promtool minutes.
+rule_files: [rules.yaml]
+evaluation_interval: 30m
+tests:
+  # The last base backup is at t=1s; the WAL is fine.
+  - name: no-new-backup
+    interval: 5m
+    input_series:
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '-1x540'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+300x540'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '1x540'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x540'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '1x540'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+300x540'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x540'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+300x540'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1",value="ready"}', values: '1x540'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x540'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+300x540'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+300x540'}
+    alert_rule_test:
+      - {eval_time: 36h, alertname: DatabaseBackupTooOld, exp_alerts: []}
+      - eval_time: 39h
+        alertname: DatabaseBackupTooOld
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}
+  # Backups come every day, but nothing is deleted: the oldest one is
+  # from day 0. Kept are 30 days (catalog) and 7 (landing).
+  - name: old-backups-stay
+    interval: 5m
+    input_series:
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '-1x11520'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+300x11520'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '1x11520'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x11520'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+300x11520'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '3600x11520'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x11520'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+300x11520'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1",value="ready"}', values: '1x11520'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x11520'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+300x11520'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '3600x11520'}
+    alert_rule_test:
+      - {eval_time: 8d, alertname: OldBackupsNotDeleted, exp_alerts: []}
+      - eval_time: 10d
+        alertname: OldBackupsNotDeleted
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: landing, namespace: datalake-storage, job: datalake-storage/landing}
+      - eval_time: 34d
+        alertname: OldBackupsNotDeleted
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: catalog, namespace: datalake-storage, job: datalake-storage/catalog}
+          - exp_labels: {severity: warning, cluster: landing, namespace: datalake-storage, job: datalake-storage/landing}
+  # No backup yet is not an old backup.
+  - name: no-backup-yet
+    interval: 5m
+    input_series:
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '-1x11520'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+300x11520'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1",value="ready"}', values: '1x11520'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x11520'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0+300x11520'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/catalog",pod="catalog-1"}', values: '0x11520'}
+      - {series: 'cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '-1x11520'}
+      - {series: 'cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+300x11520'}
+      - {series: 'cnpg_collector_pg_wal_archive_status{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1",value="ready"}', values: '1x11520'}
+      - {series: 'cnpg_pg_replication_in_recovery{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0x11520'}
+      - {series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+300x11520'}
+      - {series: 'barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage",job="datalake-storage/landing",pod="landing-1"}', values: '0+300x11520'}
+    alert_rule_test:
+      - {eval_time: 39d, alertname: OldBackupsNotDeleted, exp_alerts: []}
