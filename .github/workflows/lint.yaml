@@ -44,7 +44,7 @@ jobs:
       # promtool for hack/tests/test_alert_rules.py (unit tests of the alert
       # expressions). Same version as production's Prometheus
       # (quay.io/prometheus/prometheus:v3.13.2-distroless, read off the live
-      # pod 2026-12-23) and checked against the release's published SHA-256,
+      # pod 2026-12-22) and checked against the release's published SHA-256,
       # not trusted on download. REQUIRE_PROMTOOL=1 turns the test's local
       # skip-when-absent into a failure here, so CI can never pass by skipping.
       - run: |

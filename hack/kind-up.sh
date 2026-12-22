@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 #   --no-s3 (or KIND_NO_S3=1)  run kind WITHOUT object storage: no MinIO, no
 #       Lakekeeper warehouse, no ingest CronWorkflows / ingest-env, no Trino
 #       `lake` catalog. Exists because MinIO's images are gone upstream
-#       (research/2026-12-23_kind-revival-drift.md, F2). Renders for the tier
+#       (knowledge repo research/2026-12-22_kind-revival-drift.md, F2). Renders for the tier
 #       charts what production renders until Cyfronet S3 exists (the tier
 #       Applications simply omit the values-kind-s3.yaml overlay).
 #       hack/kind-verify.sh takes the same flag/variable and verifies the

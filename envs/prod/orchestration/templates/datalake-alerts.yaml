@@ -34,12 +34,12 @@
 # PrometheusRule here therefore depends ONLY on the `release: monitoring`
 # label (Task 3 Step 5 adds it), not on namespace placement.
 {{- /*
-FIRST-FAILURE GAP, closed 2026-12-23. Argo Workflows creates the
+FIRST-FAILURE GAP, closed 2026-12-22. Argo Workflows creates the
 argo_workflows_total_count{phase="Failed"} series only when the FIRST workflow
 fails, already at value 1. increase() needs two samples to see growth, so a
 series born at 1 reads as no increase: the first failure after every
 controller start (any config change, node drain or upgrade) never fired
-WorkflowFailed. Found on production 2026-12-23 with a real failed Workflow:
+WorkflowFailed. Found on production 2026-12-22 with a real failed Workflow:
 the counter read 1, the alert stayed inactive. Each rule therefore also fires
 when a failure series has APPEARED inside its window (`M unless M offset W`).
 `sum without ()` drops __name__ so both sides of `or` carry identical label
