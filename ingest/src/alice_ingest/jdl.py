@@ -1,6 +1,69 @@
+import functools
 import json
+from decimal import Decimal
 
 _LPM_CANONICAL_KEY = "LPMPassName"
+
+
+@functools.lru_cache(maxsize=4096)
+def column_name(key: str) -> str:
+    """The `mon_jdls_parsed` column that serves JDL field `key`: dlt's own
+    naming (as its normalizer applies it to a nested key), after the
+    LPMPassName spellings have been merged."""
+    from dlt.common.normalizers.naming.snake_case import NamingConvention
+
+    naming = NamingConvention()
+    if key.casefold() == _LPM_CANONICAL_KEY.casefold():
+        key = _LPM_CANONICAL_KEY
+    # As dlt's relational normalizer: a key is a path (`a__b` stays two parts),
+    # and "_empty" its EMPTY_KEY_IDENTIFIER for a blank one.
+    normalized = naming.normalize_path(key) if key.strip() else "_empty"
+    return naming.shorten_fragments("jdl", normalized)
+
+
+def values_by_column(document: dict) -> dict[str, list[str | None]]:
+    """The distinct values each column would have to serve, as the text it would
+    serve them in (so `true` and `1` are different values). More than one means
+    that fields which differ only in spelling (`CPUCores`, `cpuCores`) share a
+    column, and one row cannot serve them all. A null counts: it can take the
+    place of the other field's value."""
+    columns: dict[str, list[str | None]] = {}
+    for key, value in document.items():
+        if value is not None and not isinstance(value, str):
+            value = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+        values = columns.setdefault(column_name(key), [])
+        if value not in values:
+            values.append(value)
+    return columns
+
+
+def needs_text(document: dict, complete: bool) -> bool:
+    """Whether the columns cannot hold all of a JDL that parses."""
+    return not complete or any(len(values) > 1 for values in values_by_column(document).values())
+
+
+def _loads(text: str) -> tuple[object, bool]:
+    """json.loads, and whether the result holds everything the text says. Two
+    things it drops without a word: digits that a float has no room for, and all
+    but the last of several fields with the same name."""
+    complete = True
+
+    def number(digits: str) -> float:
+        nonlocal complete
+        value = float(digits)
+        try:
+            complete = complete and Decimal(digits) == Decimal(repr(value))
+        except ArithmeticError:  # an exponent that even Decimal has no room for
+            complete = False
+        return value
+
+    def fields(pairs: list) -> dict:
+        nonlocal complete
+        document = dict(pairs)
+        complete = complete and len(document) == len(pairs)
+        return document
+
+    return json.loads(text, parse_float=number, object_pairs_hook=fields), complete
 
 
 def _merge_lpm_casing(jdl: dict) -> None:
@@ -30,8 +93,14 @@ def _merge_lpm_casing(jdl: dict) -> None:
     jdl[_LPM_CANONICAL_KEY] = value
 
 
-def _decode_jdl_object(raw: str) -> dict:
-    """Decode `full_jdl` text to its JDL dict, or raise ValueError.
+#: What decode_jdl raises for a text that is no JDL: not JSON, not an object, no
+#: text at all, or nested more deeply than Python's parser goes.
+UNPARSEABLE = (ValueError, TypeError, RecursionError)
+
+
+def decode_jdl(raw: str) -> tuple[dict, bool]:
+    """Decode `full_jdl` text to its JDL dict, or raise UNPARSEABLE. The second
+    value says whether the dict holds everything the text does (`_loads`).
 
     Two encodings exist in the wild:
 
@@ -59,14 +128,18 @@ def _decode_jdl_object(raw: str) -> dict:
        parse failure like any other.
     """
     try:
-        parsed = json.loads(raw)
+        parsed, complete = _loads(raw)
     except (ValueError, json.JSONDecodeError):
         # Fallback: production's escaped-JSON encoding (see docstring).
         text = json.loads(f'"{raw}"')  # may itself raise -> caller's except
-        parsed = json.loads(text)
+        parsed, complete = _loads(text)
     if not isinstance(parsed, dict):
         raise ValueError("JDL root is not an object")
-    return parsed
+    # Half of a surrogate pair is legal in a JSON escape and impossible in UTF-8:
+    # it cannot be written to the lake, and trying aborts the load.
+    # (UnicodeEncodeError is a ValueError.)
+    json.dumps(parsed, ensure_ascii=False).encode()
+    return parsed, complete
 
 
 def _canonicalize_values(jdl: dict) -> dict:
@@ -106,9 +179,13 @@ def parse_jdl(record: dict) -> dict:
 
     Requires the sqlalchemy backend (row dicts): arrow backends yield
     pyarrow.Table items and silently skip per-row maps (verified 2026-07-12).
-    Unparseable JDLs are preserved raw + flagged, never dropped. Handles
+    Unparseable JDLs are preserved raw + flagged, never dropped. A JDL that
+    parses, but whose columns cannot hold all of it, keeps its original text as
+    well (`full_jdl_raw`, with `jdl_parse_ok` true): two fields with different
+    values for one column, a field given twice, a number with more digits than
+    a float. `needs_text` is the rule. Handles
     both plain-JSON and production's escaped-JSON encodings (see
-    `_decode_jdl_object`); on failure, `full_jdl_raw` always preserves the
+    `decode_jdl`); on failure, `full_jdl_raw` always preserves the
     ORIGINAL landing value, never a half-decoded intermediate. Parsed
     values are canonicalized to strings (see `_canonicalize_values`) after
     the LPM-casing merge.
@@ -121,7 +198,7 @@ def parse_jdl(record: dict) -> dict:
     catches `TypeError` too so that case takes the same preserve-and-flag
     path as any other unparseable input, rather than raising and aborting
     the whole extraction chunk. Caught HERE, at the outer boundary, and
-    deliberately NOT inside `_decode_jdl_object`'s own try/except: catching
+    deliberately NOT inside `decode_jdl`'s own try/except: catching
     it there would let a non-string `raw` fall through into the
     escaped-JSON fallback (`f'"{raw}"'`), which stringifies the object's
     `repr` and could accidentally parse into something plausible-looking
@@ -134,11 +211,14 @@ def parse_jdl(record: dict) -> dict:
         record["jdl_parse_ok"] = False
         return record
     try:
-        parsed = _decode_jdl_object(raw)
+        parsed, complete = decode_jdl(raw)
+        if needs_text(parsed, complete):
+            record["full_jdl_raw"] = raw
         _merge_lpm_casing(parsed)
         record["jdl"] = _canonicalize_values(parsed)
         record["jdl_parse_ok"] = True
-    except (ValueError, json.JSONDecodeError, TypeError):
-        record["full_jdl_raw"] = raw
+    except UNPARSEABLE:
+        # str(): the column is text, and anything else in it aborts the load.
+        record["full_jdl_raw"] = raw if isinstance(raw, str) else str(raw)
         record["jdl_parse_ok"] = False
     return record

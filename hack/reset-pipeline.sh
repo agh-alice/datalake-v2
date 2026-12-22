@@ -8,6 +8,7 @@ cd "$(dirname "$0")/.."
 CTX=$(kubectl config current-context 2>/dev/null || echo "unknown")
 if [ "${1:-}" != "--yes" ]; then
   echo "reset-pipeline: DESTRUCTIVE. Current context: $CTX"
+  echo "Deletes the whole lake. The landing database can only refill its last 14 days (docs/runbooks/backfill.md, section 4)."
   echo "Re-run as: hack/reset-pipeline.sh --yes   (add --force-context for non-kind contexts)"
   exit 1
 fi
@@ -16,10 +17,11 @@ if [ "$CTX" != "kind-datalake-v2" ] && [ "${2:-}" != "--force-context" ]; then
 fi
 
 # Full reset of the pipeline's OUTPUT state (Iceberg catalog + the underlying
-# S3 objects), for use before a from-scratch backfill or whenever the
-# `alice` namespace's schema needs to be forced back to empty (docs/
-# runbooks/ingestion-pipeline.md's "Reset procedure", docs/runbooks/
-# backfill.md). Does NOT touch the landing PostgreSQL tables (job_info/
+# S3 objects), for kind, or whenever the `alice` namespace's schema needs to be
+# forced back to empty (docs/runbooks/ingestion-pipeline.md's "Reset
+# procedure"). NOT a way to backfill: once retention has deleted rows from the
+# landing database, the lake is their only copy (docs/runbooks/backfill.md,
+# section 4). Does NOT touch the landing PostgreSQL tables (job_info/
 # trace/mon_jdls) -- those are source data (on kind, hack/seed-fixture.sh's
 # fixture; reset that separately, via its own TRUNCATE, if its schema needs
 # to change too).

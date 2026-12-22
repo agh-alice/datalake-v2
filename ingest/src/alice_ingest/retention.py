@@ -1,175 +1,168 @@
 """alice-ingest retention: delete landing-PostgreSQL rows older than
-`RETENTION_DAYS`, but ONLY after verifying each row's `job_id` exists in the
-corresponding Iceberg table (design D5 + owner decision 2026-07-12). This
-guards against ever deleting a landing row before it has been successfully
-replicated to Iceberg, even if ingestion is lagging, failed mid-run, or a
-row's incremental cursor hasn't advanced past it yet.
+`RETENTION_DAYS`, but only what the lake verifiably holds (design D5, owner
+decision 2026-07-12; content check added 2026-12-22).
 
-Per-table cutoff predicate (brief, Plan 2 Task 4 "Context" section):
+The rule
+--------
+A job leaves the landing database as a whole or not at all. Its rows in
+`job_info`, `trace` and `mon_jdls` are deleted, in one transaction, when ALL of
+this holds:
 
-  - `job_info`: its own `last_update` column directly. Production's column
-    is `timestamp WITHOUT time zone` (naive) -- see pipeline.py's module
-    docstring -- so the cutoff bound must be a naive Python datetime.
+  1. OLD. `job_info.last_update` is more than RETENTION_DAYS ago, and so is the
+     trace's own `laststatuschangetimestamp` if it has one.
+  2. IN THE LAKE, WITH THE SAME CONTENT. For each of the job's rows the lake has
+     exactly one row, and its values are the ones in PostgreSQL now: every
+     column of `job_info` and `trace`, every field of the JDL. (Details, and the
+     cases in which the lake may know more, in `job_info_differences`,
+     `trace_differences`, `jdl_differences`.) Of several JDL rows, the one
+     written last is the one compared; the superseded copies go with it.
+  3. UNCHANGED SINCE, AND NOTHING LEFT. What is deleted are the row versions that
+     were compared (`ctid` + `xmin`), not "the rows with these job_ids". If any
+     row of the job is still there afterwards, because somebody updated or added
+     one in between, the job is taken out of the transaction and stays complete.
 
-  - `trace`: has NO `last_update` column in production (research/
-    2026-07-12_ml-consumer-data-contract.md, "Production schema ground
-    truth"). Uses its own `laststatuschangetimestamp` bigint-epoch column
-    instead. Epoch UNIT: MILLISECONDS -- resolved by querying PRODUCTION
-    live, not from the brief (the brief documents no unit at all; an
-    earlier version of this docstring and of hack/seed-fixture.sh's
-    comment incorrectly attributed "bigint ms per gen-1 Java convention"
-    to the brief, which a P2T4 review flagged as citation-free and
-    fabricated). Ground truth: research/2026-07-12_ml-consumer-data-
-    contract.md, "Production schema ground truth" section, epoch-unit
-    bullet (controller-resolved live against production 2026-07-12):
-    production sample `laststatuschangetimestamp`/`startedtimestamp`/
-    `finaltimestamp` = e.g. `1783848905000` vs `extract(epoch from now())`
-    = `1783869017` -- three orders of magnitude apart, i.e. production
-    stores these trace epoch columns in MILLISECONDS. `runningtimestamp`/
-    `savingtimestamp` are treated the same way by the same system's
-    convention (all five are populated by the same gen-1 monitoring writer
-    per column naming/shape), though only the three above were directly
-    sampled live. Separately, the live kind FIXTURE was found generating
-    epoch SECONDS at the same ~1.78e9 magnitude as `extract(epoch FROM
-    now())` -- a fixture bug, not a units question about production --
-    fixed at the source across all five trace epoch columns
-    (hack/seed-fixture.sh, `* 1000`) rather than papered over with a
-    magnitude-sniffing heuristic here, so this module's SQL matches real
-    production semantics unconditionally:
-    `to_timestamp(laststatuschangetimestamp / 1000.0)`. `to_timestamp()`
-    returns `timestamptz`, so the cutoff bound for this table must be a
-    tz-aware Python datetime.
+Anything else stays, is logged with the reason, and makes the run exit 1. A job
+that gets an event while retention runs is no longer old: it stays, without a
+complaint.
 
-    Plausibility guard (review Fix 1c): `check_trace_plausibility()` below
-    sanity-checks the ms->s decoded min/max of the trace candidate set
-    against [2020-01-01, 2035-01-01) BEFORE any delete runs, and aborts
-    loudly (distinct `RETENTION ABORT: implausible trace timestamps`
-    message, non-zero exit) if it's ever wrong again -- the defense
-    against a future unit-convention drift (production reverting to
-    seconds, a fixture/migration regression, etc.) silently mass-deleting
-    rows under a wrong divisor.
+Why content: the collector fills in a job's final status up to a day after the
+job's last event. Checking only that the job_id was in the lake deleted the
+row with the final status while the lake still held an earlier one. The nightly
+no longer misses such an update (pipeline.py's module docstring), and this
+check does not depend on it: it would hold the row back all the same.
 
-  - `mon_jdls`: has NO timestamp column of any kind (production ground
-    truth: `job_id`, `lpmjobtypeid`, `full_jdl` only). Retention age is
-    derived via a join to `job_info.last_update` on `job_id` (documented
-    choice per the brief's explicit instruction) -- a `mon_jdls` row's
-    "age" is its parent job's `last_update`. Naive cutoff, same as
-    `job_info`. The join is a LEFT JOIN with an `OR j.job_id IS NULL`
-    escape hatch (review Fix 2, important), not an INNER JOIN: an INNER
-    JOIN makes a `mon_jdls` row permanently un-collectible once its parent
-    `job_info` row has already been retained (deleted) by an *earlier*
-    run -- the row would never again match the join and would accumulate
-    forever (flagged as a concern in task-4-report.md). The LEFT JOIN form
-    treats a `mon_jdls` row whose parent is already gone (orphaned) as
-    eligible, same as one whose parent is old.
+Why the whole job: `mon_jdls` has no timestamp, its age is its `job_info`
+row's. And the collector inserts a trace again when a job comes back whose
+`job_info` row is gone; if the old trace were still there, that insert would
+fail on the primary key, every time.
 
-Iceberg presence verification: job_ids are checked in batches of
-`BATCH_SIZE` (10_000, per the brief) using pyiceberg's `In` row-filter
-expression -- verified LIVE against this cluster's Lakekeeper/MinIO
-(Plan 2 Task 4, in-cluster probe pod, pinned pyiceberg 0.11.1):
-`table.scan(row_filter=In("job_id", batch)).to_arrow()` returns exactly the
-present subset of `batch`; job_ids not in that subset are "unverified"
-(kept, not deleted, counted, logged -- the alerting signal for Task 5).
+Rows without a `job_info` row cannot be dated that way. A trace goes by its own
+timestamp. A JDL (or a trace without a timestamp) counts as old only when its
+job_id is below that of every job that is NOT old: a parent that has been
+retained away usually is, one that has merely not arrived yet would be new, and
+its job_id among the highest. (Old jobs do not count, or a single one that is
+held back for ever would keep all later orphans for ever.) Should a late parent
+have a lower job_id all the same, nothing is lost: the JDL is only deleted once
+the lake has it.
 
-SQL discipline: every query is a fixed, hardcoded string with `%s`
-placeholders; only the cutoff datetime and job_id batches travel as
-psycopg2 execute() parameters. No f-string/`.format()` interpolation of
-values into SQL text anywhere in this module ("that's a gen-1 disease" --
-brief).
+`laststatuschangetimestamp` is epoch MILLISECONDS (research/2026-07-12_ml-
+consumer-data-contract.md, "Production schema ground truth": sampled live). A
+value that does not decode to a plausible date says nothing about the trace's
+age, so its job is held back, whatever else is true of it. When many are like
+that, the unit has changed: `check_trace_plausibility()` then aborts the run
+before anything is deleted (`RETENTION ABORT: implausible trace timestamps`).
 
-Exit code: `run()` returns non-zero when total `unverified > 0` across ALL
-tables (brief's alerting contract, consumed by Task 5's monitoring).
+`last_update` is `timestamp WITHOUT time zone`, so its cutoff is a naive
+datetime; the trace's is an absolute time, so its cutoff is aware.
+
+SQL discipline: every statement is a fixed string; values only ever travel as
+psycopg2 parameters.
+
+Exit code: 1 when anything old was held back or the run aborted (the alerting
+signal, datalake-alerts.yaml), else 0.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Mapping, Protocol, Sequence
+from decimal import ROUND_HALF_UP, Decimal, localcontext
+from typing import Iterator, Mapping, Protocol, Sequence
 
-from alice_ingest.pipeline import DEFAULT_RETENTION_DAYS, _require_env, iceberg_catalog_properties
+from alice_ingest.jdl import UNPARSEABLE, decode_jdl, needs_text, values_by_column
+from alice_ingest.pipeline import (
+    DEFAULT_RETENTION_DAYS,
+    NEWEST_JDL_FIRST,
+    NO_SEQ,
+    _require_env,
+    exclusive_run,
+    iceberg_catalog_properties,
+    lake_status_stands,
+)
 
 logger = logging.getLogger(__name__)
 
-# Presence-check AND delete batches are bounded at this size (brief, Step 2:
-# "batch job_ids (10k) per the brief" / "delete only verified batches in
-# bounded transactions (10k/batch)"). A module-level variable (not a
-# function default) so tests can monkeypatch it to exercise multi-batch
-# behavior without constructing 10_000 fake job_ids.
-BATCH_SIZE = 10_000
+# Jobs handled at a time: held in memory with their JDLs, twice (PostgreSQL's
+# and the lake's), and deleted in one bounded transaction. Peak of the whole
+# process, measured 2026-12-22 against the pod's limit of 1 GiB: 332 MB with
+# 8 KB JDLs, 612 MB with 35 KB ones. (10,000 jobs: 587 MB with 8 KB, and no
+# faster.) A module-level variable so tests can make it small.
+BATCH_SIZE = 2_000
+
+# job_ids in one lake scan's `In` filter.
+LAKE_LOOKUP_SIZE = 10_000
+
+LANDING_TABLES = ("job_info", "trace", "mon_jdls")
+# mon_jdls -> mon_jdls_parsed mirrors pipeline.py's table_name hint.
+LAKE_TABLES = {
+    "job_info": "alice.job_info",
+    "trace": "alice.trace",
+    "mon_jdls": "alice.mon_jdls_parsed",
+}
 
 
 # --------------------------------------------------------------------------
-# Per-table SQL (parameterized; see module docstring's "SQL discipline").
+# SQL (parameterized; module docstring, "SQL discipline").
 # --------------------------------------------------------------------------
 
-_JOB_INFO_AGE_SQL = "SELECT DISTINCT job_id FROM job_info WHERE last_update < %s"
-# AND last_update < %s (final-review N1, important -- TOCTOU): the pre-fix
-# form was `WHERE job_id = ANY(%s)` alone. A row whose `last_update`
-# advances past the cutoff between the candidate SELECT and this DELETE
-# (the job "revives") was deleted anyway -- silently discarding the
-# revival's newest update, which never gets a chance to be ingested before
-# its landing row disappears. Re-asserting the SAME age predicate here
-# closes the window: only rows still genuinely older than `cutoff` at
-# DELETE time are removed, cutoff bound as the second parameter. See
-# tests/test_retention.py's TestDeleteReassertsAgePredicateTOCTOU for the
-# behavioral proof (revived row survives; non-revived rows still deleted).
-_JOB_INFO_DELETE_SQL = "DELETE FROM job_info WHERE job_id = ANY(%s) AND last_update < %s"
+# Rule 1. The second half is the jobs without a job_info row (module
+# docstring). COALESCE(..., 0): without any young job nothing counts as below
+# them, instead of a NULL comparison deciding. A trace timestamp beyond every
+# plausible date is no reason to skip a job here: it would never be looked at.
+_OLD_JOBS_SQL = """
+SELECT j.job_id
+FROM job_info j LEFT JOIN trace t ON t.job_id = j.job_id
+WHERE j.last_update < %(naive)s
+  AND (t.laststatuschangetimestamp IS NULL
+       OR t.laststatuschangetimestamp < %(cutoff_ms)s
+       OR t.laststatuschangetimestamp >= %(implausible_from)s)
+UNION
+SELECT o.job_id
+FROM (SELECT job_id FROM trace UNION SELECT job_id FROM mon_jdls) o
+LEFT JOIN trace t ON t.job_id = o.job_id
+WHERE NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = o.job_id)
+  AND (t.laststatuschangetimestamp IS NULL
+       OR t.laststatuschangetimestamp < %(cutoff_ms)s
+       OR t.laststatuschangetimestamp >= %(implausible_from)s)
+  AND (o.job_id < (SELECT COALESCE(MIN(job_id), 0) FROM job_info WHERE last_update >= %(naive)s)
+       OR (t.laststatuschangetimestamp IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM mon_jdls m WHERE m.job_id = o.job_id)))
+ORDER BY job_id
+"""
 
-# / 1000.0 -- epoch MILLISECONDS -> seconds, per this module's docstring.
-_TRACE_AGE_SQL = (
-    "SELECT DISTINCT job_id FROM trace "
-    "WHERE to_timestamp(laststatuschangetimestamp / 1000.0) < %s"
-)
-# Same N1 TOCTOU re-assertion as job_info's DELETE above, on trace's own
-# epoch-ms age column.
-_TRACE_DELETE_SQL = (
-    "DELETE FROM trace WHERE job_id = ANY(%s) "
-    "AND to_timestamp(laststatuschangetimestamp / 1000.0) < %s"
-)
+# The rows of a batch, each with the identity of its row version (rule 3).
+_ROWS_SQL = {
+    "job_info": "SELECT ctid::text AS row_ctid, xmin::text AS row_xmin, job_info.* "
+    "FROM job_info WHERE job_id = ANY(%s)",
+    "trace": "SELECT ctid::text AS row_ctid, xmin::text AS row_xmin, trace.* "
+    "FROM trace WHERE job_id = ANY(%s)",
+    "mon_jdls": "SELECT ctid::text AS row_ctid, xmin::text AS row_xmin, mon_jdls.* "
+    "FROM mon_jdls WHERE job_id = ANY(%s) ORDER BY job_id, " + NEWEST_JDL_FIRST,
+}
 
-# mon_jdls has no timestamp of its own -- join to job_info.last_update.
-# LEFT JOIN (not INNER) + a bounded orphan escape hatch (review Fix 2 /
-# final-review N2, important): a mon_jdls row whose job_info parent was
-# already retained (deleted) by a previous run is an ORPHAN, not "not old
-# enough" -- an INNER JOIN would silently and permanently hide it from
-# every future candidate set. The escape hatch used to be unconditional
-# (`OR j.job_id IS NULL`), which made a BRAND NEW mon_jdls row an instant
-# candidate too, whenever its own job_info parent insert simply hadn't
-# landed yet (ordinary ingestion ordering, not retirement). Bounded here
-# (N2): an orphan is only eligible when its job_id is BELOW the oldest
-# currently-surviving job_info row -- since job_id is monotonically
-# increasing in the source system (pipeline.py's module docstring), a
-# parent that was genuinely retained away is always numerically below
-# every survivor, while a parent that merely hasn't landed yet belongs to
-# a job_id at or above the current maximum, never below the minimum.
-# COALESCE(..., 0): an empty job_info table (fresh reset) pins the floor
-# at 0 rather than leaving the bound NULL (which would make every
-# `m.job_id < NULL` comparison false via SQL's three-valued logic). See
-# this module's docstring and TestMonJdlsOrphanEligibility /
-# TestMonJdlsOrphanEligibilityBounded in tests/test_retention.py for the
-# behavioral proofs.
-_MON_JDLS_AGE_SQL = (
-    "SELECT DISTINCT m.job_id FROM mon_jdls m "
-    "LEFT JOIN job_info j ON j.job_id = m.job_id "
-    "WHERE j.last_update < %s OR (j.job_id IS NULL "
-    "AND m.job_id < (SELECT COALESCE(MIN(job_id), 0) FROM job_info))"
-)
-# N1 TOCTOU re-assertion for mon_jdls, respecting N2's bounded orphan
-# condition: a candidate job_id is only actually deleted if, AT DELETE
-# TIME, it is either (a) still joined to a job_info row whose last_update
-# is still older than cutoff, or (b) still a bounded orphan (no job_info
-# row, AND below the current minimum surviving job_id). Either the parent
-# revives (case a's subquery excludes it) or a parent shows up between
-# SELECT and DELETE (case b's NOT IN excludes it) -- both TOCTOU windows
-# are closed by the same two-branch re-assertion the age predicate uses.
-_MON_JDLS_DELETE_SQL = (
-    "DELETE FROM mon_jdls WHERE job_id = ANY(%s) AND ("
-    "job_id IN (SELECT job_id FROM job_info WHERE last_update < %s) "
-    "OR (job_id NOT IN (SELECT job_id FROM job_info) "
-    "AND job_id < (SELECT COALESCE(MIN(job_id), 0) FROM job_info)))"
+# Rule 3. The age is asked again as well; the row version already implies it.
+# job_info goes first, so that the other two can ask whether the job is still
+# there: it is when its row changed (the job came back), or when a row has
+# appeared for a job that had none.
+_DELETE_SQL = {
+    "job_info": "DELETE FROM job_info d USING unnest(%(ctids)s::tid[], %(xmins)s::xid[]) AS v(c, x) "
+    "WHERE d.ctid = v.c AND d.xmin = v.x AND d.last_update < %(naive)s",
+    "trace": "DELETE FROM trace d USING unnest(%(ctids)s::tid[], %(xmins)s::xid[]) AS v(c, x) "
+    "WHERE d.ctid = v.c AND d.xmin = v.x "
+    "AND (d.laststatuschangetimestamp IS NULL OR "
+    "(d.laststatuschangetimestamp >= %(plausible_from)s AND d.laststatuschangetimestamp < %(cutoff_ms)s)) "
+    "AND NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = d.job_id)",
+    "mon_jdls": "DELETE FROM mon_jdls d USING unnest(%(ctids)s::tid[], %(xmins)s::xid[]) AS v(c, x) "
+    "WHERE d.ctid = v.c AND d.xmin = v.x "
+    "AND NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = d.job_id)",
+}
+_LEFT_SQL = (
+    "SELECT job_id FROM job_info WHERE job_id = ANY(%(job_ids)s) "
+    "UNION SELECT job_id FROM trace WHERE job_id = ANY(%(job_ids)s) "
+    "UNION SELECT job_id FROM mon_jdls WHERE job_id = ANY(%(job_ids)s)"
 )
 
 
@@ -178,186 +171,147 @@ _MON_JDLS_DELETE_SQL = (
 # --------------------------------------------------------------------------
 
 
+def _now() -> datetime:
+    """Seam for tests to move the clock, same as maintenance.py's."""
+    return datetime.now(timezone.utc)
+
+
 class RetentionAbortError(RuntimeError):
-    """Raised by check_trace_plausibility() when the trace table's decoded
-    timestamps look implausible -- caught by run() and turned into a loud,
-    distinctly-messaged (`RETENTION ABORT: implausible trace timestamps`),
-    non-zero-exit abort BEFORE any delete executes. See this module's
-    docstring for the defense this guards against."""
+    """Raised by check_trace_plausibility() -- caught by run() and turned into
+    a loud, distinctly-messaged, non-zero-exit abort BEFORE any delete."""
 
 
-# Plausible calendar window for to_timestamp(laststatuschangetimestamp /
-# 1000.0): [PLAUSIBLE_MIN, PLAUSIBLE_MAX). Wide on purpose -- this is a
-# coarse sanity check against gross unit-convention errors (e.g. a value
-# read as ms that's actually seconds decodes to 1970-something, comfortably
-# outside this window), not a tight freshness check.
+# Plausible calendar window for a trace timestamp: [PLAUSIBLE_MIN,
+# PLAUSIBLE_MAX). Wide on purpose -- it tells a wrong unit (seconds read as
+# milliseconds decode to 1970, microseconds to the year 58000) or a missing
+# value (0, -1) from a real one, not fresh from stale.
 PLAUSIBLE_MIN = datetime(2020, 1, 1, tzinfo=timezone.utc)
 PLAUSIBLE_MAX = datetime(2035, 1, 1, tzinfo=timezone.utc)
 
-# Aggregates over exactly the candidate job_ids already collected by the
-# two-phase pass's SELECT phase (run_retention_pass) -- cheap: one bounded
-# query, not a full-table scan ("the candidate set", per the review ask).
+# From here on, implausible timestamps are not single bad rows but a change of
+# unit. That shows in every new trace, which is about 7% of the young ones after
+# one day of the 14 kept. Before that each such row is held back by itself.
+IMPLAUSIBLE_ROWS = 10
+IMPLAUSIBLE_SHARE = 0.05
+
+
+def _ms(moment: datetime) -> int:
+    return round(moment.timestamp() * 1000)
+
+
+def is_plausible(timestamp_ms: int) -> bool:
+    # Compared as integers: PostgreSQL's to_timestamp() fails on large ones.
+    return _ms(PLAUSIBLE_MIN) <= timestamp_ms < _ms(PLAUSIBLE_MAX)
+
+
 _TRACE_PLAUSIBILITY_SQL = (
-    "SELECT MIN(to_timestamp(laststatuschangetimestamp / 1000.0)), "
-    "MAX(to_timestamp(laststatuschangetimestamp / 1000.0)) "
-    "FROM trace WHERE job_id = ANY(%s)"
+    "SELECT count(*), count(*) FILTER (WHERE bad), "
+    "min(at) FILTER (WHERE bad), max(at) FILTER (WHERE bad) "
+    "FROM (SELECT laststatuschangetimestamp AS at, laststatuschangetimestamp < %(plausible_from)s "
+    "OR laststatuschangetimestamp >= %(implausible_from)s AS bad "
+    "FROM trace JOIN job_info USING (job_id) "
+    "WHERE laststatuschangetimestamp IS NOT NULL AND last_update >= %(naive)s) t"
 )
 
 
-def check_trace_plausibility(conn, candidate_job_ids: Sequence[int]) -> None:
-    """Plausibility guard (review Fix 1c): before ANY delete runs against
-    `trace`, sanity-check that laststatuschangetimestamp/1000.0 decodes to
-    timestamps inside [PLAUSIBLE_MIN, PLAUSIBLE_MAX). Aborts loudly
-    (RetentionAbortError, distinct `RETENTION ABORT: implausible trace
-    timestamps` message) rather than proceeding to delete under a
-    possibly-wrong unit conversion -- the defense against a future
-    epoch-unit drift (production reverting to seconds, a fixture/migration
-    regression, etc.) silently mass-deleting rows.
-
-    No-ops on an empty candidate set: nothing would be deleted, so there is
-    nothing to guard.
-    """
-    candidate_job_ids = list(candidate_job_ids)
-    if not candidate_job_ids:
-        return
-
+def check_trace_plausibility(conn, cutoffs: Mapping[str, datetime]) -> None:
+    """Plausibility guard (review Fix 1c), before ANY delete runs: when many
+    traces have a timestamp that cannot be one, the ages computed from the others
+    cannot be trusted either. Aborts loudly. Looks at the jobs that are not old:
+    a change of unit shows there first, and the old jobs that are held back, for
+    this reason among others, cannot add up to an abort over the months."""
     with conn.cursor() as cur:
-        cur.execute(_TRACE_PLAUSIBILITY_SQL, (candidate_job_ids,))
-        row = cur.fetchone()
-    if not row:
-        return
-    lo, hi = row
-    if lo is None or hi is None:
-        return
-
-    if lo < PLAUSIBLE_MIN or hi >= PLAUSIBLE_MAX:
+        cur.execute(_TRACE_PLAUSIBILITY_SQL, _bounds(cutoffs))
+        count, bad, lowest, highest = cur.fetchone()
+    if bad >= IMPLAUSIBLE_ROWS and bad >= IMPLAUSIBLE_SHARE * count:
         raise RetentionAbortError(
-            f"RETENTION ABORT: implausible trace timestamps "
-            f"(min={lo!r}, max={hi!r}; expected within "
-            f"[{PLAUSIBLE_MIN!r}, {PLAUSIBLE_MAX!r})) -- refusing to delete "
-            f"{len(candidate_job_ids)} candidate row(s) from `trace`. This "
+            f"RETENTION ABORT: implausible trace timestamps in {bad} of {count} rows of recent jobs "
+            f"(from {lowest} to {highest}; expected epoch milliseconds between "
+            f"{PLAUSIBLE_MIN:%Y-%m-%d} and {PLAUSIBLE_MAX:%Y-%m-%d}) -- refusing to delete "
+            f"anything. This "
             f"is almost certainly an epoch-unit regression (seconds "
             f"mistaken for milliseconds, or vice versa) -- investigate "
             f"before rerunning retention."
         )
 
 
-@dataclass(frozen=True)
-class RetentionTable:
-    """One landing table's retention wiring: which PG table, which Iceberg
-    table job_ids get verified against, which cutoff type its age
-    predicate needs ("naive" | "aware"), and its two SQL statements."""
-
-    landing_table: str
-    iceberg_table: str
-    cutoff_kind: str  # "naive" | "aware" -- selects cutoffs[cutoff_kind]
-    age_sql: str
-    delete_sql: str
+_PLAUSIBLE = {"plausible_from": _ms(PLAUSIBLE_MIN), "implausible_from": _ms(PLAUSIBLE_MAX)}
 
 
-# DATASET_NAME ("alice") and the mon_jdls -> mon_jdls_parsed table_name
-# mapping mirror pipeline.py's build_*_source()/build_mon_jdls_resource()
-# apply_hints() calls exactly -- these must stay in sync with wherever dlt
-# actually lands the Iceberg tables.
-TABLES: tuple[RetentionTable, ...] = (
-    RetentionTable("job_info", "alice.job_info", "naive", _JOB_INFO_AGE_SQL, _JOB_INFO_DELETE_SQL),
-    RetentionTable("trace", "alice.trace", "aware", _TRACE_AGE_SQL, _TRACE_DELETE_SQL),
-    RetentionTable(
-        "mon_jdls", "alice.mon_jdls_parsed", "naive", _MON_JDLS_AGE_SQL, _MON_JDLS_DELETE_SQL
-    ),
-)
-
-# Delete-loop ordering -- DISTINCT from TABLES' declaration order above
-# (which drives collection and run()'s per-table print order; changing
-# THAT order is not needed and would just reshuffle report output).
-#
-# Found live (Plan 2 FINAL-review wave, first live nightly trigger after
-# landing N1's per-table DELETE re-assertion): mon_jdls's DELETE
-# re-asserts its age predicate via a subquery that reads job_info's
-# CURRENT (live) state (module docstring, N1). If job_info's own DELETE
-# runs BEFORE mon_jdls's in the same pass -- TABLES' declared order does
-# exactly that, job_info first -- job_info's old rows are already gone by
-# the time mon_jdls's re-assertion subquery runs. Those job_ids then look
-# ABSENT from job_info, which N2's bounded-orphan branch can only excuse
-# when `job_id < MIN(job_info.job_id)` -- false whenever job_info's
-# surviving (young) rows include job_ids numerically BELOW the ones being
-# retained-away (real fixture data: age derives from `gs % 30`, not from
-# job_id directly, so this is the common case, not an edge case). Net
-# effect without this reordering: mon_jdls's DELETE matches zero of its
-# own genuinely-old, already-verified candidates -- a silent, total loss
-# of mon_jdls retention. Running mon_jdls's classify_and_delete BEFORE
-# job_info's closes this: mon_jdls's re-assertion subquery then observes
-# job_info exactly as the initial SELECT phase did (job_info's own delete
-# for THIS pass hasn't happened yet), while still correctly catching a
-# genuine external TOCTOU revival (N1's actual target) and still correctly
-# excluding a genuinely pre-existing orphan (N2). trace's delete has no
-# such dependency (its age predicate never references job_info), so its
-# relative position doesn't matter -- it's left in TABLES' original slot.
-# See tests/test_retention.py's TestRunRetentionPassDeleteOrdering for the
-# real-sqlite regression proof (a canned-fake connection cannot exercise
-# this -- it never actually mutates cross-table state the way a real
-# DELETE does).
-_DELETE_ORDER: tuple[RetentionTable, ...] = (
-    next(t for t in TABLES if t.landing_table == "mon_jdls"),
-    *(t for t in TABLES if t.landing_table != "mon_jdls"),
-)
+def _bounds(cutoffs: Mapping[str, datetime]) -> dict:
+    """The statements' named parameters. `cutoffs`: {"naive": ..., "aware": ...},
+    the same moment."""
+    return {**_PLAUSIBLE, "naive": cutoffs["naive"], "cutoff_ms": _ms(cutoffs["aware"])}
 
 
-@dataclass(frozen=True)
-class TableResult:
-    """Outcome of retaining one table. `kept` and `unverified` are
-    currently always equal (the only reason an old row is kept is failed
-    Iceberg-presence verification) -- both are reported because the brief's
-    summary line format names them separately (`unverified` is Task 5's
-    specific alerting field)."""
-
-    kept: int
-    deleted: int
-    unverified: int
-
-    def __add__(self, other: "TableResult") -> "TableResult":
-        return TableResult(
-            kept=self.kept + other.kept,
-            deleted=self.deleted + other.deleted,
-            unverified=self.unverified + other.unverified,
-        )
+# --------------------------------------------------------------------------
+# The lake side.
+# --------------------------------------------------------------------------
 
 
-class IcebergPresenceCatalog(Protocol):
-    """Fake-able seam between retention's business logic and Iceberg.
-    Production adapter: PyIcebergPresenceCatalog below. Tests fake this
-    protocol directly (brief, Step 1: 'fake catalog interface')."""
+class Lake(Protocol):
+    """What retention needs from the lake; tests substitute it."""
 
-    def present_job_ids(self, iceberg_table: str, job_ids: Sequence[int]) -> set[int]:
-        """Return the subset of job_ids present in iceberg_table."""
+    def rows(self, landing_table: str, job_ids: Sequence[int]) -> Mapping[int, list[dict]]:
+        """The lake's rows of these jobs, by job_id."""
         ...
 
 
-@dataclass
-class PyIcebergPresenceCatalog:
-    """Production `IcebergPresenceCatalog`: wraps a live pyiceberg REST
-    `Catalog` (Lakekeeper). Uses the `In` row-filter form verified live
-    against this cluster (Plan 2 Task 4, in-cluster probe pod, pinned
-    pyiceberg 0.11.1) -- `table.scan(row_filter=In("job_id", batch))
-    .to_arrow()` returns exactly the present subset of `batch`, batched at
-    BATCH_SIZE so a single retention run never asks Lakekeeper to plan a
-    scan against an unbounded IN-list."""
+def open_lake_table(catalog, name: str):
+    """The pyiceberg table, or None when it does not exist (yet)."""
+    from pyiceberg.exceptions import NoSuchTableError
 
-    catalog: object  # pyiceberg.catalog.Catalog; loosely typed so this
-    # module never needs to import pyiceberg just to be imported (unit
-    # tests exercise the pure logic via the Protocol's fakes instead).
+    try:
+        return catalog.load_table(name)
+    except NoSuchTableError:
+        return None
 
-    def present_job_ids(self, iceberg_table: str, job_ids: Sequence[int]) -> set[int]:
-        from pyiceberg.expressions import In
 
-        job_ids = list(job_ids)
-        present: set[int] = set()
-        table = self.catalog.load_table(iceberg_table)  # type: ignore[attr-defined]
-        for i in range(0, len(job_ids), BATCH_SIZE):
-            batch = job_ids[i : i + BATCH_SIZE]
-            arrow_table = table.scan(row_filter=In("job_id", batch)).to_arrow()
-            present.update(arrow_table.column("job_id").to_pylist())
-        return present
+def read_lake_rows(table, job_ids: Sequence[int], columns: Sequence[str] = ("*",)) -> Iterator[dict]:
+    """The rows with these job_ids; none without a table. `In` filter verified
+    live against Lakekeeper (Plan 2 Task 4), bounded so no scan is planned for an
+    endless list. Row by row: the parts cannot be joined into one Arrow table,
+    because pyiceberg gives a part without rows other string types."""
+    from pyiceberg.expressions import In
+
+    if table is None:
+        return
+    job_ids = sorted(job_ids)
+    for i in range(0, len(job_ids), LAKE_LOOKUP_SIZE):
+        part = job_ids[i : i + LAKE_LOOKUP_SIZE]
+        found = table.scan(row_filter=In("job_id", part), selected_fields=tuple(columns)).to_arrow()
+        for batch in found.to_batches(max_chunksize=500):
+            yield from batch.to_pylist()
+
+
+def upper_bound(table, column: str):
+    """A value that nothing in this column exceeds, from the table's metadata,
+    without reading any data; None when the metadata does not say."""
+    from pyiceberg.conversions import from_bytes
+
+    field = table.schema().find_field(column)
+    bounds = [task.file.upper_bounds.get(field.field_id) for task in table.scan().plan_files()]
+    if not bounds or None in bounds:
+        return None
+    micros = max(from_bytes(field.field_type, bound) for bound in bounds)
+    return datetime(1970, 1, 1) + timedelta(microseconds=micros)
+
+
+class IcebergLake:
+    """Production `Lake`: a live pyiceberg catalog. Each table is opened once,
+    so a pass sees one state of it: the one the nightly has just left."""
+
+    def __init__(self, catalog):
+        self._catalog = catalog
+        self._tables: dict = {}
+
+    def rows(self, landing_table: str, job_ids: Sequence[int]) -> Mapping[int, list[dict]]:
+        if landing_table not in self._tables:
+            self._tables[landing_table] = open_lake_table(self._catalog, LAKE_TABLES[landing_table])
+        by_job: dict[int, list[dict]] = {}
+        for row in read_lake_rows(self._tables[landing_table], job_ids):
+            by_job.setdefault(row["job_id"], []).append(row)
+        return by_job
 
 
 def load_iceberg_catalog(env: Mapping[str, str]):
@@ -371,131 +325,256 @@ def load_iceberg_catalog(env: Mapping[str, str]):
     return load_catalog(warehouse, **iceberg_catalog_properties(env))
 
 
-def select_old_job_ids(conn, table: RetentionTable, cutoffs: Mapping[str, datetime]) -> list[int]:
-    """Distinct job_ids in `table.landing_table` older than the cutoff for
-    `table.cutoff_kind`. Parameterized: the cutoff travels as a bound
-    query parameter, never formatted into the SQL text."""
-    cutoff = cutoffs[table.cutoff_kind]
+
+# --------------------------------------------------------------------------
+# Rule 2: is the lake's row this row? Each function returns the names of the
+# columns that differ, never their values: a JDL can hold user data, and these
+# names go to a log.
+# --------------------------------------------------------------------------
+
+def _same(landing, lake) -> bool:
+    if isinstance(landing, Decimal):
+        # decimal(38, 10) in the lake: pipeline.py, _storable_numbers
+        if landing.is_nan():
+            return lake is None
+        if not isinstance(lake, Decimal) or not landing.is_finite() or abs(landing) > Decimal("1e18"):
+            return False
+        with localcontext() as context:
+            context.prec = 60
+            return landing.quantize(Decimal("1e-10"), ROUND_HALF_UP) == lake
+    return type(landing) is type(lake) and landing == lake
+
+
+def job_info_differences(landing: Mapping, lake: Mapping) -> list[str]:
+    """Every column equal, except where the lake is right to say something else,
+    by the rules it was written with (pipeline.py, `_keep_what_the_lake_knows`):
+    its status, where that stands; a later last_update; and what the collector
+    has not fetched for this row (NULL, or a false flag)."""
+    empty = {"job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
+    ours, theirs = landing["last_update"], lake.get("last_update")
+
+    def covered(name, value) -> bool:
+        if name in empty and (value is None or value == empty[name]):
+            return True
+        if name == "status" and lake_status_stands(value, lake.get("status")):
+            return True
+        if name == "last_update" and ours is not None and theirs is not None and ours < theirs:
+            return True
+        return _same(value, lake.get(name))
+
+    return [name for name, value in landing.items() if not covered(name, value)]
+
+
+def trace_differences(landing: Mapping, lake: Mapping) -> list[str]:
+    """Every column equal, NULLs included."""
+    return [name for name, value in landing.items() if not _same(value, lake.get(name))]
+
+
+def jdl_differences(landing: Mapping, lake: Mapping) -> list[str]:
+    """Nothing in the JDL is missing from the lake's row, and nothing in that
+    row is left over from another JDL. Works from the JSON document itself,
+    not from parse_jdl's output, so that a mistake there does not confirm
+    itself. Compared as text, the way the lake serves every field: `true` is
+    not `1`, 1 is not 1.0, and NaN is NaN."""
+    raw = landing["full_jdl"]
+    try:
+        document, complete = decode_jdl(raw)
+        parses, wanted, text = True, values_by_column(document), raw if needs_text(document, complete) else None
+    except UNPARSEABLE:
+        parses, wanted, text = False, {}, raw
+
+    differences = []
+    if not _same(landing["lpmjobtypeid"], lake.get("lpmjobtypeid")):
+        differences.append("lpmjobtypeid")
+    if lake.get("jdl_parse_ok") is not parses:
+        differences.append("jdl_parse_ok")
+    if not _same(text, lake.get("full_jdl_raw")):
+        differences.append("full_jdl_raw")
+    for name in sorted({name for name in lake if name.startswith("jdl__")} | set(wanted)):
+        # Of several values for one column any one will do: the text has them all.
+        if not any(_same(value, lake.get(name)) for value in wanted.get(name, [None])):
+            differences.append(name)
+    return differences
+
+
+_DIFFERENCES = {
+    "job_info": job_info_differences,
+    "trace": trace_differences,
+    "mon_jdls": jdl_differences,
+}
+
+
+# --------------------------------------------------------------------------
+# The pass.
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TableResult:
+    """Outcome for one landing table. `unverified`: jobs whose row here the lake
+    does not hold as it is. `kept`: old rows left in place, for that reason or
+    because another row of the same job was unverified."""
+
+    kept: int
+    deleted: int
+    unverified: int
+
+    def __add__(self, other: "TableResult") -> "TableResult":
+        return TableResult(
+            kept=self.kept + other.kept,
+            deleted=self.deleted + other.deleted,
+            unverified=self.unverified + other.unverified,
+        )
+
+
+def select_old_job_ids(conn, cutoffs: Mapping[str, datetime]) -> list[int]:
+    """Rule 1."""
     with conn.cursor() as cur:
-        cur.execute(table.age_sql, (cutoff,))
+        cur.execute(_OLD_JOBS_SQL, _bounds(cutoffs))
         return [row[0] for row in cur.fetchall()]
 
 
-def classify_and_delete(
-    conn,
-    presence_catalog: IcebergPresenceCatalog,
-    table: RetentionTable,
-    old_job_ids: Sequence[int],
-    cutoff: datetime,
-) -> TableResult:
-    """Core presence-check + delete orchestration (brief, Step 1's three
-    cases). `old_job_ids` are job_ids already known to be older than
-    `cutoff` as of the candidate SELECT (select_old_job_ids's job); this
-    function only decides, for each, whether it is safe to delete.
-
-    `cutoff` is re-bound into every DELETE statement (final-review N1,
-    important -- TOCTOU): each table's `delete_sql` now re-asserts the same
-    age predicate the SELECT used, so a row that was old at SELECT time but
-    has since revived (its age column advanced past `cutoff` in the window
-    between the SELECT and this DELETE) is excluded at DELETE time rather
-    than removed anyway. See retention.py's per-table SQL comments and
-    tests/test_retention.py's TestDeleteReassertsAgePredicateTOCTOU."""
-    old_job_ids = list(old_job_ids)
-    if not old_job_ids:
-        return TableResult(kept=0, deleted=0, unverified=0)
-
-    present = presence_catalog.present_job_ids(table.iceberg_table, old_job_ids)
-    verified = [jid for jid in old_job_ids if jid in present]
-    unverified = [jid for jid in old_job_ids if jid not in present]
-
-    deleted = 0
-    for i in range(0, len(verified), BATCH_SIZE):
-        batch = verified[i : i + BATCH_SIZE]
-        with conn.cursor() as cur:
-            cur.execute(table.delete_sql, (batch, cutoff))
-            deleted += cur.rowcount
-        conn.commit()  # bounded transaction: one commit per <=BATCH_SIZE batch
-
-    if unverified:
-        logger.warning(
-            "RETENTION table=%s: %d job_id(s) older than cutoff but NOT "
-            "verified present in Iceberg table %s -- kept, unverified: %s",
-            table.landing_table,
-            len(unverified),
-            table.iceberg_table,
-            sorted(unverified)[:20],
-        )
-
-    return TableResult(kept=len(unverified), deleted=deleted, unverified=len(unverified))
+def _landing_rows(conn, table: str, job_ids: list[int]) -> dict[int, list[dict]]:
+    by_job: dict[int, list[dict]] = {}
+    with conn.cursor() as cur:
+        cur.execute(_ROWS_SQL[table], (job_ids,))
+        names = [column[0] for column in cur.description]
+        for values in cur:
+            row = dict(zip(names, values))
+            by_job.setdefault(row["job_id"], []).append(row)
+    return by_job
 
 
-def retain_table(
-    conn,
-    presence_catalog: IcebergPresenceCatalog,
-    table: RetentionTable,
-    cutoffs: Mapping[str, datetime],
-) -> TableResult:
-    """select_old_job_ids + classify_and_delete for a SINGLE table in
-    isolation. Do not loop this over TABLES to retain multiple tables in
-    one run -- see run_retention_pass()'s docstring for why that ordering
-    is unsafe when one table's age predicate joins to another's."""
-    old_job_ids = select_old_job_ids(conn, table, cutoffs)
-    return classify_and_delete(
-        conn, presence_catalog, table, old_job_ids, cutoffs[table.cutoff_kind]
-    )
+def _content(row: Mapping) -> dict:
+    return {name: value for name, value in row.items() if name not in ("row_ctid", "row_xmin")}
 
 
-def run_retention_pass(
-    conn,
-    presence_catalog: IcebergPresenceCatalog,
-    cutoffs: Mapping[str, datetime],
-) -> dict[str, TableResult]:
-    """Two-phase retention across every table in TABLES: first collect
-    EVERY table's old-job-id candidate set (SELECTs only, no deletes),
-    THEN verify+delete each table.
+def find_unverified(table: str, landing: Mapping[int, list[dict]], lake: Mapping[int, list[dict]]) -> dict[int, str]:
+    """Rule 2 for one table: {job_id: reason} for each job it does not hold for."""
+    reasons: dict[int, str] = {}
+    for job_id, rows in landing.items():
+        served = lake.get(job_id, [])
+        timestamp = rows[0]["laststatuschangetimestamp"] if table == "trace" else None
+        if timestamp is not None and not is_plausible(timestamp):
+            reasons[job_id] = "implausible timestamp"
+        elif not served:
+            reasons[job_id] = "not in the lake"
+        elif len(served) > 1:
+            reasons[job_id] = f"{len(served)} rows in the lake"
+        elif differences := _DIFFERENCES[table](_content(rows[0]), served[0]):
+            reasons[job_id] = "differs in " + ", ".join(differences[:5]) + (" ..." if len(differences) > 5 else "")
+    return reasons
 
-    This ordering is load-bearing, not cosmetic. `mon_jdls` has no
-    timestamp of its own -- its age predicate JOINs to `job_info.
-    last_update` (module docstring). Found empirically (Plan 2 Task 4,
-    first live nightly CronWorkflow trigger against the kind fixture):
-    processing tables one-at-a-time end-to-end (select THEN delete THEN
-    move to the next table) deleted job_info's 528 old+verified rows
-    correctly, but then mon_jdls's join-based SELECT ran against a
-    job_info table that NO LONGER HAD those rows -- the join silently
-    lost its basis, mon_jdls's candidate set came back empty, and 528
-    equally-old mon_jdls rows were never even considered (not deleted,
-    not counted as kept/unverified -- simply invisible to the run).
-    Collecting every table's candidates BEFORE any table's deletes run
-    closes this regardless of TABLES' order or which table's predicate
-    happens to reference which.
 
-    Also runs the trace-table plausibility guard (review Fix 1c) right
-    after collection, still BEFORE any table's delete loop starts:
-    check_trace_plausibility() raises RetentionAbortError if trace's
-    candidate set decodes to an implausible calendar range, aborting the
-    whole pass -- no table's delete (not just trace's) executes in that
-    case.
-
-    The DELETE loop below walks `_DELETE_ORDER`, not `TABLES` -- a second,
-    narrower ordering constraint on top of the two-phase collection above
-    (N1's per-table DELETE re-assertion added a new cross-table dependency
-    of its own; see `_DELETE_ORDER`'s comment for the live regression this
-    closes).
-    """
-    old_job_ids_by_table = {
-        table.landing_table: select_old_job_ids(conn, table, cutoffs) for table in TABLES
+def _no_longer_old(landing: Mapping[str, Mapping[int, list[dict]]], cutoffs: Mapping[str, datetime]) -> set[int]:
+    """Jobs that have come back, or got a trace, since they were selected."""
+    cutoff_ms = _ms(cutoffs["aware"])
+    active = {
+        job_id
+        for job_id, (row,) in landing["job_info"].items()
+        if row["last_update"] is None or row["last_update"] >= cutoffs["naive"]
     }
-    check_trace_plausibility(conn, old_job_ids_by_table["trace"])
-    results: dict[str, TableResult] = {}
-    for table in _DELETE_ORDER:
-        results[table.landing_table] = classify_and_delete(
-            conn,
-            presence_catalog,
-            table,
-            old_job_ids_by_table[table.landing_table],
-            cutoffs[table.cutoff_kind],
+    for job_id, (row,) in landing["trace"].items():
+        timestamp = row["laststatuschangetimestamp"]
+        if timestamp is not None and is_plausible(timestamp) and timestamp >= cutoff_ms:
+            active.add(job_id)
+    return active
+
+
+def retain_batch(conn, lake: Lake, job_ids: list[int], cutoffs: Mapping[str, datetime]) -> dict[str, TableResult]:
+    """Rules 2 and 3 for up to BATCH_SIZE old jobs."""
+    with conn.cursor() as cur:
+        # All three tables as of one moment: a job that comes back in between
+        # would otherwise look old, with a JDL that the lake does not have.
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    landing = {table: _landing_rows(conn, table, job_ids) for table in LANDING_TABLES}
+    conn.commit()  # no transaction stays open while the lake is read
+    for job_id in _no_longer_old(landing, cutoffs):
+        for rows in landing.values():
+            rows.pop(job_id, None)
+
+    unverified: dict[str, dict[int, str]] = {}
+    versions: dict[str, dict[int, list[tuple[str, str]]]] = {}
+    for table in LANDING_TABLES:
+        present = list(landing[table])
+        unverified[table] = find_unverified(table, landing[table], lake.rows(table, present) if present else {})
+        if table == "mon_jdls":
+            _log_superseded_jdls(landing[table], unverified[table])
+        # Only the identity of the rows is needed from here on.
+        versions[table] = {
+            job_id: [(row["row_ctid"], row["row_xmin"]) for row in rows]
+            for job_id, rows in landing.pop(table).items()
+        }
+        if unverified[table]:
+            shown = sorted(unverified[table].items())[:20]
+            logger.warning(
+                "RETENTION table=%s: %d old job(s) kept, unverified in %s: %s",
+                table,
+                len(unverified[table]),
+                LAKE_TABLES[table],
+                "; ".join(f"{job_id} {reason}" for job_id, reason in shown),
+            )
+
+    held = set().union(*unverified.values())
+    deleted = _delete_jobs(conn, versions, set().union(*versions.values()) - held, cutoffs)
+    return {
+        table: TableResult(
+            kept=sum(len(rows) for job_id, rows in versions[table].items() if job_id in held),
+            deleted=deleted[table],
+            unverified=len(unverified[table]),
         )
-    return results
+        for table in LANDING_TABLES
+    }
+
+
+def _delete_jobs(conn, versions, job_ids: set[int], cutoffs: Mapping[str, datetime]) -> dict[str, int]:
+    """Rule 3, in one transaction: afterwards none of these jobs has a row left
+    in any table, or it is tried again without the ones that do."""
+    while job_ids:
+        deleted = {}
+        with conn.cursor() as cur:
+            for table in LANDING_TABLES:
+                rows = [version for job_id in job_ids for version in versions[table].get(job_id, ())]
+                named = {"ctids": [ctid for ctid, _ in rows], "xmins": [xmin for _, xmin in rows]}
+                cur.execute(_DELETE_SQL[table], {**_bounds(cutoffs), **named})
+                deleted[table] = cur.rowcount
+            cur.execute(_LEFT_SQL, {"job_ids": list(job_ids)})
+            left = {row[0] for row in cur.fetchall()}
+        if not left:
+            conn.commit()
+            return deleted
+        conn.rollback()
+        logger.info("RETENTION: %d job(s) changed since they were compared, kept: %s", len(left), sorted(left)[:20])
+        job_ids = job_ids - left
+    return dict.fromkeys(LANDING_TABLES, 0)
+
+
+def _log_superseded_jdls(landing: Mapping[int, list[dict]], unverified: Mapping[int, str]) -> None:
+    """Deleting an older JDL that says something else than the served one is by
+    design (NEWEST_JDL_FIRST), and worth a line."""
+    differing = [
+        job_id
+        for job_id, rows in landing.items()
+        if job_id not in unverified and any(row["full_jdl"] != rows[0]["full_jdl"] for row in rows[1:])
+    ]
+    if differing:
+        logger.warning(
+            "RETENTION table=mon_jdls: %d job(s) had an older, different JDL, superseded by the last one: %s",
+            len(differing),
+            sorted(differing)[:20],
+        )
+
+
+def run_retention_pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dict[str, TableResult]:
+    """The whole rule (module docstring) for every old job."""
+    check_trace_plausibility(conn, cutoffs)
+    job_ids = select_old_job_ids(conn, cutoffs)
+    conn.commit()
+    totals = {table: TableResult(kept=0, deleted=0, unverified=0) for table in LANDING_TABLES}
+    for i in range(0, len(job_ids), BATCH_SIZE):
+        for table, result in retain_batch(conn, lake, job_ids[i : i + BATCH_SIZE], cutoffs).items():
+            totals[table] += result
+    return totals
 
 
 def format_summary(total: TableResult) -> str:
@@ -509,47 +588,46 @@ def exit_code(total: TableResult) -> int:
     return 0 if total.unverified == 0 else 1
 
 
+def _require_seq(conn) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM pg_attribute WHERE attrelid = 'mon_jdls'::regclass AND attname = 'seq' AND NOT attisdropped"
+        )
+        if cur.fetchone() is None:
+            raise SystemExit(NO_SEQ)
+    conn.commit()
+
+
 def run(env: Mapping[str, str] | None = None) -> int:
     """Entry point wired from pipeline.py's `run_retention` CLI command."""
     env = env if env is not None else os.environ
     import psycopg2
 
     retention_days = int(env.get("RETENTION_DAYS", DEFAULT_RETENTION_DAYS))
-    now_aware = datetime.now(timezone.utc)
-    cutoffs: dict[str, datetime] = {
-        "naive": now_aware.replace(tzinfo=None) - timedelta(days=retention_days),
-        "aware": now_aware - timedelta(days=retention_days),
-    }
+    cutoff = _now() - timedelta(days=retention_days)
+    cutoffs = {"naive": cutoff.replace(tzinfo=None), "aware": cutoff}
 
     pg_url = _require_env(env, "PG_URL")
-    catalog = load_iceberg_catalog(env)
-    presence_catalog = PyIcebergPresenceCatalog(catalog)
+    lake = IcebergLake(load_iceberg_catalog(env))
 
-    total = TableResult(kept=0, deleted=0, unverified=0)
-    conn = psycopg2.connect(pg_url)
-    try:
-        # Two-phase across ALL tables (run_retention_pass's docstring):
-        # never delete-then-select table-by-table here -- mon_jdls's
-        # job_info-join predicate depends on job_info's old rows still
-        # being present when mon_jdls's own SELECT runs.
+    with exclusive_run(pg_url), contextlib.closing(psycopg2.connect(pg_url)) as conn:
+        _require_seq(conn)
         try:
-            results_by_table = run_retention_pass(conn, presence_catalog, cutoffs)
+            results = run_retention_pass(conn, lake, cutoffs)
         except RetentionAbortError as exc:
-            # Plausibility guard tripped (review Fix 1c) -- no delete has
-            # run for ANY table (run_retention_pass's docstring). Print the
-            # distinct, grep-friendly abort message and exit non-zero
-            # instead of the normal RETENTION summary line.
+            # Plausibility guard tripped (review Fix 1c) -- nothing has been
+            # deleted. Print the distinct, grep-friendly abort message and
+            # exit non-zero instead of the normal RETENTION summary line.
             print(str(exc))
             return 1
-        for table in TABLES:
-            result = results_by_table[table.landing_table]
-            print(
-                f"RETENTION table={table.landing_table} kept={result.kept} "
-                f"deleted={result.deleted} unverified={result.unverified}"
-            )
-            total = total + result
-    finally:
-        conn.close()
 
+    total = TableResult(kept=0, deleted=0, unverified=0)
+    for table in LANDING_TABLES:
+        result = results[table]
+        print(
+            f"RETENTION table={table} kept={result.kept} "
+            f"deleted={result.deleted} unverified={result.unverified}"
+        )
+        total = total + result
     print(format_summary(total))
     return exit_code(total)

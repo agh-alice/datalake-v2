@@ -32,7 +32,9 @@ test_views.py) -- no live Trino needed.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -1052,13 +1054,21 @@ class TestWorkflowsClient:
         call = fake.get_calls[0]
         assert call["url"] == (
             "https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/"
-            "namespaces/argo-workflows/workflows"
+            "namespaces/datalake-orchestration/workflows"
         )
         assert call["headers"] == {"Authorization": "Bearer fake-token"}
         assert call["params"] == {
             "labelSelector": "workflows.argoproj.io/cron-workflow=ingest-nightly"
         }
         assert call["verify"] == str(tmp_path / "ca.crt")
+
+    def test_asks_the_namespace_the_chart_puts_the_workflows_in(self):
+        # The constant and this file once agreed with each other and with
+        # nothing else: the chart had moved, and the guard never worked.
+        templates = Path(__file__).resolve().parents[2] / "envs" / "prod" / "orchestration" / "templates"
+        for name in ("ingest-cronworkflows.yaml", "workflows-rbac.yaml"):
+            namespaces = set(re.findall(r"^\s*namespace: (\S+)", (templates / name).read_text(), re.MULTILINE))
+            assert namespaces == {WorkflowsClient().namespace}, name
 
     def test_no_items_key_in_response_returns_empty_list(self, monkeypatch, tmp_path):
         import alice_ingest.maintenance as maintenance_module
