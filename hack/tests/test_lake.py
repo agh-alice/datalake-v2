@@ -54,10 +54,11 @@ def on(*sets):
 
 
 class Off(unittest.TestCase):
-    def test_production_is_pinned_off(self):
-        # Switching it on is a deliberate edit of values.yaml AND of this test
-        # (docs/runbooks/bootstrap-cyfronet.md says when).
-        self.assertIs(r.values_of("compute", ["values.yaml"])["global"]["lake"]["enabled"], False)
+    def test_production_is_pinned_on(self):
+        # Switched on 2026-12-22, after `lake-warehouse.sh ensure` and `verify`
+        # passed against Cyfronet's S3. Switching it off is a deliberate edit of
+        # values.yaml AND of this test (docs/runbooks/bootstrap-cyfronet.md).
+        self.assertIs(r.values_of("compute", ["values.yaml"])["global"]["lake"]["enabled"], True)
 
     def test_off_renders_nothing_of_the_lake(self):
         docs = r.render("compute", ("values.yaml",), ("global.lake.enabled=false",))
