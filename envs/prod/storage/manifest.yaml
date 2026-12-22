@@ -883,7 +883,7 @@ spec:
             description: cnpg_pg_replication_streaming_replicas (max across landing's pods, i.e. the primary's view) has been below 2 for 15m -- HA is degraded. E5 was the RAID0-over-4-volumes VM with zero redundancy that CNPG replaces.
             incident: E5
             summary: CNPG cluster landing has fewer streaming replicas than expected
-          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/landing"}) < 2
+          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/landing"}) < 2 or absent(cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/landing"})
           for: 15m
           labels:
             cluster: landing
@@ -893,7 +893,7 @@ spec:
             description: cnpg_pg_replication_streaming_replicas (max across catalog's pods, i.e. the primary's view) has been below 1 for 15m -- HA is degraded. E5 was the RAID0-over-4-volumes VM with zero redundancy that CNPG replaces.
             incident: E5
             summary: CNPG cluster catalog has fewer streaming replicas than expected
-          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/catalog"}) < 1
+          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/catalog"}) < 1 or absent(cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/catalog"})
           for: 15m
           labels:
             cluster: catalog
