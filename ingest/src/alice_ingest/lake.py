@@ -28,7 +28,7 @@ KEY = "job_id"
 #
 #   - files: the bucket should stay below 50,000 objects (Cyfronet's guide). At
 #     450 million ids a year (one million jobs a day) these widths make 1,400
-#     files, of 15 to 50 MB; at five times generation 1's traffic, 4,800.
+#     files of about 20 to 60 MB; at five times generation 1's traffic, 4,800.
 #   - memory: replacing one row of a partition takes all of it, decoded. That is
 #     0.8 GB for today's JDLs, and 1.6 GB if every job had one (3.9 KB each). The
 #     other two tables are far narrower.
@@ -161,7 +161,7 @@ def replace_rows(table, data) -> None:
     never referred to; the weekly maintenance removes them (`remove_orphan_files`)."""
     import pyarrow as pa
     import pyarrow.compute as pc
-    from pyiceberg.io.pyarrow import _check_pyarrow_schema_compatible, _dataframe_to_data_files
+    from pyiceberg.io.pyarrow import _check_pyarrow_schema_compatible
 
     if not data.num_rows:
         return
@@ -172,17 +172,19 @@ def replace_rows(table, data) -> None:
     data, given = _plain(data), pa.array(job_ids, pa.int64())
 
     old_files, new_files, commit, numbers = [], [], uuid.uuid4(), itertools.count()
-    for rows, tasks in _by_partition(table, data, files_with(table, job_ids)):
+    for part, rows, tasks in _by_partition(table, data, files_with(table, job_ids)):
         for task in tasks:
             if pc.any(_is_one_of(read_file(table, task, (KEY,)), given)).as_py():
-                before = read_file(table, task)
                 old_files.append(task.file)
-                rows.append(_plain(before.filter(pc.invert(_is_one_of(before, given)))))
-                del before
-        merged = pa.concat_tables(rows, promote_options="default") if rows else None
-        rows.clear()
-        if merged is not None and merged.num_rows:
-            new_files += _dataframe_to_data_files(table.metadata, merged, table.io, commit, numbers)
+                # Piece by piece: a partition can be a gigabyte, and this copies.
+                pieces = read_file(table, task).to_batches()
+                while pieces:
+                    piece = pa.Table.from_batches([pieces.pop(0)])
+                    rows.append(_plain(piece.filter(pc.invert(_is_one_of(piece, given)))))
+        if rows:
+            merged = pa.concat_tables(rows, promote_options="default")
+            rows.clear()
+            new_files += _write_files(table, part, merged, commit, numbers)
 
     with table.transaction() as transaction:
         with _snapshot(transaction, table.io, replaces=bool(old_files)) as snapshot:
@@ -201,9 +203,10 @@ def _plain(rows):
     return rows.cast(pa.schema([f.with_type(pa.string()) if large(f.type) else f for f in rows.schema]))
 
 
-def _by_partition(table, data, tasks) -> Iterator[tuple[list, list]]:
-    """([the new rows of a partition], [its files]) for each one that has either.
-    A file from before the table had its present partitions comes by itself."""
+def _by_partition(table, data, tasks) -> Iterator[tuple[object, list, list]]:
+    """(partition, [its new rows], [its files]) for each one that has either; the
+    partition is None when the rows can belong to several. A file from before the
+    table had its present partitions comes by itself."""
     import pyarrow.compute as pc
 
     spec = table.spec()
@@ -213,14 +216,36 @@ def _by_partition(table, data, tasks) -> Iterator[tuple[list, list]]:
         files.setdefault(tuple(task.file.partition) if current else task.file.file_path, []).append(task)
 
     if spec.is_unpartitioned():
-        yield [data], files.pop((), [])
+        yield None, [data], files.pop((), [])
     else:
         (field,) = spec.fields
         part_of = field.transform.pyarrow_transform(table.schema().find_field(KEY).field_type)(data[KEY])
         for part in pc.unique(part_of).to_pylist():
-            yield [data.filter(pc.equal(part_of, part))], files.pop((part,), [])
+            yield part, [data.filter(pc.equal(part_of, part))], files.pop((part,), [])
     for rest in files.values():
-        yield [], rest
+        yield None, [], rest
+
+
+def _write_files(table, part, rows, commit: uuid.UUID, numbers) -> list:
+    """pyiceberg's `_dataframe_to_data_files`, without its splitting the rows by
+    partition where they are known to be of one: that takes two more copies."""
+    from pyiceberg.io.pyarrow import _dataframe_to_data_files, bin_pack_arrow_table, pyarrow_to_schema, write_file
+    from pyiceberg.partitioning import PartitionFieldValue, PartitionKey
+    from pyiceberg.table import TableProperties, WriteTask
+
+    if not rows.num_rows:
+        return []
+    if part is None:
+        return list(_dataframe_to_data_files(table.metadata, rows, table.io, commit, numbers))
+    (field,) = table.spec().fields
+    key = PartitionKey([PartitionFieldValue(field, part)], table.spec(), table.schema())
+    schema = pyarrow_to_schema(rows.schema, table.schema().name_mapping, format_version=table.format_version)
+    size = int(table.properties.get(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT))
+    tasks = (
+        WriteTask(write_uuid=commit, task_id=next(numbers), schema=schema, record_batches=batches, partition_key=key)
+        for batches in bin_pack_arrow_table(rows, size)
+    )
+    return list(write_file(table.io, table.metadata, tasks))
 
 
 def _snapshot(transaction, io, replaces: bool):

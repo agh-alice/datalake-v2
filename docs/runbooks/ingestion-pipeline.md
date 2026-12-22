@@ -416,19 +416,6 @@ hour of collector traffic; `pipeline.py`, `XID_SAFETY_MARGIN`). Rows in that
 margin are rewritten, so on a small database, such as kind's, every run commits
 new snapshots.
 
-The three tables are partitioned by ranges of `job_id` (`lake.py`,
-`PARTITION_WIDTH`), so that a slice opens only the few files that can have its
-jobs, however large the lake is. **A table gets its partitions when it is
-created.** One from before this change keeps working, but slowly: on kind, reset
-the pipeline (section 6).
-
-The weekly `run-trino-maintenance` joins the files within each partition, about
-100 partitions of `mon_jdls_parsed` a week. Trino lets one writer have 100
-partitions open. If `optimize` ever fails with `Exceeded limit of 100 open
-writers for partitions` (most likely the first one after a first run of many
-weeks), raise `iceberg.max-partitions-per-writer` in the `lake` catalog. Until
-then nothing is lost and nights get only a little slower.
-
 Several JDL rows of one job (the landing table has no key, and a restarted
 collector inserts a JDL twice) become one row in the lake: the one written last,
 by `mon_jdls.seq`. That column is ours, added by the collector's schema step
@@ -466,3 +453,73 @@ weaker and works differently:
   consumer of `site_sonar` that cannot tolerate occasional duplicate
   `(hostname, last_updated)` rows across a crash-retry boundary should
   dedupe on read, not assume append-only means duplicate-free.
+
+## 8. Time, size, and how both grow
+
+Measured 2026-12-22 on local disk with synthetic rows of production's size, one
+busy CPU, and the row counts below in PostgreSQL. S3 is an estimate from its
+measured latency (60 ms for a small write, 7 to 28 ms for a small read, 30 MB/s
+up and 113 MB/s down for one stream). **Check it against the first real nights.**
+
+| | Work | A night today | Five times gen-1 |
+|---|---|---|---|
+| Rows (`job_info` changed / JDLs / traces) | | 1.2 M / 520,000 / 520,000 | 4.2 M / 1.35 M / 1.3 M |
+| `job_info` | 45 to 75 s per million rows | 1.5 min | 5 min |
+| `trace` | 60 s per million | 0.5 min | 1.5 min |
+| JDLs | 1.1 ms each, two thirds of it parsing | 10 min | 25 min |
+| Requests to S3 | about 1 s per slice | 16 slices, 0.3 min | 39 slices, 0.7 min |
+| Bytes to and from S3 | up to 300 MB / 800 MB | 0.2 min | 0.5 min |
+| **`run-nightly`** | | **about 13 min** | **about 33 min** |
+| **`run-retention`** | 0.85 ms per job with a JDL, 0.1 ms per job without | **about 10 min** | **about 25 min** |
+
+A slice makes 5 or 6 small writes one after the other (manifest list, one or two
+manifests, `metadata.json` written by Lakekeeper, dlt's state and load record),
+about 20 small reads and HEAD requests, and five calls to Lakekeeper.
+
+**What grows with what**
+
+- With the night's rows, in a straight line: everything in the table above.
+- With the 14 days in PostgreSQL: two or three passes over each table to find the
+  changed rows, 5 to 15 s per 10 million rows.
+- With the size of the lake: next to nothing for rows that are new. A slice that
+  replaces rows opens the list of all files, 2.5 ms per file of the table: one
+  second more per JDL slice after two years at today's rate.
+- Memory: with the slice, not the night, and with the fullest partition (below).
+
+**Objects in the bucket** (Cyfronet recommends at most 50,000). After the weekly
+maintenance there is one file per partition:
+
+| | Today | Five times gen-1 |
+|---|---|---|
+| data files per year, compacted (about 20 to 60 MB each) | 1,400 | 4,800 |
+| data files waiting for compaction and expiry (three weeks of nights) | 1,500 | 4,700 |
+| manifests, manifest lists, `metadata.json` (three weeks) | 1,400 | 3,300 |
+| dlt's records (30 days) and state | 700 | 1,400 |
+
+So about 5,000 objects after a year today, and 14,000 at five times gen-1. This
+depends on `ingest-maintenance`: without it, five times gen-1 passes 50,000
+within the first half year.
+
+**What to turn when the volume grows**
+
+1. Three times gen-1: nothing. Watch the two durations and the pods' memory.
+2. Five times: still one pod and one process. If the night has to be shorter, the
+   two CPU-bound parts can be divided, because slices of a table and batches of
+   retention do not depend on each other: parse the JDLs in a process pool
+   (dlt's `table_loader_class`), and give each retention process its own range of
+   the old job_ids. Neither is built.
+3. `PARTITION_WIDTH` (`lake.py`) if there are too many files, or too much memory
+   is needed. It takes effect when a table is created. For one that exists:
+   `ALTER TABLE lake.alice.mon_jdls_parsed SET PROPERTIES partitioning =
+   ARRAY['truncate(job_id, 1000000)']`, and change the constant with it. Files of
+   both kinds work side by side (`test_lake.py`); the next `optimize` rewrites
+   all of them, once.
+
+**The weekly `optimize` has a limit of its own.** It joins files within each
+partition, and Trino lets one writer have 100 partitions open. If it fails with
+`Exceeded limit of 100 open writers for partitions` (most likely after a first
+run of many weeks, or a new width), raise `iceberg.max-partitions-per-writer` in
+the `lake` catalog. Nothing is lost meanwhile, but files pile up.
+
+A table from before the partitions keeps working, slowly: on kind, reset the
+pipeline (section 6).

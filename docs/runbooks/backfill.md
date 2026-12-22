@@ -20,14 +20,14 @@ for two days are also read again by every nightly.
 A failover, a planned switchover or a restore from a backup needs nothing either.
 The nightly notices it (a new PostgreSQL timeline) and re-reads, once, every job
 active since two days before its last load. That one run has about three days
-of JDLs to parse instead of one (@THREE@). If the landing database is replaced
-by a different one, the nightly reads all of it.
+of rows to load instead of one, about 35 minutes instead of 13. If the landing
+database is replaced by a different one, the nightly reads all of it.
 
 A nightly that is killed, by its 6-hour limit (`ingest.activeDeadlineSeconds.nightly`)
 or by anything else, does not start again from the beginning. Each table is
 loaded in slices, and the next run goes on after the last one that was recorded.
-So the very first run, with weeks of rows to load, may simply take several
-nights. Its log names the point: `a run has stopped after job ..., going on there`.
+So the very first run may simply take several nights: four weeks of rows need
+about five hours. Its log names the point: `a run has stopped after job ..., going on there`.
 
 Do it by hand in these cases:
 
@@ -73,7 +73,7 @@ the landing database, released when that run ends, however it ends). Poll and
 read logs the way `hack/run-ingest-once.sh` does.
 
 Choose the shortest window that covers the problem. JDLs are the slow part:
-@RATE@.
+about 900 a second (`ingestion-pipeline.md` section 8).
 
 (The `INGEST_INITIAL_*` variables this replaces are gone, and a run that sets
 one refuses to start. They only had an effect on a pipeline's very first run.)
