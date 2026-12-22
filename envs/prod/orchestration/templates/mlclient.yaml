@@ -29,7 +29,8 @@ Different, on purpose:
     job_info.last_update is deliberately NOT indexed: the collector updates it
     about 530 times a second, and an index would disable HOT updates.
 
-Egress: the namespace has no NetworkPolicy (live check, 2026-12-22).
+Egress is not restricted. network-policies.yaml limits incoming connections
+only, and lets this pod (label app: mlclient) reach the landing database.
 */}}
 {{- if .Values.mlclient.enabled }}
 {{- if not .Values.externalSecrets.enabled }}

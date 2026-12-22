@@ -66,6 +66,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: reset-pipeline
+  labels: {datalake.agh.edu.pl/lake-client: "true"}
 spec:
   restartPolicy: Never
   containers:

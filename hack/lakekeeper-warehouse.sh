@@ -31,6 +31,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: lakekeeper-warehouse-bootstrap
+  labels: {datalake.agh.edu.pl/lake-client: "true"}
 spec:
   restartPolicy: Never
   containers:

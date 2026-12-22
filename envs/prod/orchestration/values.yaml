@@ -329,3 +329,7 @@ ingest:
 #                          non-secret (final review R1) -- required per-command by
 #                          check-freshness/run-trino-maintenance/apply-views, see
 #                          docs/runbooks/ingestion-pipeline.md section 2
+
+# Who may connect to this tier's pods (templates/network-policies.yaml).
+networkPolicies:
+  enabled: true

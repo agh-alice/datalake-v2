@@ -292,7 +292,8 @@ if [ -z "$NO_S3" ]; then
 # MinIO-backed storage profile, not just that the REST endpoint answers.
 # Same create/poll/logs/delete pattern as the probe above.
 kubectl -n datalake-storage delete pod warehouse-probe --ignore-not-found >/dev/null 2>&1
-kubectl -n datalake-storage run warehouse-probe --restart=Never --image=curlimages/curl -- \
+kubectl -n datalake-storage run warehouse-probe --restart=Never --image=curlimages/curl \
+  --labels=datalake.agh.edu.pl/lake-client=true -- \
   sh -c 'curl -s -H "Authorization: Bearer dummy" http://lakekeeper.datalake-storage.svc:8181/management/v1/warehouse' >/dev/null
 for i in $(seq 1 30); do
   phase=$(kubectl -n datalake-storage get pod warehouse-probe -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
@@ -554,6 +555,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: iceberg-contents-probe
+  labels: {datalake.agh.edu.pl/lake-client: "true"}
 spec:
   restartPolicy: Never
   containers:
@@ -654,6 +656,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: trino-query-probe
+  labels: {datalake.agh.edu.pl/lake-client: "true"}
 spec:
   restartPolicy: Never
   containers:
