@@ -90,33 +90,51 @@ spec:
           import fsspec
 
           NAMESPACE = "alice"
-          base = os.environ["LAKEKEEPER_URI"].rstrip("/") + "/catalog/v1"
+          lakekeeper = os.environ["LAKEKEEPER_URI"].rstrip("/")
 
-          def http(method, url):
-              request = urllib.request.Request(url, method=method, headers={"Authorization": "Bearer dummy"})
+          def http(method, url, body=None, expect=(200, 204)):
+              request = urllib.request.Request(url, method=method, data=body and json.dumps(body).encode(),
+                                               headers={"Authorization": "Bearer dummy", "Content-Type": "application/json"})
               try:
                   with urllib.request.urlopen(request, timeout=60) as answer:
-                      return answer.status, answer.read()
+                      status, text = answer.status, answer.read()
               except urllib.error.HTTPError as error:
-                  return error.code, error.read()
+                  status, text = error.code, error.read()
+              if status not in expect:
+                  raise SystemExit(f"reset-pipeline: FAIL: {method} {url} answered {status}: {text[:400]}")
+              return json.loads(text) if status == 200 and text else {}
 
           # --- 1. Catalog side: the consumer views and the tables, with their
-          # namespaces. `force` because Lakekeeper otherwise keeps what is dropped
-          # for 30 days (global.lake.softDeleteDays), and as long the names cannot
-          # be used again: the next nightly fails with "Tabular with the same name
-          # already exists" (seen 2026-12-22). Without `purge` for the tables:
-          # Lakekeeper deletes files in the background, and dlt puts the new tables
-          # in the same place. Step 2 deletes them, and is done when it says so.
-          status, config = http("GET", f"{base}/config?warehouse={os.environ['LAKEKEEPER_WAREHOUSE']}")
-          if status != 200:
-              sys.exit(f"reset-pipeline: FAIL: catalog config answered {status}")
-          config = json.loads(config)
-          prefix = {**config.get("defaults", {}), **config.get("overrides", {})}["prefix"]
-          for namespace, purge in (("contract", "true"), (NAMESPACE, "false")):
-              status, answer = http("DELETE", f"{base}/{prefix}/namespaces/{namespace}?recursive=true&force=true&purge={purge}")
-              if status not in (204, 404):
-                  sys.exit(f"reset-pipeline: FAIL: dropping {namespace} answered {status}: {answer[:300]}")
-              print(f"reset-pipeline: namespace {namespace} {'dropped' if status == 204 else 'already absent'}")
+          # namespaces. Lakekeeper keeps what is dropped for 30 days
+          # (global.lake.softDeleteDays), and as long the names cannot be used
+          # again: the next nightly fails with "Tabular with the same name already
+          # exists" (seen 2026-12-22). `force` skips that for tables, but not for
+          # views, and a namespace with a view in it cannot be dropped at all
+          # (Lakekeeper 0.12.2). So the 30 days are switched off for the moment.
+          # If this is interrupted in between: `hack/lake-warehouse.sh ensure`.
+          name = os.environ["LAKEKEEPER_WAREHOUSE"]
+          warehouse = next(w for w in http("GET", f"{lakekeeper}/management/v1/warehouse")["warehouses"] if w["name"] == name)
+          manage = f"{lakekeeper}/management/v1/warehouse/{warehouse['id']}"
+          config = http("GET", f"{lakekeeper}/catalog/v1/config?warehouse={name}")
+          catalog = f"{lakekeeper}/catalog/v1/" + {**config.get("defaults", {}), **config.get("overrides", {})}["prefix"]
+          http("POST", f"{manage}/delete-profile", {"delete-profile": {"type": "hard"}})
+          try:
+              # What was dropped earlier and is still kept holds its name, too.
+              for one in http("GET", f"{manage}/deleted-tabulars")["tabulars"]:
+                  if one["namespace"] in (["contract"], [NAMESPACE]):
+                      http("POST", f"{manage}/deleted-tabulars/undrop", {"targets": [{"type": one["typ"], "id": one["id"]}]})
+              for namespace in ("contract", NAMESPACE):
+                  views = http("GET", f"{catalog}/namespaces/{namespace}/views", expect=(200, 404)).get("identifiers", [])
+                  for view in views:
+                      http("DELETE", f"{catalog}/namespaces/{namespace}/views/{view['name']}")
+              for namespace in ("contract", NAMESPACE):
+                  # Without `purge`: Lakekeeper would delete the files in the
+                  # background, and dlt puts the new tables in the same place.
+                  # Step 2 deletes them, and is done when it says so.
+                  http("DELETE", f"{catalog}/namespaces/{namespace}?recursive=true&force=true&purge=false", expect=(204, 404))
+                  print(f"reset-pipeline: namespace {namespace} is gone")
+          finally:
+              http("POST", f"{manage}/delete-profile", {"delete-profile": warehouse["delete-profile"]})
 
           # --- 2. Bucket side: wipe every object dlt itself wrote under the
           # dataset prefix (data/metadata files the catalog drop above just
