@@ -36,6 +36,7 @@ ingest:
   allowUnseenFields: false
   sitesonarLimit: "5"
   sitesonarSuspended: false
+  nodeSelector: null
   schedules:
     nightly: "0 */6 * * *"
 

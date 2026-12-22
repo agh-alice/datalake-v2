@@ -2,9 +2,10 @@
 
 **Alert:** `CNPGClusterUnhealthy` (fewer streaming replicas than expected for 15 minutes).
 
-First give it time: a restarted or moved replica catches up by itself. It is
-lost for good only if it was down so long that the primary discarded the WAL it
-still needed (`max_slot_wal_keep_size`: 20GB on `landing`, 1GB on `catalog`).
+First give it time: a restarted or moved replica catches up by itself. If it was down so
+long that the primary discarded the WAL it still needed (`max_slot_wal_keep_size`: 20GB on
+`landing`, 1GB on `catalog`), it fetches that from the backups on S3, as long as there was
+no gap in the archiving (`hack/db-backups.sh status`).
 
 ```bash
 PRIMARY=$(kubectl -n datalake-storage get cluster landing -o jsonpath='{.status.currentPrimary}')
@@ -12,8 +13,16 @@ kubectl -n datalake-storage exec "$PRIMARY" -c postgres -- psql -U postgres -c \
   "select slot_name, active, wal_status from pg_replication_slots"
 ```
 
-`wal_status = lost` means it can never catch up; there is no WAL archive yet.
-Two things to know:
+`wal_status = lost` means that the primary cannot help it any more. Look whether it is
+catching up from S3 before you delete anything: its log then says `restored log file` again
+and again, and this number falls:
+
+```bash
+kubectl -n datalake-storage exec landing-N -c postgres -- psql -U postgres -Atc \
+  "select now() - pg_last_xact_replay_timestamp()"
+```
+
+Only if it does not, it has to be built anew. Two things to know:
 
 - **Its pod may still look Ready and answer reads with old data.** Trino reads
   `landing-rw` (the primary), so it is not affected; anything using `landing-ro`

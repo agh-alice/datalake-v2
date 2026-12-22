@@ -14,8 +14,16 @@ CERN (MonALISA, JAliEn) -> MLClient -> landing (PostgreSQL) -> ingest -> lake (I
   never touch generation 1.
 - Everything runs, the nightly included (02:00 UTC), except Site Sonar (below). The first full load took two
   minutes; every job in it was compared with the database.
-- Merging to `main` deploys to the real cluster within minutes. This repository is
-  public: no addresses, keys or job data in it.
+- Merging to `main` deploys the charts to the real cluster within minutes. **Code in
+  `ingest/src` runs only when `images.ingest` has a new digest** (below). This repository
+  is public: no addresses, keys or job data in it.
+- **Nobody outside the cluster can read the lake yet**: `docs/runbooks/ml-extraction.md`, 2.
+
+## Access
+
+A kubeconfig that can do everything in our three namespaces and nothing elsewhere: the
+platform repository, `access/datalake-developer.yaml` and `access/README.md`. Do not use the
+cluster's administrator file for daily work: other people's projects run there too.
 
 ## Whose is what
 
@@ -23,6 +31,7 @@ CERN (MonALISA, JAliEn) -> MLClient -> landing (PostgreSQL) -> ingest -> lake (I
 |---|---|
 | `ingest/src`, `ingest/tests`: loading, JDL parsing, retention, views | `envs/prod/*`: charts, resources, network, schedules |
 | the consumer's contract (`contract_columns.py`, `views.py`), `tools/` | `hack/` (backups, keys, warehouse), `docs/runbooks/bootstrap-cyfronet.md` |
+| `images.ingest` in `envs/prod/orchestration/values.yaml`: which code runs | |
 | `docs/runbooks/ingestion-pipeline.md`, `backfill.md`, `ml-extraction.md` | the collector (`docs/runbooks/mlclient.md`) |
 
 ## Try a change on the real system, without merging
@@ -31,17 +40,23 @@ CERN (MonALISA, JAliEn) -> MLClient -> landing (PostgreSQL) -> ingest -> lake (I
 hack/try-ingest.sh run-nightly                         # your checkout, real data, real S3
 hack/try-ingest.sh apply-views
 hack/try-ingest.sh -e RETENTION_DAYS=1 run-retention   # deletes from landing what the lake has
-hack/reset-pipeline.sh --yes --force-context           # empty the lake: the next run loads everything
+hack/reset-pipeline.sh --yes --force-context           # empty the lake for good, see below
 ```
 
-It needs kubectl on the tenant cluster. Not beside the scheduled nightly: both take the
-same lock. Tables dropped by mistake can be brought back for 30 days
-(`docs/runbooks/backfill.md`, section 5). A change of the Python packages needs a new image: merge, take the digest from
-the workflow "ingest-image", put it into `images.ingest` in
-`envs/prod/orchestration/values.yaml`.
+Not beside the scheduled nightly: both take the same lock.
+
+**To deploy it:** merge the change, wait for the workflow "ingest-image" on `main`, copy the
+digest from its log into `images.ingest`, and merge that. Every change under `ingest/` needs
+this, not only new packages; until then the nightly runs the old code.
+
+**Starting over:** after a reset the next run loads what is still in `landing`, the last 14
+days. From 2027-01-05 on, older jobs would be gone from V2 for good. Tables that were only
+dropped can be brought back for 30 days (`docs/runbooks/backfill.md`, section 5); after a
+reset they cannot.
 
 Locally: `pytest ingest/tests` (a simulated collector and a lake on disk, no cluster),
-`make lint` for the charts, `make kind-up` for everything on one machine.
+`make lint` for the charts, `make kind-up-no-s3` for the rest on one machine (without a
+lake: the images of its S3 stand-in are gone upstream).
 
 ## Look at the data
 
@@ -83,8 +98,10 @@ namespaces.
   2021 (1,903 files, about 300 GB unpacked) has to be loaded in portions, if it is needed.
 - `ingest.allowUnseenFields` is on while rare JDL fields have not appeared yet. Off again
   when the nightly's log names none (`bootstrap-cyfronet.md`, 8.7).
-- The collector fetches JDL and trace of only part of the jobs. Which ones are missing,
-  and whether that matters for training, has not been looked at.
+- **Details lag behind.** The collector fetches 5 to 6 job descriptions a second, and more
+  jobs than that appear. On the first evening, jobs that had ended five hours before had
+  theirs, the newest almost none, and the queue was growing. What that does to the training
+  data has not been looked at. More collectors: `docs/capacity/`, and ask CERN first.
 - A job that is DONE, removed by retention and then resubmitted keeps DONE.
 - Memory at larger volumes: a review expects `lake.replace_rows` and `lake.Reader` to need
   5 to 6 GB for a full `mon_jdls_parsed` partition that Trino has written as one row group.
@@ -93,6 +110,12 @@ namespaces.
   a nightly, the new primary does not know it: do not start another run by hand then.
 - A nightly and Trino's compaction that commit to the same table at the same moment: one of
   them fails with a conflict. The nightly goes on where it stopped the next time it runs.
-- `tools/extract_training_data.py` has not run against this lake (static keys, no STS).
+- `tools/extract_training_data.py` reads this lake from a pod, not yet from outside.
 - More data is coming, up to five times generation 1: `docs/capacity/` says what fills up
   first. Speed is not a problem today.
+
+## When development ends
+
+The owner decides when V2's data counts. Before that: remove the two commands above that
+destroy it (`RETENTION_DAYS=1`, the reset) from this page, have an alert reach a person,
+restore the control plane once from its snapshot, and give every consumer a key of their own.

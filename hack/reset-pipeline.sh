@@ -51,6 +51,9 @@ fi
 # instead. Cyfronet's real S3 may or may not hit the same gap; per-object
 # delete is slower but safe everywhere, so it stays the only path here
 # rather than special-casing by environment.
+if kubectl -n datalake-orchestration get workflows.argoproj.io -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase}{"\n"}{end}' 2>/dev/null | grep -E '^ingest-.* (Running|Pending)$'; then
+  echo "reset-pipeline: REFUSING while this runs: it would go on writing into what is being deleted"; exit 1
+fi
 INGEST_IMAGE=$(yq -r '.images.ingest' envs/prod/orchestration/values.yaml)
 kubectl -n datalake-orchestration delete pod reset-pipeline --ignore-not-found >/dev/null 2>&1
 # Single-quoted delimiter (fully literal) + sed placeholder substitution --
@@ -167,7 +170,9 @@ spec:
           print("reset-pipeline: OK")
 PODYAML
 phase=""
-for _ in $(seq 1 60); do
+# One file after the other, 60 ms each: an hour is enough for the 50,000 files a bucket
+# should have at most. The pod is not deleted while it still works.
+for _ in $(seq 1 720); do
   phase=$(kubectl -n datalake-orchestration get pod reset-pipeline -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
   { [ "$phase" = "Succeeded" ] || [ "$phase" = "Failed" ]; } && break
   sleep 5

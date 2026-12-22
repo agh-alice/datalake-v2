@@ -31,6 +31,9 @@ spec:
   concurrencyPolicy: Forbid
   workflowSpec:
     serviceAccountName: pipeline-runner
+    {{- with .Values.ingest.nodeSelector }}
+    nodeSelector: {{- toYaml . | nindent 6 }}
+    {{- end }}
     entrypoint: main
     ttlStrategy: {secondsAfterSuccess: 86400, secondsAfterFailure: 604800}
     # Final-review N5: a stuck run-nightly/run-retention pod previously had
@@ -127,6 +130,9 @@ spec:
   concurrencyPolicy: Forbid
   workflowSpec:
     serviceAccountName: pipeline-runner
+    {{- with .Values.ingest.nodeSelector }}
+    nodeSelector: {{- toYaml . | nindent 6 }}
+    {{- end }}
     entrypoint: main
     ttlStrategy: {secondsAfterSuccess: 86400, secondsAfterFailure: 604800}
     # See ingest-nightly's activeDeadlineSeconds comment above.
@@ -169,6 +175,9 @@ spec:
   concurrencyPolicy: Forbid
   workflowSpec:
     serviceAccountName: pipeline-runner
+    {{- with .Values.ingest.nodeSelector }}
+    nodeSelector: {{- toYaml . | nindent 6 }}
+    {{- end }}
     entrypoint: main
     ttlStrategy: {secondsAfterSuccess: 86400, secondsAfterFailure: 604800}
     # Final-review N5 -- see ingest-nightly's activeDeadlineSeconds comment

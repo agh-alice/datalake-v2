@@ -48,29 +48,16 @@ The value is an ISO date or date-time **without a UTC offset**, for example
 zone`, and a value with an offset would be shifted silently, so it is refused.
 
 ```bash
-IMAGE=$(yq -r '.images.ingest' envs/prod/orchestration/values.yaml)
-kubectl -n datalake-orchestration create -o name -f - <<EOF
-apiVersion: argoproj.io/v1alpha1
-kind: Workflow
-metadata: {generateName: ingest-reread-}
-spec:
-  serviceAccountName: pipeline-runner
-  entrypoint: main
-  ttlStrategy: {secondsAfterCompletion: 86400}
-  templates:
-    - name: main
-      container:
-        image: $IMAGE
-        envFrom: [{secretRef: {name: ingest-env}}]
-        env:
-          - {name: INGEST_REREAD_SINCE, value: "2026-12-15"}
-        args: ["run-nightly"]
-EOF
+hack/try-ingest.sh -e INGEST_REREAD_SINCE=2026-12-15 run-nightly
 ```
 
+This runs the source of your checkout: be on the commit that is deployed, unless you mean
+to try another. (A Workflow written by hand also needs the two `AWS_..._CHECKSUM_...`
+variables from `templates/ingest-cronworkflows.yaml`: Cyfronet's S3 refuses uploads
+without them.)
+
 It refuses to start while another nightly or a retention is running (a lock in
-the landing database, released when that run ends, however it ends). Poll and
-read logs the way `hack/run-ingest-once.sh` does.
+the landing database, released when that run ends, however it ends).
 
 Choose the shortest window that covers the problem. JDLs are the slow part:
 about 900 a second (`ingestion-pipeline.md` section 8).
@@ -153,9 +140,10 @@ starting the dual-run window:
 - **Raise `TRINO_MAINTENANCE_RETENTION_THRESHOLD` beforehand** (env var,
   already supported by `maintenance.py`'s `run_trino()` -- see
   `docs/runbooks/ingestion-pipeline.md`'s env-var table) to a value that
-  comfortably covers the comparison window, e.g. `30d`, set on the
-  `ingest-env` Secret/ExternalSecret before the window opens and reverted
-  to `7d` (or unset, since `7d` is the default) after. This keeps
+  comfortably covers the comparison window, e.g. `30d`: as `env` of both steps of
+  `ingest-maintenance` in `templates/ingest-cronworkflows.yaml`, by pull request, before
+  the window opens, and taken out after. Not in the Secret `ingest-env`: External Secrets
+  overwrites what it does not find in the store. This keeps
   maintenance running on its normal schedule while simply expiring less
   aggressively -- preferable to a full pause if the migration window is
   long or its exact end date is uncertain. Note this env var only

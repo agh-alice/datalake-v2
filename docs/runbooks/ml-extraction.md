@@ -37,18 +37,16 @@ That's the whole tool. `--tables` (default
 flag has a sane default except `--catalog-uri` and `--token`, which are
 deployment-specific and always required.
 
-## 2. Interim story: kind/MinIO today, cyfronet at Plan 4 cutover
+## 2. Where it can run today
 
-**This recipe is real and runnable today, but only against the kind dev
-cluster.** There is no production cyfronet deployment yet (Plan 4). Until
-cutover:
+**Only inside the cluster, or through `kubectl port-forward` (section 3).** The production
+lake exists since 2026-12-22, but nothing leads to it from outside: Trino and Lakekeeper
+have no route, and their network policies admit only our own pods. Lakekeeper runs without
+authentication, so it cannot simply be given a route either: whoever reaches it can delete.
+How students on the HPC cluster are to read the lake is an open decision (a login in front of
+Trino and Lakekeeper, or a nightly export as Parquet into a bucket with a read-only key).
+The Slurm example below needs a catalogue address that does not exist yet.
 
-- The catalog/warehouse/data all live on this repo's kind cluster + MinIO,
-  not on any consumer-reachable production endpoint.
-- Getting to the catalog/storage from outside the cluster requires
-  `kubectl port-forward` (section 3) -- something a real off-cluster
-  consumer (a laptop, an Athena SLURM node) will never need to do against
-  cyfronet, where the endpoints are meant to be directly reachable.
 - The `--s3-endpoint`/`--s3-access-key`/`--s3-secret-key` flags (section 3)
   switch the script to an S3 key of its own. On kind that is a workaround for
   names that only resolve inside the cluster. **In production they are required:**
@@ -57,7 +55,8 @@ cutover:
   `us-east-1`. Every consumer then holds a long-lived key; give out a read-only
   one, if Cyfronet offers those, before giving out any.
 
-Update this section with the real `--catalog-uri` when consumers get access.
+Run against the production lake from a pod on 2026-12-22, with static keys: all three
+tables (324,750 jobs, 81,141 traces) in ten seconds, the counts equal to Trino's.
 
 ## 3. Running against kind (dev / this repo's acceptance proof)
 

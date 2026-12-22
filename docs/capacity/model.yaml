@@ -13,7 +13,7 @@ tables:
 # Job events: nearly all are updates of a row that exists. They cost no space in
 # the tables, but every one is written to the change log (WAL).
 events_per_s: {now: 680, v1: 550}
-wal_bytes_per_event: 392       # 286 KB/s measured, less what new rows cause
+wal_bytes_per_event: 600       # 265 to 415 KB/s measured in one evening; this is the upper end. Repeat after a full day
 wal_bytes_per_new_byte: 1.5    # ASSUMED: a new row is logged with its index entries
 
 # The collector's own MonALISA tables: rotated every few hours, so a constant size.
@@ -26,7 +26,8 @@ table_bloat: 1.3               # ASSUMED: space of deleted rows not reused yet
 
 collector:                     # one MLClient
   connections: 43              # highest seen
-  details_per_s: 6             # JDLs a second; one connection to JAliEn is the limit
+  details_per_s: 6             # JDLs a second; one connection to JAliEn is the limit. Fewer than there are
+                               # new jobs: a queue, hours long and growing (evening of 2026-12-22)
   jalien_requests_per_s: 18
 
 limits:                        # not in our charts

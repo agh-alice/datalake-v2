@@ -25,8 +25,8 @@ class Capacity(unittest.TestCase):
         """One table of 1 MB a second, no events."""
         model = {**MODEL, "tables": {"mon_jdls": {"now": 1000, "v1": 1, "bytes": 1000}}, "events_per_s": {"now": 0, "v1": 0},
                  "monalisa_gb": {"now": 0, "v1": 0}}
-        limit = {"disk": 1000, "wal": 136, "connections": 100, "retention_days": 5, "backup_days": 7}
-        f = capacity.forecast(model, limit, {"tables": {"mon_jdls": [1000, 1000.0]}, "events": 0, "monalisa": 0}, True)
+        limit = {"disk": 1000, "wal": 136, "max_wal": 4, "connections": 100, "retention_days": 5, "backup_days": 7}
+        f = capacity.forecast(model, limit, {"tables": {"mon_jdls": [1000, 1000.0], "job_info": [0, 0.0]}, "events": 0, "monalisa": 0}, True)
         self.assertAlmostEqual(f["per_day"], 86.4)
         self.assertAlmostEqual(f["days_without_ingest"], 10)
         self.assertAlmostEqual(f["days_after_ingest_fails"], 10 - 5 * MODEL["table_bloat"])
@@ -54,6 +54,9 @@ class Capacity(unittest.TestCase):
         f = [forecast(), forecast(v1x=3), forecast(v1x=5)]
         self.assertEqual(row("| `landing`, disk for"), [f"{x['tables']:.0f} of {x['room']:.0f} GB" for x in f])
         self.assertEqual(row("| full, after the nightly"), [f"{x['days_after_ingest_fails']:.0f} days" for x in f])
+        self.assertEqual(row("| full, after S3 refuses"), [f"{x['days_after_s3_refuses_backups']:.1f} days" for x in f])
+        self.assertEqual([c.split(",")[0] for c in row("| collectors, as many")], [f"{x['collectors']:.0f}" for x in f])
+        self.assertEqual(row("| collectors, details of every"), [f"{x['collectors_for_all']:.0f}" for x in f])
         self.assertEqual(row("| `landing`, connections"), [f"{x['connections']:.0f}" for x in f])
         self.assertEqual(row("| S3, files in the backup"), [f"{round(x['backup_objects'], -3):,.0f}" for x in f])
         self.assertIn(f"full after about {round(forecast(ingest=False)['days_without_ingest'], -1):.0f} days", text)

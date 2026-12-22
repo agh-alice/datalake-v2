@@ -52,6 +52,8 @@ class IngestGate(unittest.TestCase):
             for workflow in r.of_kind(r.render_env(env, "orchestration"), "CronWorkflow"):
                 if workflow["metadata"]["name"] not in CRON_NAMES:
                     continue
+                if env == "prod":
+                    self.assertEqual(workflow["spec"]["workflowSpec"]["nodeSelector"], {"pool": "workers"})
                 for template in workflow["spec"]["workflowSpec"]["templates"]:
                     if step := template.get("container"):
                         self.assertIn("ephemeral-storage", step["resources"]["limits"], (env, template["name"]))

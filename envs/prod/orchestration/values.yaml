@@ -235,6 +235,9 @@ ingest:
     sitesonar: 21600
     maintenance: 3600
   retentionDays: "14"
+  # Only on the worker nodes: Trino's node and the control plane have no taint, and
+  # less free disk than one step may use.
+  nodeSelector: {pool: workers}
   # CPU + memory requests/limits per DAG step (templates/ingest-cronworkflows.yaml).
   # Measured 2026-12-22 with rows of production's size (docs/runbooks/
   # ingestion-pipeline.md, section 8):
