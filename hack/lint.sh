@@ -13,6 +13,18 @@ KC_FLAGS=(-strict -ignore-missing-schemas -summary
 # of those two, every time (a fresh clone/CI runner has no charts/ dir at
 # all).
 TIERS=(storage compute orchestration)
+# 2026-12-22 finding: the lint workflow has failed on every run since August
+# with `Error: no repository definition for https://lakekeeper.github.io/...
+# Please add the missing repos via 'helm repo add'` -- helm refuses
+# `dependency build` for a Chart.yaml `repository:` URL it has no definition
+# for, and a fresh CI runner (or a fresh machine) has none. This script
+# worked locally only because the repos had been added by hand once. Add
+# every dependency repository URL, derived from the Chart.yaml files, so the
+# gate needs no manual setup and cannot drift from them. Idempotent.
+while IFS= read -r url; do
+  [ -z "$url" ] && continue
+  helm repo add "datalake-lint-$(printf '%s' "$url" | cksum | cut -d' ' -f1)" "$url" --force-update >/dev/null
+done < <(grep -h '^[[:space:]]*repository:' envs/prod/*/Chart.yaml | sed -e 's/^[[:space:]]*repository:[[:space:]]*//' -e "s/[\"']//g" | sort -u)
 for tier in "${TIERS[@]}"; do
   chart_dir="envs/prod/$tier"
   if [ -f "$chart_dir/Chart.lock" ]; then
