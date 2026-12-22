@@ -82,12 +82,14 @@ Where transaction ids can mislead, and what covers it:
     contents before it deletes. Rows it has refused for REREAD_GRACE_DAYS are
     read again by every nightly, so a miss repairs itself.
 
-A failover can also leave PostgreSQL BEHIND the lake: `_keep_what_the_lake_knows`.
+A crash or a failover can also leave PostgreSQL BEHIND the lake:
+`lake_status_stands`, `_keep_what_the_lake_knows`.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
 import sys
@@ -137,13 +139,45 @@ REREAD_GRACE_DAYS = 2
 # marking it fetched inserts it again. The last copy is what the collector
 # knew last; it is also what the consumer's own `drop_duplicates(keep="last")`
 # picks, and what the upsert does when the copies arrive on different nights.
-# Order of writing is the age of the writing transaction, then the position in
-# the table for rows of one transaction (position alone is not enough: space
-# freed by retention is reused). A negative age is a row from more than 2^31
-# transactions ago. Used by retention.py too: both must pick the same row.
-NEWEST_JDL_FIRST = (
-    "CASE WHEN age(mon_jdls.xmin) < 0 THEN 2147483647 ELSE age(mon_jdls.xmin) END, mon_jdls.ctid DESC"
+# `seq` is a column of ours, numbered by PostgreSQL (tests/fixtures/
+# collector_schema.sql). Neither `xmin` nor the position in the table would do:
+# transaction ids wrap after 2^31, about 47 days of traffic, and rows held back
+# by retention, or written while ingest is off, get older than that; and space
+# freed by retention is used again. Used by retention.py too: both must pick the
+# same row.
+NEWEST_JDL_FIRST = "mon_jdls.seq DESC"
+NO_SEQ = (
+    "alice-ingest: mon_jdls has no column seq, so the last of several JDLs of a job cannot be told. "
+    "The collector's schema step adds it (envs/prod/orchestration/templates/mlclient.yaml): "
+    "ALTER TABLE mon_jdls ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY"
 )
+
+# JAliEn's own list: alien.taskQueue.JobStatus.finalStates(), the range DONE to
+# KILLED of that enum (alisw/jalien, commit a28e0251 of 2026-04-29). ZOMBIE is
+# not in it.
+FINAL_STATUSES = frozenset(
+    "DONE DONE_WARN ERROR_A ERROR_I ERROR_E ERROR_IB ERROR_S ERROR_SV ERROR_V ERROR_VN ERROR_VT ERROR_EW "
+    "ERROR_W ERROR_SPLT ERROR_VER FAULTY INCORRECT EXPIRED KILLED".split()
+)
+
+
+def lake_status_stands(status, last_update, lake_status, lake_last_update) -> bool:
+    """Whether the lake's status of a job is worth more than PostgreSQL's, which
+    is not always the last word: after a crash or a failover it can have an
+    older version of a row that the lake has already loaded, and a job whose
+    rows retention has deleted starts again with an empty one.
+
+    - PostgreSQL has none.
+    - The lake has DONE. The collector asks about a job until it is DONE, and
+      never again. So whatever else PostgreSQL says, it is not news.
+    - The lake has another final status, PostgreSQL one that is not final, and no
+      later event. A job that really runs again sends events.
+    """
+    if status is None or lake_status == "DONE":
+        return True
+    if lake_status not in FINAL_STATUSES or status in FINAL_STATUSES:
+        return False
+    return last_update is None or (lake_last_update is not None and last_update <= lake_last_update)
 
 
 def _now() -> datetime:
@@ -296,28 +330,25 @@ def _job_active_since(table: str, moment: datetime) -> str:
     )
 
 
-def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[str, str]) -> tuple[str | None, str]:
-    """Two SQL conditions (module docstring): the rows this nightly has to read,
-    None for all of them; and, among those, the rows that are certainly NEWER
-    than what the last load has put into the lake."""
+def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[str, str]) -> str | None:
+    """SQL condition for the rows this nightly has to read (module docstring);
+    None for all of them."""
     if position is None:
-        return None, "FALSE"
+        return None
     if position["system"] != current.system:
         logger.warning("%s: this is not the database of the last load, reading the whole table", table)
-        return None, "FALSE"
+        return None
 
-    conditions, newer = [], "FALSE"
+    conditions = []
     distance = current.next - position["xid"]
     # age() is a 32-bit distance: beyond that it says nothing any more.
     if comparable := 0 <= distance < 2**31 - XID_SAFETY_MARGIN:
         conditions.append(_written_since(table, position["xid"] - XID_SAFETY_MARGIN))
-    if comparable and position["timeline"] == current.timeline:
-        newer = _written_since(table, position["xid"])
-    else:
+    if not comparable or position["timeline"] != current.timeline:
         since = datetime.fromisoformat(position["at"]) - timedelta(days=CATCH_UP_DAYS)
         logger.warning(
-            "%s: the landing database has been failed over or restored since the last load "
-            "(timeline %s, now %s), reading every job active since %s again",
+            "%s: transaction ids do not tell what was written since the last load (failover, restore or "
+            "a very long pause; timeline %s, now %s), reading every job active since %s again",
             table,
             position["timeline"],
             current.timeline,
@@ -331,10 +362,10 @@ def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[st
     conditions.append(f"NOT {_job_active_since(table, overdue)}")
     if since := _reread_since(env):
         conditions.append(_job_active_since(table, since))
-    return " OR ".join(conditions), newer
+    return " OR ".join(conditions)
 
 
-def _changed_rows(env: Mapping[str, str], shape=lambda query, table, newer: query):
+def _changed_rows(env: Mapping[str, str], shape=lambda query, table: query):
     """dlt `query_adapter_callback`: select what a nightly has to read (module
     docstring) and note the position for the next one. `shape` is the table's
     own adjustment of the query."""
@@ -346,7 +377,7 @@ def _changed_rows(env: Mapping[str, str], shape=lambda query, table, newer: quer
             # read twice rather than never.
             current = conn.execute(_POSITION_SQL).one()
         state = dlt.current.resource_state()
-        wanted, newer = _rows_to_read(table.name, state.get("landing_position"), current, env)
+        wanted = _rows_to_read(table.name, state.get("landing_position"), current, env)
         if wanted is not None:
             query = query.where(sa.text(f"({wanted})"))
         state["landing_position"] = {
@@ -355,76 +386,62 @@ def _changed_rows(env: Mapping[str, str], shape=lambda query, table, newer: quer
             "xid": current.oldest_running,
             "at": at.isoformat(),
         }
-        return shape(query, table, newer)
+        return shape(query, table)
 
     return adapt
 
 
-# job_info only: a helper column between the query and _keep_what_the_lake_knows.
-_NEWER = "newer_than_the_last_load"
-
-
-def _mark_newer_rows(query, table, newer: str):
-    return query.add_columns(sa.literal_column(f"({newer})").label(_NEWER))
-
-
 def _keep_what_the_lake_knows(env: Mapping[str, str]):
-    """Map over job_info batches: PostgreSQL's row is not always the last word.
+    """Map over job_info batches: PostgreSQL's row is not always the last word
+    (`lake_status_stands`). Three things only ever move forward in the lake:
 
-    NOT FETCHED YET. A job that sends an event after retention has removed its
-    rows gets a new, bare row: no status, no submit time, both flags false. The
-    collector then asks for the status again, and gets no answer if the job is
-    no longer known. Upserted as it is, that row would turn a DONE job into one
-    without a status, for good, since the lake has the only other copy. So where
-    such a column is still empty here and filled in the lake, the lake's value
-    stays.
-
-    LOST AGAIN. After a failover PostgreSQL can have an older version of a row
-    than the lake: the update was loaded, then lost with the old primary. The
-    collector does not repeat it when the job is more than a day old. A row that
-    may be such a leftover (it is not known to be newer than the last load, and
-    its last_update is not later than the lake's) does not take the lake's
-    last_update back, nor a DONE: the collector never asks again about a job it
-    has seen DONE, so nothing it writes can replace one with something else. For
-    another status there is no telling which of the two is later, and
-    PostgreSQL's is taken.
+    - the status, by the rule of that function;
+    - `last_update`, which never goes back;
+    - what the collector has fetched: the submit time and the two flags stay
+      when PostgreSQL's row does not have them (yet).
     """
-    empty = {"status": None, "job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
+    empty = {"job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
 
     def fill(batch):
         import pyarrow as pa
 
         from alice_ingest import retention
 
-        newer = batch.column(_NEWER).to_pylist()
-        batch = batch.drop_columns([_NEWER])
-        columns = {name: batch.column(name).to_pylist() for name in ("job_id", "last_update", *empty)}
+        lake = retention.open_lake_table(retention.load_iceberg_catalog(env), f"{DATASET_NAME}.job_info")
+        if lake is None or not batch.num_rows:
+            return batch
+        columns = {name: batch.column(name).to_pylist() for name in ("job_id", "status", "last_update", *empty)}
+        rows = range(batch.num_rows)
+
+        # The lake cannot know more about a job that is DONE, complete, and has
+        # had an event later than any in the lake: most jobs of a night.
+        latest = retention.upper_bound(lake, "last_update")
         doubtful = [
             i
-            for i in range(batch.num_rows)
-            if not newer[i] or any(columns[name][i] in (None, blank) for name, blank in empty.items())
+            for i in rows
+            if columns["status"][i] != "DONE"
+            or any(columns[name][i] in (None, blank) for name, blank in empty.items())
+            or latest is None
+            or columns["last_update"][i] is None
+            or columns["last_update"][i] <= latest
         ]
-        if not doubtful:
-            return batch
-        served = retention.read_lake_rows(
-            retention.open_lake_table(retention.load_iceberg_catalog(env), f"{DATASET_NAME}.job_info"),
-            [columns["job_id"][i] for i in doubtful],
-            tuple(columns),
-        )
-        known = {row["job_id"]: row for row in served}
+        known = {
+            row["job_id"]: row
+            for row in retention.read_lake_rows(lake, [columns["job_id"][i] for i in doubtful], tuple(columns))
+        }
         for i in doubtful:
             row = known.get(columns["job_id"][i])
             if row is None:
                 continue
+            ours, theirs = columns["last_update"][i], row["last_update"]
+            if lake_status_stands(columns["status"][i], ours, row["status"], theirs):
+                columns["status"][i] = row["status"]
+            if theirs is not None and (ours is None or ours < theirs):
+                columns["last_update"][i] = theirs
             for name, blank in empty.items():
                 if row[name] is not None and columns[name][i] in (None, blank):
                     columns[name][i] = row[name]
-            ours, theirs = columns["last_update"][i], row["last_update"]
-            if not newer[i] and ours is not None and theirs is not None and ours <= theirs:
-                columns["last_update"][i] = theirs
-                if row["status"] == "DONE":
-                    columns["status"][i] = "DONE"
-        for name in ("last_update", *empty):
+        for name in ("status", "last_update", *empty):
             position = batch.schema.get_field_index(name)
             field = batch.schema.field(position)
             batch = batch.set_column(position, field, pa.array(columns[name], type=field.type))
@@ -433,7 +450,7 @@ def _keep_what_the_lake_knows(env: Mapping[str, str]):
     return fill
 
 
-def _storable_numbers(query, table, newer: str):
+def _storable_numbers(query, table):
     """trace's two `decimal` columns land as decimal(38, 10). One value that
     does not fit (NaN, Infinity, 19 or more digits before the point) makes the
     reader fail, and with it every nightly from then on. Such a value becomes
@@ -453,7 +470,7 @@ def _storable_numbers(query, table, newer: str):
     )
 
 
-def _last_copy_per_job(query, table, newer: str):
+def _last_copy_per_job(query, table):
     """One JDL per job, the one written last (NEWEST_JDL_FIRST). Two rows of one
     job in a batch abort the Iceberg upsert, every night, until someone cleans
     the table."""
@@ -463,6 +480,14 @@ def _last_copy_per_job(query, table, newer: str):
     # frozen schema contract.
     dlt.current.source_schema().remove_type_detection("iso_timestamp")
     return query.distinct(table.c.job_id).order_by(table.c.job_id, sa.text(NEWEST_JDL_FIRST))
+
+
+def _hide_seq(table) -> None:
+    """dlt `table_adapter_callback`: `seq` orders the JDLs (NEWEST_JDL_FIRST) and
+    is of no use to anybody else, so it is not loaded."""
+    if "seq" not in table.c:
+        raise SystemExit(NO_SEQ)
+    table._columns.remove(table.c.seq)  # as dlt's own default_table_adapter does
 
 
 _UPSERT_HINTS = dict(
@@ -480,7 +505,7 @@ def build_job_info_source(pg_url: str, env: Mapping[str, str] | None = None):
         credentials=pg_url,
         backend="connectorx",
         chunk_size=100_000,
-        query_adapter_callback=_changed_rows(env, _mark_newer_rows),
+        query_adapter_callback=_changed_rows(env),
     ).with_resources("job_info")
     source.job_info.add_map(_keep_what_the_lake_knows(env))
     source.job_info.apply_hints(**_UPSERT_HINTS)
@@ -531,6 +556,7 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None):
         table="mon_jdls",
         backend="sqlalchemy",
         chunk_size=20_000,
+        table_adapter_callback=_hide_seq,
         query_adapter_callback=_changed_rows(env, _last_copy_per_job),
     )
     resource.add_map(parse_jdl)
@@ -598,11 +624,43 @@ def _allow_updates_after_new_columns() -> None:
     dlt_pyiceberg.merge_iceberg_table = merge_iceberg_table
 
 
+# Any number, as long as nothing else on the landing database uses it.
+_LOCK_KEY = 0x616C696365  # "alice"
+
+
+@contextlib.contextmanager
+def exclusive_run(pg_url: str):
+    """One nightly or retention at a time, also when one is started by hand: two
+    nightlies would both insert a new job into the lake, which has no unique
+    key, and retention would then hold it back as ambiguous for ever.
+
+    A PostgreSQL session lock, so it ends with the process, however it ends. The
+    keepalives are for a node that disappears: without them the server would
+    keep the dead session, and the lock, for two hours. (After a failover the
+    new primary knows nothing of the lock. The run that held it has lost its
+    connections, too.)"""
+    import psycopg2
+
+    keepalives = "-c tcp_keepalives_idle=60 -c tcp_keepalives_interval=15 -c tcp_keepalives_count=4"
+    with contextlib.closing(psycopg2.connect(pg_url, options=keepalives)) as conn:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (_LOCK_KEY,))
+            if not cur.fetchone()[0]:
+                raise SystemExit("alice-ingest: another nightly or retention is running on this landing database")
+        yield
+
+
 def run_nightly(env: Mapping[str, str] | None = None) -> int:
     env = env if env is not None else os.environ
     _check_required_env(env)
     configure_dlt(env)
     _allow_updates_after_new_columns()
+    with exclusive_run(env["PG_URL"]):
+        return _load_all_tables(env)
+
+
+def _load_all_tables(env: Mapping[str, str]) -> int:
     pg_url = env["PG_URL"]
 
     pipeline = dlt.pipeline(
@@ -610,6 +668,9 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
         destination="filesystem",
         dataset_name=DATASET_NAME,
     )
+
+    # Built first: it refuses a mon_jdls without `seq` before anything is loaded.
+    mon_jdls_resource = build_mon_jdls_resource(pg_url, env)
 
     job_info_source = build_job_info_source(pg_url, env)
     load_info = pipeline.run(job_info_source)
@@ -619,7 +680,6 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
     load_info = pipeline.run(trace_source)
     print(load_info)
 
-    mon_jdls_resource = build_mon_jdls_resource(pg_url, env)
     load_info = pipeline.run(mon_jdls_resource)
     print(load_info)
 

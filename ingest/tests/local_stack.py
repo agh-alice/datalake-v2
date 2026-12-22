@@ -86,6 +86,37 @@ class PostgresServer:
             "-X", "stream", "-c", "fast", "--no-sync",
         )  # fmt: skip
 
+    def crash(self) -> None:
+        """The server dies and comes back without everything it has written since
+        `copy_to_replica`: what `synchronous_commit = off` allows (there, the
+        last fraction of a second). Same system identifier, SAME timeline, and
+        the transaction ids are used again."""
+        self.stop()
+        self.data = self.replica
+        self._serve()
+
+    def advance_transactions(self, by: int) -> None:
+        """Move the transaction counter as `by` transactions would (at most
+        about 2^31 at a time, as in production everything has to be frozen
+        first)."""
+
+        def run(sql, dbname="postgres"):
+            with contextlib.closing(self.connect(dbname, "postgres")) as conn:
+                cur = conn.cursor()
+                cur.execute(sql)
+                return cur.fetchall() if cur.description else None
+
+        run("UPDATE pg_database SET datallowconn = true")
+        for (dbname,) in run("SELECT datname FROM pg_database"):
+            run("VACUUM FREEZE", dbname)
+        ((now,),) = run("SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint")
+        self._run("pg_ctl", "-D", self.data, "-m", "fast", "stop")
+        per_segment = 32 * 32768  # transactions in one file of pg_xact
+        epoch, xid = divmod((now + by) // per_segment * per_segment, 2**32)
+        (self.data / "pg_xact" / f"{xid // per_segment:04X}").write_bytes(b"\0" * 32 * 8192)
+        self._run("pg_resetwal", "-f", "-x", str(max(xid, 3)), "-e", str(epoch), "-D", self.data)
+        self._serve()
+
     def fail_over(self) -> None:
         """The primary dies and the replica is promoted: a real promotion, so
         the system identifier stays, the timeline changes, everything written

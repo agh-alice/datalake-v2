@@ -64,6 +64,7 @@ signal, datalake-alerts.yaml), else 0.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from dataclasses import dataclass
@@ -71,12 +72,15 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Iterator, Mapping, Protocol, Sequence
 
-from alice_ingest.jdl import decode_jdl, values_by_column
+from alice_ingest.jdl import UNPARSEABLE, decode_jdl, needs_text, values_by_column
 from alice_ingest.pipeline import (
     DEFAULT_RETENTION_DAYS,
     NEWEST_JDL_FIRST,
+    NO_SEQ,
     _require_env,
+    exclusive_run,
     iceberg_catalog_properties,
+    lake_status_stands,
 )
 
 logger = logging.getLogger(__name__)
@@ -185,8 +189,8 @@ PLAUSIBLE_MIN = datetime(2020, 1, 1, tzinfo=timezone.utc)
 PLAUSIBLE_MAX = datetime(2035, 1, 1, tzinfo=timezone.utc)
 
 # From here on, implausible timestamps are not single bad rows but a change of
-# unit. That shows in every new trace, which is about 7% of the table after one
-# day of the 14 kept. Before that each such row is held back by itself.
+# unit. That shows in every new trace, which is about 7% of the young ones after
+# one day of the 14 kept. Before that each such row is held back by itself.
 IMPLAUSIBLE_ROWS = 10
 IMPLAUSIBLE_SHARE = 0.05
 
@@ -205,20 +209,23 @@ _TRACE_PLAUSIBILITY_SQL = (
     "min(at) FILTER (WHERE bad), max(at) FILTER (WHERE bad) "
     "FROM (SELECT laststatuschangetimestamp AS at, laststatuschangetimestamp < %(plausible_from)s "
     "OR laststatuschangetimestamp >= %(implausible_from)s AS bad "
-    "FROM trace WHERE laststatuschangetimestamp IS NOT NULL) t"
+    "FROM trace JOIN job_info USING (job_id) "
+    "WHERE laststatuschangetimestamp IS NOT NULL AND last_update >= %(naive)s) t"
 )
 
 
-def check_trace_plausibility(conn) -> None:
+def check_trace_plausibility(conn, cutoffs: Mapping[str, datetime]) -> None:
     """Plausibility guard (review Fix 1c), before ANY delete runs: when many
-    traces, of old jobs or young ones, have a timestamp that cannot be one, the
-    ages computed from the others cannot be trusted either. Aborts loudly."""
+    traces have a timestamp that cannot be one, the ages computed from the others
+    cannot be trusted either. Aborts loudly. Looks at the jobs that are not old:
+    a change of unit shows there first, and the old jobs that are held back, for
+    this reason among others, cannot add up to an abort over the months."""
     with conn.cursor() as cur:
-        cur.execute(_TRACE_PLAUSIBILITY_SQL, _PLAUSIBLE)
+        cur.execute(_TRACE_PLAUSIBILITY_SQL, _bounds(cutoffs))
         count, bad, lowest, highest = cur.fetchone()
     if bad >= IMPLAUSIBLE_ROWS and bad >= IMPLAUSIBLE_SHARE * count:
         raise RetentionAbortError(
-            f"RETENTION ABORT: implausible trace timestamps in {bad} of {count} rows "
+            f"RETENTION ABORT: implausible trace timestamps in {bad} of {count} rows of recent jobs "
             f"(from {lowest} to {highest}; expected epoch milliseconds between "
             f"{PLAUSIBLE_MIN:%Y-%m-%d} and {PLAUSIBLE_MAX:%Y-%m-%d}) -- refusing to delete "
             f"anything. This "
@@ -277,6 +284,19 @@ def read_lake_rows(table, job_ids: Sequence[int], columns: Sequence[str] = ("*",
             yield from batch.to_pylist()
 
 
+def upper_bound(table, column: str):
+    """A value that nothing in this column exceeds, from the table's metadata,
+    without reading any data; None when the metadata does not say."""
+    from pyiceberg.conversions import from_bytes
+
+    field = table.schema().find_field(column)
+    bounds = [task.file.upper_bounds.get(field.field_id) for task in table.scan().plan_files()]
+    if not bounds or None in bounds:
+        return None
+    micros = max(from_bytes(field.field_type, bound) for bound in bounds)
+    return datetime(1970, 1, 1) + timedelta(microseconds=micros)
+
+
 class IcebergLake:
     """Production `Lake`: a live pyiceberg catalog. Each table is opened once,
     so a pass sees one state of it: the one the nightly has just left."""
@@ -317,7 +337,7 @@ def _same(landing, lake) -> bool:
         # decimal(38, 10) in the lake: pipeline.py, _storable_numbers
         if landing.is_nan():
             return lake is None
-        if lake is None or not landing.is_finite() or abs(landing) > Decimal("1e18"):
+        if not isinstance(lake, Decimal) or not landing.is_finite() or abs(landing) > Decimal("1e18"):
             return False
         with localcontext() as context:
             context.prec = 60
@@ -326,22 +346,19 @@ def _same(landing, lake) -> bool:
 
 
 def job_info_differences(landing: Mapping, lake: Mapping) -> list[str]:
-    """Every column equal, except where the lake is known to know more
-    (pipeline.py, `_keep_what_the_lake_knows`):
-
-    - what the collector has not fetched yet (NULL, or a false flag) says
-      nothing the lake could be missing;
-    - after a failover PostgreSQL's row can be an older one: an earlier
-      last_update, and another status where the lake has DONE. Only while the
-      last_update here is not later than the lake's."""
-    empty = {"status": None, "job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
+    """Every column equal, except where the lake is right to say something else,
+    by the rules it was written with (pipeline.py, `_keep_what_the_lake_knows`):
+    its status, where that stands; a later last_update; and what the collector
+    has not fetched for this row (NULL, or a false flag)."""
+    empty = {"job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
     ours, theirs = landing["last_update"], lake.get("last_update")
-    behind = ours is not None and theirs is not None and ours <= theirs
 
     def covered(name, value) -> bool:
         if name in empty and (value is None or value == empty[name]):
             return True
-        if behind and (name == "last_update" or (name == "status" and lake.get("status") == "DONE")):
+        if name == "status" and lake_status_stands(value, ours, lake.get("status"), theirs):
+            return True
+        if name == "last_update" and ours is not None and theirs is not None and ours < theirs:
             return True
         return _same(value, lake.get(name))
 
@@ -359,26 +376,25 @@ def jdl_differences(landing: Mapping, lake: Mapping) -> list[str]:
     not from parse_jdl's output, so that a mistake there does not confirm
     itself. Compared as text, the way the lake serves every field: `true` is
     not `1`, 1 is not 1.0, and NaN is NaN."""
-    if landing["lpmjobtypeid"] != lake.get("lpmjobtypeid"):
-        return ["lpmjobtypeid"]
     raw = landing["full_jdl"]
-    if raw is not None and lake.get("full_jdl_raw") == raw:
-        return []  # the original text itself is there
     try:
         document, complete = decode_jdl(raw)
-    except (ValueError, TypeError):
-        return ["full_jdl_raw"]
-    if not complete:
-        return ["full_jdl_raw"]
-    if lake.get("jdl_parse_ok") is not True:
-        return ["jdl_parse_ok"]
-    wanted = values_by_column(document)
-    served = {name: value for name, value in lake.items() if name.startswith("jdl__")}
-    return sorted(
-        name
-        for name in set(served) | set(wanted)
-        if (wanted.get(name) or [None]) != [served.get(name)]
-    )
+        parses, wanted, text = True, values_by_column(document), raw if needs_text(document, complete) else None
+    except UNPARSEABLE:
+        parses, wanted, text = False, {}, raw
+
+    differences = []
+    if not _same(landing["lpmjobtypeid"], lake.get("lpmjobtypeid")):
+        differences.append("lpmjobtypeid")
+    if lake.get("jdl_parse_ok") is not parses:
+        differences.append("jdl_parse_ok")
+    if not _same(text, lake.get("full_jdl_raw")):
+        differences.append("full_jdl_raw")
+    for name in sorted({name for name in lake if name.startswith("jdl__")} | set(wanted)):
+        # Of several values for one column any one will do: the text has them all.
+        if not any(_same(value, lake.get(name)) for value in wanted.get(name, [None])):
+            differences.append(name)
+    return differences
 
 
 _DIFFERENCES = {
@@ -467,6 +483,10 @@ def _no_longer_old(landing: Mapping[str, Mapping[int, list[dict]]], cutoffs: Map
 
 def retain_batch(conn, lake: Lake, job_ids: list[int], cutoffs: Mapping[str, datetime]) -> dict[str, TableResult]:
     """Rules 2 and 3 for up to BATCH_SIZE old jobs."""
+    with conn.cursor() as cur:
+        # All three tables as of one moment: a job that comes back in between
+        # would otherwise look old, with a JDL that the lake does not have.
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
     landing = {table: _landing_rows(conn, table, job_ids) for table in LANDING_TABLES}
     conn.commit()  # no transaction stays open while the lake is read
     for job_id in _no_longer_old(landing, cutoffs):
@@ -547,7 +567,7 @@ def _log_superseded_jdls(landing: Mapping[int, list[dict]], unverified: Mapping[
 
 def run_retention_pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dict[str, TableResult]:
     """The whole rule (module docstring) for every old job."""
-    check_trace_plausibility(conn)
+    check_trace_plausibility(conn, cutoffs)
     job_ids = select_old_job_ids(conn, cutoffs)
     conn.commit()
     totals = {table: TableResult(kept=0, deleted=0, unverified=0) for table in LANDING_TABLES}
@@ -568,6 +588,16 @@ def exit_code(total: TableResult) -> int:
     return 0 if total.unverified == 0 else 1
 
 
+def _require_seq(conn) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM pg_attribute WHERE attrelid = 'mon_jdls'::regclass AND attname = 'seq' AND NOT attisdropped"
+        )
+        if cur.fetchone() is None:
+            raise SystemExit(NO_SEQ)
+    conn.commit()
+
+
 def run(env: Mapping[str, str] | None = None) -> int:
     """Entry point wired from pipeline.py's `run_retention` CLI command."""
     env = env if env is not None else os.environ
@@ -580,8 +610,8 @@ def run(env: Mapping[str, str] | None = None) -> int:
     pg_url = _require_env(env, "PG_URL")
     lake = IcebergLake(load_iceberg_catalog(env))
 
-    conn = psycopg2.connect(pg_url)
-    try:
+    with exclusive_run(pg_url), contextlib.closing(psycopg2.connect(pg_url)) as conn:
+        _require_seq(conn)
         try:
             results = run_retention_pass(conn, lake, cutoffs)
         except RetentionAbortError as exc:
@@ -590,8 +620,6 @@ def run(env: Mapping[str, str] | None = None) -> int:
             # exit non-zero instead of the normal RETENTION summary line.
             print(str(exc))
             return 1
-    finally:
-        conn.close()
 
     total = TableResult(kept=0, deleted=0, unverified=0)
     for table in LANDING_TABLES:

@@ -44,17 +44,18 @@ def test_nothing_is_lost(landing, lake, monkeypatch):
             retention_days=4,
             per_day=6,
             failover=5,
+            crash=10,
             busy=9,
             skipped={3},
-            killed={4: ("commit", 1), 6: ("record", 2), 8: ("commit", 3)},
+            killed={4: ("commit", 1), 6: ("record", 2), 8: ("commit", 3), 10: ("record", 1)},
             killed_retention={7: 2},
         )
     )
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("seed, margin, failover", [(2, 0, 10), (3, 500, 20)])
-def test_nothing_is_lost_in_24_days(landing, lake, monkeypatch, seed, margin, failover):
+@pytest.mark.parametrize("seed, margin, failover, crash", [(2, 0, 10, 20), (3, 500, 20, 9)])
+def test_nothing_is_lost_in_24_days(landing, lake, monkeypatch, seed, margin, failover, crash):
     # A margin (pipeline.py) makes every nightly read some rows a second time.
     monkeypatch.setattr(pipeline, "XID_SAFETY_MARGIN", margin)
     check(
@@ -67,6 +68,7 @@ def test_nothing_is_lost_in_24_days(landing, lake, monkeypatch, seed, margin, fa
             retention_days=14,
             per_day=25,
             failover=failover,
+            crash=crash,
             busy=18,
             skipped={4, 16, 17},
             killed={6: ("commit", 1), 9: ("record", 2), 12: ("commit", 3), 19: ("commit", 2), 21: ("record", 3)},

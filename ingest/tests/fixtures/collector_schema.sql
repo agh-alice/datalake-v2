@@ -1,4 +1,5 @@
--- The landing tables exactly as the MLClient collector creates them.
+-- The landing tables exactly as the MLClient collector creates them, plus the
+-- one column we add (at the end).
 --
 -- Source: the CREATE TABLE statements inside the collector image, read from the
 -- running container on 2026-12-22. Do not "tidy" this file: its only job is to
@@ -47,3 +48,9 @@ CREATE TABLE IF NOT EXISTS trace (
   site text,
   lastStatusChangeTimestamp bigint
 );
+
+-- OURS, not the collector's: the chart's `schema` step adds it. The order in
+-- which JDLs were written; the table has no key and no timestamp. The collector
+-- names the columns it inserts, so it does not notice. Never loaded into the
+-- lake.
+ALTER TABLE mon_jdls ADD COLUMN IF NOT EXISTS seq bigint GENERATED ALWAYS AS IDENTITY;

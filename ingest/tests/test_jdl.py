@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from alice_ingest.jdl import parse_jdl
+from alice_ingest.contract_columns import MON_JDLS_PARSED_COLUMNS
+from alice_ingest.jdl import column_name, parse_jdl
 
 FIXTURES = json.loads(
     (Path(__file__).parent / "fixtures" / "jdl_samples.json").read_text()
@@ -109,7 +110,7 @@ class TestParseJdlExplicitCases:
 class TestParseJdlNeverRaisesOnWrongInputType:
     """External review (v0.4.1 low-severity fix): `full_jdl` is popped from a
     driver-supplied row dict with no type contract enforced upstream. Before
-    this fix, `_decode_jdl_object`'s `json.loads(raw)` raised `TypeError` --
+    this fix, `decode_jdl`'s `json.loads(raw)` raised `TypeError` --
     not `ValueError`/`JSONDecodeError` -- for anything that isn't str/bytes/
     bytearray (a dict, list, int, bool, ...), and `parse_jdl`'s except tuple
     only listed `(ValueError, json.JSONDecodeError)`, so that `TypeError`
@@ -162,24 +163,25 @@ class TestParseJdlNeverRaisesOnWrongInputType:
         assert result["jdl_parse_ok"] is True
         assert result["jdl"] == {"TTL": "3600", "LPMPassName": "pass1"}
 
-    def test_already_decoded_dict_is_preserved_raw_and_flagged_not_raised(self):
+    def test_already_decoded_dict_is_preserved_as_text_and_flagged_not_raised(self):
         raw = {"TTL": "3600", "LPMPassName": "pass1"}
         record = {"job_id": 101, "full_jdl": raw}
 
         result = parse_jdl(record)
 
         assert result["jdl_parse_ok"] is False
-        assert result["full_jdl_raw"] == raw  # original object preserved, not stringified
+        # as text: the column is text, and anything else aborts the whole load
+        assert result["full_jdl_raw"] == "{'TTL': '3600', 'LPMPassName': 'pass1'}"
         assert "jdl" not in result
 
-    def test_already_decoded_list_is_preserved_raw_and_flagged_not_raised(self):
+    def test_already_decoded_list_is_preserved_as_text_and_flagged_not_raised(self):
         raw = ["TTL", "3600"]
         record = {"job_id": 102, "full_jdl": raw}
 
         result = parse_jdl(record)
 
         assert result["jdl_parse_ok"] is False
-        assert result["full_jdl_raw"] == raw
+        assert result["full_jdl_raw"] == "['TTL', '3600']"
         assert "jdl" not in result
 
 
@@ -474,3 +476,27 @@ class TestParseJdlValueCanonicalization:
         result = parse_jdl(record)
 
         assert result["jdl"]["Comment"] == '["süß"]'
+
+
+def test_column_names_are_the_ones_dlt_makes(tmp_path):
+    """retention.py looks a field up in the lake by `column_name`. If dlt called
+    the column something else, that job could never be verified or deleted."""
+    import dlt
+
+    keys = ["TTL", "LPMPassName", "a__b", "__", "___", "a___b", "__a", "a__", "_a", "a_", "a__b__c", "A__B", "!!!", "ä"]
+    keys += ["--", "x@y", "_dlt_id", "a b", "1a", "", " ", "a\nb", "{}", "\u2028", "x" * 300, *MON_JDLS_PARSED_COLUMNS]
+    pipeline = dlt.pipeline(
+        "column_names", pipelines_dir=str(tmp_path), destination=dlt.destinations.filesystem(str(tmp_path)), dataset_name="d"
+    )
+    resources = []
+    for i, key in enumerate(keys):
+        resource = dlt.resource([{"jdl": {key: "value"}}], name=f"t{i}")
+        resource.max_table_nesting = 1
+        resources.append(resource)
+    pipeline.extract(resources)
+    pipeline.normalize()
+    made = {
+        key: [name for name in pipeline.default_schema.tables[f"t{i}"]["columns"] if name.startswith("jdl")]
+        for i, key in enumerate(keys)
+    }
+    assert made == {key: [column_name(key)] for key in keys}

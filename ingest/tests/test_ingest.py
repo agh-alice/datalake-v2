@@ -7,7 +7,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+import local_stack
 import pytest
+from hostile import hostile_jdls
 from pyiceberg.expressions import EqualTo
 
 from alice_ingest import pipeline, retention
@@ -24,12 +26,19 @@ def clock(monkeypatch):
     monkeypatch.setattr(retention, "_now", now)
 
 
+def add_jdl(landing, job_id, jdl, job_type="1"):
+    # names its columns, as the collector does
+    landing.execute(
+        "INSERT INTO mon_jdls (job_id, LPMJobTypeID, full_jdl) VALUES (%s, %s, %s)", (job_id, job_type, jdl)
+    )
+
+
 def add_job(landing, job_id, last_update=NOW - timedelta(hours=1), status="DONE", ttl="1"):
     landing.execute(
         "INSERT INTO job_info VALUES (%s, true, true, %s, 1790000000, %s, 'CERN')", (job_id, status, last_update)
     )
     landing.execute("INSERT INTO trace (job_id, laststatuschangetimestamp) VALUES (%s, 1790000000000)", (job_id,))
-    landing.execute("INSERT INTO mon_jdls VALUES (%s, '1', %s)", (job_id, JDL % ttl))
+    add_jdl(landing, job_id, JDL % ttl)
 
 
 def nightly(landing, lake, **env):
@@ -92,7 +101,7 @@ def test_reads_what_was_written_since_and_nothing_twice(landing, lake):
 
     # A late status; a JDL and a trace for a job_id below those already read.
     landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id = 1")
-    landing.execute("INSERT INTO mon_jdls VALUES (0, '1', %s)", (JDL % "0",))
+    add_jdl(landing, 0, JDL % "0")
     landing.execute("INSERT INTO trace (job_id) VALUES (0)")
     landing.execute("INSERT INTO job_info (job_id, site, last_update) VALUES (0, 'CERN', %s)", (NOW,))
     # Rows taken out of the lake show which ones the next nightly reads again.
@@ -112,13 +121,13 @@ def test_reads_what_was_written_since_and_nothing_twice(landing, lake):
 
 def test_the_last_jdl_of_a_job_is_served(landing, lake):
     add_job(landing, 1, ttl="first")
-    landing.execute("INSERT INTO mon_jdls VALUES (1, '1', %s)", (JDL % "second",))
+    add_jdl(landing, 1, JDL % "second")
     add_job(landing, 2, ttl="only")
     nightly(landing, lake)
     assert served(lake, "mon_jdls_parsed", "jdl__ttl") == {1: "second", 2: "only"}
 
     # Another copy on a later night, with a field less than the ones before.
-    landing.execute("INSERT INTO mon_jdls VALUES (1, '1', %s)", ('{\\"Other\\": \\"third\\"}',))
+    add_jdl(landing, 1, '{\\"Other\\": \\"third\\"}')
     nightly(landing, lake)
     assert served(lake, "mon_jdls_parsed", "jdl__ttl") == {1: None, 2: "only"}
     assert served(lake, "mon_jdls_parsed", "jdl__other") == {1: "third", 2: None}
@@ -136,7 +145,7 @@ def test_columns_the_lake_got_from_a_killed_nightly(landing, lake):
         update.add_column("jdl__x", StringType())
         update.add_column("jdl__never_seen_again", StringType())
 
-    landing.execute("INSERT INTO mon_jdls VALUES (1, '1', %s)", ('{"Y": "y", "X": "x"}',))
+    add_jdl(landing, 1, '{"Y": "y", "X": "x"}')
     nightly(landing, lake)
 
     (row,) = lake.rows("mon_jdls_parsed")
@@ -152,7 +161,7 @@ def test_a_bare_row_does_not_erase_what_was_fetched_before(landing, lake, monkey
     nightly(landing, lake)
 
     # Retention has removed both jobs; both send an event again. For one the
-    # collector gets a new status, for the other no answer at all.
+    # collector gets an answer, for the other none at all.
     landing.execute("TRUNCATE job_info, trace, mon_jdls")
     landing.execute("INSERT INTO job_info (job_id, site, last_update) VALUES (1, 'CERN', %s), (2, 'CERN', %s)", (NOW, NOW))
     landing.execute("UPDATE job_info SET status = 'KILLED', job_submit_timestamp = 7 WHERE job_id = 2")
@@ -162,7 +171,7 @@ def test_a_bare_row_does_not_erase_what_was_fetched_before(landing, lake, monkey
     rows = {row.pop("job_id"): row for row in lake.rows("job_info")}
     unchanged = {"jdl_set": True, "trace_set": True, "last_update": NOW, "site": "CERN"}
     assert rows[1] == {"status": "DONE", "job_submit_timestamp": 1790000000, **unchanged}
-    assert rows[2] == {"status": "KILLED", "job_submit_timestamp": 7, **unchanged}
+    assert rows[2] == {"status": "DONE", "job_submit_timestamp": 7, **unchanged}
 
 
 def test_no_single_row_stops_the_nightly_or_gets_lost(landing, lake):
@@ -189,7 +198,7 @@ def test_no_single_row_stops_the_nightly_or_gets_lost(landing, lake):
     }
     for job_id, jdl in jdls.items():
         landing.execute("INSERT INTO job_info (job_id, site, last_update) VALUES (%s, 'CERN', %s)", (job_id, old))
-        landing.execute("INSERT INTO mon_jdls VALUES (%s, NULL, %s)", (job_id, jdl))
+        add_jdl(landing, job_id, jdl, job_type=None)
         landing.execute("INSERT INTO trace (job_id, cputime) VALUES (%s, %s)", (job_id, numbers[job_id]))
     nightly(landing, lake)
 
@@ -240,7 +249,7 @@ def test_freezing_rows_changes_nothing(landing, lake):
     add_job(landing, 3, old, ttl="late")
     landing.execute("DELETE FROM mon_jdls WHERE job_id = 2")
     landing.execute("VACUUM (TRUNCATE false) mon_jdls")
-    landing.execute("INSERT INTO mon_jdls VALUES (1, '1', %s)", (JDL % "newer",))
+    add_jdl(landing, 1, JDL % "newer")
     assert landing.rows("SELECT full_jdl FROM mon_jdls WHERE job_id = 1 ORDER BY ctid DESC LIMIT 1") == [(JDL % "1",)]
     freeze()
     drop_from_lake(lake, 2)
@@ -324,13 +333,210 @@ class TestFailover:
         assert retention.run(landing.env) == 0
         assert landing.rows("SELECT count(*) FROM job_info") == [(0,)]
 
-    def test_a_later_answer_replaces_done(self, landing, lake):
-        """Only a row that is NOT newer than the lake's is held back."""
+
+
+class TestTheLakeKnowsMore:
+    """The collector asks about a job until it is DONE and never after that, so
+    nothing it writes later can mean that the job is not DONE. PostgreSQL can
+    still say something else: it has lost the DONE, or the row is a new one."""
+
+    LATER = NOW + timedelta(minutes=5)
+
+    def after(self, landing, lake, *changes) -> dict:
+        for change in changes:
+            landing.execute(change)
+        nightly(landing, lake)
+        return {row["job_id"]: (row["status"], row["last_update"]) for row in lake.rows("job_info")}
+
+    def test_done_lost_in_a_crash_then_a_flag_is_set(self, landing, lake):
+        """Same timeline, and the row has a transaction id later than the last
+        load: nothing but the lake shows that it is the older one."""
+        quiet = NOW - timedelta(hours=20)
+        add_job(landing, 1, quiet - timedelta(minutes=1), status="RUNNING")
+        landing.execute("UPDATE job_info SET trace_set = false")
+        landing.server.copy_to_replica()
+        assert self.after(
+            landing, lake, f"UPDATE job_info SET status = 'DONE', last_update = '{quiet}'"
+        ) == {1: ("DONE", quiet)}
+        landing.close()
+        landing.server.crash()
+        for job_id in range(100, 130):
+            add_job(landing, job_id)
+
+        assert self.after(landing, lake, "UPDATE job_info SET trace_set = true WHERE job_id = 1")[1] == ("DONE", quiet)
+
+    def test_event_lost_from_a_finished_job(self, landing, lake):
+        """DONE on both sides and every field filled: only the time is older."""
+        quiet = NOW - timedelta(hours=20)
+        add_job(landing, 1, quiet)
+        nightly(landing, lake)
+        assert self.after(landing, lake, f"UPDATE job_info SET last_update = '{quiet - timedelta(minutes=1)}'") == {
+            1: ("DONE", quiet)
+        }
+
+    def test_done_lost_in_a_failover_then_an_event(self, landing, lake, monkeypatch):
+        add_job(landing, 1, status="RUNNING")
+        landing.server.copy_to_replica()
+        self.after(landing, lake, "UPDATE job_info SET status = 'DONE'")
+        landing.close()
+        landing.server.fail_over()
+
+        after = self.after(landing, lake, f"UPDATE job_info SET last_update = '{self.LATER}'")
+
+        assert after == {1: ("DONE", self.LATER)}
+        monkeypatch.setattr(retention, "_now", lambda: (NOW + timedelta(days=20)).replace(tzinfo=timezone.utc))
+        assert retention.run(landing.env) == 0
+        assert landing.rows("SELECT count(*) FROM job_info") == [(0,)]
+
+    @pytest.mark.parametrize("answer", ["RUNNING", "KILLED"])
+    def test_job_that_comes_back_and_gets_another_answer(self, landing, lake, answer):
         add_job(landing, 1)
         nightly(landing, lake)
-        landing.execute("UPDATE job_info SET status = 'KILLED' WHERE job_id = 1")
+        after = self.after(
+            landing,
+            lake,
+            "TRUNCATE job_info, trace, mon_jdls",
+            f"INSERT INTO job_info (job_id, site, status, last_update) VALUES (1, 'CERN', '{answer}', '{self.LATER}')",
+        )
+        assert after == {1: ("DONE", self.LATER)}
+
+    def test_final_status_gives_way_to_a_final_one_or_to_a_later_event(self, landing, lake):
+        for job_id in (1, 2, 3, 4):
+            add_job(landing, job_id, status="KILLED")
         nightly(landing, lake)
-        assert served(lake, "job_info", "status") == {1: "KILLED"}
+        same_time = NOW - timedelta(hours=1)
+        after = self.after(
+            landing,
+            lake,
+            "UPDATE job_info SET status = 'RUNNING' WHERE job_id = 1",  # lost in a failover
+            f"UPDATE job_info SET status = 'WAITING', last_update = '{self.LATER}' WHERE job_id = 2",  # resubmitted
+            "UPDATE job_info SET status = 'ERROR_V' WHERE job_id = 3",
+            "UPDATE job_info SET status = 'ZOMBIE' WHERE job_id = 4",  # not final in JAliEn
+        )
+        assert after == {
+            1: ("KILLED", same_time),
+            2: ("WAITING", self.LATER),
+            3: ("ERROR_V", same_time),
+            4: ("KILLED", same_time),
+        }
+
+    def test_only_rows_that_may_need_it_are_looked_up(self, landing, lake, monkeypatch):
+        for job_id in (1, 2, 3, 4):
+            add_job(landing, job_id, NOW - timedelta(hours=job_id))
+        nightly(landing, lake)
+        looked_up = []
+        read = retention.read_lake_rows
+        monkeypatch.setattr(
+            retention, "read_lake_rows", lambda table, ids, *a: looked_up.extend(ids) or read(table, ids, *a)
+        )
+        self.after(
+            landing,
+            lake,
+            # finished, complete, with an event later than anything in the lake
+            f"UPDATE job_info SET last_update = '{self.LATER}' WHERE job_id = 1",
+            f"UPDATE job_info SET last_update = '{self.LATER}', status = 'RUNNING' WHERE job_id = 2",
+            f"UPDATE job_info SET last_update = '{self.LATER}', trace_set = false WHERE job_id = 3",
+            f"UPDATE job_info SET last_update = '{NOW - timedelta(hours=1)}' WHERE job_id = 4",
+        )
+        assert sorted(looked_up) == [2, 3, 4]
+
+
+class TestTransactionIdWraparound:
+    """2^31 transactions are 47 days of the collector's traffic. Rows can be
+    older: held back by retention, or written while ingest was off."""
+
+    @pytest.fixture
+    def old_landing(self, tmp_path):
+        server = local_stack.PostgresServer(tmp_path)
+        server.start()
+        with server.database() as db:
+            yield db
+        server.stop()
+
+    def pass_47_days(self, landing):
+        landing.close()
+        landing.server.advance_transactions(2**31 - 50_000_000)
+
+    def test_last_jdl_and_new_rows(self, old_landing, lake):
+        landing = old_landing
+        long_ago = NOW - timedelta(days=100)
+        add_job(landing, 1, long_ago, ttl="oldest")
+        add_job(landing, 2, long_ago)
+        self.pass_47_days(landing)
+        add_jdl(landing, 1, JDL % "older")
+        self.pass_47_days(landing)
+        add_jdl(landing, 1, JDL % "last")
+        self.pass_47_days(landing)
+        ages = [age for (age,) in landing.rows("SELECT age(xmin) FROM mon_jdls WHERE job_id = 1 ORDER BY ctid")]
+        assert ages[0] < ages[2] and ages[1] < 0  # or this test proves nothing
+
+        nightly(landing, lake)
+        assert served(lake, "mon_jdls_parsed", "jdl__ttl") == {1: "last", 2: "1"}
+
+        # The next load starts from a position of more than 32 bits.
+        add_job(landing, 3)
+        landing.execute("UPDATE job_info SET status = 'KILLED' WHERE job_id = 3")
+        nightly(landing, lake)
+        assert served(lake, "job_info", "status") == {1: "DONE", 2: "DONE", 3: "KILLED"}
+        assert served(lake, "mon_jdls_parsed", "jdl__ttl") == {1: "last", 2: "1", 3: "1"}
+
+        assert retention.run(landing.env) == 0
+        assert landing.rows("SELECT job_id, full_jdl FROM mon_jdls") == [(3, JDL % "1")]
+
+    def test_a_position_from_47_days_ago(self, old_landing, lake):
+        landing = old_landing
+        add_job(landing, 1)
+        nightly(landing, lake)
+        self.pass_47_days(landing)
+        self.pass_47_days(landing)
+        add_job(landing, 2)
+        nightly(landing, lake)
+        assert set(served(lake, "trace")) == {1, 2}
+
+
+def test_mon_jdls_without_seq_is_refused(landing, lake):
+    """Without it there is no telling which JDL of a job is the last one."""
+    add_job(landing, 1)
+    landing.execute("ALTER TABLE mon_jdls DROP COLUMN seq")
+    with pytest.raises(SystemExit, match="mon_jdls has no column seq"):
+        nightly(landing, lake)
+    assert lake.rows("job_info") == []  # before anything was loaded
+    with pytest.raises(SystemExit, match="mon_jdls has no column seq"):
+        retention.run(landing.env)
+
+
+class TestOneRunAtATime:
+    @pytest.mark.parametrize("command", [pipeline.run_nightly, retention.run])
+    def test_a_second_run_refuses_to_start(self, landing, lake, command):
+        with pipeline.exclusive_run(landing.url):
+            with pytest.raises(SystemExit, match="another nightly or retention is running"):
+                command(landing.env)
+        assert command(landing.env) == 0
+
+    def test_the_lock_goes_with_the_process(self, landing, lake):
+        add_job(landing, 1)
+        lake.killed(landing.env, NOW.replace(tzinfo=timezone.utc), "commit", 1)
+        nightly(landing, lake)
+
+
+def test_hostile_jdls(landing, lake):
+    """None of them stops the nightly, each one is served, and retention can
+    verify every one of them."""
+    jdls = hostile_jdls(seed=1, count=400)
+    old = NOW - timedelta(days=15)
+    for job_id, jdl in enumerate(jdls):
+        landing.execute("INSERT INTO job_info (job_id, site, last_update) VALUES (%s, 'CERN', %s)", (job_id, old))
+        add_jdl(landing, job_id, jdl)
+    nightly(landing, lake)
+
+    rows = {row["job_id"]: row for row in lake.rows("mon_jdls_parsed")}
+    assert len(rows) == len(jdls)
+    parsed = [job_id for job_id, row in rows.items() if row["jdl_parse_ok"]]
+    assert 100 < len(parsed) < 380  # neither all nonsense nor all harmless
+    assert all(rows[j]["full_jdl_raw"] == jdls[j] for j in rows if j not in parsed)
+
+    assert retention.run(landing.env) == 0
+    assert landing.rows("SELECT count(*) FROM mon_jdls") == [(0,)]
 
 
 def test_empty_landing_tables(landing, lake):

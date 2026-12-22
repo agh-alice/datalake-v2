@@ -8,7 +8,8 @@ tables uses it, and this test fails when something drifts away:
 
   - the seed script growing table definitions of its own again;
   - the chart's CREATE TABLE for mon_jdls (its init container creates that
-    table before the collector does) differing from the collector's;
+    table before the collector does) differing from the collector's, or its
+    definition of `seq`, the column we add, from the one the tests run with;
   - the collector image being bumped without anybody reading the statements out
     of the new one.
 
@@ -63,6 +64,16 @@ class TestCollectorSchema(unittest.TestCase):
     def test_chart_creates_mon_jdls_as_the_collector_would(self):
         template = (ORCHESTRATION / "templates" / "mlclient.yaml").read_text()
         self.assertEqual(create_statements(template), {"mon_jdls": self.schema["mon_jdls"]})
+
+    def test_chart_adds_the_seq_that_the_pipeline_was_tested_with(self):
+        # ingest orders the JDLs of a job by it and refuses to run without it
+        def added_columns(text):
+            found = re.findall(r"alter\s+table\s+(\w+)\s+add\s+column\s+(?:if\s+not\s+exists\s+)?([^;]+);", text, re.I)
+            return [(table, " ".join(definition.lower().split())) for table, definition in found]
+
+        ours = added_columns(without_comments(self.schema_text, "--"))
+        self.assertEqual(ours, [("mon_jdls", "seq bigint generated always as identity")])
+        self.assertEqual(added_columns((ORCHESTRATION / "templates" / "mlclient.yaml").read_text()), ours)
 
     def test_definitions_were_read_from_the_pinned_collector_image(self):
         read_from = re.search(r"^-- collector-image: (\S+)$", self.schema_text, re.MULTILINE).group(1)

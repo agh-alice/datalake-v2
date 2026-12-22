@@ -47,12 +47,10 @@ class TestRereadSince:
 
 
 class TestRowsToRead:
-    """Which rows a nightly reads (None: all), and which of them are certainly
-    newer than the last load."""
+    """Which rows a nightly reads. None: all of them."""
 
     HERE = SimpleNamespace(system="7", timeline="00000001", next=5_000_000_000)
     THEN = {"system": "7", "timeline": "00000001", "xid": 4_990_000_000, "at": "2026-11-19T02:00:00"}
-    EVERYTHING = (None, "FALSE")
 
     @pytest.fixture(autouse=True)
     def clock(self, monkeypatch):
@@ -63,15 +61,14 @@ class TestRowsToRead:
         return _rows_to_read("trace", {**self.THEN, **then}, self.HERE, env)
 
     def test_first_run_reads_everything(self):
-        assert _rows_to_read("trace", None, self.HERE, {}) == self.EVERYTHING
+        assert _rows_to_read("trace", None, self.HERE, {}) is None
 
     def test_another_database_reads_everything(self):
-        assert self.rows(system="8") == self.EVERYTHING
+        assert self.rows(system="8") is None
 
     def test_reads_from_the_position_minus_the_margin(self):
-        wanted, newer = self.rows()
+        wanted = self.rows()
         assert _written_since("trace", 4_990_000_000 - pipeline_module.XID_SAFETY_MARGIN) in wanted
-        assert newer == _written_since("trace", 4_990_000_000)
         assert "2026-11-17" not in wanted
 
     @pytest.mark.parametrize(
@@ -83,17 +80,16 @@ class TestRowsToRead:
         ],
     )
     def test_when_ids_do_not_tell_it_goes_by_time_from_two_days_before_the_load(self, then, by_id_too):
-        wanted, newer = self.rows(**then)
+        wanted = self.rows(**then)
         assert _job_active_since("trace", datetime(2026, 11, 17, 2, 0)) in wanted
         assert ("age(trace.xmin)" in wanted) is by_id_too
-        assert newer == "FALSE"
 
     def test_rows_retention_has_refused_for_two_days(self):
-        assert f"NOT {_job_active_since('trace', datetime(2026, 11, 4, 2, 0))}" in self.rows()[0]
-        assert f"NOT {_job_active_since('trace', datetime(2026, 11, 14, 2, 0))}" in self.rows({"RETENTION_DAYS": "4"})[0]
+        assert f"NOT {_job_active_since('trace', datetime(2026, 11, 4, 2, 0))}" in self.rows()
+        assert f"NOT {_job_active_since('trace', datetime(2026, 11, 14, 2, 0))}" in self.rows({"RETENTION_DAYS": "4"})
 
     def test_rows_an_operator_asks_for(self):
-        assert self.rows({"INGEST_REREAD_SINCE": "2026-11-10"})[0].endswith(
+        assert self.rows({"INGEST_REREAD_SINCE": "2026-11-10"}).endswith(
             " OR " + _job_active_since("trace", datetime(2026, 11, 10))
         )
 

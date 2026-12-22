@@ -10,11 +10,16 @@ that production runs.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
+import random
+import threading
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
+from hostile import hostile_jdls
 
 from alice_ingest import retention
 from alice_ingest.jdl import column_name, parse_jdl
@@ -63,11 +68,11 @@ def add_trace(landing, job_id, moment):
 
 
 def add_jdl(landing, job_id, jdl=JDL):
-    landing.execute("INSERT INTO mon_jdls VALUES (%s, '33022', %s)", (job_id, jdl))
+    landing.execute("INSERT INTO mon_jdls (job_id, LPMJobTypeID, full_jdl) VALUES (%s, '33022', %s)", (job_id, jdl))
 
 
 def served_jdl(row: dict) -> dict:
-    parsed = parse_jdl(dict(row))
+    parsed = parse_jdl({name: value for name, value in row.items() if name != "seq"})
     fields = parsed.pop("jdl", {})
     return {"full_jdl": None, "full_jdl_raw": None, **parsed, **{column_name(k): v for k, v in fields.items()}}
 
@@ -89,7 +94,7 @@ class FakeLake:
             {
                 "job_info": by_job(landing.dicts("SELECT * FROM job_info")),
                 "trace": by_job(landing.dicts("SELECT * FROM trace")),
-                "mon_jdls": by_job(served_jdl(r) for r in landing.dicts("SELECT * FROM mon_jdls ORDER BY ctid")),
+                "mon_jdls": by_job(served_jdl(r) for r in landing.dicts("SELECT * FROM mon_jdls ORDER BY seq")),
             },
             meanwhile,
         )
@@ -335,6 +340,66 @@ class TestWrittenBetweenComparisonAndDelete:
 
         assert left(landing) == {"job_info": [1], "trace": [1], "mon_jdls": [1, 1]}
 
+    def test_job_that_comes_back_while_its_rows_are_read_is_not_a_complaint(self, landing, conn, monkeypatch):
+        """Its job_info row is read as old, and its new JDL a moment later."""
+        add_job(landing, 1)
+        add_job(landing, 2, jdls=())
+        lake = FakeLake.copy_of(landing)
+        read = retention._landing_rows
+
+        def comes_back_after_job_info(conn_, table, job_ids):
+            rows = read(conn_, table, job_ids)
+            if table == "job_info":
+                landing.execute("UPDATE job_info SET last_update = %s WHERE job_id = 2", (NOW,))
+                add_jdl(landing, 2)
+            return rows
+
+        monkeypatch.setattr(retention, "_landing_rows", comes_back_after_job_info)
+        results = run_retention_pass(conn, lake, CUTOFFS)
+
+        assert sum(r.unverified for r in results.values()) == 0
+        assert left(landing) == everywhere(2)
+
+    def test_a_collector_that_does_not_stop_writing(self, landing, conn, monkeypatch):
+        """Real concurrency: old jobs come back, at any moment of any batch, in
+        a transaction of their own. Each one either keeps all its rows or had
+        lost all of them before it came back, and no event is ever lost."""
+        monkeypatch.setattr(retention, "BATCH_SIZE", 10)
+        jobs = range(1, 601)
+        for job_id in jobs:
+            add_job(landing, job_id)
+        lake = FakeLake.copy_of(landing)
+        came_back, stop = [], threading.Event()
+
+        def collector():
+            rng = random.Random(5)
+            with contextlib.closing(landing.connect()) as writer, writer.cursor() as cur:
+                while not stop.is_set():
+                    job_id = rng.choice(jobs)
+                    cur.execute(
+                        "insert into job_info (job_id, site) values (%s, 'CERN') "
+                        "on conflict (job_id) do update set last_update=now()",
+                        (job_id,),
+                    )
+                    came_back.append(job_id)
+
+        writer = threading.Thread(target=collector)
+        writer.start()
+        try:
+            results = run_retention_pass(conn, lake, CUTOFFS)
+        finally:
+            stop.set()
+            writer.join()
+
+        assert sum(r.unverified for r in results.values()) == 0
+        rows = left(landing)
+        assert set(rows["job_info"]) == set(came_back)
+        assert rows["trace"] == rows["mon_jdls"]  # together or not at all
+        kept, lost = set(rows["trace"]), set(came_back) - set(rows["trace"])
+        assert kept and lost  # both happened, or this test proves nothing
+        bare = landing.rows("SELECT job_id FROM job_info WHERE status IS NULL")
+        assert {job_id for (job_id,) in bare} == lost
+
     def test_job_that_comes_back_before_its_batch_is_not_a_complaint(self, landing, conn, monkeypatch):
         """Selected as old, active again by the time its batch is read: it is
         no longer old, and there is nothing to verify or to alert about."""
@@ -465,13 +530,12 @@ class TestTracePlausibilityGuard:
 
         assert left(landing)["trace"] == list(range(1, 41))
 
-    @pytest.mark.parametrize("jobs", [OLD, YOUNG])
-    def test_change_of_unit_aborts_before_anything_is_deleted(self, landing, conn, jobs):
-        """Also while every job with the new unit is still young."""
+    def test_change_of_unit_aborts_before_anything_is_deleted(self, landing, conn):
+        """It shows in the young jobs first, days before one of them is old."""
         for job_id in range(1, 101):
-            add_job(landing, job_id)
+            add_job(landing, job_id, OLD if job_id < 50 else YOUNG)
         for job_id in range(101, 111):
-            add_job(landing, job_id, jobs)
+            add_job(landing, job_id, YOUNG)
         self.to_seconds(landing, *range(101, 111))
 
         with pytest.raises(RetentionAbortError, match="RETENTION ABORT: implausible trace timestamps"):
@@ -490,8 +554,19 @@ class TestTracePlausibilityGuard:
 
         assert left(landing) == everywhere(*range(1, 11))
 
+    def test_held_jobs_never_add_up_to_an_abort(self, landing, conn):
+        """Bad rows that nobody has decided about, collected over months, next
+        to little traffic."""
+        for job_id in range(1, 41):
+            add_job(landing, job_id, OLD if job_id <= 30 else YOUNG)
+        self.to_seconds(landing, *range(1, 21))
+
+        run_retention_pass(conn, FakeLake.copy_of(landing), CUTOFFS)
+
+        assert left(landing) == everywhere(*range(1, 21), *range(31, 41))
+
     def test_no_traces_nothing_to_check(self, conn):
-        retention.check_trace_plausibility(conn)  # must not raise
+        retention.check_trace_plausibility(conn, CUTOFFS)  # must not raise
 
     def test_lower_bound_is_plausible_upper_bound_is_not(self):
         inside = [PLAUSIBLE_MIN, PLAUSIBLE_MAX - timedelta(milliseconds=1)]
@@ -501,7 +576,7 @@ class TestTracePlausibilityGuard:
 
     def test_run_prints_the_abort_and_exits_1(self, landing, monkeypatch, capsys):
         for job_id in range(20):
-            add_job(landing, job_id)
+            add_job(landing, job_id, YOUNG)
         self.to_seconds(landing, *range(20))
         monkeypatch.setattr(retention, "load_iceberg_catalog", lambda env: None)
         monkeypatch.setattr(retention, "_now", lambda: NOW.replace(tzinfo=timezone.utc))
@@ -550,16 +625,32 @@ class TestJobInfoDifferences:
         assert job_info_differences(bare, self.ROW) == []
         assert job_info_differences(self.ROW, bare) != []
 
-    def test_done_that_postgresql_lost_is_no_difference(self):
-        """After a failover PostgreSQL can be behind the lake (pipeline.py)."""
-        behind = {**self.ROW, "status": "RUNNING"}
-        earlier = {**behind, "last_update": OLD - timedelta(minutes=1)}
-        later = {**behind, "last_update": OLD + timedelta(minutes=1)}
-        assert job_info_differences(behind, self.ROW) == []
-        assert job_info_differences(earlier, self.ROW) == []
-        assert job_info_differences(later, self.ROW) == ["status", "last_update"]
-        assert job_info_differences(behind, {**self.ROW, "status": "KILLED"}) == ["status"]
-        assert job_info_differences(self.ROW, behind) == ["status"]
+    EARLIER, LATER = OLD - timedelta(minutes=1), OLD + timedelta(minutes=1)
+
+    @pytest.mark.parametrize(
+        "landing, lake, differences",
+        [
+            # DONE is the end, whatever PostgreSQL says and whenever.
+            (("RUNNING", OLD), ("DONE", OLD), []),
+            (("RUNNING", EARLIER), ("DONE", OLD), []),
+            (("KILLED", OLD), ("DONE", OLD), []),
+            (("RUNNING", LATER), ("DONE", OLD), ["last_update"]),
+            (("DONE", OLD), ("RUNNING", OLD), ["status"]),
+            (("DONE", OLD), ("KILLED", OLD), ["status"]),
+            # Another final status only gives way to a final one or a later event.
+            (("RUNNING", OLD), ("KILLED", OLD), []),
+            (("ZOMBIE", EARLIER), ("ERROR_SPLT", OLD), []),
+            (("RUNNING", LATER), ("KILLED", OLD), ["status", "last_update"]),
+            (("ERROR_V", OLD), ("KILLED", OLD), ["status"]),
+            (("RUNNING", OLD), ("WAITING", OLD), ["status"]),
+            (("RUNNING", OLD), ("ZOMBIE", OLD), ["status"]),
+            (("KILLED", OLD), (None, OLD), ["status"]),
+        ],
+    )
+    def test_when_the_lake_knows_more(self, landing, lake, differences):
+        ours = {**self.ROW, "status": landing[0], "last_update": landing[1]}
+        theirs = {**self.ROW, "status": lake[0], "last_update": lake[1]}
+        assert job_info_differences(ours, theirs) == differences
 
     def test_a_column_the_lake_does_not_have(self):
         assert job_info_differences({**self.ROW, "new_column": 1}, self.ROW) == ["new_column"]
@@ -586,6 +677,10 @@ class TestTraceDifferences:
     def test_digits_beyond_the_lakes_ten_are_rounded(self, number, served, wrong):
         assert trace_differences({"cputime": Decimal(number)}, {"cputime": Decimal(served)}) == []
         assert trace_differences({"cputime": Decimal(number)}, {"cputime": Decimal(wrong)}) == ["cputime"]
+
+    @pytest.mark.parametrize("mangled", [1, 1.0, True, "1"])
+    def test_a_number_that_is_no_longer_a_decimal(self, mangled):
+        assert trace_differences({"cputime": Decimal("1")}, {"cputime": mangled}) == ["cputime"]
 
     def test_numbers_the_lake_cannot_hold(self):
         # NaN is NULL for the consumer; anything else would be a loss.
@@ -614,6 +709,8 @@ class TestJdlDifferences:
             ("jdl__packages", "not json"),
             ("jdl__lpm_pass_name", None),
             ("lpmjobtypeid", "1"),
+            ("lpmjobtypeid", 33022),
+            ("lpmjobtypeid", None),
             ("jdl__left_over_from_another_jdl", "x"),
         ],
     )
@@ -659,7 +756,48 @@ class TestJdlDifferences:
         served = served_jdl(landing)
         assert served["full_jdl_raw"] == landing["full_jdl"]
         assert jdl_differences(landing, served) == []
-        assert jdl_differences(landing, {**served, "full_jdl_raw": None}) == ["jdl__cpu_cores"]
+        assert jdl_differences(landing, {**served, "full_jdl_raw": None}) == ["full_jdl_raw"]
+
+    def test_a_null_does_not_hide_the_value_of_a_field_it_shares_a_column_with(self):
+        landing = self.row('{"CPUCores": "1", "cpuCores": null}')
+        assert served_jdl(landing)["full_jdl_raw"] == landing["full_jdl"]
+
+    @pytest.mark.parametrize("jdl", ['{"CPUCores": "1", "cpuCores": "2", "TTL": "5"}', '{"TTL": "5", "TTL": "5"}'])
+    @pytest.mark.parametrize(
+        "column, value",
+        [("jdl_parse_ok", False), ("jdl__ttl", None), ("jdl__ttl", "6"), ("jdl__cpu_cores", "3"), ("jdl__other", "x")],
+    )
+    def test_the_original_text_does_not_excuse_wrong_columns(self, jdl, column, value):
+        landing = self.row(jdl)
+        served = served_jdl(landing)
+        assert served["full_jdl_raw"] == jdl and jdl_differences(landing, served) == []
+        assert jdl_differences(landing, {**served, column: value}) == [column]
+
+    def test_columns_next_to_a_jdl_that_does_not_parse(self):
+        landing = self.row("{oops")
+        served = served_jdl(landing)
+        assert jdl_differences(landing, {**served, "jdl__ttl": "5"}) == ["jdl__ttl"]
+        assert jdl_differences(landing, {**served, "jdl_parse_ok": True}) == ["jdl_parse_ok"]
+
+    def test_text_left_over_from_another_jdl(self):
+        landing = self.row(JDL)
+        assert jdl_differences(landing, {**served_jdl(landing), "full_jdl_raw": "{oops"}) == ["full_jdl_raw"]
+
+    @pytest.mark.parametrize("seed", range(5))
+    def test_hostile_jdls_are_parsed_and_verified_without_an_exception(self, seed):
+        """What the pipeline makes of any text is recognized, and any single
+        change of it is noticed."""
+        rng = random.Random(seed)
+        for jdl in hostile_jdls(seed, 1500):
+            landing = self.row(jdl)
+            served = served_jdl(landing)
+            assert all(value is None or type(value) in (str, bool, int) for value in served.values())
+            json.dumps(served, ensure_ascii=False).encode()  # can be written
+            assert jdl_differences(landing, served) == []
+            column = rng.choice([name for name in served if name not in ("job_id", "full_jdl")])
+            assert jdl_differences(landing, {**served, column: "something else"}) == [column]
+            if served["full_jdl_raw"] is None and served[column] is not None:
+                assert jdl_differences(landing, {**served, column: None}) == [column]
 
 
 class TestTableResultAndSummary:
