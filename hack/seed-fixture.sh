@@ -3,31 +3,24 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=lib/cluster-names.sh
 . hack/lib/cluster-names.sh
-# Fixture seed for Plan 2 Task 3's kind integration proof: creates job_info,
-# mon_jdls, trace in the kind landing DB (CNPG cluster `landingDb.name`, production name `landing`) with ~1000 synthetic rows
-# per table, matching PRODUCTION'S ACTUAL SHAPES per research/2026-07-12_
-# ml-consumer-data-contract.md's "Production schema ground truth" section
-# (verified live 2026-07-12 against information_schema on mon_data --
-# authoritative over the earlier de-facto-contract-only column list):
-#   job_info (7 cols): job_id bigint, jdl_set bool, trace_set bool,
-#     status text, job_submit_timestamp bigint (epoch), last_update
-#     timestamp WITHOUT time zone (naive -- NOT timestamptz; see
-#     ingest/src/alice_ingest/pipeline.py's module docstring for why the
-#     aware/naive distinction matters for incremental pushdown), site
-#     varchar.
-#   trace (EXACTLY the 18 production columns, review fix -- a prior version
-#     of this fixture added a fictitious `last_update timestamptz` column
-#     that does not exist in production and does not match the pipeline's
-#     actual incremental hint): job_id, aliencpuefficiency numeric, cputime
-#     numeric, host text, maxrss bigint, cpuefficiency text, finaltimestamp
-#     bigint (epoch), masterjobid bigint, pid bigint, requestedcpus integer,
-#     requestedttl bigint, runningtimestamp bigint (epoch), savingtimestamp
-#     bigint (epoch), startedtimestamp bigint (epoch), walltime integer,
-#     maxvirt bigint, site text, laststatuschangetimestamp bigint (epoch --
-#     this is trace's incremental cursor per pipeline.py's build_trace_source;
-#     values spread over the same 30-day window as the other timestamps so
-#     the incremental extraction actually has variance to exercise across
-#     reruns/retention, not a single constant.
+# Fixture seed for the kind integration proof: creates job_info, mon_jdls and
+# trace in the kind landing DB (CNPG cluster `landingDb.name`, production name
+# `landing`) and fills each with ~1000 synthetic rows.
+#
+# The TABLE DEFINITIONS are not written here: they are the collector's own, read
+# from its running image, in ingest/tests/fixtures/collector_schema.sql (its
+# header says how to refresh them). This script used to carry a hand-made copy
+# without the collector's NOT NULLs, and the pipeline, tested against it, could
+# not load a single real JDL. hack/tests/test_collector_schema.py fails if a
+# definition turns up here again; ingest/tests/test_fixture.py runs this script
+# against a real PostgreSQL and compares the result.
+#
+# Conventions of the generated VALUES (research/2026-07-12_ml-consumer-data-
+# contract.md, "Production schema ground truth"): last_update is naive;
+# laststatuschangetimestamp and the other timestamps are spread over 30 days so
+# incremental extraction and retention have something to work on; full_jdl
+# carries both LPMPassName and LPMPASSNAME spellings and 2 deliberately corrupt
+# JDLs, so jdl.py's merge and its never-drop-a-row behaviour are exercised.
 #
 #     UNIT FIX (Plan 2 Task 4, provenance corrected by a later review): all
 #     FIVE trace epoch columns (laststatuschangetimestamp, startedtimestamp,
@@ -59,14 +52,6 @@ cd "$(dirname "$0")/.."
 #     the same ms convention here (x1000) for one consistent story across
 #     the fixture, matching production, rather than a per-column special
 #     case.
-#   mon_jdls (3 cols, not 2 -- review fix, ground truth doc corrected the
-#     brief's original 2-col assumption): job_id bigint, lpmjobtypeid
-#     varchar, full_jdl text -- full_jdl includes JDL text with BOTH
-#     LPMPassName and LPMPASSNAME casings (contract's documented mixed-case
-#     quality defect, now merged at ingestion by ingest/src/alice_ingest/
-#     jdl.py's LPM-casing coalesce -- design spec section 4) and 2
-#     deliberately corrupt (unparseable) JDLs, so jdl.py's never-drop-a-row
-#     behavior gets exercised end to end.
 #
 # Runs via `kubectl exec -i` into the landing cluster's primary CNPG pod as the `postgres`
 # superuser over the pod's local unix socket (PGHOST=/controller/run baked
@@ -82,31 +67,12 @@ cd "$(dirname "$0")/.."
 # -- reruns converge to the identical 1000-row fixture rather than
 # accumulating duplicates. NOTE: idempotent means "converges to the same
 # rows", not "column set is fixed" -- IF NOT EXISTS does not migrate an
-# existing table's columns. A cluster seeded by a pre-review version of this
-# script (with trace.last_update, mon_jdls's old 2-col shape) must have its
-# PG fixture tables dropped before rerunning this script so CREATE TABLE
-# actually re-lays-out the production-parity schema.
+# existing table's columns. A cluster seeded by an older version of this script
+# (nullable full_jdl and site, no defaults) must have its PG fixture tables
+# dropped before rerunning this script.
 #
-# LAKE-SIDE EQUIVALENT of the caveat above (Plan 5 Task 4 finish, live-
-# caught 2026-08-06): re-seeding alone does NOT make an already-ingested
-# mon_jdls's new/changed JDL fields show up in `lake.alice.mon_jdls_parsed`.
-# `pipeline.py`'s mon_jdls resource uses `job_id` itself as the dlt
-# incremental cursor (merge/upsert on primary_key="job_id") -- this
-# fixture's job_ids are always the deterministic 1..1000, so on a cluster
-# that has already ingested once, the cursor sits at 1000 and a plain rerun
-# of `run-nightly` sees no job_id above it and loads NOTHING, no matter how
-# the JSON body of those same 1000 rows changed. Any time this fixture's
-# JDL field set changes (this script, or hack/jdl_fixture_fields.py's
-# output, or contract_columns.py upstream), run `hack/reset-pipeline.sh
-# --yes` FIRST to wipe the Iceberg tables + dlt's own S3-side bookkeeping,
-# THEN reseed, THEN ingest -- a fresh `make kind-up` has no watermark yet
-# and does not need this. Reasoned from pipeline.py's `primary_key="job_id"`
-# + `dlt.sources.incremental("job_id", ...)` (not separately reproduced by
-# deliberately skipping the reset step -- this fix's own verification run
-# always did reset-then-reseed-then-ingest, per docs/runbooks/ingestion-
-# pipeline.md's "Reset procedure"); skipping the reset risks silently
-# leaving apply-views failing on the exact subtractive-drift gate this
-# fixture enrichment exists to close (module docstring below).
+# In the lake no reset is needed after reseeding: the nightly reads every row
+# written since the last one, and reseeding writes them all again.
 #
 # Namespace `datalake-storage` (Plan 5 Task 1 retargeted the landing cluster out of
 # the old umbrella chart's dedicated `landing-db` namespace into the
@@ -126,48 +92,14 @@ cd "$(dirname "$0")/.."
 # run -- see that script's docstring for the full derivation (source-key
 # spelling verified against the pinned dlt==1.28.2 normalizer) and why the
 # two HardBins/MasterResubmitThreshold fields are deliberately left out.
-EXTRA_JDL_FIELDS=$(python3 "$(dirname "$0")/jdl_fixture_fields.py")
+EXTRA_JDL_FIELDS=$(python3 hack/jdl_fixture_fields.py)
+COLLECTOR_SCHEMA=$(cat ingest/tests/fixtures/collector_schema.sql)
 
 MD_PRIMARY=$(kubectl -n datalake-storage get cluster "$LANDING_DB" -o jsonpath='{.status.currentPrimary}')
 kubectl -n datalake-storage exec -i "$MD_PRIMARY" -- psql -U postgres -d mon_data -v ON_ERROR_STOP=1 <<SQL
 SELECT setseed(0.42);
 
-CREATE TABLE IF NOT EXISTS job_info (
-  job_id                 bigint PRIMARY KEY,
-  jdl_set                boolean,
-  trace_set              boolean,
-  status                 text,
-  job_submit_timestamp   bigint,
-  last_update            timestamp,
-  site                   varchar
-);
-
-CREATE TABLE IF NOT EXISTS trace (
-  job_id                       bigint PRIMARY KEY,
-  aliencpuefficiency           numeric,
-  cputime                      numeric,
-  host                         text,
-  maxrss                       bigint,
-  cpuefficiency                text,
-  finaltimestamp               bigint,
-  masterjobid                  bigint,
-  pid                          bigint,
-  requestedcpus                integer,
-  requestedttl                 bigint,
-  runningtimestamp             bigint,
-  savingtimestamp              bigint,
-  startedtimestamp             bigint,
-  walltime                     integer,
-  maxvirt                      bigint,
-  site                         text,
-  laststatuschangetimestamp    bigint
-);
-
-CREATE TABLE IF NOT EXISTS mon_jdls (
-  job_id        bigint,
-  lpmjobtypeid  varchar,
-  full_jdl      text
-);
+$COLLECTOR_SCHEMA
 
 ALTER TABLE job_info OWNER TO mon_user;
 ALTER TABLE trace    OWNER TO mon_user;
