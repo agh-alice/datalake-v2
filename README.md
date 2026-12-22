@@ -15,10 +15,11 @@ runbook (name kept for link stability; the content is the tenant runbook).
 - `envs/prod/{storage,compute,orchestration}/` — the three tier Helm charts,
   one per namespace (`datalake-storage`, `datalake-compute`,
   `datalake-orchestration`). Each renders standalone (`helm template
-  envs/prod/<tier>`, remote chart dependencies only, no `file://`) and is
-  the platform's `sourceHydrator.drySource.path` for that tier. `Chart.lock`
-  is committed (vendored, exact pins); `charts/*.tgz` is gitignored, fetched
-  fresh by `helm dependency build` on every clone/CI run/hydration.
+  envs/prod/<tier>`; chart dependencies are remote, except the values-only
+  `compute/charts/lake-catalog`, which is in Git) and is the platform's
+  `sourceHydrator.drySource.path` for that tier. `Chart.lock` is committed
+  (vendored, exact pins); `charts/*.tgz` is gitignored, fetched fresh by
+  `helm dependency build` on every clone/CI run/hydration.
 - `environments/kind/` — the local/CI mirror: three Applications pointing at
   the *same* `envs/prod/<tier>` charts with `values-kind.yaml` layered on,
   plus `infra/` (the platform-owned operators kind has to stand up for
@@ -36,16 +37,15 @@ runbook (name kept for link stability; the content is the tenant runbook).
   gate, reused locally, in CI, and conceptually by the platform's
   `clusterResourceWhitelist: []` at sync time).
 - Rendered branches: `environments/kind` (this repo's own kind ArgoCD syncs
-  from it) and, once the platform's ApplicationSet switches to
-  `sourceHydrator`, `environments/prod`/`environments/prod-next`
-  (machine-rendered by *their* hub, not pushed by us — see the runbook).
+  from it) and `environments/prod` (written by the platform's hub, never by us
+  — see the runbook).
 
 ## Environments
 
 | env | purpose | how it's driven |
 |-----|---------|-----------|
 | kind | local/CI verification, mirrors the tenant topology | `make kind-up && make kind-verify`; without object storage (MinIO's images are gone upstream): `make kind-up-no-s3 && hack/seed-fixture.sh && make kind-verify-no-s3`; to test an unmerged branch: `DATALAKE_REVISION=<pushed-branch>` on both (it hydrates into its own `environments/kind-<branch>`) |
-| prod (`alice-k8s-datalake`) | production, platform-managed | commit to `main` → platform's Argo CD hydrates → PR `environments/prod-next` → `environments/prod` → their ArgoCD syncs. `docs/runbooks/bootstrap-cyfronet.md` for the full flow, rollback, and current open dependencies. |
+| prod (`alice-k8s-datalake`) | production, platform-managed | merge to `main` → platform's Argo CD hydrates into `environments/prod` → their ArgoCD syncs: merging deploys. `docs/runbooks/bootstrap-cyfronet.md` for the full flow, rollback, and switching the lake on when S3 arrives (§8). |
 
 ## Ownership — the seam
 
@@ -76,7 +76,7 @@ admission at sync time).
 | `datalake-storage` chart | `landing`/`catalog` CNPG `Cluster` CRs (landing DB and Lakekeeper's catalog DB; names are values), hand-authored `PodMonitor`s (CNPG's own toggle can't carry `release: monitoring`), storage-tier alert rules, `ExternalSecret`s | `envs/prod/storage/` |
 | Lakekeeper | Iceberg REST catalog, chart **dependency** of `datalake-storage` (not a standalone Application — the AppProject shape doesn't allow one) | `envs/prod/storage/Chart.yaml` |
 | `datalake-compute` chart | Trino placement, resources, catalog config, `ExternalSecret`s | `envs/prod/compute/` |
-| Trino | SQL query layer, chart **dependency** of `datalake-compute`; catalogs `lake` (Iceberg REST, conditional on `values-lake.yaml` pending S3 creds) and `landing` (PostgreSQL federation, read-only `landing_ro` role, created by the landing Cluster itself) | `envs/prod/compute/Chart.yaml` |
+| Trino | SQL query layer, chart **dependency** of `datalake-compute`; catalogs `lake` (Iceberg REST; off until the S3 bucket exists, `global.lake.enabled`) and `landing` (PostgreSQL federation, read-only `landing_ro` role, created by the landing Cluster itself) | `envs/prod/compute/Chart.yaml` |
 | `datalake-orchestration` chart | Ingest CronWorkflows (nightly/sitesonar/maintenance; gated off in prod until S3 exists, `ingest.enabled`), workflow RBAC, orchestration-tier alert rules, kind-only `hello` canary and `echoReceiver`, `ExternalSecret`s | `envs/prod/orchestration/` |
 | MLClient collector | The generation-1 MonALISA/JAliEn collector, ported as-is: Deployment + daily restarter in `datalake-orchestration`, the database owner role in the storage tier's landing `Cluster`; **off** (`mlclient.enabled: false` in both charts) until the owner renews the grid certificate | `envs/prod/orchestration/templates/mlclient*.yaml`, `envs/prod/storage/templates/{landing-db,external-secrets}.yaml`, `docs/runbooks/mlclient.md` |
 | `alice-ingest` (ingest image) | `run-nightly`, `run-sitesonar`, `run-retention`, `check-freshness`, `run-maintenance`, `run-trino-maintenance`, `apply-views` | `ingest/`, `docs/runbooks/ingestion-pipeline.md` |
@@ -96,9 +96,7 @@ Three tier charts render standalone and pass `make lint` (helm dependency
 build + `hack/check-seam.sh` + helm lint + helm template/kubeconform,
 prod and kind values) from a clean clone. The kind harness mirrors the
 tenant topology (three Applications, same charts as prod, `values-kind.yaml`
-overrides) and passes `make kind-verify` end to end. **Not yet live in
-prod**: the platform's ApplicationSet still needs to switch to
-`spec.sourceHydrator`, gated on a deploy key handoff, plus several other
-open dependencies (S3 credentials, Slack webhook, ResourceQuotas, a missing
-database node taint). Full list, live-verified: `docs/runbooks/
-bootstrap-cyfronet.md` §5.
+overrides) and passes `make kind-verify` end to end. Production has been
+rendered from `main` since 2026-12-22. Whatever has `enabled: false` in a tier's
+`values.yaml` is built but not running; for the lake, the database backups and
+the ingest, `docs/runbooks/bootstrap-cyfronet.md` §8 says what switches them on.

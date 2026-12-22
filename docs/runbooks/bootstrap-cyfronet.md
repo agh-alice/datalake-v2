@@ -7,9 +7,10 @@ what we own, how a commit becomes a live change, how to roll one back, and
 what to do when a sync goes wrong. Read `README.md`'s Layout/Ownership
 tables first if this is unfamiliar territory.
 
-Everything under "Current open dependencies" (§5) was live-verified against
-the real `alice-k8s-datalake` cluster on 2026-08-06. Re-check before relying
-on any of it — this is a moving target while the platform side is mid-setup.
+**Switching the lake on when the S3 bucket arrives is section 8.**
+
+Statements about the cluster carry the date they were checked. Re-check before
+relying on an old one.
 
 ## 1. The seam: what the platform owns, what we own
 
@@ -51,7 +52,7 @@ orchestration}`); Lakekeeper and Trino as chart *dependencies* inside the
 storage/compute charts (not standalone Applications — see below for why);
 the `landing` and `catalog` CNPG `Cluster` CRs (landing DB and Lakekeeper's
 catalog DB; see §3a for why they are not called `mon-data`/`lakekeeper-db`);
-the ingest CronWorkflows (gated off until S3 exists, §5) and their namespaced RBAC; hand-authored `PrometheusRule`/`PodMonitor`
+the ingest CronWorkflows (gated off, §8) and their namespaced RBAC; hand-authored `PrometheusRule`/`PodMonitor`
 objects; `ExternalSecret` objects (the *pointer*, not the credential
 material behind it — see §5's per-item split of who provisions what);
 Iceberg contract views (applied at runtime by `alice-ingest apply-views`,
@@ -75,17 +76,21 @@ protects the shared cluster if the first two are ever wrong.
 ## 2. How a change reaches the cluster
 
 ```
-commit to main (dry source)
-  -> platform's Argo CD hub, Source Hydrator commit-server
-     renders `helm template` per tier (values.yaml only -- no
-     values-kind.yaml, that's kind-only)
-  -> pushes rendered manifests to environments/prod-next  (hydrateTo)
-  -> a human opens a PR: environments/prod-next -> environments/prod
-     (review the RENDERED manifest diff, not the Helm template source)
-  -> PR merges
+merge to main (dry source)
+  -> platform's Argo CD hub, Source Hydrator
+     runs `helm template` per tier with values.yaml only
+  -> commits the rendered manifests to environments/prod
   -> datalake-{storage,compute,orchestration} Applications
-     (automated selfHeal, on the hub) sync from environments/prod HEAD
+     (automated, selfHeal, prune) sync from environments/prod
 ```
+
+**Merging to `main` deploys.** There is no second pull request and nobody reviews
+the rendered manifests in between (an earlier version of this page described an
+`environments/prod-next` branch; it does not exist, checked 2026-12-22). A
+change that must not change production has to be shown to render the same before
+it is merged: run the command in `envs/prod/<tier>/hydrator.metadata` on
+`environments/prod` for both commits and compare. Afterwards the diff of
+`environments/prod` shows what really changed.
 
 The `values.yaml only` line above holds since 2026-12-22: the platform's
 ApplicationSet sets `sourceHydrator.drySource.helm.valueFiles: [values.yaml]`
@@ -110,19 +115,8 @@ differing only in `syncSource.targetBranch` and the extra
 `values-kind.yaml`). **This repo's layout does not need to change** for
 their ApplicationSet to work as designed.
 
-**This is not live yet.** `environments/prod` doesn't exist as a branch
-(checked 2026-08-06, GitHub API branch list: only `main` and
-`environments/kind`), and the three tenant namespaces on the live cluster
-are empty (`kubectl get all -n datalake-storage` → nothing) — the platform's
-ApplicationSet still generates plain `spec.source` Applications, not
-`spec.sourceHydrator`. Switching that is blocked on their side by their
-issue #7 (§5, deploy key). Nothing in this repo is broken or waiting on us;
-the pipe is built and unverified end-to-end because the other end isn't
-connected yet.
-
-**Two things the platform team needs to get right on their side, that we
-can't fix from here** (surface both before they template the
-`sourceHydrator` block, not after a mysterious first-sync failure):
+**Two things on the platform's side that this depends on** (both hold today; they
+matter if the ApplicationSet is ever rewritten):
 
 1. **`drySource.helm.namespace` must be set explicitly per tier**, not left
    to default from `destination.namespace`. Live-verified on kind (Task 4,
@@ -149,24 +143,17 @@ can't fix from here** (surface both before they template the
    Git. The hub's repo-server needs network egress to both, and if their
    tenant AppProject enforces a `sourceRepos` allowlist the way our own
    kind-only Project does (`environments/kind/project.yaml`), both URLs
-   need to be on it. **Unverified from our side** — `alice-k8s-gitops` is
-   private and we could not inspect their AppProject this session. Confirm
-   before the first real sync rather than debugging a dependency-fetch
-   failure blind.
+   need to be on it. A dependency without a repository (`envs/prod/compute/charts/lake-catalog`)
+   is in this repository and needs neither.
 
 ## 3. How to roll back
 
 Git is the only control surface (§1) — there is no `kubectl apply` shortcut
 and no hub access to force or pause a sync.
 
-1. **Revert in both places, in this order.** The hydrator continuously
-   re-renders `environments/prod-next` from whatever `main` says, on every
-   push that touches a watched path — reverting only the merge on
-   `environments/prod` gets silently re-proposed on the very next hydration
-   cycle. Revert (or fix forward) the offending commit **on `main` first**,
-   then revert the corresponding merge commit **on `environments/prod`**
-   (a second PR, same review gate as any other change reaching prod).
-   Skipping the `main` revert means the bad state keeps coming back.
+1. **Revert the commit on `main`** (`git revert`, pull request, merge). The
+   hydrator renders the reverted state into `environments/prod` and Argo CD syncs
+   it. Do not revert on `environments/prod`: the next hydration overwrites it.
 2. **Prune is armed for everything except the two databases.**
    `syncPolicy.automated: {prune: true, selfHeal: true}` with
    `ServerSideApply=true`: anything that disappears from the rendered
@@ -274,8 +261,8 @@ from the tenant cluster's own object state and from GitHub.
   Ready/Synced, then `kubectl get events -n datalake-<tier>
   --sort-by=.lastTimestamp`.
 - **`ExternalSecret` never produces its target `Secret`:** check the remote
-  Secret actually exists in `eso-secret-source`
-  (`kubectl -n eso-secret-source get secret <name>`) and that its keys match
+  Secret actually exists in `eso-secret-source-datalake`
+  (`kubectl -n eso-secret-source-datalake get secret <name>`) and that its keys match
   our `remoteRef.property` values exactly. ESO fails loud here — no
   `optional: true` anywhere in this repo's `ExternalSecret`s — so a missing
   remote key means the target `Secret` never appears at all (pods relying on
@@ -287,11 +274,12 @@ from the tenant cluster's own object state and from GitHub.
   if that label ever moves to different nodes without updating the chart,
   the coordinator has nowhere to schedule.
 - **Trino serves `landing` (+ Trino's built-in `system`) but no `lake`
-  catalog:** expected, not a bug, until G2 (S3 credentials, §5) lands — the
-  `lake` catalog only exists once `values-lake.yaml` is layered on top of
-  `values.yaml` (`envs/prod/compute/values.yaml`'s Decision 2 comment: a
-  Trino that's honestly missing one catalog is safer than one serving a
-  catalog pointed at placeholder S3 values that would fail every query).
+  catalog:** expected until the lake is switched on (§8).
+- **Trino's new pod does not start after a change to its Secret or catalogs:**
+  the old pod keeps serving meanwhile. `CreateContainerConfigError`: the Secret
+  in its `envFrom` does not exist, look at the ExternalSecret of that name. A
+  crash with `Environment variable is not set`: a catalog file names a key that
+  the Secret lacks; one such line stops every catalog.
 - **A tier keeps syncing an OLD render after the ApplicationSet is created
   or restored** (seen 2026-12-22, un-parking): the storage Application was
   created while `environments/prod` still held the August render and
@@ -323,52 +311,14 @@ from the tenant cluster's own object state and from GitHub.
   the ApplicationSet; (2) the platform's ApplicationSet should set
   `syncPolicy.retry` with `refresh: true`, so retries pick up the latest
   revision instead of replaying a stale one.
-- **Nothing syncs at all, `environments/prod` doesn't exist:** the
-  platform's ApplicationSet hasn't been switched to `sourceHydrator` yet
-  (§2) — this is their side, not ours to debug further.
 - **Escalation:** `alice-k8s-gitops` issue #3 is the live coordination
   thread this whole plan was negotiated over (node facts, quotas, storage
   class trade-offs, the taint regression) — continue there, or open a new
   issue referencing it. There is no direct channel to the hub cluster.
 
-## 5. Current open dependencies (live-verified 2026-08-06)
+## 5. Open dependencies (checked 2026-08-06 unless noted)
 
-- **Deploy key — the one thing blocking everything else (their issue #7).**
-  The owner generates an SSH keypair, adds the public half as a
-  **write-capable** GitHub deploy key on `agh-alice/datalake-v2` (write
-  access is required: the hydrator pushes rendered manifests into
-  `environments/prod-next` in *this* repo), and hands the private key to
-  the platform team out-of-band for them to register as their
-  ApplicationSet's `sourceHydrator` credential. Nothing in §2 can go live
-  until this lands.
-
-  **Also flag before relying on the PR gate in §2 as real:** this repo's
-  branch rulesets (`gh api repos/agh-alice/datalake-v2/rulesets`, checked
-  2026-08-06) still carry a PR-required rule named `cyfronet-pr-gate`
-  targeting `refs/heads/environments/cyfronet` — a branch name this plan
-  retired. **`environments/prod` and `environments/prod-next` currently
-  have no ruleset coverage at all** (only `main` has a bare
-  non-fast-forward/no-deletion rule, no PR requirement). Until the owner
-  repoints or replaces that ruleset to target `environments/prod`, a push
-  with write access — including the hydrator's own deploy key once it
-  exists — could land directly on `environments/prod` with no PR at all,
-  silently defeating the human-review gate this whole design is built
-  around.
-
-- **S3 credentials (Plan 4 gate G2).** Endpoint, region, access key, secret
-  key, and bucket+key-prefix for Cyfronet/platform object storage are all
-  still TO VERIFY (`envs/prod/orchestration/values.yaml`'s `ingest-env`
-  comment block; `envs/prod/compute/values-lake.yaml`). Confirmed live
-  2026-08-06: `eso-secret-source` has zero Secrets provisioned on the
-  tenant cluster. Until these land: Trino has no `lake` catalog (§4), and
-  nightly/sitesonar ingestion cannot write to Iceberg in prod at all — so
-  the ingest CronWorkflows and the `ingest-env` ExternalSecret are not
-  rendered in prod (one gate, `ingest.enabled: false` in
-  `envs/prod/orchestration/values.yaml`), which keeps the Applications green
-  instead of red-and-noisy. To switch ingestion on: provision the remote
-  `ingest-env` secret (PG_URL on the `landing` cluster, S3 values), set
-  `ingest.enabled: true`, and layer `envs/prod/compute/values-lake.yaml` —
-  all in one reviewed change.
+- **S3.** The bucket, its keys and some answers from Cyfronet: §8.
 
 - **Slack webhook (gate G3).** Alertmanager's `slack-datalake` receiver
   needs a real incoming-webhook URL, delivered the same `ExternalSecret`
@@ -459,6 +409,254 @@ kubectl get externalsecret,cluster.postgresql.cnpg.io -n datalake-storage
 kubectl get deployment -n datalake-compute
 kubectl get cronworkflow -n datalake-orchestration
 ```
+
+## 8. S3 day: switching the lake on
+
+What "on" means here: Lakekeeper has a warehouse on Cyfronet's S3, Trino has a
+`lake` catalog, and both databases are backed up. **The ingest stays off**; what
+has to be true before it goes on is at the end.
+
+Everything is built for an S3 without STS: Lakekeeper, Trino and the ingest each
+use a static key, and Lakekeeper hands out neither credentials nor request
+signatures. Settings are in Git (`global.lake` in `envs/prod/compute/values.yaml`,
+`backups` in `envs/prod/storage/values.yaml`); keys are only ever in Secrets in
+`eso-secret-source-datalake`.
+
+| Secret there | Properties | Used by |
+|---|---|---|
+| `lake-s3` | `access-key-id`, `secret-access-key` | Lakekeeper (stores its own encrypted copy), Trino, later the ingest |
+| `lake-s3-ro` (only if Cyfronet offers read-only keys) | same | Trino, with `global.lake.readOnlyKey: true` |
+| `db-backup-s3` | same | the database backups |
+
+### 8.1 Ask Cyfronet first
+
+| Question | If yes | If no or unknown |
+|---|---|---|
+| Is there STS (`AssumeRole`), on a patched Ceph (19.2.6 / 20.2.4 or later)? | Nothing changes on the day. Later it would allow short-lived keys per table: a change of the warehouse profile and of Trino's catalog, to be tested first. | The setup below, as it is. |
+| Can we have a key that can only read? | Create `lake-s3-ro`, set `readOnlyKey: true`. The weekly compaction (`run-trino-maintenance`) writes through Trino and then fails: decide how it runs before the ingest goes on. Views work with a read-only key. | Trino holds the read-write key. Whoever may query Trino may also delete lake data; the network policies are the only fence. |
+| Can the backups have a bucket that the lake's key cannot touch? By their guide every key of a PLGrid group can do everything in all of the group's buckets. | Use it. | A second bucket in the same group protects against mistakes, not against a leaked key. A separate PLGrid grant would. |
+| Which bucket names, endpoint and region? | Bucket and key prefix are fixed for good when the warehouse is created. | Do not start. |
+| Limits on objects? Their guide recommends at most 50 thousand per bucket and few objects under 1 MB. | | WAL archiving alone writes up to 288 small files a day per database (one every 5 minutes): about 9,000 for `catalog` in its 30 days. |
+| When does the grant end, and who renews it? Writes stop at the end of a grant (at most 365 days). | Put the date in a calendar. | See 8.4: a database whose WAL cannot be archived fills its disk. |
+
+### 8.2 The lake
+
+Steps 1–4 change nothing that runs. Each step's check has to pass before the next.
+
+**1. Bucket and key** — owner, in Cyfronet's panel. One bucket for the lake, one
+for the backups.
+
+**2. Key into the store** — whoever holds the key. Typed or pasted, so that it is
+in no command line and no shell history:
+
+```bash
+umask 077; d=$(mktemp -d -p /dev/shm)
+read -r  k && printf %s "$k" > "$d/access-key-id"
+read -rs k && printf %s "$k" > "$d/secret-access-key"; unset k
+kubectl -n eso-secret-source-datalake create secret generic lake-s3 --from-file="$d"; rm -r "$d"
+```
+
+- Check: `kubectl -n eso-secret-source-datalake describe secret lake-s3` lists both
+  properties with a size above 0 (it does not print them).
+- Rollback: delete the Secret. Nothing reads it yet.
+
+**3. Bucket name into Git** — us, pull request: `global.lake.bucket` (and
+`endpoint`, `region`, `keyPrefix` if they differ), `enabled` still `false`.
+
+- Check: `helm template` of the compute tier is byte-identical before and after.
+- Rollback: revert.
+
+**4. Create the warehouse** — us, from a checkout of `main`, with kubectl on the
+tenant cluster:
+
+```bash
+hack/lake-warehouse.sh ensure    # safe to repeat: changes nothing the second time
+hack/lake-warehouse.sh verify    # writes, reads and deletes a small table
+```
+
+- Check: `ensure` says `created at s3://<bucket>/<prefix>`; Lakekeeper has then
+  written, read and deleted a test object itself. `verify` ends with `OK`; it
+  uses the ingest's image, library and settings. **This is the first contact with
+  the real server. If it fails, stop here.** An error about a checksum or
+  `Content-MD5`: set `global.lake.legacyMd5: true` and run `ensure` again.
+- Rollback: none needed, an empty warehouse is not used by anything. If the bucket
+  or prefix was wrong, delete it and repeat: `DELETE /management/v1/warehouse/<id>`,
+  from a pod with the label `datalake.agh.edu.pl/lake-client: "true"` in
+  `datalake-storage`. Lakekeeper refuses while a table exists or is being removed.
+
+**5. Trino's `lake` catalog** — us, pull request: `global.lake.enabled: true`, and
+`test_production_is_pinned_off` in `hack/tests/test_lake.py`. Merging deploys it.
+Only after step 4: Trino would start without a warehouse, but not without the keys.
+
+- Check:
+  ```bash
+  kubectl -n datalake-compute get externalsecret landing-ro-and-lake   # Ready
+  kubectl -n datalake-compute rollout status deployment/trino-coordinator
+  hack/lake-warehouse.sh verify --trino
+  ```
+  The last one reads through Trino what the ingest's library wrote, and fails if
+  Trino can write while `readOnlyKey` is true, or cannot while it is false.
+- While the new pod starts the old one keeps serving `landing`. For a few minutes
+  the node needs room for both (2 CPU and 8Gi each).
+- Rollback: set the gate back to `false`. Trino restarts with `landing` alone; the
+  warehouse stays.
+
+### 8.3 The database backups
+
+Independent of 8.2. CloudNativePG 1.30 deprecates its built-in object-store backup
+(removed in 1.32) and recommends the Barman Cloud plugin, so that is what the
+chart uses.
+
+**6. Install the plugin** — platform team, in `cnpg-system`, through their GitOps:
+chart `plugin-barman-cloud` 0.9.0 (plugin v0.16.0) from
+`https://cloudnative-pg.github.io/charts`. It needs CloudNativePG 1.30 or later and
+cert-manager, and it brings a CRD and ClusterRoles, which our AppProject does not
+allow us. If the AppProject lists allowed kinds, it must also allow `ObjectStore`
+(`barmancloud.cnpg.io`) and `ScheduledBackup` (`postgresql.cnpg.io`).
+
+- Check: `kubectl get crd objectstores.barmancloud.cnpg.io` and the plugin's
+  Deployment in `cnpg-system` is available.
+- Rollback: remove it, but only while step 8 is not done.
+
+**7. Backup key into the store** — like step 2, Secret `db-backup-s3`.
+
+**8. Switch the backups on** — us, pull request: `backups.bucket`,
+`backups.enabled: true`, and the pin in `hack/tests/test_backups.py`. **This
+restarts every instance of both databases, one after the other, with a switchover
+each**: choose a quiet hour and tell whoever runs the collector.
+
+- Check, for `landing` and `catalog`:
+  ```bash
+  kubectl -n datalake-storage get cluster,scheduledbackup,backup
+  kubectl -n datalake-storage get cluster catalog \
+    -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.message}{"\n"}{end}'
+  ```
+  Clusters healthy, `ContinuousArchiving=True`, and a first `Backup` `completed`
+  within the hour (`immediate: true`). In Prometheus, both
+  `barman_cloud_cloudnative_pg_io_last_available_backup_timestamp` and
+  `cnpg_pg_stat_archiver_last_archived_time` exist for both jobs: the alerts were
+  written from the documentation and have never seen the live metrics.
+- Rollback: `backups.enabled: false`. The instances restart once more, archiving
+  stops, and the files already in the bucket stay there.
+
+**9. Restore once** — us. A backup that was never restored is a guess. Restore
+`catalog` next to the real one, look at it, delete the copy:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy   # the namespace denies everything else, the operator included
+metadata: {name: catalog-restore, namespace: datalake-storage}
+spec:
+  podSelector: {matchLabels: {cnpg.io/cluster: catalog-restore}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {cnpg.io/cluster: catalog-restore}}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cnpg-system}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: cloudnative-pg}}
+      ports: [{port: 5432, protocol: TCP}, {port: 8000, protocol: TCP}]
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata: {name: catalog-restore, namespace: datalake-storage}
+spec:
+  instances: 1
+  imageName: <the image of the `catalog` Cluster>
+  storage: {size: 5Gi, storageClass: cinder-perf}
+  affinity:   # as on `catalog`
+    nodeSelector: {pool: db}
+    tolerations: [{key: dedicated, operator: Equal, value: database, effect: NoSchedule}]
+  resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {memory: 1Gi}}
+  bootstrap: {recovery: {source: origin}}
+  externalClusters:
+    - name: origin
+      plugin:
+        name: barman-cloud.cloudnative-pg.io
+        parameters: {barmanObjectName: catalog-backup, serverName: catalog}
+```
+
+- Check: the cluster becomes healthy, and
+  `kubectl -n datalake-storage exec catalog-restore-1 -c postgres -- psql -d lakekeeper -Atc 'select warehouse_name from warehouse'`
+  prints `default`.
+- Clean up: delete the Cluster and the NetworkPolicy. `cinder-perf` keeps volumes:
+  the released PersistentVolume has to be deleted too, with the owner's consent.
+- In a real recovery the restored catalog is of no use without the Secret
+  `lakekeeper-pg-encryption`: it encrypts the S3 key stored in the database.
+
+### 8.4 When S3 refuses writes
+
+`WALArchivingFailing` (critical) means a database is filling its own volume:
+PostgreSQL keeps every WAL file it could not archive, and while anything is written
+there is a new one of 16 MB at least every 5 minutes. `catalog` has 5Gi: that is
+**about a day**, less under load.
+
+1. The reason: `kubectl -n datalake-storage logs <primary> -c plugin-barman-cloud`.
+   Expired grant, revoked key, full quota, or Cyfronet is down.
+2. The time left: `cnpg_collector_pg_wal{value="size"}` against the volume.
+3. If it cannot be fixed in time, set `backups.enabled: false` (8.3, step 8,
+   rollback). The databases then run without backups: switch on again as soon as
+   S3 is back. The new `ScheduledBackup` takes a fresh base backup at once; the
+   gap in between cannot be restored to.
+
+### 8.5 Changing a key
+
+Create the new key first; the old one stays valid until step 5.
+
+1. Owner: new key in Cyfronet's panel.
+2. Replace the Secret: step 2 above, ending in
+   `... create secret generic lake-s3 --from-file="$d" --dry-run=client -o yaml | kubectl replace -f -`.
+3. `hack/lake-warehouse.sh rotate-keys`. Lakekeeper tries the new key first and
+   keeps the old one if it does not work.
+4. Trino reads its key when it starts:
+   ```bash
+   kubectl -n datalake-compute annotate externalsecret landing-ro-and-lake force-sync=$(date +%s) --overwrite
+   kubectl -n datalake-compute rollout restart deployment/trino-coordinator
+   ```
+   Once the ingest is on, also change `S3_ACCESS_KEY` and `S3_SECRET_KEY` in the
+   remote `ingest-env`: it has its own copy.
+5. Owner: revoke the old key. Then `hack/lake-warehouse.sh verify --trino`: passing
+   now proves that nothing uses the old one.
+
+`db-backup-s3`: replace the Secret, annotate its ExternalSecret in
+`datalake-storage` the same way, and watch `ContinuousArchiving` before revoking.
+
+### 8.6 Not on S3 day: the ingest
+
+`ingest.enabled` stays `false` until all of this is true:
+
+- The open ingest fixes are merged (pull request #8). As it was written, retention
+  deletes the only correct job statuses from the landing database.
+- A new ingest image is built from a `main` that has them **and** the
+  `apply-views` change that came with this section, and `images.ingest` points to it.
+- The backups run and a restore has worked (steps 8 and 9): retention deletes.
+- If Trino has the read-only key: there is another way to run the compaction.
+- The remote Secret `ingest-env` exists. `S3_BUCKET` is `<bucket>/<keyPrefix>`,
+  both parts, `S3_REGION` is `us-east-1`; the full list is in
+  `envs/prod/orchestration/templates/external-secrets.yaml`.
+
+Then the first nightly also creates the consumer's views. On an empty lake most
+rare JDL fields have no column yet: the nightly serves those as NULL, names them in
+its log, and picks each one up the night after it first appears. It fails if the
+contract is really broken (a missing table, a missing column that is not a JDL
+field, a field that every JDL has). `apply-views --strict` stays the gate for the
+cutover of the ML consumer: it fails while anything is still served as such a NULL.
+
+### 8.7 What was tested, and what only the real server can show
+
+Tested 2026-12-22 with the release binaries, no cluster: Lakekeeper 0.12.2,
+SeaweedFS 4.59 as the S3 server, PostgreSQL 16, Trino 480 started with the catalog
+files this chart renders, pyiceberg 0.11.1. That covers `ensure`, `verify`,
+`rotate-keys` followed by revoking the old key, a read-only key, a missing key, a
+missing warehouse, and `apply-views` on a day-one table. Barman 3.20.1 (the version
+in the plugin's image) archived, backed up and restored a PostgreSQL 16 against the
+same server.
+
+Not shown by that, because SeaweedFS is not Ceph: whether Cyfronet's gateway accepts
+the checksum headers of each client (Lakekeeper's own cannot be switched off),
+multi-object delete with or without `Content-MD5`, multipart uploads of large
+files, its limits and throttling, TLS, and how its keys and buckets are separated.
+Step 4 tries the first two. Not tested anywhere: the backup plugin inside
+CloudNativePG, and Lakekeeper's upgrade in the cluster.
 
 ## Trino sizing note (resolved, kept for history)
 
