@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "b569bc437e4387d1bcbd10c25c5fe6f1973cb8b4",
+  "drySha": "245663645edc6a07d3a6e96725bc935d4cf25b24",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T17:14:13Z",
-  "subject": "Merge: Trino gets the lake (PR #17)",
-  "body": "feat: Trino gets the lake\n"
+  "date": "2026-12-22T17:25:42Z",
+  "subject": "Merge pull request #18 from agh-alice/feat/capacity-model",
+  "body": "feat: a capacity model that says what fills up first, and when\n"
 }

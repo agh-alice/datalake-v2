@@ -720,6 +720,14 @@ spec:
           labels:
             cluster: landing
             severity: critical
+        - alert: DiskFullInThreeWeeks
+          annotations:
+            description: 'If it goes on growing as in the last two days. Is the nightly ingest running, with its retention step? Has the collector been given more to collect? What to do first: docs/capacity/README.md.'
+            summary: Volume {{ $labels.persistentvolumeclaim }} will be full within three weeks
+          expr: predict_linear(kubelet_volume_stats_available_bytes{job="kubelet", namespace="datalake-storage"}[2d], 21 * 86400) < 0 and count_over_time(kubelet_volume_stats_available_bytes{job="kubelet", namespace="datalake-storage"}[2d]) > 720
+          for: 6h
+          labels:
+            severity: warning
         - alert: LandingWritesStalled
           annotations:
             description: Fewer than 50 rows a second were written to mon_data for 15 minutes (normal is about 530), or the metric is gone. Job data is not stored in V2 while this lasts. Check the pod and its log in datalake-orchestration, then the grid certificate, then the database (docs/runbooks/mlclient.md, sections 5 and 6).
