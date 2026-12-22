@@ -194,9 +194,8 @@ ingest:
   # people to ignore red. values-kind.yaml turns it on (MinIO stands in for
   # S3 there); values-kind-no-s3.yaml turns it back off for the kind mode
   # that runs without MinIO, so that mode renders exactly what production
-  # renders. To enable in production once S3 is provisioned: set `true`
-  # here, provision the remote `ingest-env` secret, and layer compute's
-  # values-lake.yaml -- one reviewable change.
+  # renders. NOT part of switching the lake on: what has to be true first, and
+  # the steps, are in docs/runbooks/bootstrap-cyfronet.md, section 8.
   #
   # Alerts: the staleness alerts that select these CronWorkflows by name
   # (IcebergIngestStale, SiteSonarStale, IcebergMaintenanceStale in

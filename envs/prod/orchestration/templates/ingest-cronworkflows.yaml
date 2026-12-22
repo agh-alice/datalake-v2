@@ -14,6 +14,12 @@
 # The whole file is gated by `.Values.ingest.enabled` (values.yaml): off in
 # production until S3 exists, on in kind. One value gates all three
 # CronWorkflows here and the `ingest-env` ExternalSecret they consume.
+{{- /* botocore adds checksum headers and trailers that S3 servers other than AWS may
+reject. hack/lake-warehouse.sh checks the warehouse with the same two settings. */}}
+{{- define "datalake.ingest.s3Env" -}}
+- {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
+- {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
+{{- end }}
 {{- if .Values.ingest.enabled }}
 ---
 apiVersion: argoproj.io/v1alpha1
@@ -34,7 +40,7 @@ spec:
     # values.yaml's ingest.activeDeadlineSeconds comment.
     activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.nightly }}
     templates:
-      # 3-step DAG (Plan 3 Task 3 adds check-freshness): run-retention only
+      # DAG (Plan 3 Task 3 adds check-freshness): run-retention only
       # starts once run-nightly has Succeeded (brief: "retention only after
       # successful ingest -- hard dependency"); check-freshness only starts
       # once run-retention has Succeeded (brief: "check-freshness AFTER
@@ -60,11 +66,20 @@ spec:
             - name: check-freshness
               template: check-freshness
               dependencies: [run-retention]
+            # Last, so that a broken contract cannot hold up anything else. Every
+            # night, because the views serve NULL for a JDL field until the first
+            # run after its column has appeared (alice_ingest/views.py, "First
+            # use"). A contract that is really broken fails the Workflow.
+            - name: apply-views
+              template: apply-views
+              dependencies: [check-freshness]
       - name: run-nightly
         container:
           image: {{ .Values.images.ingest }}
           envFrom:
             - secretRef: {name: ingest-env}
+          env:
+            {{- include "datalake.ingest.s3Env" . | nindent 12 }}
           args: ["run-nightly"]
           resources:
             {{- toYaml .Values.ingest.resources.nightly | nindent 12 }}
@@ -73,6 +88,8 @@ spec:
           image: {{ .Values.images.ingest }}
           envFrom:
             - secretRef: {name: ingest-env}
+          env:
+            {{- include "datalake.ingest.s3Env" . | nindent 12 }}
           args: ["run-retention"]
           resources:
             {{- toYaml .Values.ingest.resources.retention | nindent 12 }}
@@ -82,6 +99,17 @@ spec:
           envFrom:
             - secretRef: {name: ingest-env}
           args: ["check-freshness"]
+          resources:
+            {{- toYaml .Values.ingest.resources.freshness | nindent 12 }}
+      - name: apply-views
+        container:
+          image: {{ .Values.images.ingest }}
+          envFrom:
+            - secretRef: {name: ingest-env}
+          env:
+            - {name: APPLY_VIEWS_ALLOW_UNSEEN, value: "true"}
+          args: ["apply-views"]
+          # A handful of statements sent to Trino, like check-freshness.
           resources:
             {{- toYaml .Values.ingest.resources.freshness | nindent 12 }}
 ---
@@ -107,6 +135,8 @@ spec:
           image: {{ .Values.images.ingest }}
           envFrom:
             - secretRef: {name: ingest-env}
+          env:
+            {{- include "datalake.ingest.s3Env" . | nindent 12 }}
           args: ["run-sitesonar"]
           resources:
             {{- toYaml .Values.ingest.resources.sitesonar | nindent 12 }}
@@ -158,6 +188,8 @@ spec:
           image: {{ .Values.images.ingest }}
           envFrom:
             - secretRef: {name: ingest-env}
+          env:
+            {{- include "datalake.ingest.s3Env" . | nindent 12 }}
           args: ["run-maintenance"]
           resources:
             {{- toYaml .Values.ingest.resources.maintenance | nindent 12 }}
