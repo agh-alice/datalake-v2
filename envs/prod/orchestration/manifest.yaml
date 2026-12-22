@@ -298,6 +298,16 @@ spec:
               value: mon_data
           image: groundnuty/mlclient@sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d
           imagePullPolicy: IfNotPresent
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - grep -q ':1538 01 ' /proc/net/tcp /proc/net/tcp6
+            failureThreshold: 6
+            initialDelaySeconds: 180
+            periodSeconds: 30
+            timeoutSeconds: 5
           name: client
           resources:
             limits:

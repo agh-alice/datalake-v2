@@ -648,7 +648,7 @@ spec:
         decodingStrategy: None
         key: landing-mon-user
         metadataPolicy: None
-        property: password-scram
+        property: password
       secretKey: password
   refreshInterval: 1h
   secretStoreRef:

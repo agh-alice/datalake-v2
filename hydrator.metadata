@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "2fb6eed672382fd4281c986d29095208e897ab55",
+  "drySha": "9d893548858c2123bb9c9d5ecc5036bceceb24ef",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T13:46:50Z",
-  "subject": "Merge: cheap database logins for the collector (PR #13)",
-  "body": "fix: make database logins cheap for the collector\n"
+  "date": "2026-12-22T14:02:24Z",
+  "subject": "Merge: restart a collector that has lost its database (PR #14)",
+  "body": "fix: restart a collector that has lost its database; plain password again\n"
 }
