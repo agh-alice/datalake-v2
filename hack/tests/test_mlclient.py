@@ -218,10 +218,8 @@ class Collector(unittest.TestCase):
     def test_certificate_volume_is_gen1s_mount_path_and_file_names(self):
         dep = deployment()
         c = container(dep)
-        (mount,) = c["volumeMounts"]
-        self.assertEqual(mount["mountPath"], "/root/certs")
-        (vol,) = dep["spec"]["template"]["spec"]["volumes"]
-        self.assertEqual(vol["name"], mount["name"])
+        (mount,) = [m for m in c["volumeMounts"] if m["mountPath"] == "/root/certs"]
+        (vol,) = [v for v in dep["spec"]["template"]["spec"]["volumes"] if v["name"] == mount["name"]]
         self.assertEqual(vol["secret"]["secretName"], "mlclient-grid")
         # only the two PEMs are projected: the passphrase has no business as a file
         # in a container that gets it through its environment
@@ -238,6 +236,20 @@ class Collector(unittest.TestCase):
         cpu = float(c["resources"]["requests"]["cpu"])
         self.assertGreater(cpu, 8.1, "below the measured 43.7 h average")
         self.assertLess(cpu, WORKER_ALLOCATABLE_CPU - 1, "would never schedule on a worker node")
+
+    def test_opening_a_connection_is_cheap(self):
+        """Both halves: with either missing, the collector cannot keep up."""
+        docs = r.render_env(ON, "orchestration")
+        dep = by_name(docs, "Deployment")["mlclient"]["spec"]["template"]["spec"]
+        (mount,) = [m for m in dep["containers"][0]["volumeMounts"] if m["mountPath"].endswith(".properties")]
+        # where the driver looks: org/postgresql/ on the class path "bin:lib/*", from /app
+        self.assertEqual(mount["mountPath"], "/app/bin/org/postgresql/driverconfig.properties")
+        (vol,) = [v for v in dep["volumes"] if v["name"] == mount["name"]]
+        self.assertEqual(by_name(docs, "ConfigMap")[vol["configMap"]["name"]]["data"][mount["subPath"]].strip(), "sslmode=disable")
+        db = by_name(r.render_env(ON, "storage"), "ExternalSecret")["landing-mon-user"]["spec"]["data"]
+        self.assertEqual([d["remoteRef"]["property"] for d in db], ["password-scram"])
+        client = by_name(docs, "ExternalSecret")["landing-mon-user"]["spec"]["data"]
+        self.assertEqual([d["remoteRef"]["property"] for d in client], ["password"])
 
     def test_general_purpose_placement_no_selector_no_tolerations(self):
         spec = deployment()["spec"]["template"]["spec"]
@@ -444,7 +456,8 @@ class ExternalSecrets(unittest.TestCase):
         self.assertEqual(tmpl["mergePolicy"], "Replace")
         self.assertEqual(tmpl["data"]["username"], "mon_user")
         got = {d["secretKey"]: (d["remoteRef"]["key"], d["remoteRef"]["property"]) for d in es["spec"]["data"]}
-        self.assertEqual(got, {"password": ("landing-mon-user", "password")})
+        # the verifier, not the password: PostgreSQL needs no more than that
+        self.assertEqual(got, {"password": ("landing-mon-user", "password-scram")})
 
 
 class OwnerRole(unittest.TestCase):
