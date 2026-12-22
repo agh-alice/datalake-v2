@@ -29,7 +29,8 @@ runbook (name kept for link stability; the content is the tenant runbook).
 - `tools/` — standalone consumer-side scripts, not part of the ingest image
   (the DuckDB extraction recipe).
 - `docs/runbooks/` — operator guides (ingestion, backfill, tenant
-  deployment, ML extraction, XID wraparound, adding a component).
+  deployment, ML extraction, XID wraparound, adding a component, first-month
+  right-sizing review).
 - `hack/` — `make lint`/`make kind-up`/`make kind-verify` and their
   supporting scripts, including `check-seam.sh` (the cluster-scoped-kind
   gate, reused locally, in CI, and conceptually by the platform's

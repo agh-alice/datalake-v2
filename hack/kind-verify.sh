@@ -34,6 +34,11 @@ for arg in "$@"; do
   esac
 done
 DATALAKE_REVISION="${DATALAKE_REVISION:-main}"
+if [ "$DATALAKE_REVISION" = main ]; then
+  HYDRATED_BRANCH="environments/kind"
+else
+  HYDRATED_BRANCH="environments/kind-${DATALAKE_REVISION//\//-}"
+fi
 echo "kind-verify: revision=${DATALAKE_REVISION} s3=$([ -n "$NO_S3" ] && echo none || echo minio) landing=${LANDING_DB} catalog=${CATALOG_DB}"
 
 # svc_get <namespace> <service>:<port> <path[?query]>  -- GET through the API
@@ -171,7 +176,7 @@ fi
 # hack/lib/cluster-names.sh) -- never the old mon-data / lakekeeper-db.
 LK_PRIMARY=$(kubectl -n datalake-storage get cluster "$CATALOG_DB" -o jsonpath='{.status.currentPrimary}')
 if kubectl -n datalake-storage wait "cluster/$CATALOG_DB" --for=condition=Ready --timeout=300s \
-   && kubectl -n datalake-storage exec "$LK_PRIMARY" -- psql -U postgres -Atc "SELECT 1" | grep -qx 1; then
+   && kubectl -n datalake-storage exec "$LK_PRIMARY" -c postgres -- psql -U postgres -Atc "SELECT 1" | grep -qx 1; then
   echo "$CATALOG_DB (Lakekeeper catalog DB) OK"
 else
   echo "FAIL: $CATALOG_DB not Ready or not answering"; exit 1
@@ -179,23 +184,33 @@ fi
 # Hard gate + primary-resolved pod (Task 3 review: never pin -1; failover breaks it)
 MD_PRIMARY=$(kubectl -n datalake-storage get cluster "$LANDING_DB" -o jsonpath='{.status.currentPrimary}')
 if kubectl -n datalake-storage wait "cluster/$LANDING_DB" --for=condition=Ready --timeout=300s \
-   && kubectl -n datalake-storage exec "$MD_PRIMARY" -- psql -U postgres -d mon_data -Atc "SHOW max_connections" | grep -qx 60; then
+   && kubectl -n datalake-storage exec "$MD_PRIMARY" -c postgres -- psql -U postgres -d mon_data -Atc "SHOW max_connections" | grep -qx 60; then
   echo "$LANDING_DB (landing DB) OK"
 else
   echo "FAIL: $LANDING_DB not Ready or max_connections wrong"; exit 1
 fi
 # Hard gate (2026-12-22, the July design brief's tuning): every PostgreSQL
-# parameter the Cluster CR declares must be LIVE on the primary -- compared
-# against the CR's own spec, so the check follows whatever each environment
-# sets (kind's values differ from prod's but the parameter SET must match)
-# -- and the brief's mandatory parameters must be present at all.
-# synchronous_commit is off on the landing DB ONLY.
-PG_SHOW() { kubectl -n datalake-storage exec "$1" -- psql -U postgres -d "$2" -Atc "SHOW $3"; }
+# parameter the CHART declares for the landing Cluster (the keys of
+# `landingDb.parameters` in values.yaml/values-kind.yaml, plus max_connections)
+# must be LIVE on the primary, with the value the live Cluster CR carries --
+# so the check follows whatever each environment sets (kind's numbers differ
+# from prod's, the parameter SET must match). The CR's spec also holds ~30
+# operator-defaulted parameters (log_*, wal_*, ...) that are not ours and
+# whose SHOW spelling differs ('false' vs 'off'); only our keys are compared.
+# The brief's mandatory parameters must be present at all. synchronous_commit
+# is off on the landing DB ONLY.
+PG_SHOW() { kubectl -n datalake-storage exec "$1" -c postgres -- psql -U postgres -d "$2" -Atc "SHOW $3"; }
 REQUIRED_PARAMS="shared_buffers effective_cache_size work_mem max_wal_size checkpoint_completion_target synchronous_commit autovacuum_max_workers autovacuum_vacuum_scale_factor"
-DECLARED=$(kubectl -n datalake-storage get cluster "$LANDING_DB" -o json | python3 -c '
-import json, sys
+OUR_PARAMS=$( { echo max_connections
+  for f in envs/prod/storage/values.yaml envs/prod/storage/values-kind.yaml; do
+    yq -r '(.landingDb.parameters // {}) | keys | .[]' "$f"
+  done; } | sort -u)
+DECLARED=$(kubectl -n datalake-storage get cluster "$LANDING_DB" -o json | OUR_PARAMS="$OUR_PARAMS" python3 -c '
+import json, os, sys
+ours = set(os.environ["OUR_PARAMS"].split())
 for k, v in sorted(json.load(sys.stdin)["spec"].get("postgresql", {}).get("parameters", {}).items()):
-    print(f"{k}={v}")')
+    if k in ours:
+        print(f"{k}={v}")')
 for param in $REQUIRED_PARAMS; do
   echo "$DECLARED" | grep -q "^${param}=" || { echo "FAIL: $LANDING_DB's Cluster does not declare $param (the July brief requires it)"; exit 1; }
 done
@@ -221,7 +236,7 @@ ROLES_JSON=$(kubectl -n datalake-storage get cluster "$LANDING_DB" -o jsonpath='
 if ! echo "$ROLES_JSON" | grep -q "\"$LANDING_RO_ROLE\"" || echo "$ROLES_JSON" | grep -q cannotReconcile; then
   echo "FAIL: CNPG managedRolesStatus does not show $LANDING_RO_ROLE as reconciled: $ROLES_JSON"; exit 1
 fi
-ROLE_ROW=$(kubectl -n datalake-storage exec "$MD_PRIMARY" -- psql -U postgres -d mon_data -Atc \
+ROLE_ROW=$(kubectl -n datalake-storage exec "$MD_PRIMARY" -c postgres -- psql -U postgres -d mon_data -Atc \
   "SELECT rolcanlogin, NOT rolsuper, pg_has_role(rolname, 'pg_read_all_data', 'member'), NOT has_table_privilege(rolname, 'pg_catalog.pg_class', 'INSERT') FROM pg_roles WHERE rolname = '$LANDING_RO_ROLE'")
 [ "$ROLE_ROW" = "t|t|t|t" ] || { echo "FAIL: role $LANDING_RO_ROLE attributes wrong (login|not-superuser|pg_read_all_data|no-write): '$ROLE_ROW'"; exit 1; }
 SECRET_TYPE=$(kubectl -n datalake-storage get secret "$LANDING_RO_SECRET" -o jsonpath='{.type}')
@@ -233,10 +248,10 @@ echo "declarative role $LANDING_RO_ROLE OK (reconciled by CNPG, login + pg_read_
 git fetch origin 'refs/heads/environments/*:refs/remotes/origin/environments/*' 2>/dev/null || true
 # Hard gate (Task 2 review finding): a bare `A && B` under set -e falls through
 # on non-match, and the final success echo would still run.
-if git ls-remote --heads origin | grep -q 'refs/heads/environments/kind$'; then
-  echo "hydrated branch environments/kind exists"
+if git ls-remote --heads origin | grep -q "refs/heads/${HYDRATED_BRANCH}\$"; then
+  echo "hydrated branch ${HYDRATED_BRANCH} exists"
 else
-  echo "FAIL: hydrated branch environments/kind missing on origin"; exit 1
+  echo "FAIL: hydrated branch ${HYDRATED_BRANCH} missing on origin"; exit 1
 fi
 # Hard gate (Task 4 review Critical, carried forward): harness-provisioned
 # secrets must exist -- ArgoCD once pruned one after it left the chart;
@@ -418,6 +433,13 @@ kind: PrometheusRule
 metadata:
   name: kind-verify-synthetic-alert
   namespace: monitoring
+  # Required since Plan 5 Task 4 made kind mirror the tenant Prometheus,
+  # whose ruleSelector adopts ONLY `release: monitoring` rules
+  # (environments/kind/infra/monitoring.yaml): without the label Prometheus
+  # never loads this rule and the gate below can never pass (found
+  # 2026-12-22 -- this gate had no label since it was written, before the
+  # selector existed).
+  labels: {release: monitoring}
 spec:
   groups:
     - name: kind-verify-synthetic
@@ -804,9 +826,13 @@ else
   # parsing): hack/seed-fixture.sh must have run so landing.public.job_info
   # has rows.
   echo "skip Iceberg contents + Trino lake probes (--no-s3)"
+  # stdout+stderr merged so a failure shows Trino's own error; the CLI's
+  # harmless jline "dumb terminal" warning (non-TTY exec) is filtered out.
+  # sed always exits 0, so pipefail carries kubectl/trino's own status.
   trino_q() {
     kubectl -n datalake-compute exec deploy/trino-coordinator -- \
-      trino --server localhost:8080 --user kind-verify --output-format CSV_UNQUOTED --execute "$1" 2>&1
+      trino --server localhost:8080 --user kind-verify --output-format CSV_UNQUOTED --execute "$1" 2>&1 \
+      | sed -e '/org\.jline\.utils\.Log/d' -e '/Unable to create a system terminal/d'
   }
   trino_retry() {  # <sql>; the coordinator may still be warming up
     local out="" i
