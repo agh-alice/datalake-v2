@@ -1,0 +1,32 @@
+# promtool unit tests for DiskFullInThreeWeeks (run by hack/tests/test_alert_rules.py
+# against the production render). 5m samples; G = 1e9 bytes of 100.
+rule_files: [rules.yaml]
+evaluation_interval: 5m
+tests:
+  - name: today, 1.1 GB a day, is quiet
+    interval: 1m
+    input_series:
+      - {series: 'kubelet_volume_stats_available_bytes{job="kubelet",namespace="datalake-storage",persistentvolumeclaim="landing-1"}', values: '97000000000-764000x4320'}
+    alert_rule_test:
+      - {eval_time: 70h, alertname: DiskFullInThreeWeeks, exp_alerts: []}
+  - name: five times as much, without the ingest, is announced
+    interval: 1m
+    input_series:
+      - {series: 'kubelet_volume_stats_available_bytes{job="kubelet",namespace="datalake-storage",persistentvolumeclaim="landing-1"}', values: '70000000000-2500000x4320'}
+    alert_rule_test:
+      - eval_time: 70h
+        alertname: DiskFullInThreeWeeks
+        exp_alerts:
+          - exp_labels: {severity: warning, job: kubelet, namespace: datalake-storage, persistentvolumeclaim: landing-1}
+  - name: the first hours after a start prove nothing
+    interval: 1m
+    input_series:
+      - {series: 'kubelet_volume_stats_available_bytes{job="kubelet",namespace="datalake-storage",persistentvolumeclaim="landing-1"}', values: '70000000000-20000000x600'}
+    alert_rule_test:
+      - {eval_time: 10h, alertname: DiskFullInThreeWeeks, exp_alerts: []}
+  - name: retention that frees every night what the day has added is quiet
+    interval: 1h
+    input_series:
+      - {series: 'kubelet_volume_stats_available_bytes{job="kubelet",namespace="datalake-storage",persistentvolumeclaim="landing-1"}', values: '60000000000-140000000x23 60000000000-140000000x23 60000000000-140000000x23'}
+    alert_rule_test:
+      - {eval_time: 70h, alertname: DiskFullInThreeWeeks, exp_alerts: []}
