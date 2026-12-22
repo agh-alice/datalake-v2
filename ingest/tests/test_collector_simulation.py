@@ -5,7 +5,7 @@ collector (collector_sim.py):
   its final values, and nothing leaves PostgreSQL before the lake has them.
 
 The short run is part of the normal test run. The long one (production's
-14-day retention, 24 days, more jobs, two seeds) is marked `slow`:
+14-day retention, 24 days, more jobs, four seeds) is marked `slow`:
 `pytest -m slow`; CI runs both on every pull request.
 """
 
@@ -54,7 +54,7 @@ def test_nothing_is_lost(landing, lake, monkeypatch):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("seed, margin, failover, crash", [(2, 0, 10, 20), (3, 500, 20, 9)])
+@pytest.mark.parametrize("seed, margin, failover, crash", [(2, 0, 10, 20), (3, 500, 20, 9), (4, 0, 22, 7), (5, 0, 5, 11)])
 def test_nothing_is_lost_in_24_days(landing, lake, monkeypatch, seed, margin, failover, crash):
     # A margin (pipeline.py) makes every nightly read some rows a second time.
     monkeypatch.setattr(pipeline, "XID_SAFETY_MARGIN", margin)

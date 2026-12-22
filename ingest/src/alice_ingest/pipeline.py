@@ -152,32 +152,28 @@ NO_SEQ = (
     "ALTER TABLE mon_jdls ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY"
 )
 
-# JAliEn's own list: alien.taskQueue.JobStatus.finalStates(), the range DONE to
-# KILLED of that enum (read in its source at commit a28e0251, 2026-04-29).
-# ZOMBIE is not in it.
-FINAL_STATUSES = frozenset(
-    "DONE DONE_WARN ERROR_A ERROR_I ERROR_E ERROR_IB ERROR_S ERROR_SV ERROR_V ERROR_VN ERROR_VT ERROR_EW "
-    "ERROR_W ERROR_SPLT ERROR_VER FAULTY INCORRECT EXPIRED KILLED".split()
-)
 
-
-def lake_status_stands(status, last_update, lake_status, lake_last_update) -> bool:
+def lake_status_stands(status, lake_status) -> bool:
     """Whether the lake's status of a job is worth more than PostgreSQL's, which
     is not always the last word: after a crash or a failover it can have an
     older version of a row that the lake has already loaded, and a job whose
     rows retention has deleted starts again with an empty one.
 
-    - PostgreSQL has none.
+    - PostgreSQL has none: no status is no news.
     - The lake has DONE. The collector asks about a job until it is DONE, and
-      never again. So whatever else PostgreSQL says, it is not news.
-    - The lake has another final status, PostgreSQL one that is not final, and no
-      later event. A job that really runs again sends events.
+      never again. So whatever else PostgreSQL says, it is not news. (One case
+      is given up: JAliEn lets a user resubmit a DONE job, and when retention
+      has already removed its rows, the collector does ask again.)
+
+    Between any two others PostgreSQL's wins. Nothing in the rows tells which is
+    later, not even last_update: a job that is resubmitted sends an event first
+    and gets its new status up to a day later, without another change of
+    last_update. What this gives up: an ERROR_* or KILLED goes back to an older
+    status when a failover loses the update and a nightly had read it in the
+    fraction of a second before (replication lag measured on production on
+    2026-12-22: 0.24 s).
     """
-    if status is None or lake_status == "DONE":
-        return True
-    if lake_status not in FINAL_STATUSES or status in FINAL_STATUSES:
-        return False
-    return last_update is None or (lake_last_update is not None and last_update <= lake_last_update)
+    return status is None or lake_status == "DONE"
 
 
 def _now() -> datetime:
@@ -393,10 +389,10 @@ def _changed_rows(env: Mapping[str, str], shape=lambda query, table: query):
 
 def _keep_what_the_lake_knows(env: Mapping[str, str]):
     """Map over job_info batches: PostgreSQL's row is not always the last word
-    (`lake_status_stands`). Three things only ever move forward in the lake:
+    (`lake_status_stands`). Three things do not go back in the lake:
 
-    - the status, by the rule of that function;
-    - `last_update`, which never goes back;
+    - a status of DONE, or any status where PostgreSQL has none;
+    - `last_update`;
     - what the collector has fetched: the submit time and the two flags stay
       when PostgreSQL's row does not have them (yet).
     """
@@ -434,7 +430,7 @@ def _keep_what_the_lake_knows(env: Mapping[str, str]):
             if row is None:
                 continue
             ours, theirs = columns["last_update"][i], row["last_update"]
-            if lake_status_stands(columns["status"][i], ours, row["status"], theirs):
+            if lake_status_stands(columns["status"][i], row["status"]):
                 columns["status"][i] = row["status"]
             if theirs is not None and (ours is None or ours < theirs):
                 columns["last_update"][i] = theirs

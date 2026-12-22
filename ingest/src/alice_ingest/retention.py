@@ -356,7 +356,7 @@ def job_info_differences(landing: Mapping, lake: Mapping) -> list[str]:
     def covered(name, value) -> bool:
         if name in empty and (value is None or value == empty[name]):
             return True
-        if name == "status" and lake_status_stands(value, ours, lake.get("status"), theirs):
+        if name == "status" and lake_status_stands(value, lake.get("status")):
             return True
         if name == "last_update" and ours is not None and theirs is not None and ours < theirs:
             return True

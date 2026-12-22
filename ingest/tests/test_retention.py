@@ -637,14 +637,15 @@ class TestJobInfoDifferences:
             (("RUNNING", LATER), ("DONE", OLD), ["last_update"]),
             (("DONE", OLD), ("RUNNING", OLD), ["status"]),
             (("DONE", OLD), ("KILLED", OLD), ["status"]),
-            # Another final status only gives way to a final one or a later event.
-            (("RUNNING", OLD), ("KILLED", OLD), []),
-            (("ZOMBIE", EARLIER), ("ERROR_SPLT", OLD), []),
+            # No status is no news.
+            ((None, OLD), ("ERROR_E", OLD), []),
+            ((None, EARLIER), ("DONE", OLD), []),
+            # Between any two others nothing shows which one is later.
+            (("ZOMBIE", OLD), ("ERROR_E", OLD), ["status"]),
+            (("RUNNING", EARLIER), ("KILLED", OLD), ["status"]),
             (("RUNNING", LATER), ("KILLED", OLD), ["status", "last_update"]),
             (("ERROR_V", OLD), ("KILLED", OLD), ["status"]),
-            (("RUNNING", OLD), ("WAITING", OLD), ["status"]),
-            (("RUNNING", OLD), ("ZOMBIE", OLD), ["status"]),
-            (("KILLED", OLD), (None, OLD), ["status"]),
+            (("DONE_WARN", OLD), (None, OLD), ["status"]),
         ],
     )
     def test_when_the_lake_knows_more(self, landing, lake, differences):

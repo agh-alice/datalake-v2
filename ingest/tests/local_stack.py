@@ -246,7 +246,10 @@ class LocalLake:
         - "delete": in retention, after a DELETE, before its transaction ends.
 
         Returns None, or the error when the run ended by itself before that."""
+        from alice_ingest import pipeline
+
         args = {"root": str(self.root), "env": env, "now": now.isoformat(), "where": where, "nth": nth}
+        args["margin"] = pipeline.XID_SAFETY_MARGIN
         proc = subprocess.run(
             [sys.executable, str(Path(__file__)), json.dumps(args)],
             capture_output=True,
@@ -269,6 +272,7 @@ def _die_part_way(args: dict) -> None:
     LocalLake(Path(args["root"])).install(setattr)
     pipeline._now = retention._now = lambda: datetime.fromisoformat(args["now"])
     retention.BATCH_SIZE = 7  # so that there are several batches to die in
+    pipeline.XID_SAFETY_MARGIN = args["margin"]
     reached = 0
 
     def is_the_moment(where: str) -> bool:

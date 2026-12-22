@@ -111,8 +111,7 @@ LOSSY_FIELDS = [
     ("cpuCores", '"99"', "jdl__cpu_cores", "99"),  # shares the column with CPUCores
     ("ttl", "null", "jdl__ttl", None),  # and this one with TTL
 ]
-#: The final ones among the statuses this model uses (JAliEn: DONE..KILLED).
-FINAL = {"DONE", "ERROR_V", "ERROR_E", "KILLED"}
+
 #: Numbers as written to trace, and as served (ten decimal places).
 ODD_NUMBERS = [
     ("97.531250", "97.53125"),
@@ -136,6 +135,8 @@ class Job:
     job_id: int
     events: list[datetime]
     final_status: str | None = "DONE"
+    #: (moment, status): resubmitted, it runs again and ends with this status
+    resubmitted: tuple[datetime, str | None] | None = None
     status_delay: timedelta = 30 * MINUTE
     jdl_delay: timedelta | None = 30 * MINUTE
     trace_delay: timedelta | None = 30 * MINUTE
@@ -176,9 +177,12 @@ class Job:
     def status(self, now: datetime) -> tuple[str, int] | None:
         if any(silent and now >= silent for silent in (self.forgotten_from, self.status_silent_from)):
             return None
+        final_status = self.final_status
+        if self.resubmitted and now >= self.resubmitted[0]:
+            final_status = self.resubmitted[1]
         submitted = int((self.events[0] - 2 * HOUR).replace(tzinfo=timezone.utc).timestamp())
-        if self.final_status is not None and self.answers(self.status_delay, now):
-            return self.final_status, submitted
+        if final_status is not None and self.answers(self.status_delay, now):
+            return final_status, submitted
         return "RUNNING", submitted
 
     def next_jdl(self, now: datetime) -> tuple[str, str, dict]:
@@ -255,31 +259,35 @@ class Ledger:
     job_info: dict[int, dict] = field(default_factory=dict)
     mon_jdls: dict[int, dict] = field(default_factory=dict)
     trace: dict[int, dict] = field(default_factory=dict)
-    #: every JDL and trace ever written: {(table, job_id): [row, ...]}
+    #: every JDL, trace (rows) and status ever written: {(table, job_id): [...]}
     versions: dict[tuple, list[dict]] = field(default_factory=lambda: defaultdict(list))
-    #: last_update of a job when its present status was written
-    status_at: dict[int, datetime] = field(default_factory=dict)
+    #: After a loss, what the lake had read and PostgreSQL has in an older
+    #: version: {(table, job_id): the lake's status, or its whole row}. Either is
+    #: right until the collector writes it again (`after_loss`).
+    unsettled: dict[tuple, object] = field(default_factory=dict)
 
     def write(self, table: str, job_id: int, served: dict) -> None:
         getattr(self, table)[job_id] = served
         self.versions[table, job_id].append(served)
+        self.unsettled.pop((table, job_id), None)
 
     def write_job_info(self, job_id: int, **values) -> None:
         blank = {"jdl_set": False, "trace_set": False, "status": None, "job_submit_timestamp": None}
         row = self.job_info.setdefault(job_id, {"job_id": job_id, **blank})
-        if "status" in values and not self._is_news(job_id, row, values["status"]):
-            del values["status"]
-        row.update(values)
         if "status" in values:
-            self.status_at[job_id] = row["last_update"]
+            if row["status"] == "DONE":  # the end: the collector never asks again
+                del values["status"]
+            else:
+                self.versions["job_info", job_id].append(values["status"])
+            self.unsettled.pop(("job_info", job_id), None)
+        row.update(values)
 
-    def _is_news(self, job_id: int, row: dict, status: str) -> bool:
-        """Finished is finished: nothing replaces DONE, and only another final
-        status or a later event another final one."""
-        before = row["status"]
-        if before == "DONE":
-            return False
-        return before not in FINAL or status in FINAL or row["last_update"] > self.status_at[job_id]
+    def allows(self, table: str, job_id: int, lake: dict) -> bool:
+        """Whether the lake's row is the other right one."""
+        other = self.unsettled.get((table, job_id))
+        if table == "job_info" and other:
+            other = {**self.job_info[job_id], "status": other}
+        return bool(other) and not differences(other, lake)
 
     def after_loss(self, copy_: "Ledger", served) -> "Ledger":
         """What can still be expected when PostgreSQL has lost what it wrote
@@ -287,26 +295,39 @@ class Ledger:
         only in PostgreSQL is gone (the price of `synchronous_commit = off`,
         landing-db.yaml).
 
-        One loss is not avoidable: when the lake had read a second JDL, and
-        PostgreSQL has the first one again, that one is served again."""
-        kept = Ledger(versions=self.versions)
+        One loss is not avoidable: when the lake had read a status other than
+        DONE, or a second JDL, and PostgreSQL has the older one again, nothing
+        shows which came later. PostgreSQL's is served again as soon as that row
+        is read again, which can take until retention has refused it. (Only if
+        the lake's really is one of the lost ones: anything else there that
+        PostgreSQL does not have is a mistake.)"""
+        kept = Ledger(versions=self.versions, unsettled=dict(self.unsettled))
+
+        def lost(table: str, job_id: int) -> list:
+            return self.versions[table, job_id][len(copy_.versions[table, job_id]) :]
+
         for table in ("mon_jdls", "trace"):
             for job_id in getattr(self, table):
                 lake = served[table].get(job_id, [{}])[0]
                 loaded = [row for row in self.versions[table, job_id] if not differences(row, lake)]
-                if row := getattr(copy_, table).get(job_id) or (loaded and loaded[-1]):
+                older = getattr(copy_, table).get(job_id)
+                if row := older or (loaded and loaded[-1]):
                     getattr(kept, table)[job_id] = row
+                    if loaded and loaded[-1] in lost(table, job_id) and older:
+                        kept.unsettled[table, job_id] = loaded[-1]
         for job_id, row in self.job_info.items():
             lake, older = served["job_info"].get(job_id, [{}])[0], copy_.job_info.get(job_id, {})
             if not lake and not older:
                 continue
-            statuses = [known["status"] for known in (lake, older) if known.get("status")]
-            merged = {**row, "status": next((s for s in statuses if s in FINAL), (statuses or [None])[-1])}
+            merged = {**row, "status": older.get("status") or lake.get("status")}
+            if lake.get("status") == "DONE":
+                merged["status"] = "DONE"
+            elif lake.get("status") != merged["status"] and lake.get("status") in lost("job_info", job_id):
+                kept.unsettled["job_info", job_id] = lake["status"]
             merged["last_update"] = max(known["last_update"] for known in (lake, older) if known)
             for name in ("jdl_set", "trace_set", "job_submit_timestamp"):
                 merged[name] = lake.get(name) or older.get(name) or (False if name.endswith("set") else None)
             kept.job_info[job_id] = merged
-            kept.status_at[job_id] = merged["last_update"]
         return kept
 
 
@@ -451,11 +472,17 @@ def make_jobs(seed: int, days: int, per_day: int, retention_days: int, failover:
                 moment += rng.uniform(0.05, 9) * HOUR
                 if moment < START + (days - 2) * DAY:
                     events.append(moment)
+            final_status = rng.choices(["DONE", "ERROR_V", "KILLED", None], [70, 15, 10, 5])[0]
+            resubmitted, again = None, events[-1] + rng.uniform(1, 72) * HOUR
+            if final_status not in ("DONE", None) and rng.random() < 0.6 and again < START + (days - 2) * DAY:
+                resubmitted = (again, rng.choice(["DONE", "ERROR_E", "KILLED", "ZOMBIE", None]))
+                events.append(again)
             jobs.append(
                 Job(
                     next(ids),
                     events,
-                    final_status=rng.choices(["DONE", "ERROR_V", "KILLED", None], [70, 15, 10, 5])[0],
+                    final_status=final_status,
+                    resubmitted=resubmitted,
                     status_delay=lateness() or HOUR,
                     jdl_delay=lateness(),
                     trace_delay=lateness(),
@@ -490,6 +517,14 @@ def make_jobs(seed: int, days: int, per_day: int, retention_days: int, failover:
     closing = night(failover) - DAY + 5 * MINUTE
     special("DONE is lost with the primary", [closing], status_delay=23 * HOUR)
     special("KILLED is lost with the primary", [closing], status_delay=23 * HOUR, final_status="KILLED")
+    # Failed, resubmitted, and running again minutes before a nightly, which
+    # therefore sees the new event with the old status (or, once retention has
+    # removed the rows, with none).
+    for end in ("ZOMBIE", "ERROR_V", "DONE", None):
+        for before, again in ((night(1) - 4 * HOUR, night(2)), (first, gone)):
+            again -= 5 * MINUTE
+            special(f"failed, runs again, ends as {end}", [before, again], final_status="ERROR_E", resubmitted=(again, end))
+    special("failed, runs again, then silence", [first, gone - 5 * MINUTE], final_status="KILLED", status_silent_from=gone)
     # From here on nothing but PostgreSQL's and the lake's rows say how the job
     # ended: the source no longer answers.
     special(
@@ -708,7 +743,10 @@ class Simulation:
             for job_id, job in self.collector.jobs.items()
         )
         unverified = sum(result.unverified for result in self._results.values())
-        if unverified != has_to_be_held and self._results and n not in self.skipped | set(self.killed):
+        # Retention may refuse what is unsettled, until a nightly reads it again.
+        at_most = has_to_be_held + len(ledger.unsettled)
+        clean = self._results and n not in self.skipped | set(self.killed)
+        if clean and not has_to_be_held <= unverified <= at_most:
             self.report.complaints[n] = f"{unverified} instead of {has_to_be_held}"
 
         gone = defaultdict(lambda: defaultdict(set))
@@ -742,6 +780,8 @@ class Simulation:
         if note := job_id in self.collector.jobs and self.collector.jobs[job_id].note:
             label += f" ({note})"
         rows = served[table].get(job_id, [])
+        if len(rows) == 1 and ledger.allows(table, job_id, rows[0]):
+            return []
         if len(rows) != 1:
             return [f"{label}: {len(rows)} rows in the lake"]
         return [

@@ -400,25 +400,38 @@ class TestTheLakeKnowsMore:
         )
         assert after == {1: ("DONE", self.LATER)}
 
-    def test_final_status_gives_way_to_a_final_one_or_to_a_later_event(self, landing, lake):
-        for job_id in (1, 2, 3, 4):
-            add_job(landing, job_id, status="KILLED")
+    @pytest.mark.parametrize("end", ["ZOMBIE", "RUNNING", "ERROR_V", "DONE"])
+    @pytest.mark.parametrize("retained", [False, True])
+    def test_failed_job_that_runs_again(self, landing, lake, monkeypatch, retained, end):
+        """Its event comes first, a nightly runs, and only then the collector
+        asks for the status, which does not touch last_update. For a while the
+        lake has the old status with the new time, and nothing about the two
+        rows shows which status is the later one."""
+        add_job(landing, 1, NOW - timedelta(days=1), status="ERROR_E")
         nightly(landing, lake)
-        same_time = NOW - timedelta(hours=1)
-        after = self.after(
+        if retained:
+            landing.execute("TRUNCATE job_info, trace, mon_jdls")
+        assert self.after(
             landing,
             lake,
-            "UPDATE job_info SET status = 'RUNNING' WHERE job_id = 1",  # lost in a failover
-            f"UPDATE job_info SET status = 'WAITING', last_update = '{self.LATER}' WHERE job_id = 2",  # resubmitted
-            "UPDATE job_info SET status = 'ERROR_V' WHERE job_id = 3",
-            "UPDATE job_info SET status = 'ZOMBIE' WHERE job_id = 4",  # not final in JAliEn
-        )
-        assert after == {
-            1: ("KILLED", same_time),
-            2: ("WAITING", self.LATER),
-            3: ("ERROR_V", same_time),
-            4: ("KILLED", same_time),
-        }
+            f"INSERT INTO job_info (job_id, site, last_update) VALUES (1, 'CERN', '{self.LATER}') "
+            f"ON CONFLICT (job_id) DO UPDATE SET last_update = '{self.LATER}'",
+        ) == {1: ("ERROR_E", self.LATER)}
+
+        assert self.after(landing, lake, f"UPDATE job_info SET status = '{end}'") == {1: (end, self.LATER)}
+
+        monkeypatch.setattr(retention, "_now", lambda: (NOW + timedelta(days=20)).replace(tzinfo=timezone.utc))
+        assert retention.run(landing.env) == 0
+        assert landing.rows("SELECT count(*) FROM job_info") == [(0,)]
+
+    def test_retention_notices_a_status_the_nightly_has_missed(self, landing, lake, monkeypatch):
+        """The same job, with the last nightly missing."""
+        add_job(landing, 1, status="ERROR_E")
+        nightly(landing, lake)
+        landing.execute("UPDATE job_info SET status = 'ZOMBIE'")
+        monkeypatch.setattr(retention, "_now", lambda: (NOW + timedelta(days=20)).replace(tzinfo=timezone.utc))
+        assert retention.run(landing.env) == 1
+        assert landing.rows("SELECT status FROM job_info") == [("ZOMBIE",)]
 
     def test_only_rows_that_may_need_it_are_looked_up(self, landing, lake, monkeypatch):
         for job_id in (1, 2, 3, 4):

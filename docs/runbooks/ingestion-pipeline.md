@@ -327,10 +327,14 @@ three differences are accepted, by the same rules by which the nightly writes
 (`lake_status_stands` in `pipeline.py`):
 
 - the lake has `DONE`: nothing the collector writes later replaces it, because it
-  stops asking about a job once it is `DONE`;
-- the lake has another final status (JAliEn's list), and PostgreSQL one that is
-  not final and no later event;
+  stops asking about a job once it is `DONE` (so a `DONE` job that a user
+  resubmits after retention has removed its rows stays `DONE` in the lake);
+- PostgreSQL has no status, submit time or flag (yet), and the lake has one;
 - the lake has a later `last_update`; there it never goes back.
+
+Between any other two statuses PostgreSQL's wins, so an `ERROR_*` or `KILLED` goes
+back to an older status when a failover loses the update and a nightly had read
+it in the fraction of a second before (replication lag on 2026-12-22: 0.24 s).
 
 What to do:
 
