@@ -124,6 +124,11 @@ class Script(unittest.TestCase):
         self.assertEqual(self.run_script("ensure", LAKE_LEGACY_MD5="true")[0], 0)
         self.assertIs(self.state["warehouses"][0]["storage-profile"]["legacy-md5-behavior"], True)
 
+    def test_a_setting_that_was_never_made_is_no_difference(self):
+        self.run_script("ensure")
+        self.state["warehouses"][0]["storage-profile"]["legacy-md5-behavior"] = None
+        self.assertEqual(self.run_script("ensure")[0], 0)
+
     def test_second_run_changes_nothing(self):
         self.run_script("ensure")
         before = len(self.state["posts"])

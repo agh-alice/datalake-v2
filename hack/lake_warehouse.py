@@ -187,10 +187,15 @@ class Warehouse:
         return found[0] if found else None
 
     def differences(self, warehouse: dict) -> list[str]:
-        live = {"legacy-md5-behavior": False, **warehouse["storage-profile"]}
+        live = warehouse["storage-profile"]
         wanted = self.s.storage_profile()
-        # Lakekeeper stores the endpoint with a trailing slash.
-        live = {**live, "endpoint": str(live.get("endpoint") or "").rstrip("/")}
+        live = {
+            **live,
+            # Lakekeeper stores the endpoint with a trailing slash, and answers
+            # null for a setting that was never made.
+            "endpoint": str(live.get("endpoint") or "").rstrip("/"),
+            "legacy-md5-behavior": bool(live.get("legacy-md5-behavior")),
+        }
         return [
             f"{name} is {live.get(name)!r}, configured {value!r}"
             for name, value in wanted.items()
