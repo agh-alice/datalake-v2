@@ -19,7 +19,7 @@ to work around from this repo.
 
 Use this when the resource is *ours* — something a tier chart should own
 and render directly, the way `envs/prod/storage/templates/landing-db.yaml`
-owns the `mon-data` CNPG `Cluster` or
+owns the landing CNPG `Cluster` (named by `landingDb.name`) or
 `envs/prod/orchestration/templates/ingest-cronworkflows.yaml` owns the
 ingest CronWorkflows. No new chart dependency, no new Application — it
 rides on whichever of the three tier Applications already syncs that

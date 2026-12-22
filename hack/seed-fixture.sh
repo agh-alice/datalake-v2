@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=lib/cluster-names.sh
+. hack/lib/cluster-names.sh
 # Fixture seed for Plan 2 Task 3's kind integration proof: creates job_info,
-# mon_jdls, trace in the kind mon-data (landing) DB with ~1000 synthetic rows
+# mon_jdls, trace in the kind landing DB (CNPG cluster `landingDb.name`, production name `landing`) with ~1000 synthetic rows
 # per table, matching PRODUCTION'S ACTUAL SHAPES per research/2026-07-12_
 # ml-consumer-data-contract.md's "Production schema ground truth" section
 # (verified live 2026-07-12 against information_schema on mon_data --
@@ -66,7 +68,7 @@ cd "$(dirname "$0")/.."
 #     deliberately corrupt (unparseable) JDLs, so jdl.py's never-drop-a-row
 #     behavior gets exercised end to end.
 #
-# Runs via `kubectl exec -i` into the mon-data-1 CNPG pod as the `postgres`
+# Runs via `kubectl exec -i` into the landing cluster's primary CNPG pod as the `postgres`
 # superuser over the pod's local unix socket (PGHOST=/controller/run baked
 # into the CNPG image's env -- verified interactively, Task 3): no password
 # needed, and no credential ever touches this host script, matching the
@@ -106,7 +108,7 @@ cd "$(dirname "$0")/.."
 # leaving apply-views failing on the exact subtractive-drift gate this
 # fixture enrichment exists to close (module docstring below).
 #
-# Namespace `datalake-storage` (Plan 5 Task 1 retargeted mon-data out of
+# Namespace `datalake-storage` (Plan 5 Task 1 retargeted the landing cluster out of
 # the old umbrella chart's dedicated `landing-db` namespace into the
 # merged storage-tier namespace; Task 4 updated this script to follow).
 #
@@ -126,7 +128,7 @@ cd "$(dirname "$0")/.."
 # two HardBins/MasterResubmitThreshold fields are deliberately left out.
 EXTRA_JDL_FIELDS=$(python3 "$(dirname "$0")/jdl_fixture_fields.py")
 
-MD_PRIMARY=$(kubectl -n datalake-storage get cluster mon-data -o jsonpath='{.status.currentPrimary}')
+MD_PRIMARY=$(kubectl -n datalake-storage get cluster "$LANDING_DB" -o jsonpath='{.status.currentPrimary}')
 kubectl -n datalake-storage exec -i "$MD_PRIMARY" -- psql -U postgres -d mon_data -v ON_ERROR_STOP=1 <<SQL
 SELECT setseed(0.42);
 

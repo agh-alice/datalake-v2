@@ -3,6 +3,40 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=lib/warehouse-config.sh
 . hack/lib/warehouse-config.sh
+# shellcheck source=lib/cluster-names.sh
+. hack/lib/cluster-names.sh
+
+# Modes / overrides (all optional; defaults reproduce the historical full run):
+#   --no-s3 (or KIND_NO_S3=1)  run kind WITHOUT object storage: no MinIO, no
+#       Lakekeeper warehouse, no ingest CronWorkflows / ingest-env, no Trino
+#       `lake` catalog. Exists because MinIO's images are gone upstream
+#       (research/2026-12-23_kind-revival-drift.md, F2). Renders for the tier
+#       charts what production renders until Cyfronet S3 exists (the tier
+#       Applications simply omit the values-kind-s3.yaml overlay).
+#       hack/kind-verify.sh takes the same flag/variable and verifies the
+#       matching state.
+#   DATALAKE_REVISION=<branch>  hydrate the three tier Applications from this
+#       branch of github.com/agh-alice/datalake-v2 instead of `main` (default).
+#       Needed to test a change BEFORE it merges: the Applications hydrate
+#       `targetRevision` from GitHub, so nothing on a local checkout reaches
+#       the cluster. A non-main revision hydrates into its OWN branch
+#       (`environments/kind-<revision>`), never the shared `environments/kind`.
+#       The branch must be pushed. Do not commit a branch name into
+#       environments/kind/apps/: it is substituted here at apply time.
+NO_S3="${KIND_NO_S3:-}"
+for arg in "$@"; do
+  case "$arg" in
+    --no-s3) NO_S3=1 ;;
+    *) echo "usage: $0 [--no-s3]   (env: KIND_NO_S3, DATALAKE_REVISION)" >&2; exit 2 ;;
+  esac
+done
+DATALAKE_REVISION="${DATALAKE_REVISION:-main}"
+if [ "$DATALAKE_REVISION" = main ]; then
+  HYDRATED_BRANCH="environments/kind"
+else
+  HYDRATED_BRANCH="environments/kind-${DATALAKE_REVISION//\//-}"
+fi
+echo "kind-up: revision=${DATALAKE_REVISION} hydrated-branch=${HYDRATED_BRANCH} s3=$([ -n "$NO_S3" ] && echo none || echo minio)"
 ARGOCD_CHART_VERSION="10.1.3"   # from Step 1 (Plan 4) -- unchanged, kind's own bootstrap ArgoCD, not one of the platform-mirrored operators
 kind get clusters | grep -q '^datalake-v2$' || kind create cluster --config hack/kind-config.yaml
 
@@ -87,10 +121,32 @@ kubectl apply -f environments/kind/project.yaml
 # kind "ClusterSecretStore"` (CRD absent, fresh cluster) or `failed calling
 # webhook ... connection refused` (CRD present, ESO pods still pulling).
 # Found by the 2026-12-22 clean-room rebuild (kind-revival-2026-12).
+# MinIO (kind-only S3 stand-in) is skipped in --no-s3 mode.
+# cloudnative-pg.yaml is applied AFTER the monitoring CRDs exist: its chart
+# renders the operator's own PodMonitor (monitoring.podMonitorEnabled), a
+# `monitoring.coreos.com` kind that only the separate `monitoring`
+# Application installs. Sync waves order resources inside ONE Application,
+# not across Applications, so applying both at once let cloudnative-pg's
+# first sync fail on CRD discovery ("failed to discover server resources for
+# group version monitoring.coreos.com/v1") and, with no retry, stay failed
+# (2026-12-22 rebuild, F5). The wait below removes the race at its source;
+# the Application's own `retry` block (environments/kind/infra/
+# cloudnative-pg.yaml) is the safety net for a slow cluster.
 for f in environments/kind/infra/*.yaml; do
-  [ "$(basename "$f")" = cluster-secret-store.yaml ] && continue
+  case "$(basename "$f")" in
+    cluster-secret-store.yaml|cloudnative-pg.yaml) continue ;;
+    minio.yaml) [ -n "$NO_S3" ] && { echo "skip $f (--no-s3)"; continue; } ;;
+  esac
   kubectl apply -f "$f"
 done
+i=0
+until [ "$(kubectl get crd podmonitors.monitoring.coreos.com -o jsonpath='{.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ]; do
+  i=$((i + 1))
+  [ "$i" -gt 120 ] && { echo "FAIL: podmonitors.monitoring.coreos.com CRD not Established after 10m (is the monitoring Application syncing?)"; exit 1; }
+  sleep 5
+done
+echo "OK: monitoring.coreos.com CRDs present; applying cloudnative-pg"
+kubectl apply -f environments/kind/infra/cloudnative-pg.yaml
 
 # The three tenant namespaces -- platform-owned in prod (created with the
 # platform's own labels before this repo's Applications ever sync); kind
@@ -174,11 +230,30 @@ kubectl -n eso-secret-source get secret lakekeeper-pg-encryption >/dev/null 2>&1
 # rootUser/rootPassword are the chart's existingSecret contract (Task 1,
 # Plan 2). Plain kubectl Secret, NOT routed through ESO -- MinIO is kind-only
 # scaffolding, not one of the three tier charts' ExternalSecret consumers.
-kubectl create namespace minio --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n minio get secret minio-creds >/dev/null 2>&1 || \
-  kubectl -n minio create secret generic minio-creds \
-    --from-literal=rootUser="$(openssl rand -hex 16)" \
-    --from-literal=rootPassword="$(openssl rand -hex 16)"
+# Skipped in --no-s3 mode (no MinIO).
+if [ -z "$NO_S3" ]; then
+  kubectl create namespace minio --dry-run=client -o yaml | kubectl apply -f -
+  kubectl -n minio get secret minio-creds >/dev/null 2>&1 || \
+    kubectl -n minio create secret generic minio-creds \
+      --from-literal=rootUser="$(openssl rand -hex 16)" \
+      --from-literal=rootPassword="$(openssl rand -hex 16)"
+fi
+
+# `landing-ro`: the read-only role's credentials, in the SAME shape and under
+# the SAME remote key production uses (the `datalake` store's `landing-ro`:
+# properties `username` = landing_ro and `password`). Two ExternalSecrets
+# read it -- datalake-storage's, which becomes the kubernetes.io/basic-auth
+# Secret the landing CNPG Cluster creates the `landing_ro` role from
+# (spec.managed.roles, envs/prod/storage/templates/landing-db.yaml), and
+# datalake-compute's, which Trino logs in with. No SQL runs here: the role is
+# declarative now (it used to be a psql block creating `trino_ro` after the
+# landing primary came up). Created before the tier Applications so the role
+# can reconcile on the Cluster's first pass; reruns reuse the existing
+# password so the role and Trino keep agreeing.
+kubectl -n eso-secret-source get secret "$LANDING_RO_SECRET" >/dev/null 2>&1 || \
+  kubectl -n eso-secret-source create secret generic "$LANDING_RO_SECRET" \
+    --from-literal=username="$LANDING_RO_ROLE" \
+    --from-literal=password="$(openssl rand -hex 16)"
 
 # Dex <-> Grafana OAuth client secret (Plan 4 Task T1S4, design D-Dex):
 # harness-generated, random per kind cluster, never in Git -- the SAME
@@ -187,7 +262,7 @@ kubectl -n minio get secret minio-creds >/dev/null 2>&1 || \
 # environments/kind/infra/monitoring.yaml's grafana.envFromSecret) each
 # read a same-namespace Secret and Kubernetes Secrets don't cross
 # namespaces. Same generate-once-reuse-after idempotency pattern as this
-# script's `landing-ro`/trino_ro password further down: whichever copy
+# script's `landing-ro` password above: whichever copy
 # already exists (kind-up.sh rerun) wins, so both namespaces always agree.
 # `monitoring` and `dex` are pre-created here (not left to their
 # Applications' own CreateNamespace=true) so the Secret can exist before
@@ -226,56 +301,24 @@ kubectl -n monitoring get secret alertmanager-slack-webhook >/dev/null 2>&1 || \
 # topology -- same charts prod uses (envs/prod/<tier>), values-kind.yaml
 # only. Namespaces already exist (above); no CreateNamespace=true on these
 # (prod parity -- the platform owns namespace creation there too).
-kubectl apply -f environments/kind/apps/
+# The Applications hydrate `targetRevision: main` into `environments/kind` as
+# committed; DATALAKE_REVISION / --no-s3 are applied here, to a copy piped to
+# kubectl, never written back into environments/kind/apps/.
+for f in environments/kind/apps/*.yaml; do
+  sed -e "s|targetRevision: main$|targetRevision: ${DATALAKE_REVISION}|" \
+      -e "s|targetBranch: environments/kind$|targetBranch: ${HYDRATED_BRANCH}|" \
+      ${NO_S3:+-e "s|, values-kind-s3.yaml||"} \
+      "$f" | kubectl apply -f -
+done
 
 # Warehouse bootstrap: idempotent, self-guards on lakekeeper Service
-# readiness internally (Task 1) -- no separate wait needed here.
-hack/lakekeeper-warehouse.sh
-
-# Landing read-only role for Trino's `landing` catalog (Plan 3 Task 1):
-# role `trino_ro`, LOGIN + SELECT-only against mon_data's public schema.
-# Plan 5 Task 1 retargeted the landing DB from namespace `landing-db` to
-# `datalake-storage`; Plan 5 Task 3 moved the `landing-ro` Secret from a
-# hack/kind-up.sh-provisioned plain Secret (namespace `trino`) to a real
-# ExternalSecret (namespace `datalake-compute`, envs/prod/compute/
-# templates/external-secrets.yaml) resolving `username`/`password`
-# properties off a remote Secret named `landing-ro` in eso-secret-source
-# -- created here instead of directly in the target namespace.
-if kubectl -n eso-secret-source get secret landing-ro >/dev/null 2>&1; then
-  LANDING_RO_PASSWORD=$(kubectl -n eso-secret-source get secret landing-ro -o jsonpath='{.data.password}' | base64 -d)
-  echo "landing-ro remote secret already exists; reusing its password to keep the DB role in sync"
+# readiness internally (Task 1) -- no separate wait needed here. Needs S3.
+if [ -z "$NO_S3" ]; then
+  hack/lakekeeper-warehouse.sh
 else
-  LANDING_RO_PASSWORD="$(openssl rand -hex 16)"
+  echo "skip hack/lakekeeper-warehouse.sh (--no-s3: no S3 for the warehouse; Lakekeeper still runs, without a warehouse)"
 fi
-i=0
-MD_PRIMARY=""
-while [ -z "$MD_PRIMARY" ]; do
-  MD_PRIMARY=$(kubectl -n datalake-storage get cluster mon-data -o jsonpath='{.status.currentPrimary}' 2>/dev/null || echo "")
-  [ -n "$MD_PRIMARY" ] && break
-  i=$((i + 1))
-  [ "$i" -gt 60 ] && { echo "FAIL: mon-data currentPrimary not set after 5m"; exit 1; }
-  sleep 5
-done
-kubectl -n datalake-storage exec "$MD_PRIMARY" -- psql -U postgres -d mon_data -v ON_ERROR_STOP=1 -c "
-DO \$\$
-BEGIN
-  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'trino_ro') THEN
-    CREATE ROLE trino_ro LOGIN PASSWORD '${LANDING_RO_PASSWORD}';
-  ELSE
-    ALTER ROLE trino_ro LOGIN PASSWORD '${LANDING_RO_PASSWORD}';
-  END IF;
-END
-\$\$;
-GRANT CONNECT ON DATABASE mon_data TO trino_ro;
-GRANT USAGE ON SCHEMA public TO trino_ro;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO trino_ro;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO trino_ro;
-"
-kubectl -n eso-secret-source create secret generic landing-ro \
-  --from-literal=username=trino_ro \
-  --from-literal=password="$LANDING_RO_PASSWORD" \
-  --dry-run=client -o yaml | kubectl apply -f -
-echo "landing-ro role + remote secret ready"
+
 
 # Ingest job env Secret (Plan 2 Task 3): the env-var contract consumed by
 # ingest/src/alice_ingest/pipeline.py (_REQUIRED_ENV_VARS). PG_URL is read
@@ -299,16 +342,20 @@ echo "landing-ro role + remote secret ready"
 # `alice_ingest.sitesonar._resolve_limit()`'s documented kind-only bound
 # (sitesonar.py's module docstring) -- without it, a scheduled kind tick
 # would attempt the real ~1740-file alimonitor.cern.ch backlog.
-if kubectl -n eso-secret-source get secret ingest-env >/dev/null 2>&1; then
+# Skipped in --no-s3 mode: the ingest CronWorkflows and this ExternalSecret are
+# gated off there (orchestration `ingest.enabled`), and the S3 values need MinIO.
+if [ -n "$NO_S3" ]; then
+  echo "skip ingest-env remote secret (--no-s3)"
+elif kubectl -n eso-secret-source get secret ingest-env >/dev/null 2>&1; then
   echo "ingest-env remote secret already exists"
 else
   i=0
-  while ! kubectl -n datalake-storage get secret mon-data-app >/dev/null 2>&1; do
+  while ! kubectl -n datalake-storage get secret "${LANDING_DB}-app" >/dev/null 2>&1; do
     i=$((i + 1))
-    [ "$i" -gt 60 ] && { echo "FAIL: mon-data-app secret not found after 5m"; exit 1; }
+    [ "$i" -gt 60 ] && { echo "FAIL: ${LANDING_DB}-app secret not found after 5m"; exit 1; }
     sleep 5
   done
-  PG_URL=$(kubectl -n datalake-storage get secret mon-data-app -o jsonpath='{.data.uri}' | base64 -d)
+  PG_URL=$(kubectl -n datalake-storage get secret "${LANDING_DB}-app" -o jsonpath='{.data.uri}' | base64 -d)
   S3_ACCESS_KEY=$(kubectl -n minio get secret minio-creds -o jsonpath='{.data.rootUser}' | base64 -d)
   S3_SECRET_KEY=$(kubectl -n minio get secret minio-creds -o jsonpath='{.data.rootPassword}' | base64 -d)
   kubectl -n eso-secret-source create secret generic ingest-env \
@@ -326,30 +373,34 @@ else
   echo "ingest-env remote secret created"
 fi
 
-# Force an immediate ESO reconcile on the three ExternalSecrets rather than
+# Force an immediate ESO reconcile on the tier ExternalSecrets rather than
 # waiting out refreshInterval: 1h (review guidance, Task 4) -- any
 # annotation change on the ExternalSecret object bumps its resourceVersion,
 # which is what actually triggers controller-runtime's watch-based
 # reconcile; "force-sync" is not a special ESO-recognized keyword, just a
 # self-documenting annotation name for this purpose. Then poll each
 # resulting target Secret for existence before anything downstream
-# (lakekeeper-warehouse.sh already ran above and self-guards on
+# (lakekeeper-warehouse.sh, when it ran above, self-guards on
 # Lakekeeper's own Service readiness independently of this).
-for pair in "datalake-storage:lakekeeper-pg-encryption" "datalake-compute:landing-ro" "datalake-orchestration:ingest-env"; do
+ES_PAIRS=("datalake-storage:lakekeeper-pg-encryption" "datalake-storage:${LANDING_RO_SECRET}" "datalake-compute:${LANDING_RO_SECRET}")
+[ -z "$NO_S3" ] && ES_PAIRS+=("datalake-orchestration:ingest-env")
+for pair in "${ES_PAIRS[@]}"; do
   ns=${pair%%:*}
   name=${pair##*:}
   kubectl -n "$ns" annotate externalsecret "$name" force-sync="$(date +%s)" --overwrite >/dev/null 2>&1 || true
 done
-for pair in "datalake-storage:lakekeeper-pg-encryption" "datalake-compute:landing-ro" "datalake-orchestration:ingest-env"; do
+for pair in "${ES_PAIRS[@]}"; do
   ns=${pair%%:*}
   name=${pair##*:}
   i=0
   until kubectl -n "$ns" get secret "$name" >/dev/null 2>&1; do
     i=$((i + 1))
-    [ "$i" -gt 60 ] && { echo "FAIL: Secret $ns/$name never materialized from ExternalSecret $name after 5m"; exit 1; }
+    # 10m: the first sync of a freshly hydrated Application on a cold cluster
+    # (hydrate -> render -> sync, behind slow image pulls) outlasts 5m.
+    [ "$i" -gt 120 ] && { echo "FAIL: Secret $ns/$name never materialized from ExternalSecret $name after 10m"; exit 1; }
     sleep 5
   done
   echo "OK: Secret $ns/$name materialized via ExternalSecret"
 done
 
-echo "kind + ArgoCD (hydrator) + operators + platform ClusterSecretStore + 3 tier apps ready"
+echo "kind + ArgoCD (hydrator) + operators + platform ClusterSecretStore + 3 tier apps ready (revision=${DATALAKE_REVISION}, s3=$([ -n "$NO_S3" ] && echo none || echo minio))"

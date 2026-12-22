@@ -28,3 +28,13 @@ spec:
   syncPolicy:
     automated: {prune: true, selfHeal: true}
     syncOptions: [CreateNamespace=true, ServerSideApply=true]
+    # Retry a failed sync (see environments/kind/apps/datalake-storage.yaml).
+    # An automated sync is attempted ONCE per revision; without `retry`, a
+    # sync that fails because another Application's CRDs (Cluster, ExternalSecret,
+    # PodMonitor, PrometheusRule, CronWorkflow...) are not installed yet stays
+    # failed until the revision changes -- the cold-start race the 2026-12-22
+    # kind rebuild hit (research/2026-12-23_kind-revival-drift.md, F5).
+    # ~25 minutes of backoff outlasts slow image pulls on a cold cluster.
+    retry:
+      limit: 8
+      backoff: {duration: 20s, factor: 2, maxDuration: 5m}

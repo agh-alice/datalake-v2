@@ -120,7 +120,7 @@ landingDb:
 # out, and running it at 2 instances on kind is deliberately useful for
 # Task 4's own CNPG `job`-label live-verification gate (brief: "Once kind
 # is up with both database clusters, query Prometheus...") -- 2 instances
-# means lakekeeper-db's CNPGClusterUnhealthy rule (envs/prod/storage/
+# means the catalog cluster's CNPGClusterUnhealthy rule (envs/prod/storage/
 # templates/datalake-alerts.yaml's `{{- if gt (int .Values.lakekeeperDb.
 # instances) 1 }}` guard) actually renders on kind too, not just in prod.
 # storageClass overridden (no cinder-perf on kind); storageSize shrunk --

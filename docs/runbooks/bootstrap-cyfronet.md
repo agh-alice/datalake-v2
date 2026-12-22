@@ -49,8 +49,9 @@ Applications.
 **We own**: the three tier Helm charts (`envs/prod/{storage,compute,
 orchestration}`); Lakekeeper and Trino as chart *dependencies* inside the
 storage/compute charts (not standalone Applications — see below for why);
-the `landing-db`/`lakekeeper-db` CNPG `Cluster` CRs; the ingest CronWorkflows
-and their namespaced RBAC; hand-authored `PrometheusRule`/`PodMonitor`
+the `landing` and `catalog` CNPG `Cluster` CRs (landing DB and Lakekeeper's
+catalog DB; see §3a for why they are not called `mon-data`/`lakekeeper-db`);
+the ingest CronWorkflows (gated off until S3 exists, §5) and their namespaced RBAC; hand-authored `PrometheusRule`/`PodMonitor`
 objects; `ExternalSecret` objects (the *pointer*, not the credential
 material behind it — see §5's per-item split of who provisions what);
 Iceberg contract views (applied at runtime by `alice-ingest apply-views`,
@@ -170,7 +171,7 @@ and no hub access to force or pause a sync.
    step. That is true for every object the three tiers render: Lakekeeper's
    Deployment, ExternalSecrets, CronWorkflows, PrometheusRules, RBAC — with
    one deliberate exception. The storage tier's two CNPG `Cluster` objects
-   (`lakekeeper-db` and `mon-data`, `envs/prod/storage/templates/lakekeeper-db.yaml`
+   (`catalog` and `landing`, `envs/prod/storage/templates/lakekeeper-db.yaml`
    and `landing-db.yaml`) carry
    `argocd.argoproj.io/sync-options: Prune=false,Delete=false`. A revert
    that drops one of those `Cluster` blocks from the rendered manifest does
@@ -218,8 +219,43 @@ and no hub access to force or pause a sync.
 The kind harness mirrors this: `environments/kind/apps/datalake-storage.yaml`
 renders the identical `envs/prod/storage` templates (only `values-kind.yaml`
 differs), so the same `Prune=false` fence is live on kind's
-`lakekeeper-db`/`mon-data` Clusters too — a revert on kind behaves the same
+`catalog`/`landing` Clusters too — a revert on kind behaves the same
 way it would in prod, which is the point of the mirror.
+
+### 3a. The old `mon-data` / `lakekeeper-db` Clusters (renamed 2026-12-22)
+
+The storage tier's two CNPG `Cluster`s are named by one value each
+(`landingDb.name`, `lakekeeperDb.name` in `envs/prod/storage/values.yaml`),
+and production now uses **`landing`** and **`catalog`**. The previous
+`mon-data` and `lakekeeper-db` objects exist on the production cluster, are
+broken, and their deletion needs the owner's consent; new names let the
+deployment create fresh clusters beside them instead of adopting broken
+ones. What to expect, and not to "fix":
+
+- The old `Cluster` objects are no longer in the rendered manifest. They
+  carry `Prune=false,Delete=false` (§3 point 2), so the storage Application
+  reports them as **requires pruning / skipped prune** (OutOfSync on those
+  two objects) and leaves them running. That is the fence working, not a
+  failure. Remove them only on the owner's say-so, deliberately (§3 point 3).
+- Derived names moved with the value: services `landing-rw`/`landing-ro` and
+  `catalog-rw`/`catalog-ro`, credentials secrets `landing-app`/`catalog-app`,
+  PodMonitors `landing`/`catalog` (so the Prometheus `job` labels are
+  `datalake-storage/landing` and `datalake-storage/catalog`), and the alert
+  selectors and `cluster` labels. The PostgreSQL *database* inside the landing
+  cluster is still `mon_data`.
+- Anything outside this repo that still points at `mon-data-rw` keeps
+  pointing at the OLD, broken cluster: the remote `ingest-env` secret's
+  `PG_URL` (provisioned out-of-band when S3 lands) must use
+  `landing-rw.datalake-storage:5432/mon_data` with the new cluster's
+  `landing-app` credentials, and MLClient's writer connection has to be
+  moved the same way. The new landing cluster starts empty.
+- The read-only role is declarative: the landing `Cluster` creates
+  `landing_ro` (`spec.managed.roles`) from the Secret `landing-ro`, which an
+  `ExternalSecret` in `datalake-storage` materialises from the remote key
+  `landing-ro` (`username` = `landing_ro`, `password`) in the `datalake`
+  store — the same remote key Trino's own `landing-ro` ExternalSecret in
+  `datalake-compute` reads. Provisioning that one remote secret is the whole
+  job; there is no role-creation SQL.
 
 ## 4. When a sync goes wrong
 
@@ -288,7 +324,14 @@ from the tenant cluster's own object state and from GitHub.
   comment block; `envs/prod/compute/values-lake.yaml`). Confirmed live
   2026-08-06: `eso-secret-source` has zero Secrets provisioned on the
   tenant cluster. Until these land: Trino has no `lake` catalog (§4), and
-  nightly/sitesonar ingestion cannot write to Iceberg in prod at all.
+  nightly/sitesonar ingestion cannot write to Iceberg in prod at all — so
+  the ingest CronWorkflows and the `ingest-env` ExternalSecret are not
+  rendered in prod (one gate, `ingest.enabled: false` in
+  `envs/prod/orchestration/values.yaml`), which keeps the Applications green
+  instead of red-and-noisy. To switch ingestion on: provision the remote
+  `ingest-env` secret (PG_URL on the `landing` cluster, S3 values), set
+  `ingest.enabled: true`, and layer `envs/prod/compute/values-lake.yaml` —
+  all in one reviewed change.
 
 - **Slack webhook (gate G3).** Alertmanager's `slack-datalake` receiver
   needs a real incoming-webhook URL, delivered the same `ExternalSecret`
@@ -302,8 +345,9 @@ from the tenant cluster's own object state and from GitHub.
   2026-08-06, `kubectl get resourcequota -A` shows none in any `datalake-*`
   namespace. Our per-tier requests are sized and were reported against the
   agreed figures and fit comfortably (all figures requests.cpu /
-  requests.memory / limits.memory): storage 2.2 CPU/7.25Gi/14.5Gi against a
-  12 CPU/48Gi ask, compute 2 CPU/8Gi/10Gi against 12 CPU/28Gi, orchestration
+  requests.memory / limits.memory): storage 2.2 CPU/13.25Gi/26.5Gi (after the
+  2026-12-22 landing-DB sizing to the July brief, 4Gi/8Gi per instance; was
+  7.25Gi/14.5Gi) against a 12 CPU/48Gi ask, compute 2 CPU/8Gi/10Gi against 12 CPU/28Gi, orchestration
   1.75 CPU/3.5Gi/7Gi (worst-case concurrent DAG overlap) against 8 CPU/16Gi
   (full arithmetic: `.superpowers/sdd/progress.md`, Plan 5 Task 3 entries).
   Nothing in this repo enforces those totals until the platform applies the
@@ -333,7 +377,9 @@ from the tenant cluster's own object state and from GitHub.
   tier, and volumes keep their provisioned type forever (no migrating a live
   PVC to a different class later). We chose to size the full working set up
   front on `cinder-perf` rather than trade away IOPS for future
-  expandability: landing DB 3×40Gi (120Gi), catalog DB 2×5Gi (10Gi) — see
+  expandability: landing DB 3×100Gi (300Gi, the July brief's figure; was
+  40Gi per instance), catalog DB 2×5Gi (10Gi) — the datalake-storage
+  storage quota must cover 310Gi, which this repo cannot verify — see
   `envs/prod/storage/values.yaml`'s comments for the reasoning. Revisit the
   sizing if the platform ever flips `allowVolumeExpansion` on `cinder-perf`.
 
