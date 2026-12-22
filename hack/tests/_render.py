@@ -111,6 +111,13 @@ def of_kind(docs, kind: str) -> list[dict]:
     return [d for d in docs if d.get("kind") == kind]
 
 
+def bootstrap(cluster: dict) -> dict:
+    """Database and owner of a CNPG Cluster: made empty, or from a backup after a
+    recovery (hack/recover_database.py)."""
+    how = cluster["spec"]["bootstrap"]
+    return how.get("initdb") or how["recovery"]
+
+
 def values_of(chart: str, files: list[str]) -> dict:
     """Merged top-level values of the given files (shallow-ish deep merge,
     enough for reading scalar settings back out; NOT a Helm merge)."""

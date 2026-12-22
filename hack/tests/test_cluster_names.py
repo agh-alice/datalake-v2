@@ -34,27 +34,28 @@ NS = "datalake-storage"
 def cluster_names(env):
     out = {}
     for c in r.of_kind(r.render_env(env, "storage"), "Cluster"):
-        db = c["spec"]["bootstrap"]["initdb"]["database"]
+        db = r.bootstrap(c)["database"]
         out["landing" if db == "mon_data" else "catalog"] = c["metadata"]["name"]
     return out
 
 
 class Names(unittest.TestCase):
     def test_production_names(self):
-        self.assertEqual(cluster_names("prod"), {"landing": "landing", "catalog": "catalog"})
+        # `-b`, `-c`, ... after a recovery (hack/recover_database.py).
+        for database, name in cluster_names("prod").items():
+            self.assertRegex(name, rf"^{database}(-[a-z0-9-]+)?$")
 
     def test_every_environment_uses_the_same_names(self):
         for env in r.ENVIRONMENTS:
-            self.assertEqual(cluster_names(env), {"landing": "landing", "catalog": "catalog"}, env)
+            self.assertEqual(cluster_names(env), cluster_names("prod"), env)
 
     def test_the_names_are_one_value_each(self):
         vals = r.values_of("storage", ["values.yaml"])
-        self.assertEqual(vals["landingDb"]["name"], "landing")
-        self.assertEqual(vals["lakekeeperDb"]["name"], "catalog")
+        self.assertEqual({"landing": vals["landingDb"]["name"], "catalog": vals["lakekeeperDb"]["name"]}, cluster_names("prod"))
 
     def test_database_name_inside_stays_mon_data(self):
         for env in r.ENVIRONMENTS:
-            dbs = {c["spec"]["bootstrap"]["initdb"]["database"] for c in r.of_kind(r.render_env(env, "storage"), "Cluster")}
+            dbs = {r.bootstrap(c)["database"] for c in r.of_kind(r.render_env(env, "storage"), "Cluster")}
             self.assertEqual(dbs, {"mon_data", "lakekeeper"}, env)
 
     def test_old_names_appear_nowhere_in_any_render(self):
@@ -95,7 +96,8 @@ class MonitoringFollowsTheName(unittest.TestCase):
             for group in rule["spec"]["groups"]:
                 for alert in group["rules"]:
                     found = re.findall(r'job="([^"]+)"', alert["expr"])
-                    self.assertTrue(found, f"{env}: alert {alert['alert']} has no job= selector")
+                    # WALArchivingOff asks no metric: it says what is in Git.
+                    self.assertTrue(found or alert["expr"] == "vector(1)", f"{env}: alert {alert['alert']} has no job= selector")
                     jobs.update(found)
                     cluster_labels.add(alert["labels"]["cluster"])
                     self.assertNotIn("mon-data", alert["annotations"]["summary"])
@@ -137,7 +139,7 @@ class ConnectionsFollowTheName(unittest.TestCase):
         # PG_URL is provisioned out-of-band (remote secret), but the values
         # file documents its shape -- keep that documentation on the new name.
         text = (r.chart_dir("orchestration") / "values.yaml").read_text()
-        self.assertIn("@landing-rw.datalake-storage:5432/mon_data", text)
+        self.assertIn(f"@{cluster_names('prod')['landing']}-rw.datalake-storage:5432/mon_data", text)
 
 
 if __name__ == "__main__":

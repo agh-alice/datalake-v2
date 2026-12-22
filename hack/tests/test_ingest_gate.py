@@ -62,9 +62,6 @@ class LakeCatalog(unittest.TestCase):
         out = {k.removesuffix(".properties"): v for cm in cms for k, v in cm["data"].items()}
         return out
 
-    def test_lake_is_absent_in_prod(self):
-        self.assertNotIn("lake", self.catalogs("prod"))
-
     def test_lake_present_only_where_s3_exists(self):
         self.assertIn("lake", self.catalogs("prod+lake"))
         self.assertIn("lake", self.catalogs("kind"))

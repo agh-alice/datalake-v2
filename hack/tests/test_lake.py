@@ -60,7 +60,7 @@ class Off(unittest.TestCase):
         self.assertIs(r.values_of("compute", ["values.yaml"])["global"]["lake"]["enabled"], False)
 
     def test_off_renders_nothing_of_the_lake(self):
-        docs = r.render_env("prod", "compute")
+        docs = r.render("compute", ("values.yaml",), ("global.lake.enabled=false",))
         self.assertEqual(set(catalogs(docs)), {"landing"})
         self.assertEqual(coordinator_secrets(docs), ["landing-ro"])
         self.assertEqual(set(secret_sources(docs)), {"landing-ro"})
@@ -139,7 +139,7 @@ class On(unittest.TestCase):
 
     def test_an_unset_bucket_fails_the_render(self):
         with self.assertRaisesRegex(AssertionError, "global.lake.bucket is empty"):
-            r.render("compute", ("values.yaml",), ("global.lake.enabled=true",))
+            on("global.lake.bucket=")
 
     def test_the_ingest_stays_off(self):
         docs = r.render_env(ON, "orchestration")
