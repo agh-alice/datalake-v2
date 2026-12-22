@@ -323,9 +323,11 @@ spec:
   managed:
     roles:
       - comment: Trino landing catalog (read-only; password from Secret landing-ro)
+        connectionLimit: -1
         ensure: present
         inRoles:
           - pg_read_all_data
+        inherit: true
         login: true
         name: landing_ro
         passwordSecret:

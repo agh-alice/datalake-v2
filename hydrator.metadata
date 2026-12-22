@@ -1,8 +1,8 @@
 {
   "repoURL": "https://github.com/agh-alice/datalake-v2.git",
-  "drySha": "9db02f2e730ec18ac26696654e053aefd5239f5f",
+  "drySha": "241d90e9ae560f7eb0fb0834daa16838b3af128c",
   "author": "icsa-2027-science-agent[bot] <350207950+icsa-2027-science-agent[bot]@users.noreply.github.com>",
-  "date": "2026-12-22T02:43:51Z",
-  "subject": "fix: kind-up fails fast when the hydrator drops a tier Application from a new branch",
-  "body": "The first hydration into a brand-new hydrated branch (any DATALAKE_REVISION\nother than main) committed compute and orchestration but never storage, and\nthe hydrator never retries a dry commit it considers hydrated. The\nExternalSecret waits then burnt their whole timeout on a state that cannot\nheal. Detect Unknown sync status and say how to heal it (any new commit on\nthe revision branch re-hydrates all three).\n"
+  "date": "2026-12-22T02:51:11Z",
+  "subject": "fix: write CNPG's role defaults out so the landing Cluster is not OutOfSync",
+  "body": "The API server defaults inherit (true) and connectionLimit (-1) inside the\nmanagedroles list item; a rendered manifest without them differs from the\nlive Cluster forever (seen on kind: datalake-storage OutOfSync on the\nlanding Cluster). Production's Application is the platform's, so the\nmanifest has to be complete rather than rely on an ignoreDifferences.\n"
 }
