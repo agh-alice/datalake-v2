@@ -2,7 +2,7 @@ apiVersion: v1
 data:
   landing.properties: |
     connector.name=postgresql
-    connection-url=jdbc:postgresql://mon-data-rw.datalake-storage.svc:5432/mon_data
+    connection-url=jdbc:postgresql://landing-rw.datalake-storage.svc:5432/mon_data
     connection-user=${ENV:LANDING_RO_USER}
     connection-password=${ENV:LANDING_RO_PASSWORD}
   tpcds.properties: |
@@ -154,7 +154,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/catalog-config: 927dfd73e85faf9b32c8e260524f38dc7f1769847387e1322b46fd0905384b4a
+        checksum/catalog-config: a781a11121edb75a99867e546cb5eace6e7628477b1c533804d676926d3abe8f
         checksum/coordinator-config: 5040cf01c05fbad9b928d813099c3f978e097c107d9f42e90864298f2f88e50f
       labels:
         app.kubernetes.io/component: coordinator
