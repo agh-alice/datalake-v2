@@ -189,11 +189,13 @@ spec:
         passwordSecret:
           name: {{ .Values.mlclient.secret }}
       {{- end }}
-  # The two `false` are the CRD defaults, written out against OutOfSync.
+  # The two `false` are the CRD defaults and the first entry is what the
+  # operator adds by itself, written out against OutOfSync.
   monitoring:
     enablePodMonitor: false
     disableDefaultQueries: false
     customQueriesConfigMap:
+      - {name: cnpg-default-monitoring, key: queries}
       - {name: landing-metrics, key: queries}  # landing-metrics.yaml
   # Plan 5 Task 3 Step 5: enablePodMonitor (CNPG's deprecated built-in
   # toggle) retired here -- it cannot carry `release: monitoring`, the

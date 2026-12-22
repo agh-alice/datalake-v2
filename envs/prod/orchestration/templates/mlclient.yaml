@@ -36,6 +36,23 @@ only, and lets this pod (label app: mlclient) reach the landing database.
 {{- if not .Values.externalSecrets.enabled }}
 {{- fail "mlclient.enabled needs externalSecrets.enabled: the collector's passphrase, certificate and database password are only ever delivered by ExternalSecrets" }}
 {{- end }}
+# Defaults for the PostgreSQL driver, read from its class path. The collector's
+# old library opens connections one at a time under a lock that all 40 of its
+# threads need. With TLS that took 100 ms each and capped it at ~600 writes a
+# second, about what arrives, so its queue never emptied (2026-12-22). Without
+# TLS and with a cheap password check (storage chart, external-secrets.yaml) it
+# is a few ms. SCRAM never sends the password, and only named pods can reach the
+# database (network-policies.yaml); what travels in the clear is job metadata
+# inside the cluster network.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mlclient-jdbc
+  namespace: datalake-orchestration
+data:
+  driverconfig.properties: |
+    sslmode=disable
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -143,9 +160,15 @@ spec:
           volumeMounts:
             - name: cern-certificate-volume
               mountPath: /root/certs
+            - name: jdbc-defaults
+              mountPath: /app/bin/org/postgresql/driverconfig.properties
+              subPath: driverconfig.properties
           resources:
             {{- toYaml .Values.mlclient.resources | nindent 12 }}
       volumes:
+        - name: jdbc-defaults
+          configMap:
+            name: mlclient-jdbc
         - name: cern-certificate-volume
           secret:
             secretName: mlclient-grid
