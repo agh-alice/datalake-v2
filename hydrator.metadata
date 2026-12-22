@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "37bf441a41915de8c62dc206f3d5c5a37387bfd8",
+  "drySha": "a69a2e7d035104671adb1018ecee5878015f7497",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T11:06:00Z",
-  "subject": "Merge: landing headroom, catalog on two physical hosts (PR #7)",
-  "body": "fix: landing headroom for the real collector; catalog copies on different hosts\n"
+  "date": "2026-12-22T12:19:41Z",
+  "subject": "Merge: only our own workloads reach the databases, Lakekeeper and Trino (PR #9)",
+  "body": "feat: only our own workloads can reach the databases, Lakekeeper and Trino\n"
 }

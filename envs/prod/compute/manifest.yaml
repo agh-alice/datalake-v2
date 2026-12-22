@@ -1,3 +1,53 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trino
+  namespace: datalake-compute
+spec:
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: trino
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: datalake-orchestration
+          podSelector:
+            matchExpressions:
+              - key: workflows.argoproj.io/workflow
+                operator: Exists
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values:
+                  - datalake-storage
+                  - datalake-compute
+                  - datalake-orchestration
+          podSelector:
+            matchLabels:
+              datalake.agh.edu.pl/lake-client: "true"
+      ports:
+        - port: 8080
+          protocol: TCP
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: trino
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+  name: default-deny-ingress
+  namespace: datalake-compute
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
 apiVersion: v1
 data:
   landing.properties: |
