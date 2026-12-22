@@ -317,7 +317,10 @@ DEFAULT_FRESHNESS_MAX_AGE_HOURS = "26"
 # P3T3 review Important 1: nightly-vs-maintenance overlap guard (module
 # docstring, "P3T3 review Important 1" section).
 NIGHTLY_CRON_WORKFLOW_NAME = "ingest-nightly"
-ARGO_WORKFLOWS_NAMESPACE = "argo-workflows"
+# Where the CronWorkflows, and the Role that allows listing their Workflows,
+# are (envs/prod/orchestration/templates/). Asking any other namespace is
+# answered with 403, and the guard then fails open, every time.
+ARGO_WORKFLOWS_NAMESPACE = "datalake-orchestration"
 DEFAULT_K8S_API_SERVER = "https://kubernetes.default.svc"
 DEFAULT_K8S_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 DEFAULT_K8S_CA_CERT_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
