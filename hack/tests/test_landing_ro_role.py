@@ -4,7 +4,10 @@ the landing CNPG Cluster creates it (`spec.managed.roles`) from the Secret
 namespace, so provisioning the remote secret is enough. Only fields that
 exist in CloudNativePG 1.30's RoleConfiguration are used (verified against
 the release-1.30 API reference and declarative_role_management.md,
-2026-12-22): name, ensure, comment, login, inRoles, passwordSecret.name.
+2026-12-22): name, ensure, comment, login, inherit, connectionLimit, inRoles,
+passwordSecret.name. `inherit` and `connectionLimit` are the CRD defaults written
+out so the rendered object equals the live one (otherwise Argo CD shows the
+Cluster OutOfSync forever).
 """
 
 from __future__ import annotations
@@ -13,7 +16,7 @@ import unittest
 
 import _render as r
 
-ALLOWED_ROLE_FIELDS = {"name", "ensure", "comment", "login", "inRoles", "passwordSecret"}
+ALLOWED_ROLE_FIELDS = {"name", "ensure", "comment", "login", "inherit", "connectionLimit", "inRoles", "passwordSecret"}
 
 
 class LandingRoRole(unittest.TestCase):
@@ -30,6 +33,8 @@ class LandingRoRole(unittest.TestCase):
             self.assertEqual(role["ensure"], "present", env)
             self.assertIs(role["login"], True, f"{env}: `login` has no default in CNPG -- without it the role cannot connect")
             self.assertEqual(role["inRoles"], ["pg_read_all_data"], env)
+            self.assertIs(role["inherit"], True, env)
+            self.assertEqual(role["connectionLimit"], -1, env)
             self.assertEqual(role["passwordSecret"], {"name": "landing-ro"}, env)
             self.assertLessEqual(set(role), ALLOWED_ROLE_FIELDS, f"{env}: field(s) outside the verified set")
 

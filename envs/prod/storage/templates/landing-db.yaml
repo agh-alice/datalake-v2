@@ -99,8 +99,9 @@ spec:
   # created by hand-run SQL: provisioning the Secret is enough.
   # Verified 2026-12-22 against CloudNativePG's declarative-role docs and
   # the 1.30 API reference (docs/src/declarative_role_management.md,
-  # cloudnative-pg.v1.md#roleconfiguration, release-1.30) and against the
-  # live CRD of the operator kind runs: `login` has NO default (a role
+  # cloudnative-pg.v1.md#roleconfiguration, release-1.30) and live on kind
+  # (operator 1.30.0, chart 0.29.0; status.managedRolesStatus shows the
+  # role `reconciled`): `login` has NO default (a role
   # without it cannot connect, so it is set explicitly), `ensure` defaults to
   # `present`, `inRoles` takes existing roles (pg_read_all_data is built in
   # since PostgreSQL 14 and covers every current and future table, which
@@ -120,6 +121,15 @@ spec:
         ensure: present
         comment: Trino landing catalog (read-only; password from Secret {{ .Values.landingDb.readOnlyRole.secret }})
         login: true
+        # `inherit` and `connectionLimit` are CNPG's CRD defaults (true / -1,
+        # RoleConfiguration, 1.30 API reference), written out on purpose: the
+        # API server fills defaults inside list items, a rendered manifest
+        # that omits them differs from the live object forever, and the
+        # Application shows the Cluster OutOfSync (seen on kind, 2026-12-22).
+        # Production's Application is the platform's, so there is no
+        # ignoreDifferences for us to add -- the manifest has to be complete.
+        inherit: true
+        connectionLimit: -1
         inRoles:
           - pg_read_all_data
         passwordSecret:
