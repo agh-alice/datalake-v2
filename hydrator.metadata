@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "f0147bf5ce3b2ce794d29d810edafc1ccdcd1d6b",
+  "drySha": "0c3a611b6677e9cbe778b8850302c3c63fd43741",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T19:47:32Z",
-  "subject": "Merge: switch on the nightly ingest (PR #24)",
-  "body": "feat: switch on the nightly ingest\n"
+  "date": "2026-12-22T20:38:17Z",
+  "subject": "Merge: ingest limits, Site Sonar suspended (PR #25)",
+  "body": "fix: limits for the ingest, and what the final reviews found\n"
 }
