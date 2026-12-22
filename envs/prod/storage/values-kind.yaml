@@ -142,6 +142,11 @@ lakekeeperDb:
 mlclient:
   enabled: false
 
+# Database backups: never on kind, which has neither the plugin nor a bucket for
+# them. Explicit for the same reason as mlclient above.
+backups:
+  enabled: false
+
 # kind's warehouse bootstrap runs beside MinIO, where the credentials are
 # (hack/lakekeeper-warehouse.sh).
 networkPolicies:

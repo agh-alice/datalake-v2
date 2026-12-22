@@ -23,6 +23,11 @@ metadata:
   # now requires a deliberate, separate step.
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    {{- if and .Values.backups.enabled (not .Values.backups.catalog.directory) }}
+    # Archiving is off. Without this a cluster that has never archived anything
+    # would still ask S3 first whether the directory is empty.
+    cnpg.io/skipEmptyWalArchiveCheck: enabled
+    {{- end }}
 spec:
   instances: {{ .Values.lakekeeperDb.instances }}
   # Digest-pinned per no-mutable-tags convention (Plan-1 final-review N2).
@@ -65,8 +70,14 @@ spec:
       # Same reason as on landing (values.yaml): a dead replica must not fill
       # the primary's volume, here only {{ .Values.lakekeeperDb.storageSize }}.
       max_slot_wal_keep_size: {{ .Values.lakekeeperDb.maxSlotWalKeepSize | quote }}
+  {{- include "datalake.backup.plugins" (dict "name" .Values.lakekeeperDb.name "backup" .Values.backups.catalog "enabled" .Values.backups.enabled) }}
   bootstrap:
+    {{- if and .Values.backups.enabled .Values.backups.catalog.restoreFrom }}
+    recovery:
+      source: backup
+    {{- else }}
     initdb:
+    {{- end }}
       database: lakekeeper
       owner: lakekeeper
   # Plan 5 Task 3 Step 5: enablePodMonitor retired -- see

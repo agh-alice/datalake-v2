@@ -113,6 +113,38 @@ production JDL vocabulary silently NULL-ing a real field must block the
 cutover, not just log a warning nobody reads. Non-strict `apply-views` (the
 default, and everything before Plan 4) never fails the process over drift;
 it only reports it.
+
+Type variants
+--------------------------------------------------------------------------
+When a value does not fit a column's type, dlt can put it into a second column,
+`<column>__v_<type>`. The view would go on serving the first one, with NULL for
+every row whose value went to the second. So a variant of a column the views use
+is a broken contract in every mode: no view is touched, exit code 2.
+
+First use: columns nobody has seen yet
+--------------------------------------------------------------------------
+dlt creates a `jdl__*` column when the first JDL with that field arrives, so
+after the first nightly the rare fields of the mapping are not there, and by
+default this command then creates no view at all. For these first nights there is
+`APPLY_VIEWS_ALLOW_UNSEEN=true` (`ingest.allowUnseenFields` in the orchestration
+chart). It works table by table (`plan_table()`):
+
+- A contract field whose `jdl__*` column does not exist yet is served as a typed
+  NULL, like the fields the mapping already marks as never seen, and is named in a
+  WARNING. An unseen `jdl__*` column outside the contract is left out and named.
+- "Not seen yet" is checked against the view that is in place: a column that view
+  already serves has been seen. It must not turn into NULL (or disappear), however
+  that came about, so the contract is then broken.
+- Also broken: the table is missing; a column is missing that is not `jdl__*` (the
+  pipeline creates those for every table); one of `UNIVERSAL_JDL_COLUMNS` is
+  missing (in every production JDL: without them parsing is broken, which happened
+  in the dress rehearsal); a column is there under a slightly different spelling.
+- A broken contract leaves the view in place alone and exits 2. The other tables'
+  views are still applied.
+
+A NULL goes stale the day the field first arrives, so while this mode is on the
+command has to run after every nightly: the mapping still names the column, and
+the next run picks it up. `--strict` exits 2 while anything is unseen.
 """
 
 from __future__ import annotations
@@ -120,7 +152,7 @@ from __future__ import annotations
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 import requests
@@ -320,6 +352,140 @@ def apply_views(client: TrinoClient) -> list[str]:
 
 
 # --------------------------------------------------------------------------
+# First use (module docstring, "First use: columns nobody has seen yet").
+# --------------------------------------------------------------------------
+
+ALLOW_UNSEEN_ENV = "APPLY_VIEWS_ALLOW_UNSEEN"
+
+# Four of the 12 fields that were in all 146,896 production JDLs of the
+# 2026-07-13 sample (the four that note names).
+UNIVERSAL_JDL_COLUMNS: tuple[str, ...] = ("jdl__cpu_cores", "jdl__executable", "jdl__ttl", "jdl__user")
+
+
+@dataclass(frozen=True)
+class TablePlan:
+    """What to do with one contract view: `spec` is the mapping reduced to the
+    columns that exist, `unseen` the contract fields it serves as NULL, `left_out`
+    the other columns it does without. With `broken` (the reasons) set, the view
+    must not be touched."""
+
+    table: str
+    spec: _TableSpec
+    unseen: tuple[str, ...] = ()
+    left_out: tuple[str, ...] = ()
+    broken: tuple[str, ...] = ()
+
+
+def _spelling(name: str) -> str:
+    return name.replace("_", "").lower()
+
+
+def _type_variants(spec: _TableSpec, drift: "DriftResult") -> list[str]:
+    """Live columns that hold a part of the values of a column the view uses."""
+    used = [column for column in spec.columns.values() if column is not None] + list(spec.passthrough)
+    live = [name for name, _type in drift.unmapped_jdl_columns + drift.other_unmapped_columns]
+    return [name for name in live if any(name.startswith(f"{column}__v_") for column in used)]
+
+
+def existing_views(client: Any) -> dict[str, str]:
+    """{view: its SQL} of the contract schema, which has to exist."""
+    return {
+        name: definition
+        for name, definition in client.run(
+            f"SELECT table_name, view_definition FROM {CATALOG}.information_schema.views "
+            f"WHERE table_schema = '{CONTRACT_SCHEMA}'"
+        )
+    }
+
+
+def _serves(view_definition: str, column: str) -> bool:
+    # A column that was unseen is not in the SQL at all, only its contract name is.
+    return re.search(rf"(?<!\w){re.escape(column)}(?!\w)", view_definition) is not None
+
+
+def plan_table(spec: _TableSpec, drift: "DriftResult", view_definition: str = "") -> TablePlan:
+    unmapped = {_spelling(name): name for name, _type in drift.unmapped_jdl_columns}
+    broken = [f"{name} holds values of another type" for name in _type_variants(spec, drift)]
+    for name in drift.missing_mapped_columns:
+        if not name.startswith("jdl__"):
+            broken.append(f"{name} is missing")
+        elif name in UNIVERSAL_JDL_COLUMNS:
+            broken.append(f"{name} is missing, and every JDL has it")
+        elif _serves(view_definition, name):
+            broken.append(f"{name} is missing, and the view in place serves it")
+        elif _spelling(name) in unmapped:
+            broken.append(f"{name} is missing, but {unmapped[_spelling(name)]} exists")
+    missing = set(drift.missing_mapped_columns)
+    return TablePlan(
+        table=drift.table,
+        spec=_TableSpec(
+            columns={field: None if column in missing else column for field, column in spec.columns.items()},
+            passthrough=tuple(column for column in spec.passthrough if column not in missing),
+            null_type=spec.null_type,
+        ),
+        unseen=tuple(field for field, column in spec.columns.items() if column in missing),
+        left_out=tuple(column for column in spec.passthrough if column in missing),
+        broken=tuple(broken),
+    )
+
+
+def _is_missing_table(error: TrinoQueryError) -> bool:
+    return any(name in str(error) for name in ("TABLE_NOT_FOUND", "SCHEMA_NOT_FOUND"))
+
+
+def apply_seen_columns(client: Any, strict: bool = False) -> int:
+    """`run()` with APPLY_VIEWS_ALLOW_UNSEEN=true; returns the exit code."""
+    plans: list[TablePlan] = []
+    drift_results: list[DriftResult] = []
+    # First, also if no view can be applied: Trino answers the question for the
+    # views of a schema that does not exist with an internal error.
+    client.run(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.{CONTRACT_SCHEMA}")
+    in_place = existing_views(client)
+    for table, spec in TABLE_SPECS.items():
+        try:
+            drift = check_table_drift(client, table, spec)
+        except TrinoQueryError as exc:
+            if not _is_missing_table(exc):
+                raise
+            plans.append(TablePlan(table, spec, broken=(f"{CATALOG}.{SOURCE_SCHEMA}.{table} does not exist",)))
+            continue
+        plans.append(plan_table(spec, drift, in_place.get(table, "")))
+        # The missing columns are reported below, by what they mean here.
+        drift_results.append(replace(drift, missing_mapped_columns=()))
+    any_jdl_drift = _report_drift(drift_results)
+
+    sound = [plan for plan in plans if not plan.broken]
+    for plan in plans:
+        view = f"{CATALOG}.{CONTRACT_SCHEMA}.{plan.table}"
+        if plan.broken:
+            print(f"ERROR: {view} NOT applied, contract broken: {'; '.join(plan.broken)}", file=sys.stderr)
+            continue
+        client.run(
+            build_view_ddl(
+                plan.table, plan.spec.columns, null_type=plan.spec.null_type, passthrough=plan.spec.passthrough
+            )
+        )
+        print(f"CONTRACT VIEW applied: {view}")
+        if plan.unseen:
+            print(
+                f"WARNING: {view} serves NULL for {len(plan.unseen)} contract field(s) no job has had yet: "
+                f"[{', '.join(plan.unseen)}]",
+                file=sys.stderr,
+            )
+        if plan.left_out:
+            print(
+                f"WARNING: {view} is without {len(plan.left_out)} column(s) outside the contract that no job has "
+                f"had yet: [{', '.join(plan.left_out)}]",
+                file=sys.stderr,
+            )
+    print(f"apply-views: {len(sound)} of {len(plans)} view(s) applied")
+
+    if len(sound) < len(plans):
+        return 2
+    return 2 if strict and (any_jdl_drift or any(plan.unseen or plan.left_out for plan in plans)) else 0
+
+
+# --------------------------------------------------------------------------
 # Drift detection (module docstring, "Drift detection -- the silent-NULL
 # trap"). Diffs `SHOW COLUMNS FROM lake.alice.<table>` against everything
 # TABLE_SPECS already accounts for; a live `jdl__*` column left over is
@@ -464,12 +630,18 @@ def run(env: Mapping[str, str], strict: bool = False) -> int:
     2 in BOTH modes without touching any DDL -- a non-strict exit 0 would
     misreport 'views applied' for views that were never applied. Additive
     drift keeps its existing semantics (warn + exit 0 non-strict, exit 2
-    strict) and never blocks the DDL."""
+    strict) and never blocks the DDL.
+
+    `APPLY_VIEWS_ALLOW_UNSEEN=true` in `env` replaces all of this with the
+    per-table behaviour of `apply_seen_columns()` (module docstring, "First
+    use")."""
     trino_uri = env.get("TRINO_URI")
     if not trino_uri:
         raise SystemExit("alice-ingest: required env var TRINO_URI is not set")
 
     client = TrinoClient(base_uri=trino_uri.rstrip("/"))
+    if env.get(ALLOW_UNSEEN_ENV) == "true":
+        return apply_seen_columns(client, strict=strict)
     drift_results = check_drift(client)
     any_missing_mapped = any(r.has_missing_mapped for r in drift_results)
     any_jdl_drift = _report_drift(drift_results)
@@ -477,7 +649,20 @@ def run(env: Mapping[str, str], strict: bool = False) -> int:
         print(
             "apply-views: ABORTED before DDL -- mapped columns missing from the "
             "live schema (see WARNING above); regenerate contract_columns.py "
-            "per its module docstring",
+            f"per its module docstring, or set {ALLOW_UNSEEN_ENV}=true if these "
+            "are JDL fields no job has had yet",
+            file=sys.stderr,
+        )
+        return 2
+    variants = [
+        f"{CATALOG}.{SOURCE_SCHEMA}.{r.table}.{name}"
+        for r in drift_results
+        for name in _type_variants(TABLE_SPECS[r.table], r)
+    ]
+    if variants:
+        print(
+            f"apply-views: ABORTED before DDL -- contract broken: {', '.join(variants)} hold(s) values that did "
+            "not fit the column the view serves; they would silently be NULL",
             file=sys.stderr,
         )
         return 2

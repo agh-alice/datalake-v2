@@ -1,0 +1,5 @@
+apiVersion: v2
+name: lake-catalog
+description: "Trino's `lake` catalog as values, so that one gate can add it (global.lake.enabled). Renders no manifest."
+type: application
+version: 0.1.0

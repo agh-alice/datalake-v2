@@ -380,6 +380,16 @@ fi
 # would attempt the real ~1740-file alimonitor.cern.ch backlog.
 # Skipped in --no-s3 mode: the ingest CronWorkflows and this ExternalSecret are
 # gated off there (orchestration `ingest.enabled`), and the S3 values need MinIO.
+# The S3 key has a remote Secret of its own, `lake-s3`, as in production; the same
+# ExternalSecret reads it. On every run, so that an older kind cluster gets it too.
+if [ -z "$NO_S3" ]; then
+  S3_ACCESS_KEY=$(kubectl -n minio get secret minio-creds -o jsonpath='{.data.rootUser}' | base64 -d)
+  S3_SECRET_KEY=$(kubectl -n minio get secret minio-creds -o jsonpath='{.data.rootPassword}' | base64 -d)
+  kubectl -n eso-secret-source create secret generic lake-s3 \
+    --from-literal=access-key-id="$S3_ACCESS_KEY" \
+    --from-literal=secret-access-key="$S3_SECRET_KEY" \
+    --dry-run=client -o yaml | kubectl apply -f -
+fi
 if [ -n "$NO_S3" ]; then
   echo "skip ingest-env remote secret (--no-s3)"
 elif kubectl -n eso-secret-source get secret ingest-env >/dev/null 2>&1; then
@@ -392,13 +402,9 @@ else
     sleep 5
   done
   PG_URL=$(kubectl -n datalake-storage get secret "${LANDING_DB}-app" -o jsonpath='{.data.uri}' | base64 -d)
-  S3_ACCESS_KEY=$(kubectl -n minio get secret minio-creds -o jsonpath='{.data.rootUser}' | base64 -d)
-  S3_SECRET_KEY=$(kubectl -n minio get secret minio-creds -o jsonpath='{.data.rootPassword}' | base64 -d)
   kubectl -n eso-secret-source create secret generic ingest-env \
     --from-literal=PG_URL="$PG_URL" \
     --from-literal=S3_ENDPOINT="http://minio.minio.svc:9000" \
-    --from-literal=S3_ACCESS_KEY="$S3_ACCESS_KEY" \
-    --from-literal=S3_SECRET_KEY="$S3_SECRET_KEY" \
     --from-literal=S3_BUCKET="${WAREHOUSE_BUCKET}/${WAREHOUSE_KEY_PREFIX}" \
     --from-literal=S3_REGION="local-01" \
     --from-literal=LAKEKEEPER_URI="http://lakekeeper.datalake-storage.svc:8181" \

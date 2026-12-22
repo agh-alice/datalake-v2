@@ -2,5 +2,8 @@ dependencies:
 - name: trino
   repository: https://trinodb.github.io/charts
   version: 1.42.2
-digest: sha256:fd343ec386c59f9855f2b70343f5bb09f5399e9587375826e1a8d4ae6dc26164
-generated: "2026-08-06T10:07:50.019306495Z"
+- name: lake-catalog
+  repository: ""
+  version: 0.1.0
+digest: sha256:9cf147003dc143957f5ace752e2dc2218df622e6b63fb819fdfa2ea156cd8d6c
+generated: "2026-12-22T12:51:58.436413039Z"

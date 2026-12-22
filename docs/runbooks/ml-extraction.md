@@ -49,18 +49,15 @@ cutover:
   `kubectl port-forward` (section 3) -- something a real off-cluster
   consumer (a laptop, an Athena SLURM node) will never need to do against
   cyfronet, where the endpoints are meant to be directly reachable.
-- The `--s3-endpoint`/`--s3-access-key`/`--s3-secret-key` override flags
-  (section 3) exist specifically to work around kind's Kubernetes-internal
-  DNS names being unreachable from outside the cluster. At cyfronet
-  cutover, if the storage endpoint Lakekeeper vends is externally routable
-  (the expectation), these flags should simply be **omitted** -- the
-  script's default (`ACCESS_DELEGATION_MODE 'vended_credentials'`, DuckDB's
-  own default) is the simpler, intended long-term path. Treat needing
-  `--s3-endpoint` as a kind-only workaround, not a permanent part of the
-  recipe.
+- The `--s3-endpoint`/`--s3-access-key`/`--s3-secret-key` flags (section 3)
+  switch the script to an S3 key of its own. On kind that is a workaround for
+  names that only resolve inside the cluster. **In production they are required:**
+  Cyfronet's S3 is set up without STS, so Lakekeeper has no credentials to hand
+  out (`docs/runbooks/bootstrap-cyfronet.md` §8), and `--s3-region` is
+  `us-east-1`. Every consumer then holds a long-lived key; give out a read-only
+  one, if Cyfronet offers those, before giving out any.
 
-Update this section at Plan 4 cutover with the real `--catalog-uri` and
-confirmation of whether the override flags are still needed.
+Update this section with the real `--catalog-uri` when consumers get access.
 
 ## 3. Running against kind (dev / this repo's acceptance proof)
 

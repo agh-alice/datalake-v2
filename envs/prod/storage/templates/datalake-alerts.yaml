@@ -185,6 +185,115 @@ spec:
               that CNPG replaces.
             incident: E5
         {{- end }}
+        {{- if .Values.backups.enabled }}
+        {{- range list (list .Values.landingDb.name .Values.backups.landing) (list .Values.lakekeeperDb.name .Values.backups.catalog) }}
+        {{- $cluster := index . 0 }}
+        {{- $backup := index . 1 }}
+        {{- $job := printf `namespace="datalake-storage", job="datalake-storage/%s"` $cluster }}
+
+        # Backups (values.yaml `backups`). The first alert is about the database,
+        # not about the backup: PostgreSQL keeps what it cannot archive. Two signs:
+        # the last attempt failed (-1 means "never", so a cluster without a failure
+        # gives 0 or less; only the primary has these metrics), or files pile up
+        # although nothing fails for long (an upload that hangs, an S3 that works
+        # now and then). The second only counts on the primary: a former one can
+        # keep files marked as waiting that nobody needs.
+        - alert: WALArchivingFailing
+          expr: >-
+            max by (namespace, job) (cnpg_pg_stat_archiver_last_failed_time{ {{- $job -}} } - cnpg_pg_stat_archiver_last_archived_time{ {{- $job -}} }) > 0
+            or max by (namespace, job) (cnpg_collector_pg_wal_archive_status{ {{- $job }}, value="ready"} and on (namespace, pod) cnpg_pg_replication_in_recovery{ {{- $job -}} } == 0) > {{ int $backup.waitingWal }}
+          for: 15m
+          labels:
+            severity: critical
+            cluster: {{ $cluster }}
+          annotations:
+            summary: Database {{ $cluster }} cannot write its WAL to S3 and is filling its own disk
+            description: >-
+              For 15 minutes either every attempt to archive a WAL file has failed
+              or more than {{ int $backup.waitingWal }} files have been waiting. PostgreSQL keeps every
+              file it could not archive; when the volume is full the database stops.
+              The emergency stop is in section 8.4 of the runbook.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+        {{- if not $backup.directory }}
+        # Fires for as long as it is so. hack/db-backups.sh stop makes the same alert
+        # by hand for the time until Git says it too.
+        - alert: WALArchivingOff
+          expr: vector(1)
+          labels:
+            severity: warning
+            cluster: {{ $cluster }}
+            namespace: datalake-storage
+          annotations:
+            summary: Database {{ $cluster }} is not being backed up, its WAL is thrown away
+            description: >-
+              `backups` in envs/prod/storage/values.yaml gives it no directory. Whatever
+              is written now cannot be restored. How to go on: section 8.4 of the runbook.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+        {{- else }}
+        # From the moment a database gets a new directory until the first base backup in
+        # it is complete. The metric is 0 then.
+        - alert: DatabaseHasNoBackup
+          expr: max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{ {{- $job -}} }) == 0
+          labels:
+            severity: warning
+            cluster: {{ $cluster }}
+          annotations:
+            summary: Database {{ $cluster }} has no base backup in {{ $backup.directory }} yet
+            description: >-
+              Normal for as long as the first one takes. Until then nothing written now can
+              be restored, although the WAL is archived. When it is over:
+              hack/db-backups.sh verify.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+        - alert: DatabaseBackupTooOld
+          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{ {{- $job -}} } > 0) > 129600
+          for: 1h
+          labels:
+            severity: warning
+            cluster: {{ $cluster }}
+          annotations:
+            summary: Database {{ $cluster }} has no backup younger than 36 hours
+            description: >-
+              A base backup is due every day; the last ones failed. A restore still works,
+              but takes longer with every day of WAL.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+        {{- end }}
+        # Without this one a renamed metric would silence the others for good.
+        - alert: DatabaseBackupNotMonitored
+          expr: >-
+            max by (namespace, job) (
+            absent(cnpg_pg_stat_archiver_last_failed_time{ {{- $job -}} })
+            or absent(cnpg_pg_stat_archiver_last_archived_time{ {{- $job -}} })
+            or absent(cnpg_pg_replication_in_recovery{ {{- $job -}} })
+            or absent(cnpg_collector_pg_wal_archive_status{ {{- $job }}, value="ready"})
+            or absent(barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{ {{- $job -}} })
+            or absent(barman_cloud_cloudnative_pg_io_first_recoverability_point{ {{- $job -}} }))
+          for: 30m
+          labels:
+            severity: warning
+            cluster: {{ $cluster }}
+          annotations:
+            summary: Nobody would notice if the backups of {{ $cluster }} stopped
+            description: >-
+              A metric that the backup alerts are made of does not exist. Until it
+              is back, look at the ContinuousArchiving condition of the Cluster.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+        # The oldest backup should be a day older than the window at most. 0 means
+        # that there is none yet.
+        - alert: OldBackupsNotDeleted
+          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_first_recoverability_point{ {{- $job -}} } > 0) > {{ mul (add (trimSuffix "d" $backup.retention | int) 2) 86400 }}
+          for: 1h
+          labels:
+            severity: warning
+            cluster: {{ $cluster }}
+          annotations:
+            summary: Old backups of {{ $cluster }} are not deleted
+            description: >-
+              The oldest backup is two days older than the {{ $backup.retention }} that are kept. The
+              bucket grows until S3 refuses writes. The reason is in the log of the
+              plugin-barman-cloud container of the primary.
+            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+        {{- end }}
+        {{- end }}
 
         # Plan 5 Task 1 review fix: NodeDiskPressure deleted. As written
         # (`node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} /

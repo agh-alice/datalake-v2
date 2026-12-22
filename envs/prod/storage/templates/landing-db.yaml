@@ -40,6 +40,11 @@ metadata:
   # object by hand, deliberately, which is the point.
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    {{- if and .Values.backups.enabled (not .Values.backups.landing.directory) }}
+    # Archiving is off. Without this a cluster that has never archived anything
+    # would still ask S3 first whether the directory is empty.
+    cnpg.io/skipEmptyWalArchiveCheck: enabled
+    {{- end }}
 spec:
   instances: {{ .Values.landingDb.instances }}
   # Digest-pinned per no-mutable-tags convention (Plan-1 final-review N2) --
@@ -91,8 +96,14 @@ spec:
       {{- end }}
       # E4 (XID wraparound) protection is monitoring, not tuning: the LandingDBXidAgeHigh
       # alert (Task 6 / design D11) + CNPG's exported cnpg_pg_database_xid_age metric.
+  {{- include "datalake.backup.plugins" (dict "name" .Values.landingDb.name "backup" .Values.backups.landing "enabled" .Values.backups.enabled) }}
   bootstrap:
+    {{- if and .Values.backups.enabled .Values.backups.landing.restoreFrom }}
+    recovery:
+      source: backup
+    {{- else }}
     initdb:
+    {{- end }}
       database: mon_data
       owner: {{ .Values.landingDb.owner }}
       {{- if .Values.mlclient.enabled }}

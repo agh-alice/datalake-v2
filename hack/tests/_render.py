@@ -28,9 +28,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 CHARTS = ("storage", "compute", "orchestration")
 
 # environment name -> {chart: [values files, in -f order]}.
-# `prod` is exactly what the platform's ApplicationSet hydrates (values.yaml
-# only; compute additionally gets values-lake.yaml once G2 lands -- the
-# `prod+lake` state). `kind` is the kind Applications' own valueFiles list
+# `prod` is exactly what the platform's ApplicationSet hydrates: values.yaml
+# only. The `prod+...` states are gates of values.yaml that are still off, each
+# switched on by an overlay that nothing deploys. `kind` is the kind Applications' own valueFiles list
 # (environments/kind/apps/*.yaml): the S3-stand-in overlays
 # (values-kind-s3.yaml) are part of the default kind state. `kind-no-s3` is
 # what `hack/kind-up.sh --no-s3` deploys: the same minus those overlays.
@@ -43,6 +43,13 @@ ENVIRONMENTS: dict[str, dict[str, list[str]]] = {
     "prod+lake": {
         "storage": ["values.yaml"],
         "compute": ["values.yaml", "values-lake.yaml"],
+        "orchestration": ["values.yaml"],
+    },
+    # The databases' backups to S3 (docs/runbooks/bootstrap-cyfronet.md), off until
+    # the platform team has installed the Barman Cloud plugin.
+    "prod+backups": {
+        "storage": ["values.yaml", "values-backups.yaml"],
+        "compute": ["values.yaml"],
         "orchestration": ["values.yaml"],
     },
     # The MLClient collector's opt-in state: `mlclient.enabled: true` in both
@@ -102,6 +109,13 @@ def render_env(env: str, chart: str) -> tuple[dict, ...]:
 
 def of_kind(docs, kind: str) -> list[dict]:
     return [d for d in docs if d.get("kind") == kind]
+
+
+def bootstrap(cluster: dict) -> dict:
+    """Database and owner of a CNPG Cluster: made empty, or from a backup after a
+    recovery (hack/recover_database.py)."""
+    how = cluster["spec"]["bootstrap"]
+    return how.get("initdb") or how["recovery"]
 
 
 def values_of(chart: str, files: list[str]) -> dict:
