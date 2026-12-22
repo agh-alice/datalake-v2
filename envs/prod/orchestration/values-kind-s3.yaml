@@ -2,7 +2,7 @@
 # Layered AFTER values-kind.yaml by the kind Application's valueFiles
 # (environments/kind/apps/datalake-orchestration.yaml); `hack/kind-up.sh
 # --no-s3` drops this file (MinIO's images are gone upstream --
-# research/2026-12-23_kind-revival-drift.md, F2), so that mode renders what
+# research/2026-12-22_kind-revival-drift.md (knowledge repo), F2), so that mode renders what
 # production renders until S3 exists: no ingest CronWorkflows and no
 # `ingest-env` ExternalSecret. Everything else kind-specific in
 # values-kind.yaml (the hello canary, the echo-receiver Alertmanager

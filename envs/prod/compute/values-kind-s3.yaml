@@ -2,7 +2,7 @@
 # Layered AFTER values-kind.yaml by the kind Application's valueFiles
 # (environments/kind/apps/datalake-compute.yaml). `hack/kind-up.sh --no-s3`
 # drops this file from the list (MinIO's images are gone upstream --
-# research/2026-12-23_kind-revival-drift.md, F2 -- so that mode runs kind
+# research/2026-12-22_kind-revival-drift.md (knowledge repo), F2 -- so that mode runs kind
 # without any object storage), which renders Trino with the `landing`
 # catalog alone: the same catalog set production runs until S3 exists.
 #
