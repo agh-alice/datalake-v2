@@ -69,6 +69,12 @@ lakekeeperDb:
   # fails if they stop pointing at this cluster.
   name: catalog
   instances: 2
+  # Keep the two instances on different PHYSICAL hosts, not just different
+  # nodes: db-0 and db-1 share one hypervisor, and on 2026-12-22 both instances
+  # were on it. The label is set by the platform (node-role-labeler). Preferred,
+  # not required: with one host down the instance should still be able to run.
+  spreadAcross: datalake.agh.edu.pl/hypervisor
+  maxSlotWalKeepSize: "1GB"
   storageSize: 5Gi
   # Plan 5 Task 3 Step 1: durable Cinder class, confirmed live (2026-08-06,
   # `kubectl get storageclass`) -- cinder-perf (n.performance, 5014 IOPS /
@@ -113,7 +119,11 @@ landingDb:
   # the first sync (not verifiable from this repo).
   storageSize: 100Gi
   storageClass: cinder-perf
-  maxConnections: "60"
+  # 100, not 60: the live gen-1 collector was measured holding up to 43
+  # connections at once (median 10, p95 42; 2026-12-22), and ingest, retention,
+  # Trino and the metrics exporter share this database with it. Still far from
+  # E6's connection storm, which came from many collectors, not from this.
+  maxConnections: "100"
   # Memory: request 4Gi / limit 8Gi per instance -- the July brief's figure
   # ("mon-data CNPG x3: request 4 GiB / limit 8 GiB each (shared_buffers
   # 2 GiB) -- the working set is ~10 GB total data; generous"). Plan 5 had
@@ -139,8 +149,8 @@ landingDb:
   # mean 8kB blocks / kB / MB depending on the parameter).
   #   shared_buffers          25% of the limit (the brief: "2 GiB at the 8 GiB limit")
   #   effective_cache_size    62.5% of the limit (brief: 60-75%); planner hint only, allocates nothing
-  #   work_mem                32MB (brief: 16-64MB). Per sort, per connection: 60 connections
-  #                           x 32MB is already ~2GB worst case; gen-1's 1GB was sized for the
+  #   work_mem                16MB (brief: 16-64MB). Per sort, per connection: 100 connections
+  #                           x 16MB, doubled for hash nodes, is ~3GB; gen-1's 1GB was sized for the
   #                           monolithic ETL's giant sorts and is a foot-gun here
   #   max_wal_size            4GB (brief: 2-4GB), with checkpoint_completion_target 0.9: fewer,
   #                           smoother checkpoints under the sustained update load
@@ -155,12 +165,22 @@ landingDb:
   parameters:
     shared_buffers: "2GB"
     effective_cache_size: "5GB"
-    work_mem: "32MB"
+    # 16MB, the brief's floor, since the connection limit went from 60 to 100:
+    # PostgreSQL 16 lets one hash join or aggregate take twice this, and a query
+    # can have several. The collector's upserts need almost none.
+    work_mem: "16MB"
     max_wal_size: "4GB"
     checkpoint_completion_target: "0.9"
     synchronous_commit: "off"
     autovacuum_max_workers: "6"
     autovacuum_vacuum_scale_factor: "0.05"
+    # Caps the WAL a replication slot may pin. Unlimited by default: a replica
+    # that stays down would make the primary keep WAL until its 100Gi volume is
+    # full, and cinder-perf cannot expand. Past the cap the primary keeps
+    # accepting writes, which is the priority, but that replica can never catch
+    # up and is NOT re-cloned automatically: CNPGClusterUnhealthy fires after
+    # 15 minutes, docs/runbooks/landing-replica-lost.md says what to do.
+    max_slot_wal_keep_size: "20GB"
   # Read-only role for Trino's `landing` catalog, created DECLARATIVELY by
   # the Cluster (spec.managed.roles) -- no out-of-band SQL. `name` is the
   # PostgreSQL role; `secret` is the kubernetes.io/basic-auth Secret CNPG

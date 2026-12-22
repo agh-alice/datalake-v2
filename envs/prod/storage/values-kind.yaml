@@ -111,6 +111,7 @@ landingDb:
     limits: {memory: 1Gi}
   parameters:
     shared_buffers: "256MB"
+    max_slot_wal_keep_size: "1GB"
     effective_cache_size: "640MB"
     work_mem: "16MB"
     max_wal_size: "512MB"
@@ -128,6 +129,7 @@ landingDb:
 # that fits `values.yaml`'s prod default (5Gi/instance) fits easily in 1Gi
 # on a synthetic-fixture-scale kind cluster.
 lakekeeperDb:
+  spreadAcross: ""  # one node, no hypervisor label
   storageClass: local-path
   storageSize: 1Gi
 

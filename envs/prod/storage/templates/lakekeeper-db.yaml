@@ -40,12 +40,31 @@ spec:
   # Plan 5 Task 3 Step 2 -- see templates/landing-db.yaml's identical block
   # for the live-verification note.
   affinity:
+    {{- with .Values.lakekeeperDb.spreadAcross }}
+    # IN ADDITION to the operator's own rule (different nodes). Setting
+    # `topologyKey` instead would REPLACE that rule, and with one host down both
+    # instances could then share a node.
+    additionalPodAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: {{ . }}
+            labelSelector:
+              matchLabels:
+                cnpg.io/cluster: {{ $.Values.lakekeeperDb.name }}
+                cnpg.io/podRole: instance
+    {{- end }}
     nodeSelector:
       {{- toYaml .Values.placement.nodeSelector | nindent 6 }}
     tolerations:
       {{- toYaml .Values.placement.tolerations | nindent 6 }}
   resources:
     {{- toYaml .Values.lakekeeperDb.resources | nindent 4 }}
+  postgresql:
+    parameters:
+      # Same reason as on landing (values.yaml): a dead replica must not fill
+      # the primary's volume, here only {{ .Values.lakekeeperDb.storageSize }}.
+      max_slot_wal_keep_size: {{ .Values.lakekeeperDb.maxSlotWalKeepSize | quote }}
   bootstrap:
     initdb:
       database: lakekeeper
