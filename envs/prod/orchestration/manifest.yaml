@@ -1,6 +1,29 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  name: mlclient-cert-exporter
+  namespace: datalake-orchestration
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 9793
+          protocol: TCP
+  podSelector:
+    matchLabels:
+      app: mlclient-cert-exporter
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "1"
   name: default-deny-ingress
@@ -11,10 +34,60 @@ spec:
     - Ingress
 ---
 apiVersion: v1
+automountServiceAccountToken: false
+kind: ServiceAccount
+metadata:
+  name: mlclient-cert-exporter
+  namespace: datalake-orchestration
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mlclient-restarter
+  namespace: datalake-orchestration
+---
+apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: pipeline-runner
   namespace: datalake-orchestration
+---
+apiVersion: v1
+data:
+  config.yaml: |
+    log:
+      level: info
+      format: text
+    metrics:
+      exposeSubjectFields: [O]
+      exposeIssuerFields: [CN]
+    sources:
+      - kind: file
+        name: grid-certificate
+        paths: [/grid/usercert.pem]
+        formats: [pem]
+kind: ConfigMap
+metadata:
+  labels:
+    app: mlclient-cert-exporter
+  name: mlclient-cert-exporter
+  namespace: datalake-orchestration
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mlclient-restarter
+  namespace: datalake-orchestration
+rules:
+  - apiGroups:
+      - apps
+    resourceNames:
+      - mlclient
+    resources:
+      - deployments
+    verbs:
+      - get
+      - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -40,6 +113,20 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
+  name: mlclient-restarter
+  namespace: datalake-orchestration
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mlclient-restarter
+subjects:
+  - kind: ServiceAccount
+    name: mlclient-restarter
+    namespace: datalake-orchestration
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
   name: pipeline-runner
   namespace: datalake-orchestration
 roleRef:
@@ -50,6 +137,316 @@ subjects:
   - kind: ServiceAccount
     name: pipeline-runner
     namespace: datalake-orchestration
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app: mlclient-cert-exporter
+  name: mlclient-cert-exporter
+  namespace: datalake-orchestration
+spec:
+  ports:
+    - name: metrics
+      port: 9793
+      targetPort: metrics
+  selector:
+    app: mlclient-cert-exporter
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: mlclient-cert-exporter
+  name: mlclient-cert-exporter
+  namespace: datalake-orchestration
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mlclient-cert-exporter
+  template:
+    metadata:
+      labels:
+        app: mlclient-cert-exporter
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - args:
+            - --config=/etc/x509-certificate-exporter/config.yaml
+          image: quay.io/enix/x509-certificate-exporter@sha256:2b00f1cc16a0e942a91ca7e6683c796b7fcb0f599a6a5c86b585aa5557ebb92e
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          name: exporter
+          ports:
+            - containerPort: 9793
+              name: metrics
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 10
+          resources:
+            limits:
+              memory: 64Mi
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /etc/x509-certificate-exporter
+              name: config
+              readOnly: true
+            - mountPath: /grid
+              name: grid
+              readOnly: true
+      securityContext:
+        runAsGroup: 65534
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: mlclient-cert-exporter
+      volumes:
+        - configMap:
+            name: mlclient-cert-exporter
+          name: config
+        - name: grid
+          secret:
+            items:
+              - key: usercert.pem
+                path: usercert.pem
+            secretName: mlclient-grid
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: mlclient
+  name: mlclient
+  namespace: datalake-orchestration
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mlclient
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: mlclient
+    spec:
+      containers:
+        - command:
+            - /bin/sh
+            - -c
+            - |
+              sleep 10; set -e ; mkdir -p /root/.globus ;  cp /root/certs/..data/userkey.pem /root/.globus/ ; cp -r /root/certs/..data/usercert.pem /root/.globus/ ; chmod -R 777 /root/.globus ; envsubst < conf/App.properties.template > conf/App.properties ; echo "$PEM_PASSPHRASE" | java \
+                  -server -XX:CompileThreshold=500 \
+                  -classpath "bin:lib/*" \
+                  -Djava.security.policy=conf/policy.all \
+                  -Dlia.Monitor.ConfigURL=file:conf/App.properties \
+                  -Djava.util.logging.config.class=lia.Monitor.monitor.LoggerConfigClass \
+                  -Dalien.jobs.Trace.url= \
+                  -Dsites="${SITES}" \
+                  -Xmx16G \
+                  -Xms16G \
+                  -XX:ActiveProcessorCount=32 \
+                  SimpleClient ;
+          env:
+            - name: PEM_PASSPHRASE
+              valueFrom:
+                secretKeyRef:
+                  key: pem-passphrase
+                  name: mlclient-grid
+            - name: SITES
+              value: '*'
+            - name: APMON_CONFIG
+              value: alice-box.grid.cyfronet.pl
+            - name: POSTGRES_HOST
+              value: landing-rw.datalake-storage.svc
+            - name: POSTGRES_PORT
+              value: "5432"
+            - name: POSTGRES_USER
+              value: mon_user
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: landing-mon-user
+            - name: POSTGRES_DB
+              value: mon_data
+          image: groundnuty/mlclient@sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d
+          imagePullPolicy: IfNotPresent
+          name: client
+          resources:
+            limits:
+              cpu: "14"
+              memory: 26Gi
+            requests:
+              cpu: "10"
+              memory: 20Gi
+          volumeMounts:
+            - mountPath: /root/certs
+              name: cern-certificate-volume
+      initContainers:
+        - args:
+            - --command=CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)
+            - --command=DO 'BEGIN IF to_regclass(''mon_jdls_job_id_idx'') IS NULL THEN CREATE INDEX mon_jdls_job_id_idx ON mon_jdls (job_id); END IF; END'
+          command:
+            - psql
+            - --no-psqlrc
+            - --set=ON_ERROR_STOP=1
+          env:
+            - name: PGHOST
+              value: landing-rw.datalake-storage.svc
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              value: mon_user
+            - name: PGDATABASE
+              value: mon_data
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: landing-mon-user
+          image: ghcr.io/cloudnative-pg/postgresql:16.6@sha256:53be6d727c7b3cf0df2b147f7ce7cdd31d37fd285314294871a4ccc3837b6872
+          imagePullPolicy: IfNotPresent
+          name: schema
+          resources:
+            limits:
+              memory: 128Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            runAsNonRoot: true
+            runAsUser: 26
+      volumes:
+        - name: cern-certificate-volume
+          secret:
+            items:
+              - key: usercert.pem
+                path: usercert.pem
+              - key: userkey.pem
+                path: userkey.pem
+            secretName: mlclient-grid
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: mlclient-restarter
+  namespace: datalake-orchestration
+spec:
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 300
+      template:
+        spec:
+          containers:
+            - args:
+                - rollout
+                - restart
+                - deployment/mlclient
+                - -n
+                - datalake-orchestration
+              image: registry.k8s.io/kubectl@sha256:b0d792e0d8dfb9bb1b922b78b23137e2a34bb6f9667640353a9d2aadd1fd7761
+              imagePullPolicy: IfNotPresent
+              name: kubectl
+              resources:
+                limits:
+                  memory: 256Mi
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+                runAsNonRoot: true
+                runAsUser: 65534
+          restartPolicy: OnFailure
+          serviceAccountName: mlclient-restarter
+      ttlSecondsAfterFinished: 86400
+  schedule: 0 0 * * *
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: mlclient-grid
+  namespace: datalake-orchestration
+spec:
+  data:
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: mlclient-grid
+        metadataPolicy: None
+        property: usercert.pem
+      secretKey: usercert.pem
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: mlclient-grid
+        metadataPolicy: None
+        property: userkey.pem
+      secretKey: userkey.pem
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: mlclient-grid
+        metadataPolicy: None
+        property: pem-passphrase
+      secretKey: pem-passphrase
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: datalake
+  target:
+    creationPolicy: Owner
+    deletionPolicy: Delete
+    name: mlclient-grid
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: landing-mon-user
+  namespace: datalake-orchestration
+spec:
+  data:
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: landing-mon-user
+        metadataPolicy: None
+        property: password
+      secretKey: password
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: datalake
+  target:
+    creationPolicy: Owner
+    deletionPolicy: Delete
+    name: landing-mon-user
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -126,3 +523,66 @@ spec:
           for: 5m
           labels:
             severity: warning
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  labels:
+    release: monitoring
+  name: mlclient-cert-exporter
+  namespace: datalake-orchestration
+spec:
+  groups:
+    - name: mlclient-grid-certificate
+      rules:
+        - alert: GridCertificateExpiresInAMonth
+          annotations:
+            description: 'Certificate serial {{ $labels.serial_number }} (issuer {{ $labels.issuer_CN }}) in Secret mlclient-grid is valid for another {{ $value | humanizeDuration }}. Nothing renews it automatically. Renew it on the CERN CA portal (same DN), update the source Secret mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in namespace eso-secret-source-datalake, and check the new notAfter. Generation 1 authenticates with the same identity and needs the same file. Steps: docs/runbooks/mlclient.md, sections 3 and 4.'
+            runbook: docs/runbooks/mlclient.md
+            summary: The MLClient grid certificate expires in less than 30 days
+          expr: (x509_cert_not_after{namespace="datalake-orchestration", job="mlclient-cert-exporter", filepath="/grid/usercert.pem"} - time()) < 2592000
+          for: 10m
+          labels:
+            severity: warning
+        - alert: GridCertificateExpiresInAWeek
+          annotations:
+            description: 'Certificate serial {{ $labels.serial_number }} (issuer {{ $labels.issuer_CN }}) has {{ $value | humanizeDuration }} of validity left (negative means it has expired: JAliEn calls are failing and no new rows are written). Renew it on the CERN CA portal (same DN), update the source Secret mlclient-grid in namespace eso-secret-source-datalake, then restart the collector. See docs/runbooks/mlclient.md, sections 3 and 4.'
+            runbook: docs/runbooks/mlclient.md
+            summary: The MLClient grid certificate expires in less than 7 days, or has expired
+          expr: (x509_cert_not_after{namespace="datalake-orchestration", job="mlclient-cert-exporter", filepath="/grid/usercert.pem"} - time()) < 604800
+          for: 10m
+          labels:
+            severity: critical
+        - alert: GridCertificateReadErrors
+          annotations:
+            description: 'x509_source_errors_total{reason="{{ $labels.reason }}"} grew in the last hour for source grid-certificate. Typical reasons: not_found or permission_denied (the Secret volume is empty or unreadable), bad_pem or no_certificate_found (usercert.pem in mlclient-grid is not a PEM certificate). Until it reads the file again the expiry alerts cannot fire. Check the exporter logs (kubectl -n datalake-orchestration logs deploy/mlclient-cert-exporter) and the Secret; docs/runbooks/mlclient.md, section 4.'
+            runbook: docs/runbooks/mlclient.md
+            summary: The certificate exporter could not read or parse the MLClient grid certificate
+          expr: increase(x509_source_errors_total{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"}[1h]) > 0 or sum without () (x509_source_errors_total{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"} unless x509_source_errors_total{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"} offset 1h) > 0
+          for: 5m
+          labels:
+            severity: warning
+        - alert: GridCertificateNotMonitored
+          annotations:
+            description: 'No x509_cert_not_after series exists for /grid/usercert.pem (or the source reports down) for 30 minutes: the exporter pod is not running or not scraped, the Secret mlclient-grid does not exist yet (the ExternalSecret has no remote secret behind it), or the file is unreadable. Without it the month and week alerts stay silent whatever the certificate''s real age. kubectl -n datalake-orchestration get pods -l app=mlclient-cert-exporter; docs/runbooks/mlclient.md, section 4.'
+            runbook: docs/runbooks/mlclient.md
+            summary: Nothing is watching the MLClient grid certificate's expiry
+          expr: absent(x509_cert_not_after{namespace="datalake-orchestration", job="mlclient-cert-exporter", filepath="/grid/usercert.pem"}) or x509_source_up{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"} == 0
+          for: 30m
+          labels:
+            severity: warning
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  labels:
+    release: monitoring
+  name: mlclient-cert-exporter
+  namespace: datalake-orchestration
+spec:
+  endpoints:
+    - interval: 1m
+      port: metrics
+  selector:
+    matchLabels:
+      app: mlclient-cert-exporter

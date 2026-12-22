@@ -214,6 +214,32 @@ metadata:
   name: lakekeeper-config-envs
   namespace: datalake-storage
 ---
+apiVersion: v1
+data:
+  queries: |
+    landing_tables:
+      primary: true
+      target_databases: [mon_data]
+      query: |
+        SELECT current_database() AS datname, relname, n_tup_ins, n_tup_upd, n_tup_del,
+               n_live_tup, n_dead_tup, pg_total_relation_size(relid) AS total_bytes
+        FROM pg_stat_user_tables WHERE schemaname = 'public'
+      metrics:
+        - datname: {usage: LABEL, description: Database}
+        - relname: {usage: LABEL, description: Table}
+        - n_tup_ins: {usage: COUNTER, description: Rows inserted}
+        - n_tup_upd: {usage: COUNTER, description: Rows updated}
+        - n_tup_del: {usage: COUNTER, description: Rows deleted}
+        - n_live_tup: {usage: GAUGE, description: Estimated live rows}
+        - n_dead_tup: {usage: GAUGE, description: Estimated dead rows}
+        - total_bytes: {usage: GAUGE, description: Size with indexes and TOAST}
+kind: ConfigMap
+metadata:
+  labels:
+    cnpg.io/reload: ""
+  name: landing-metrics
+  namespace: datalake-storage
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -498,6 +524,8 @@ spec:
     initdb:
       database: mon_data
       owner: mon_user
+      secret:
+        name: landing-mon-user
   imageName: ghcr.io/cloudnative-pg/postgresql:16.6@sha256:53be6d727c7b3cf0df2b147f7ce7cdd31d37fd285314294871a4ccc3837b6872
   instances: 3
   managed:
@@ -512,6 +540,20 @@ spec:
         name: landing_ro
         passwordSecret:
           name: landing-ro
+      - comment: Database owner; the MLClient collector writes the landing tables as this role (password from Secret landing-mon-user)
+        connectionLimit: -1
+        ensure: present
+        inherit: true
+        login: true
+        name: mon_user
+        passwordSecret:
+          name: landing-mon-user
+  monitoring:
+    customQueriesConfigMap:
+      - key: queries
+        name: landing-metrics
+    disableDefaultQueries: false
+    enablePodMonitor: false
   postgresql:
     parameters:
       autovacuum_max_workers: "6"
@@ -590,6 +632,41 @@ spec:
           cnpg.io/reload: "true"
       type: kubernetes.io/basic-auth
 ---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+  name: landing-mon-user
+  namespace: datalake-storage
+spec:
+  data:
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: landing-mon-user
+        metadataPolicy: None
+        property: password
+      secretKey: password
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: datalake
+  target:
+    creationPolicy: Owner
+    deletionPolicy: Delete
+    name: landing-mon-user
+    template:
+      data:
+        password: '{{ .password }}'
+        username: mon_user
+      engineVersion: v2
+      mergePolicy: Replace
+      metadata:
+        labels:
+          cnpg.io/reload: "true"
+      type: kubernetes.io/basic-auth
+---
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
 metadata:
@@ -636,6 +713,24 @@ spec:
             runbook_url: docs/runbooks/xid-wraparound.md
             summary: Landing DB transaction-ID age approaching wraparound
           expr: max by (namespace, job) (cnpg_pg_database_xid_age{namespace="datalake-storage", job="datalake-storage/landing"}) > 1000000000
+          for: 30m
+          labels:
+            cluster: landing
+            severity: critical
+        - alert: LandingWritesStalled
+          annotations:
+            description: Fewer than 50 rows a second were written to mon_data for 15 minutes (normal is about 530), or the metric is gone. Job data is not stored in V2 while this lasts. Check the pod and its log in datalake-orchestration, then the grid certificate, then the database (docs/runbooks/mlclient.md, sections 5 and 6).
+            summary: The MLClient collector has almost or entirely stopped writing to landing
+          expr: sum by (namespace, job) (rate(cnpg_pg_stat_database_tup_inserted{namespace="datalake-storage", job="datalake-storage/landing", datname="mon_data"}[10m]) + rate(cnpg_pg_stat_database_tup_updated{namespace="datalake-storage", job="datalake-storage/landing", datname="mon_data"}[10m])) < 50 or absent(cnpg_pg_stat_database_tup_updated{namespace="datalake-storage", job="datalake-storage/landing", datname="mon_data"})
+          for: 15m
+          labels:
+            cluster: landing
+            severity: critical
+        - alert: LandingFetchesStalled
+          annotations:
+            description: 'Fewer than one new row in 5 seconds in {{ $labels.relname }} (JDLs or traces) for 30 minutes, or the metric is gone. The collector asks for a job''s details only for a day after its last event, so what is missed longer than that stays missing in V2. Usual causes: the grid certificate, or JAliEn (docs/runbooks/mlclient.md, sections 4 to 6).'
+            summary: The MLClient collector is not fetching job details any more
+          expr: sum by (namespace, job, relname) (rate(cnpg_landing_tables_n_tup_ins{namespace="datalake-storage", job="datalake-storage/landing", relname=~"mon_jdls|trace"}[30m])) < 0.2 or absent(cnpg_landing_tables_n_tup_ins{namespace="datalake-storage", job="datalake-storage/landing", relname="mon_jdls"})
           for: 30m
           labels:
             cluster: landing

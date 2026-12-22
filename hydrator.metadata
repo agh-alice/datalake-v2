@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "a69a2e7d035104671adb1018ecee5878015f7497",
+  "drySha": "ac48697630f6754eb41929a96f2979cad504d731",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T12:19:41Z",
-  "subject": "Merge: only our own workloads reach the databases, Lakekeeper and Trino (PR #9)",
-  "body": "feat: only our own workloads can reach the databases, Lakekeeper and Trino\n"
+  "date": "2026-12-22T13:19:54Z",
+  "subject": "Merge: switch on the MLClient collector (PR #10)",
+  "body": "feat: switch on the MLClient collector, with an alert for a silent stop\n"
 }
