@@ -1,0 +1,84 @@
+# Working on datalake-v2
+
+Start here if you change how ALICE job data is processed. The infrastructure is
+deployed and has run end to end on the real system; this page says how to use it.
+
+```
+CERN (MonALISA, JAliEn) -> MLClient -> landing (PostgreSQL) -> ingest -> lake (Iceberg on S3) -> Trino -> consumers
+```
+
+## State, 2026-12-22
+
+- **V2 is in development. Its data may be wiped at any time**: generation 1 is the
+  production system and collects the same jobs. Break, reset and repeat freely here, and
+  never touch generation 1.
+- Everything runs, the nightly included (02:00 UTC). The first full load took two
+  minutes; every job in it was compared with the database.
+- Merging to `main` deploys to the real cluster within minutes. This repository is
+  public: no addresses, keys or job data in it.
+
+## Whose is what
+
+| Yours: what happens to the data | Infrastructure: ask before changing |
+|---|---|
+| `ingest/src`, `ingest/tests`: loading, JDL parsing, retention, views | `envs/prod/*`: charts, resources, network, schedules |
+| the consumer's contract (`contract_columns.py`, `views.py`), `tools/` | `hack/` (backups, keys, warehouse), `docs/runbooks/bootstrap-cyfronet.md` |
+| `docs/runbooks/ingestion-pipeline.md`, `backfill.md`, `ml-extraction.md` | the collector (`docs/runbooks/mlclient.md`) |
+
+## Try a change on the real system, without merging
+
+```bash
+hack/try-ingest.sh run-nightly                         # your checkout, real data, real S3
+hack/try-ingest.sh apply-views
+hack/try-ingest.sh -e RETENTION_DAYS=1 run-retention   # deletes from landing what the lake has
+hack/try-ingest.sh --reset run-nightly                 # empty the lake, load everything again
+```
+
+It needs kubectl on the tenant cluster. Not beside the scheduled nightly: both take the
+same lock. A change of the Python packages needs a new image: merge, take the digest from
+the workflow "ingest-image", put it into `images.ingest` in
+`envs/prod/orchestration/values.yaml`.
+
+Locally: `pytest ingest/tests` (a simulated collector and a lake on disk, no cluster),
+`make lint` for the charts, `make kind-up` for everything on one machine.
+
+## Look at the data
+
+```bash
+T=$(kubectl -n datalake-compute get pod -l app.kubernetes.io/name=trino -o name | head -1)
+kubectl -n datalake-compute exec -it $T -- trino
+```
+
+`landing.public.*` is the live database (read-only), `lake.alice.*` what the ingest wrote,
+`lake.contract.*` the views consumers read. One query can compare them:
+
+```sql
+SELECT count(*) FROM landing.public.job_info p LEFT JOIN lake.alice.job_info l
+  ON l.job_id = p.job_id WHERE l.job_id IS NULL;
+```
+
+Judge a run by such a comparison, not by its exit code. Rows written while a run is under
+way are loaded by the next one. A pod of your own reaches the databases, Lakekeeper and
+Trino only with the label `datalake.agh.edu.pl/lake-client: "true"`, in one of our three
+namespaces.
+
+## Rules that are easy to break
+
+- **Retention deletes only what the lake holds with the same content.** Whatever makes the
+  comparison looser can lose data once V2 is production.
+- Every S3 client needs `AWS_REQUEST_CHECKSUM_CALCULATION=when_required`: Cyfronet's S3
+  refuses the checksums newer SDKs add. There are no temporary keys (STS).
+- Small writes to S3 take 60 ms each: few large commits, not many small ones.
+- Test with the client that will really be used. A login setting that worked in `psql`
+  stopped the collector for twelve minutes.
+
+## Known, and left for you
+
+- `ingest.allowUnseenFields` is on while rare JDL fields have not appeared yet. Off again
+  when the nightly's log names none (`bootstrap-cyfronet.md`, 8.7).
+- The collector fetches JDL and trace of only part of the jobs. Which ones are missing,
+  and whether that matters for training, has not been looked at.
+- A job that is DONE, removed by retention and then resubmitted keeps DONE.
+- `tools/extract_training_data.py` has not run against this lake (static keys, no STS).
+- More data is coming, up to five times generation 1: `docs/capacity/` says what fills up
+  first. Speed is not a problem today.

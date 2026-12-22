@@ -10,6 +10,9 @@ ArgoCD directly except via `kubectl` reads. See
 `docs/runbooks/bootstrap-cyfronet.md` for the full deployment/rollback
 runbook (name kept for link stability; the content is the tenant runbook).
 
+**Working on how the data is processed? Start with [AGENTS.md](AGENTS.md)**: what runs, how
+to try a change on the real system without merging it, and how to look at the data.
+
 ## Layout
 
 - `envs/prod/{storage,compute,orchestration}/` — the three tier Helm charts,
