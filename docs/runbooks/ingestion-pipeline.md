@@ -307,8 +307,8 @@ rows are deleted together, when the job has been quiet for `RETENTION_DAYS`, the
 lake holds every one of them **with the values they have in PostgreSQL now**, and
 none has changed since they were compared.
 
-`run-retention` exits non-zero whenever an old job was held back. This is the
-alerting signal `RetentionUnverifiedRows` consumes. The summary line, printed on
+`run-retention` exits non-zero whenever an old job was held back. It then
+raises `WorkflowFailed`. The summary line, printed on
 every run:
 
 ```

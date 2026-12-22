@@ -1,11 +1,7 @@
 # First-month right-sizing review
 
-**When:** one month after live data starts flowing, i.e. 30 days after the
-first successful ingest into the new `landing` cluster. That date is not
-known yet: ingest also needs S3 and MLClient writing into the in-cluster
-`landing` database, neither of which exists as of 2026-12-22. Write the real
-start date in the table at the end the day it happens and set the review
-date from it.
+**When: on 2027-01-21**, 30 days after live data began to flow (collector 2026-12-22 13:25
+UTC, first ingest the same evening).
 
 **Why a review at all:** the production requests and limits were designed in
 July from a 35,000-concurrent-job estimate and a gen-1 measurement, not from
@@ -221,7 +217,7 @@ this change set.
 
 | Item | Value |
 |---|---|
-| First successful ingest into `landing` | (date) |
+| First successful ingest | 2026-12-22 |
 | Review run on | (date) |
 | landing: memory peak / request, limit | |
 | landing: buffer hit ratio (primary) | |

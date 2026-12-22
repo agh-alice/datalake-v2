@@ -171,7 +171,7 @@ spec:
         {{- end }}
         {{- if gt (int .Values.landingDb.instances) 1 }}
         - alert: CNPGClusterUnhealthy
-          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/{{ .Values.landingDb.name }}"}) < {{ sub (int .Values.landingDb.instances) 1 }}
+          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/{{ .Values.landingDb.name }}"}) < {{ sub (int .Values.landingDb.instances) 1 }} or absent(cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/{{ .Values.landingDb.name }}"})
           for: 15m
           labels:
             severity: critical
@@ -188,7 +188,7 @@ spec:
         {{- end }}
         {{- if gt (int .Values.lakekeeperDb.instances) 1 }}
         - alert: CNPGClusterUnhealthy
-          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/{{ .Values.lakekeeperDb.name }}"}) < {{ sub (int .Values.lakekeeperDb.instances) 1 }}
+          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/{{ .Values.lakekeeperDb.name }}"}) < {{ sub (int .Values.lakekeeperDb.instances) 1 }} or absent(cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/{{ .Values.lakekeeperDb.name }}"})
           for: 15m
           labels:
             severity: critical

@@ -130,8 +130,8 @@ spec:
               transition already reaped by ttlStrategy before the next
               scrape, or hide which namespace it belonged to. Covers every
               Workflow in ns datalake-orchestration: ingest-nightly (both its
-              run-nightly and run-retention steps -- see RetentionUnverifiedRows
-              below for one specific run-retention failure cause),
+              run-nightly and run-retention steps; the failed step's log says why,
+              and is kept for a week),
               ingest-sitesonar, ingest-maintenance, and hello. E1 was
               exactly the un-alerted failure class this closes: 68
               consecutive nightly failures, unnoticed, because nothing
@@ -160,104 +160,21 @@ spec:
               the first scheduled run.
             incident: E4
 
-        - alert: RetentionUnverifiedRows
-          expr: increase({{ $failed }}[1h]) > 0 or sum without () ({{ $failed }} unless {{ $failed }} offset 1h) > 0
-          for: 5m
+        # A step that fails says which one in its log: `RETENTION ... unverified=<n>`
+        # (retention held rows back), `FRESHNESS CHECK FAILED` (a table has had no new
+        # snapshot for 26 hours). Until 2026-12-22 each of these had an alert of its own,
+        # with WorkflowFailed's very expression: every failure raised all three.
+        - alert: ExternalSecretNotReady
+          expr: max by (exported_namespace, name) (externalsecret_status_condition{exported_namespace=~"datalake-.*", condition="Ready", status="False"}) == 1
+          for: 30m
           labels:
             severity: warning
           annotations:
-            summary: A pipeline workflow failed -- check whether retention's unverified>0 guard was the cause
+            summary: Secret {{ "{{ $labels.exported_namespace }}/{{ $labels.name }}" }} is no longer delivered
             description: >-
-              Deliberate no-new-components decision (Plan 2 Task 5): retention.py
-              (design D5, provenance E4/E6) exposes NO metric of its own --
-              a Pushgateway-fed unverified_count gauge was rejected because
-              it adds a new component to the platform purely to surface one
-              exit code. Instead, retention.run()'s exit_code()
-              (ingest/src/alice_ingest/retention.py) returns non-zero IF AND
-              ONLY IF total.unverified > 0 summed across every landing
-              table, which fails the run-retention container, which fails
-              the owning ingest-nightly Workflow -- the EXACT SAME
-              Failed-phase transition WorkflowFailed above already detects
-              (there is no per-workflow-name metric on this controller to
-              scope a narrower expr against, verified live -- see this
-              group's header comment). This alert therefore has NO
-              independent Prometheus signal: its expr is identical to
-              WorkflowFailed's, and it will always co-fire with
-              WorkflowFailed, never alone, for this specific cause among
-              the several WorkflowFailed's broader condition can match. It
-              exists as a separately named, runbook-linkable entry -- so
-              "retention's safety net tripped" is discoverable by name --
-              rather than folding this failure mode silently into
-              WorkflowFailed's generic text. To CONFIRM unverified>0 was the
-              actual cause (vs. a different workflow, or ingest-nightly's
-              run-nightly step, failing instead), check the failed
-              run-retention pod's logs for the `RETENTION kept=<n>
-              deleted=<n> unverified=<n>` summary line (unverified>0) or a
-              per-table `RETENTION table=<t> ... unverified=<n>` line
-              (retention.py's format_summary()/run()). unverified>0 means
-              old landing rows exist that retention could NOT verify are
-              safely replicated to Iceberg yet -- retention kept them
-              rather than risk E4's class of data loss (deleting rows an
-              interrupted/lagging ingest never finished writing).
-            incident: E4
-
-        # Plan 3 Task 3 -- design D11 completion: the DATA-layer half of
-        # snapshot staleness. IcebergIngestStale above detects "the nightly
-        # CronWorkflow stopped firing at all" (a controller/schedule/RBAC
-        # problem); it cannot detect "the CronWorkflow fired, every step
-        # reported Succeeded, but no core table actually got a fresh Iceberg
-        # snapshot" -- a gap that class of failure would leave completely
-        # unalerted (Plan 2 Task 5's report: "D11 snapshot-staleness:
-        # documented as composite; data-layer check -> Plan 3"). ingest-
-        # nightly's third DAG step, check-freshness (templates/ingest-
-        # cronworkflows.yaml), closes that gap: `alice_ingest.maintenance.
-        # run_freshness_check()` queries `max(committed_at)` from each core
-        # table's `"<table>$snapshots"` Trino metadata table and exits
-        # non-zero if any core table (job_info/trace/mon_jdls_parsed) is
-        # missing or its newest snapshot is older than 26h -- which fails
-        # the check-freshness container, which fails the owning ingest-
-        # nightly Workflow, the EXACT SAME Failed-phase transition
-        # WorkflowFailed above already detects. Same deliberate no-new-
-        # components decision as RetentionUnverifiedRows directly above:
-        # this alert's expr is identical to WorkflowFailed's (there is no
-        # per-workflow-name/per-step metric on this controller version to
-        # scope a narrower expr against -- see this group's header comment),
-        # so it will always co-fire with WorkflowFailed, never alone, for
-        # this specific cause among the several WorkflowFailed's broader
-        # condition can match. It exists as a separately named, runbook-
-        # linkable entry so "the data-layer freshness gate tripped" is
-        # discoverable by name rather than folded into WorkflowFailed's
-        # generic text. To CONFIRM staleness was the actual cause (vs. a
-        # different workflow, or ingest-nightly's run-nightly/run-retention
-        # steps, failing instead), check the failed check-freshness pod's
-        # logs for a `FRESHNESS table=<t> status=STALE|MISSING ...` line and
-        # the terminal `FRESHNESS CHECK FAILED: ...` summary (maintenance.py's
-        # format_freshness_summary()/run_freshness_check()).
-        - alert: IcebergSnapshotStale
-          expr: increase({{ $failed }}[1h]) > 0 or sum without () ({{ $failed }} unless {{ $failed }} offset 1h) > 0
-          for: 5m
-          labels:
-            severity: warning
-          annotations:
-            summary: A pipeline workflow failed -- check whether the data-layer freshness gate (check-freshness) was the cause
-            description: >-
-              Deliberate no-new-components decision (Plan 3 Task 3): the
-              data-layer freshness gate (alice_ingest.maintenance.
-              run_freshness_check(), wired as ingest-nightly's third DAG step
-              `check-freshness`, templates/ingest-cronworkflows.yaml)
-              exposes NO metric of its own -- it fails its own container on
-              staleness, which fails the owning Workflow, which this
-              PrometheusRule group already detects via WorkflowFailed. This
-              alert has NO independent Prometheus signal: same expr as
-              WorkflowFailed, always co-firing with it, never alone, for
-              this specific cause among WorkflowFailed's broader condition.
-              A core table (job_info/trace/mon_jdls_parsed) reads STALE when
-              its newest Iceberg snapshot (`max(committed_at)` from
-              `lake.alice."<table>$snapshots"`) is older than 26h, or
-              MISSING if the table has no snapshot at all -- either means
-              the data-layer has nothing recent to show even if every
-              upstream step reported success.
-            incident: E4
+              What runs keeps the old value and may fail at its next start. `kubectl -n
+              {{ "{{ $labels.exported_namespace }}" }} describe externalsecret {{ "{{ $labels.name }}" }}` says why:
+              usually an entry missing in the store `eso-secret-source-datalake`.
 
         # Plan 4 Task T2S1 -- the E1-streak escalation the P2 Task 5 review
         # demanded (68 consecutive unnoticed nightly failures is the
@@ -275,7 +192,7 @@ spec:
         # header comment's claim, not assumed from memory; the literal is
         # retargeted to `datalake-orchestration` here per Plan 5 Task 1).
         - alert: WorkflowChronicFailure
-          expr: (sum without () ({{ $failed }} unless {{ $failed }} offset 7d) or increase({{ $failed }}[7d])) >= 3
+          expr: sum without (pod, instance, phase) (sum without () (last_over_time({{ $failed }}[7d]) unless {{ $failed }} offset 7d) or increase({{ $failed }}[7d])) >= 3
           for: 5m
           labels:
             severity: critical
@@ -339,7 +256,7 @@ spec:
         # queryable signal exists to distinguish "ran maintenance for real"
         # from "deferred" without a new component -- maintenance.py exposes
         # no metric of its own (same no-new-components decision as
-        # RetentionUnverifiedRows/IcebergSnapshotStale above), the only
+        # every other step), the only
         # data-side trace of a real run is an Iceberg `replace`-operation
         # snapshot (the same operation column commit 7d5e848's freshness-
         # gate fix filters OUT of check-freshness) which lives in Trino/
