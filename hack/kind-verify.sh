@@ -35,9 +35,9 @@ for arg in "$@"; do
 done
 DATALAKE_REVISION="${DATALAKE_REVISION:-main}"
 if [ "$DATALAKE_REVISION" = main ]; then
-  HYDRATED_BRANCH="environments/kind"
+  HYDRATED_BRANCH="${HYDRATED_BRANCH:-environments/kind}"
 else
-  HYDRATED_BRANCH="environments/kind-${DATALAKE_REVISION//\//-}"
+  HYDRATED_BRANCH="${HYDRATED_BRANCH:-environments/kind-${DATALAKE_REVISION//\//-}}"
 fi
 echo "kind-verify: revision=${DATALAKE_REVISION} s3=$([ -n "$NO_S3" ] && echo none || echo minio) landing=${LANDING_DB} catalog=${CATALOG_DB}"
 

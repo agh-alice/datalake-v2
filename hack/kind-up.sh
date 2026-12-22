@@ -21,7 +21,7 @@ cd "$(dirname "$0")/.."
 #       `targetRevision` from GitHub, so nothing on a local checkout reaches
 #       the cluster. A non-main revision hydrates into its OWN branch
 #       (`environments/kind-<revision>`), never the shared `environments/kind`.
-#       The branch must be pushed. Do not commit a branch name into
+#       (HYDRATED_BRANCH overrides that name.) The branch must be pushed. Do not commit a branch name into
 #       environments/kind/apps/: it is substituted here at apply time.
 NO_S3="${KIND_NO_S3:-}"
 for arg in "$@"; do
@@ -32,9 +32,9 @@ for arg in "$@"; do
 done
 DATALAKE_REVISION="${DATALAKE_REVISION:-main}"
 if [ "$DATALAKE_REVISION" = main ]; then
-  HYDRATED_BRANCH="environments/kind"
+  HYDRATED_BRANCH="${HYDRATED_BRANCH:-environments/kind}"
 else
-  HYDRATED_BRANCH="environments/kind-${DATALAKE_REVISION//\//-}"
+  HYDRATED_BRANCH="${HYDRATED_BRANCH:-environments/kind-${DATALAKE_REVISION//\//-}}"
 fi
 echo "kind-up: revision=${DATALAKE_REVISION} hydrated-branch=${HYDRATED_BRANCH} s3=$([ -n "$NO_S3" ] && echo none || echo minio)"
 ARGOCD_CHART_VERSION="10.1.3"   # from Step 1 (Plan 4) -- unchanged, kind's own bootstrap ArgoCD, not one of the platform-mirrored operators
@@ -304,22 +304,31 @@ kubectl -n monitoring get secret alertmanager-slack-webhook >/dev/null 2>&1 || \
 # The Applications hydrate `targetRevision: main` into `environments/kind` as
 # committed; DATALAKE_REVISION / --no-s3 are applied here, to a copy piped to
 # kubectl, never written back into environments/kind/apps/.
+# All three go through ONE kubectl apply, as the original directory apply did,
+# so they are created together. (Whether creation timing matters for the
+# dropped-Application finding described below is NOT established: in the cold
+# run the three were created 3s apart and storage was dropped although it
+# existed 11s before the hydrator's commit.)
 for f in environments/kind/apps/*.yaml; do
   sed -e "s|targetRevision: main$|targetRevision: ${DATALAKE_REVISION}|" \
       -e "s|targetBranch: environments/kind$|targetBranch: ${HYDRATED_BRANCH}|" \
       ${NO_S3:+-e "s|, values-kind-s3.yaml||"} \
-      "$f" | kubectl apply -f -
-done
+      "$f"
+  echo '---'
+done | kubectl apply -f -
 
 # Hydration check (2026-12-22 finding, kind-up cold run): the FIRST hydration
 # into a brand-new hydrated branch -- which is what any DATALAKE_REVISION other
-# than main starts with -- can commit only some of the three tier Applications
-# (observed: compute + orchestration, never storage). The hydrator then
-# considers the branch hydrated for that dry commit and never retries it, so
-# the dropped Application sits at sync status Unknown ("app path does not
-# exist") and the ExternalSecret waits below would burn their whole timeout
-# on a state that cannot heal. Fail fast and say how to heal it: ANY new
-# commit on the revision branch re-hydrates all three (the branch now exists).
+# than main starts with -- committed only some of the three tier Applications
+# (observed: compute + orchestration, never storage; the commit-server's one
+# request listed just those two paths and the repo-server never rendered
+# storage's dry source). Cause not established. The hydrator then considers the
+# branch hydrated for that dry commit and does not retry it, so the dropped
+# Application sits at sync status Unknown ("app path does not exist") and the
+# ExternalSecret waits below would burn their whole timeout on a state that
+# cannot heal. Re-hydration on an EXISTING branch is not affected: every later
+# commit on the revision branch re-hydrated all three. So: fail fast and say
+# how to heal it -- push any new commit to the revision branch.
 if [ "$DATALAKE_REVISION" != main ]; then
   i=0
   while true; do
