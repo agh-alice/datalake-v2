@@ -263,6 +263,15 @@ metadata:
   namespace: datalake-storage
 spec:
   affinity:
+    additionalPodAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - podAffinityTerm:
+            labelSelector:
+              matchLabels:
+                cnpg.io/cluster: catalog
+                cnpg.io/podRole: instance
+            topologyKey: datalake.agh.edu.pl/hypervisor
+          weight: 100
     nodeSelector:
       pool: db
     tolerations:
@@ -276,6 +285,9 @@ spec:
       owner: lakekeeper
   imageName: ghcr.io/cloudnative-pg/postgresql:16.6@sha256:53be6d727c7b3cf0df2b147f7ce7cdd31d37fd285314294871a4ccc3837b6872
   instances: 2
+  postgresql:
+    parameters:
+      max_slot_wal_keep_size: 1GB
   resources:
     limits:
       memory: 1Gi
@@ -311,7 +323,7 @@ spec:
   managed:
     roles:
       - comment: Trino landing catalog (read-only; password from Secret landing-ro)
-        connectionLimit: -1
+        connectionLimit: 20
         ensure: present
         inRoles:
           - pg_read_all_data
@@ -326,11 +338,12 @@ spec:
       autovacuum_vacuum_scale_factor: "0.05"
       checkpoint_completion_target: "0.9"
       effective_cache_size: 5GB
-      max_connections: "60"
+      max_connections: "100"
+      max_slot_wal_keep_size: 20GB
       max_wal_size: 4GB
       shared_buffers: 2GB
       synchronous_commit: "off"
-      work_mem: 32MB
+      work_mem: 16MB
   resources:
     limits:
       memory: 8Gi

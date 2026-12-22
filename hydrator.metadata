@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "0f0b4a6f00fc794eef67fd1d3671b3b2e7d05ac7",
+  "drySha": "37bf441a41915de8c62dc206f3d5c5a37387bfd8",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T09:00:10Z",
-  "subject": "Merge: ExternalSecret defaults written out (PR #4)",
-  "body": "fix: ExternalSecret defaults written out (storage/compute OutOfSync)\n"
+  "date": "2026-12-22T11:06:00Z",
+  "subject": "Merge: landing headroom, catalog on two physical hosts (PR #7)",
+  "body": "fix: landing headroom for the real collector; catalog copies on different hosts\n"
 }
