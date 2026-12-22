@@ -34,7 +34,7 @@ jobs:
             echo
             echo "Digest: \`${{ steps.build.outputs.digest }}\`"
             echo
-            echo "Paste into \`chart/values.yaml\` \`images.ingest\`:"
+            echo "Until this is \`images.ingest\` in \`envs/prod/orchestration/values.yaml\`, the nightly runs the old code:"
             echo '```'
             echo "ghcr.io/agh-alice/datalake-v2-ingest@${{ steps.build.outputs.digest }}"
             echo '```'

@@ -137,7 +137,7 @@ starting — don't wait for the hard-stop error.
 
    Then start the postmaster normally again. On a CNPG-managed cluster,
    `pg_ctl`/`postgres --single` are run inside the primary pod
-   (`kubectl -n landing-db exec -it <primary-pod> -- ...`); coordinate with
+   (`kubectl -n datalake-storage exec -it <primary-pod> -- ...`); coordinate with
    CNPG's operator before stopping the postmaster directly, since it manages
    the process lifecycle.
 

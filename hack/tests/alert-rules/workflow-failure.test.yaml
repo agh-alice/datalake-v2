@@ -22,10 +22,6 @@ tests:
         alertname: WorkflowFailed
         exp_alerts:
           - exp_labels: {severity: warning, exported_namespace: datalake-orchestration, phase: Failed, pod: c1}
-      - eval_time: 45m
-        alertname: RetentionUnverifiedRows
-        exp_alerts:
-          - exp_labels: {severity: warning, exported_namespace: datalake-orchestration, phase: Failed, pod: c1}
   # B. Long-lived series, a new failure: must fire exactly once.
   - name: existing-series-increments
     interval: 1m
@@ -68,7 +64,23 @@ tests:
       - eval_time: 200m
         alertname: WorkflowChronicFailure
         exp_alerts:
-          - exp_labels: {severity: critical, exported_namespace: datalake-orchestration, phase: Failed, pod: c1}
+          - exp_labels: {severity: critical, exported_namespace: datalake-orchestration}
+  # E2. The controller was replaced in between: two failures before, one after.
+  - name: chronic-across-a-new-controller
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_total_count{exported_namespace="datalake-orchestration",phase="Failed",pod="c1"}'
+        values: '_x30 1x10 2x60'
+      - series: 'argo_workflows_total_count{exported_namespace="datalake-orchestration",phase="Error",pod="c2"}'
+        values: '_x120 1x120'
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: WorkflowChronicFailure
+        exp_alerts: []
+      - eval_time: 200m
+        alertname: WorkflowChronicFailure
+        exp_alerts:
+          - exp_labels: {severity: critical, exported_namespace: datalake-orchestration}
   # F. Two failures only: not chronic.
   - name: chronic-two-failures-quiet
     interval: 1m
@@ -89,3 +101,15 @@ tests:
       - eval_time: 45m
         alertname: WorkflowFailed
         exp_alerts: []
+  # H. A Secret that is not delivered any more.
+  - name: external-secret-not-ready
+    interval: 1m
+    input_series:
+      - series: 'externalsecret_status_condition{exported_namespace="datalake-orchestration",name="ingest-env",condition="Ready",status="False",pod="e1"}'
+        values: '0x60 1x60'
+    alert_rule_test:
+      - {eval_time: 70m, alertname: ExternalSecretNotReady, exp_alerts: []}
+      - eval_time: 100m
+        alertname: ExternalSecretNotReady
+        exp_alerts:
+          - exp_labels: {severity: warning, exported_namespace: datalake-orchestration, name: ingest-env}
