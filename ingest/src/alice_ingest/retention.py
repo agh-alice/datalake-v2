@@ -267,8 +267,26 @@ def read_lake_rows(table, job_ids: Sequence[int], columns: Sequence[str] = ("*",
 
 
 def _as_dicts(rows) -> Iterator[dict]:
+    """As pyarrow's `to_pylist`, which takes 3 microseconds for every value; a
+    JDL has a hundred. Of a text column it converts the distinct values only:
+    the jobs of one master share most of theirs."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
     for batch in rows.to_batches(max_chunksize=500):
-        yield from batch.to_pylist()
+        found: list[dict] = [{} for _ in range(batch.num_rows)]
+        for name, column in zip(batch.schema.names, batch.columns):
+            if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+                encoded = column.dictionary_encode()
+                texts = [*encoded.dictionary.to_pylist(), None]
+                which = pc.fill_null(encoded.indices, -1)  # the last one: NULL
+                numbers = memoryview(which.buffers()[1]).cast("i")[which.offset : which.offset + len(which)]
+                values = [texts[number] for number in numbers]
+            else:
+                values = column.to_pylist()
+            for row, value in zip(found, values):
+                row[name] = value
+        yield from found
 
 
 class IcebergLake:
@@ -359,7 +377,8 @@ def jdl_differences(landing: Mapping, lake: Mapping) -> list[str]:
     raw = landing["full_jdl"]
     try:
         document, complete = decode_jdl(raw)
-        parses, wanted, text = True, values_by_column(document), raw if needs_text(document, complete) else None
+        parses, wanted = True, values_by_column(document)
+        text = raw if needs_text(wanted, complete) else None
     except UNPARSEABLE:
         parses, wanted, text = False, {}, raw
 
@@ -370,10 +389,11 @@ def jdl_differences(landing: Mapping, lake: Mapping) -> list[str]:
         differences.append("jdl_parse_ok")
     if not _same(text, lake.get("full_jdl_raw")):
         differences.append("full_jdl_raw")
-    for name in sorted({name for name in lake if name.startswith("jdl__")} | set(wanted)):
-        # Of several values for one column any one will do: the text has them all.
-        if not any(_same(value, lake.get(name)) for value in wanted.get(name, [None])):
-            differences.append(name)
+    # Of several values for one column any one will do: the text has them all.
+    # Both sides are texts or None, for which `in` is the same as `_same`.
+    absent = [None]
+    fields = {name for name in lake if name.startswith("jdl__")} | wanted.keys()
+    differences += sorted(name for name in fields if lake.get(name) not in wanted.get(name, absent))
     return differences
 
 

@@ -37,9 +37,9 @@ def values_by_column(document: dict) -> dict[str, list[str | None]]:
     return columns
 
 
-def needs_text(document: dict, complete: bool) -> bool:
-    """Whether the columns cannot hold all of a JDL that parses."""
-    return not complete or any(len(values) > 1 for values in values_by_column(document).values())
+def needs_text(columns: dict[str, list[str | None]], complete: bool) -> bool:
+    """Whether the columns (`values_by_column`) cannot hold all of a JDL that parses."""
+    return not complete or any(len(values) > 1 for values in columns.values())
 
 
 def _loads(text: str) -> tuple[object, bool]:
@@ -212,7 +212,7 @@ def parse_jdl(record: dict) -> dict:
         return record
     try:
         parsed, complete = decode_jdl(raw)
-        if needs_text(parsed, complete):
+        if needs_text(values_by_column(parsed), complete):
             record["full_jdl_raw"] = raw
         _merge_lpm_casing(parsed)
         record["jdl"] = _canonicalize_values(parsed)
