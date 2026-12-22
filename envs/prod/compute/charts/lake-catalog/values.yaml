@@ -1,0 +1,38 @@
+# Trino's `lake` catalog: Iceberg tables in Lakekeeper, data on an S3 without STS.
+#
+# Why a chart of its own. Trino's chart writes one file per key under
+# `trino.catalogs`, so "off" means the key is ABSENT: an empty `lake.properties`
+# stops Trino, and values.yaml is plain data that cannot leave a key out. Helm
+# can: this chart is a dependency with `condition: global.lake.enabled`, and
+# ../../Chart.yaml imports the block below into the parent's values
+# (`import-values`) only when that is true. It has no templates.
+#
+# import-values only ADDS keys. It loses against anything Trino's own chart has
+# a default for (`env`, `envFrom`), so the S3 keys arrive another way: the
+# Secret named in the parent's `trino.envFrom`.
+trino:
+  catalogs:
+    # Rendered by Trino's chart with `tpl`, in Trino's own scope: `global` is
+    # what both charts see. The `ENV:` references are resolved by Trino when it
+    # starts, and an unset one stops it (docs/runbooks/bootstrap-cyfronet.md).
+    #
+    # vended-credentials-enabled is off: Lakekeeper has none to give without STS.
+    # Trino then uses the static key below for every request. Path-style is fixed
+    # because Cyfronet's endpoint is known to accept it and wildcard DNS/TLS for
+    # bucket host names was never confirmed.
+    # Properties checked against https://trino.io/docs/480/object-storage/
+    # {metastores,file-system-s3}.html, and a real Trino 480 started with them.
+    lake: |
+      connector.name=iceberg
+      iceberg.catalog.type=rest
+      iceberg.rest-catalog.uri=http://lakekeeper.datalake-storage.svc:8181/catalog
+      iceberg.rest-catalog.warehouse={{ .Values.global.lake.warehouse }}
+      iceberg.rest-catalog.security=OAUTH2
+      iceberg.rest-catalog.oauth2.token=dummy
+      iceberg.rest-catalog.vended-credentials-enabled=false
+      fs.native-s3.enabled=true
+      s3.endpoint={{ .Values.global.lake.endpoint }}
+      s3.region={{ .Values.global.lake.region }}
+      s3.path-style-access=true
+      s3.aws-access-key=${ENV:LAKE_S3_ACCESS_KEY_ID}
+      s3.aws-secret-key=${ENV:LAKE_S3_SECRET_ACCESS_KEY}
