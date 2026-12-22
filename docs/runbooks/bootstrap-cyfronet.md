@@ -548,7 +548,7 @@ chart uses. `hack/db-backups.sh` does the checking; without arguments it explain
 
 **One directory in the bucket is one unbroken chain.** A base backup can be restored as
 far as the WAL files after it go on without a gap. A restore that comes to a gap takes it
-for the end, starts the database there and reports success (tried: 2,000 rows instead of
+for the end, starts the database there and reports success (tried: 5,000 rows instead of
 15,200, `archive recovery complete`). Nothing else notices either: PostgreSQL counts WAL
 that is thrown away as archived, and Barman calls a base backup complete whose WAL never
 arrived. So after every interruption the archive goes on in a **new directory**, and the
