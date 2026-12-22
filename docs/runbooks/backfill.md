@@ -107,6 +107,20 @@ copy, and merge the older rows back afterwards. Suspend `ingest-nightly` for the
 whole time, so that no retention runs in between. This needs its own reviewed
 plan and the owner's consent; there is no script for it.
 
+## 5. A table was dropped by mistake
+
+```bash
+hack/lake-warehouse.sh undrop
+```
+
+Lakekeeper keeps what is dropped for 30 days, files included, and this brings back every
+table and view it still has. Then run the nightly, for what has arrived since. Tried on
+2026-12-22 with all tables and views: they were back within seconds.
+
+While a dropped table is kept, its name cannot be used: the nightly fails with "Tabular
+with the same name already exists". `hack/reset-pipeline.sh` does not leave that behind,
+because it deletes for good.
+
 ## Snapshot retention vs migration (Plan 4)
 
 The weekly `ingest-maintenance` CronWorkflow (`0 4 * * 0`,

@@ -38,11 +38,11 @@ fi
 # schema/watermarks from that leftover dlt state. This script wipes BOTH:
 # the catalog tables/namespace AND the S3 key-prefix objects, in one step.
 #
-# Runs inside a throwaway pod (same reason every other hack/*.sh probe does:
-# the host has no route to pod-network ClusterIPs on kind) using the exact
-# ingest image + ingest-env Secret the real pipeline runs use, so catalog
-# auth/location config can never drift from pipeline.py's own
-# iceberg_catalog_properties().
+# To get back what somebody dropped by mistake, do NOT run this: Lakekeeper keeps
+# it for 30 days (docs/runbooks/backfill.md, section 5).
+#
+# Runs in a throwaway pod with the ingest's image and its Secret, because
+# Lakekeeper only answers inside the cluster.
 #
 # Per-object delete (task-3-report.md finding 3): s3fs's bulk
 # `fs.rm(path, recursive=True)` -> S3 DeleteObjects batch call fails against
@@ -76,50 +76,65 @@ spec:
       image: __INGEST_IMAGE__
       envFrom:
         - secretRef: {name: ingest-env}
+      env:
+        # As in templates/ingest-cronworkflows.yaml: Cyfronet's S3 needs both.
+        - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
+        - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
       command:
         - python
         - -c
         - |
-          import os, sys
+          import json, os, sys
+          import urllib.error, urllib.request
+
           import fsspec
-          from pyiceberg.catalog import load_catalog
-          from pyiceberg.exceptions import NoSuchNamespaceError
 
           NAMESPACE = "alice"
-          warehouse = os.environ["LAKEKEEPER_WAREHOUSE"]
-          catalog = load_catalog(
-              warehouse,
-              **{
-                  "uri": os.environ["LAKEKEEPER_URI"].rstrip("/") + "/catalog",
-                  "type": "rest",
-                  "warehouse": warehouse,
-                  "header.X-Iceberg-Access-Delegation": "vended-credentials",
-                  "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO",
-                  "s3.endpoint": os.environ["S3_ENDPOINT"],
-                  "s3.access-key-id": os.environ["S3_ACCESS_KEY"],
-                  "s3.secret-access-key": os.environ["S3_SECRET_KEY"],
-                  "s3.region": os.environ.get("S3_REGION", "local-01"),
-              },
-          )
+          lakekeeper = os.environ["LAKEKEEPER_URI"].rstrip("/")
 
-          # --- 1. Catalog side: purge every table under `alice`, then the
-          # namespace itself. purge_table (not drop_table) so underlying
-          # data files are removed too, not just the catalog pointer
-          # (confirmed present on pinned pyiceberg 0.11.1, task-3-report.md).
-          try:
-              tables = catalog.list_tables(NAMESPACE)
-          except NoSuchNamespaceError:
-              tables = []
-          print(f"reset-pipeline: {len(tables)} table(s) under {NAMESPACE}: {tables}")
-          for identifier in tables:
-              catalog.purge_table(identifier)
-              print(f"reset-pipeline: purged {identifier}")
+          def http(method, url, body=None, expect=(200, 204)):
+              request = urllib.request.Request(url, method=method, data=body and json.dumps(body).encode(),
+                                               headers={"Authorization": "Bearer dummy", "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as answer:
+                      status, text = answer.status, answer.read()
+              except urllib.error.HTTPError as error:
+                  status, text = error.code, error.read()
+              if status not in expect:
+                  raise SystemExit(f"reset-pipeline: FAIL: {method} {url} answered {status}: {text[:400]}")
+              return json.loads(text) if status == 200 and text else {}
 
+          # --- 1. Catalog side: the consumer views and the tables, with their
+          # namespaces. Lakekeeper keeps what is dropped for 30 days
+          # (global.lake.softDeleteDays), and as long the names cannot be used
+          # again: the next nightly fails with "Tabular with the same name already
+          # exists" (seen 2026-12-22). `force` skips that for tables, but not for
+          # views, and a namespace with a view in it cannot be dropped at all
+          # (Lakekeeper 0.12.2). So the 30 days are switched off for the moment.
+          # If this is interrupted in between: `hack/lake-warehouse.sh ensure`.
+          name = os.environ["LAKEKEEPER_WAREHOUSE"]
+          warehouse = next(w for w in http("GET", f"{lakekeeper}/management/v1/warehouse")["warehouses"] if w["name"] == name)
+          manage = f"{lakekeeper}/management/v1/warehouse/{warehouse['id']}"
+          config = http("GET", f"{lakekeeper}/catalog/v1/config?warehouse={name}")
+          catalog = f"{lakekeeper}/catalog/v1/" + {**config.get("defaults", {}), **config.get("overrides", {})}["prefix"]
+          http("POST", f"{manage}/delete-profile", {"delete-profile": {"type": "hard"}})
           try:
-              catalog.drop_namespace(NAMESPACE)
-              print(f"reset-pipeline: dropped namespace {NAMESPACE}")
-          except NoSuchNamespaceError:
-              print(f"reset-pipeline: namespace {NAMESPACE} already absent")
+              # What was dropped earlier and is still kept holds its name, too.
+              for one in http("GET", f"{manage}/deleted-tabulars")["tabulars"]:
+                  if one["namespace"] in (["contract"], [NAMESPACE]):
+                      http("POST", f"{manage}/deleted-tabulars/undrop", {"targets": [{"type": one["typ"], "id": one["id"]}]})
+              for namespace in ("contract", NAMESPACE):
+                  views = http("GET", f"{catalog}/namespaces/{namespace}/views", expect=(200, 404)).get("identifiers", [])
+                  for view in views:
+                      http("DELETE", f"{catalog}/namespaces/{namespace}/views/{view['name']}")
+              for namespace in ("contract", NAMESPACE):
+                  # Without `purge`: Lakekeeper would delete the files in the
+                  # background, and dlt puts the new tables in the same place.
+                  # Step 2 deletes them, and is done when it says so.
+                  http("DELETE", f"{catalog}/namespaces/{namespace}?recursive=true&force=true&purge=false", expect=(204, 404))
+                  print(f"reset-pipeline: namespace {namespace} is gone")
+          finally:
+              http("POST", f"{manage}/delete-profile", {"delete-profile": warehouse["delete-profile"]})
 
           # --- 2. Bucket side: wipe every object dlt itself wrote under the
           # dataset prefix (data/metadata files the catalog drop above just

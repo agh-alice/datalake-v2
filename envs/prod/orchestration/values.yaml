@@ -161,7 +161,7 @@ echoReceiver:
 # /bin/kubectl, no shell. Consumed by templates/mlclient-restarter.yaml.
 images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
-  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:898ae4ee94a4a255ee8e973dce1a3fe65a226f2d08cb0b25a243862e06948767"
+  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:3c549d42c7c0d7e48a217a51fbf4b3f9fda5eedf18938392ea6618b5c8f8c802"
   mlclient: "groundnuty/mlclient@sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d"
   # psql: the landing cluster's own PostgreSQL image (client and server cannot
   # drift; hack/tests/test_mlclient.py asserts it equals the storage chart's).
@@ -189,18 +189,10 @@ images:
 # field exists so the intended value is visible in Git even though the
 # actual runtime value is set out-of-band.
 ingest:
-  # THE gate for everything that needs object storage: the three ingest
-  # CronWorkflows (templates/ingest-cronworkflows.yaml) and the `ingest-env`
-  # ExternalSecret (templates/external-secrets.yaml). OFF in production until
-  # Cyfronet S3 exists (plan gate G2): the pipeline's destination is an
-  # Iceberg warehouse on S3, so nothing it runs can succeed before that, and
-  # a synced-but-failing CronWorkflow plus an ExternalSecret with no remote
-  # secret behind it are exactly the red, noisy Applications that train
-  # people to ignore red. values-kind.yaml turns it on (MinIO stands in for
-  # S3 there); values-kind-no-s3.yaml turns it back off for the kind mode
-  # that runs without MinIO, so that mode renders exactly what production
-  # renders. NOT part of switching the lake on: what has to be true first, and
-  # the steps, are in docs/runbooks/bootstrap-cyfronet.md, section 8.
+  # The gate for everything the pipeline runs: three CronWorkflows and the
+  # `ingest-env` ExternalSecret. On in production since 2026-12-22; what has to be
+  # true first, on a new installation, is in docs/runbooks/bootstrap-cyfronet.md,
+  # section 8.7. kind decides for itself (values-kind.yaml, values-kind-s3.yaml).
   #
   # allowUnseenFields: for the first weeks on an empty lake, when most rare JDL
   # fields have no column yet. The nightly then creates the consumer's views anyway,
@@ -210,13 +202,13 @@ ingest:
   #
   # Alerts: the staleness alerts that select these CronWorkflows by name
   # (IcebergIngestStale, SiteSonarStale, IcebergMaintenanceStale in
-  # templates/datalake-alerts.yaml) stay rendered while this is off: their
+  # templates/datalake-alerts.yaml) are rendered also while this is off: their
   # `increase(argo_workflows_cronworkflows_triggered_total{name=...}) == 0`
   # selects a series that does not exist yet, so they evaluate to an empty
   # vector and cannot fire. They start meaning something the moment the
   # CronWorkflows exist.
-  enabled: false
-  allowUnseenFields: false
+  enabled: true
+  allowUnseenFields: true
   # Independent-review finding (2026-08-07): base default empty string --
   # `{{- if .Values.ingest.sitesonarLimit }}` in templates/
   # external-secrets.yaml only renders the SITESONAR_LIMIT data: entry when
@@ -267,13 +259,16 @@ ingest:
   # and concurrencyPolicy: Forbid. The other steps are lighter. The worst case at
   # one moment (nightly + sitesonar + trino-maintenance) is well under the
   # orchestration tier's 8 CPU / 16Gi agreed quota.
+  # The limits are far above both peaks on purpose: a review of the code expects
+  # 5 to 6 GB for a full partition that Trino has compacted into one row group,
+  # which was not measured. A run that is killed for memory fails again every night.
   resources:
     nightly:
       requests: {cpu: 1, memory: 2Gi}
-      limits: {memory: 4Gi}
+      limits: {memory: 8Gi}
     retention:
       requests: {cpu: 1, memory: 2Gi}
-      limits: {memory: 4Gi}
+      limits: {memory: 8Gi}
     freshness:
       requests: {cpu: 100m, memory: 256Mi}
       limits: {memory: 512Mi}

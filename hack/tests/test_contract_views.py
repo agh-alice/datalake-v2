@@ -199,14 +199,15 @@ class Nightly(unittest.TestCase):
         self.assertEqual(container["args"], ["apply-views"])
 
     def test_unseen_fields_are_tolerated_only_when_said(self):
-        self.assertIs(r.values_of("orchestration", ["values.yaml"])["ingest"]["allowUnseenFields"], False)
+        # On in production for the first weeks (values.yaml says until when).
+        self.assertIs(r.values_of("orchestration", ["values.yaml"])["ingest"]["allowUnseenFields"], True)
+        # Not on kind: its fixture has every field, so a missing one is a fault.
         self.assertNotIn("env", self.container())
         self.assertEqual(
             self.container("ingest.allowUnseenFields=true")["env"], [{"name": views.ALLOW_UNSEEN_ENV, "value": "true"}]
         )
 
     def container(self, *sets):
-        # kind is the one state with the ingest on.
         docs = r.render("orchestration", tuple(r.ENVIRONMENTS["kind"]["orchestration"]), sets)
         (nightly,) = [d for d in r.of_kind(docs, "CronWorkflow") if d["metadata"]["name"] == "ingest-nightly"]
         templates = {t["name"]: t for t in nightly["spec"]["workflowSpec"]["templates"]}

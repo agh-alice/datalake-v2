@@ -6,6 +6,7 @@
 #   hack/lake-warehouse.sh verify            write and read a test table as the ingest would
 #   hack/lake-warehouse.sh verify --trino    ... and read it through Trino's `lake` catalog
 #   hack/lake-warehouse.sh rotate-keys       give Lakekeeper the key that is in the store now
+#   hack/lake-warehouse.sh undrop            bring back dropped tables and views (kept 30 days)
 #   add --print to see the manifests instead of applying them
 #
 # Uses the current kubectl context. The settings are `global.lake` in
@@ -18,10 +19,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage() { echo "usage: $0 {ensure|verify [--trino]|rotate-keys} [--print]" >&2; exit 2; }
+usage() { echo "usage: $0 {ensure|verify [--trino]|rotate-keys|undrop} [--print]" >&2; exit 2; }
 [ "$#" -ge 1 ] || usage
 command="$1"; shift
-case "$command" in ensure|verify|rotate-keys) ;; *) usage ;; esac
+case "$command" in ensure|verify|rotate-keys|undrop) ;; *) usage ;; esac
 trino="" print=""
 for arg in "$@"; do
   case "$arg" in

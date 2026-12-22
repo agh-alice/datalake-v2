@@ -52,7 +52,7 @@ orchestration}`); Lakekeeper and Trino as chart *dependencies* inside the
 storage/compute charts (not standalone Applications — see below for why);
 the `landing` and `catalog` CNPG `Cluster` CRs (landing DB and Lakekeeper's
 catalog DB; see §3a for why they are not called `mon-data`/`lakekeeper-db`);
-the ingest CronWorkflows (gated off, §8) and their namespaced RBAC; hand-authored `PrometheusRule`/`PodMonitor`
+the ingest CronWorkflows (`ingest.enabled`, §8.7) and their namespaced RBAC; hand-authored `PrometheusRule`/`PodMonitor`
 objects; `ExternalSecret` objects (the *pointer*, not the credential
 material behind it — see §5's per-item split of who provisions what);
 Iceberg contract views (applied at runtime by `alice-ingest apply-views`,
@@ -413,8 +413,8 @@ kubectl get cronworkflow -n datalake-orchestration
 ## 8. S3 day: switching the lake on
 
 What "on" means here: Lakekeeper has a warehouse on Cyfronet's S3, Trino has a
-`lake` catalog, and both databases are backed up. **The ingest stays off**; what
-has to be true before it goes on is in 8.7.
+`lake` catalog, and both databases are backed up. The ingest is not part of that
+day: what has to be true before it goes on is in 8.7.
 
 Everything is built for an S3 without STS: Lakekeeper, Trino, the ingest and the
 backups each use a static key, and Lakekeeper hands out neither credentials nor
@@ -785,7 +785,8 @@ replaced ones after 7 days: further back, single tables may be unreadable.
 
 ### 8.7 Not on S3 day: the ingest
 
-`ingest.enabled` stays `false` until all of this is true:
+On in production since 2026-12-22. On a new installation `ingest.enabled` stays
+`false` until all of this is true:
 
 - `images.ingest` points to an image built from a `main` that has the ingest fixes
   (pull request #8, merged 2026-12-22) **and** the `apply-views` change that came with
