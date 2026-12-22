@@ -25,8 +25,13 @@ in this repository.
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import tempfile
+import time
 import unittest
+from pathlib import Path
 
 import yaml
 
@@ -74,7 +79,8 @@ def deployment():
 
 
 def container(dep):
-    (c,) = dep["spec"]["template"]["spec"]["containers"]
+    """The collector itself (or an only container), not its companion `watch`."""
+    (c,) = [c for c in dep["spec"]["template"]["spec"]["containers"] if c["name"] != "watch"]
     return c
 
 
@@ -247,17 +253,41 @@ class Collector(unittest.TestCase):
         (vol,) = [v for v in dep["volumes"] if v["name"] == mount["name"]]
         self.assertEqual(by_name(docs, "ConfigMap")[vol["configMap"]["name"]]["data"][mount["subPath"]].strip(), "sslmode=disable")
 
-    def test_a_collector_without_a_database_connection_is_restarted(self):
-        probe = container(deployment())["livenessProbe"]
-        pattern = re.search(r"grep -q '([^']+)'", probe["exec"]["command"][2]).group(1)
-        # /proc/net/tcp: sl, local address, remote address, state
-        established = "   7: 0100007F:9C40 0A2E0105:1538 01 00000000:00000000 00:00000000 00000000     0        0 1 1"
-        closing = established.replace(" 01 ", " 06 ")
-        elsewhere = established.replace(":1538", ":1FA2")
-        self.assertRegex(established, pattern)
-        self.assertNotRegex(closing, pattern)
-        self.assertNotRegex(elsewhere, pattern)
-        self.assertGreaterEqual(probe["periodSeconds"] * probe["failureThreshold"], 120, "a failover must not count")
+    def test_a_collector_that_stops_writing_is_restarted(self):
+        """The probe and the script, run for real with a fake psql."""
+        spec = deployment()["spec"]["template"]["spec"]
+        (main,) = [c for c in spec["containers"] if c["name"] == "client"]
+        (watch,) = [c for c in spec["containers"] if c["name"] == "watch"]
+        self.assertEqual({m["name"] for m in main["volumeMounts"]} & {m["name"] for m in watch["volumeMounts"]}, {"watch-state"})
+        script = by_name(r.render_env(ON, "orchestration"), "ConfigMap")["mlclient-watch"]["data"]["watch.sh"]
+        probe = main["livenessProbe"]["exec"]["command"][2]
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp, "rows-arriving")
+            Path(tmp, "psql").write_text(f"#!/bin/sh\ncat {tmp}/answer 2>/dev/null\n")
+            Path(tmp, "psql").chmod(0o755)
+            run = script.replace("/watch/", f"{tmp}/").replace("sleep 10", "sleep 0.05")
+            alive = lambda: subprocess.run(["sh", "-c", probe.replace("/watch/", f"{tmp}/")]).returncode == 0  # noqa: E731
+            def touched(answer, change=False):
+                """Is the file kept fresh while the database gives this answer?"""
+                answers = Path(tmp, "answer")
+                answers.write_text(answer) if answer is not None else answers.unlink(missing_ok=True)
+                time.sleep(0.4)  # the first new answer counts as movement
+                os.utime(state, (0, 0))
+                for n in range(8):
+                    if change:
+                        answers.write_text(str(n))
+                    time.sleep(0.06)
+                return alive()
+            proc = subprocess.Popen(["bash", "-c", run], env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"})
+            try:
+                time.sleep(0.3)
+                self.assertTrue(touched("1", change=True), "rows arrive")
+                self.assertFalse(touched("77"), "the counter stands still")
+                self.assertTrue(touched(None), "no answer from the database")
+                self.assertTrue(touched("1", change=True), "rows arrive again")
+            finally:
+                proc.terminate()
+                proc.wait(5)
 
     def test_general_purpose_placement_no_selector_no_tolerations(self):
         spec = deployment()["spec"]["template"]["spec"]
