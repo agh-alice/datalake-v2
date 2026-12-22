@@ -12,7 +12,7 @@ command line (16 GiB heap). The image's source is not in that repository
 either (no commit 66ff27d), so read behaviour from the image, not the repo.
 
 Identical to the live Deployment: image (66ff27d, pinned by digest), command
-line, SITES, APMON_CONFIG, limits, one replica, strategy Recreate, certificate
+line, SITES, APMON_CONFIG, memory limit, one replica, strategy Recreate, certificate
 Secret at /root/certs, root user (it writes /root/.globus).
 
 Different, on purpose:
@@ -23,8 +23,8 @@ Different, on purpose:
   - imagePullPolicy IfNotPresent: digest-pinned, and `Always` would spend
     Docker Hub's anonymous rate limit on every restart.
   - the init container `schema` (below) creates `mon_jdls` with an index on
-    job_id. The image creates that table WITHOUT any index; gen-1's was added
-    by hand. Our retention deletes from it by job_id, which without the index
+    job_id and a running number, `seq`. The image creates that table WITHOUT
+    any index; gen-1's was added by hand. Our retention deletes from it by job_id, which without the index
     is a sequential scan of the largest table for every batch.
     job_info.last_update is deliberately NOT indexed: the collector updates it
     about 530 times a second, and an index would disable HOT updates.
@@ -65,7 +65,15 @@ spec:
           command: ["psql", "--no-psqlrc", "--set=ON_ERROR_STOP=1"]
           args:
             - --command=CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)
-            - --command=CREATE INDEX IF NOT EXISTS mon_jdls_job_id_idx ON mon_jdls (job_id)
+            # Two additions of ours, each looked up first: the IF NOT EXISTS forms
+            # lock the table against writers before they look, on every restart.
+            #   seq    which copy of a job's JDL was written last. The table has no
+            #          key and duplicates happen; the transaction id cannot tell
+            #          after ~47 days, because it wraps. The collector names its
+            #          columns when it inserts, so it does not notice.
+            #   index  retention deletes by job_id.
+            - --command=DO 'BEGIN IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = ''mon_jdls''::regclass AND attname = ''seq'' AND NOT attisdropped) THEN ALTER TABLE mon_jdls ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY; END IF; END'
+            - --command=DO 'BEGIN IF to_regclass(''mon_jdls_job_id_idx'') IS NULL THEN CREATE INDEX mon_jdls_job_id_idx ON mon_jdls (job_id); END IF; END'
           env:
             - name: PGHOST
               value: {{ printf "%s-rw.datalake-storage.svc" .Values.landingDbCluster | quote }}

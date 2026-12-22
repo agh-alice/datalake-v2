@@ -1,0 +1,32 @@
+{{- /*
+Per-table numbers for the landing database, which CloudNativePG's default
+metrics do not have (only per database). They tell apart "the collector writes"
+from "it still fetches JDLs and traces": those are about 1% of all writes, so
+their absence does not show in the total. Also growth and bloat, for the
+right-sizing review. Prometheus names: cnpg_landing_tables_<column>.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: landing-metrics
+  namespace: datalake-storage
+  labels:
+    cnpg.io/reload: ""
+data:
+  queries: |
+    landing_tables:
+      primary: true
+      target_databases: [mon_data]
+      query: |
+        SELECT current_database() AS datname, relname, n_tup_ins, n_tup_upd, n_tup_del,
+               n_live_tup, n_dead_tup, pg_total_relation_size(relid) AS total_bytes
+        FROM pg_stat_user_tables WHERE schemaname = 'public'
+      metrics:
+        - datname: {usage: LABEL, description: Database}
+        - relname: {usage: LABEL, description: Table}
+        - n_tup_ins: {usage: COUNTER, description: Rows inserted}
+        - n_tup_upd: {usage: COUNTER, description: Rows updated}
+        - n_tup_del: {usage: COUNTER, description: Rows deleted}
+        - n_live_tup: {usage: GAUGE, description: Estimated live rows}
+        - n_dead_tup: {usage: GAUGE, description: Estimated dead rows}
+        - total_bytes: {usage: GAUGE, description: Size with indexes and TOAST}

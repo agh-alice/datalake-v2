@@ -199,6 +199,12 @@ spec:
         passwordSecret:
           name: {{ .Values.mlclient.secret }}
       {{- end }}
+  # The two `false` are the CRD defaults, written out against OutOfSync.
+  monitoring:
+    enablePodMonitor: false
+    disableDefaultQueries: false
+    customQueriesConfigMap:
+      - {name: landing-metrics, key: queries}  # landing-metrics.yaml
   # Plan 5 Task 3 Step 5: enablePodMonitor (CNPG's deprecated built-in
   # toggle) retired here -- it cannot carry `release: monitoring`, the
   # platform Prometheus's only adoption gate (values.yaml's `monitoring`
