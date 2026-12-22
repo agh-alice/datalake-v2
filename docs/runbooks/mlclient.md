@@ -11,13 +11,17 @@ infrastructure runs in parallel with gen-1 and its own landing database fills
 from the same sources (owner decision: "deploy our own ML client, the one that
 is in Gen 1, as it is").
 
-It is **off**. Nothing renders until `mlclient.enabled` is `true` (default
-`false` in both charts): the two remote secrets it reads do not exist yet, and
-switching it on doubles the load on JAliEn (section 2), which the owner decides.
+It is **on** in production since 2026-12-22 (owner's decision), and off on kind.
+To stop it, set `mlclient.enabled: false` in `envs/prod/orchestration/values.yaml`
+only: turning the storage half off as well would hand the database role back to
+its bootstrap password.
 The grid certificate is the one gen-1 runs with now (renewed: the owner reports
 CERN CA 2, valid until 17 January 2028; check it, section 4). Everything below is
-what to do to turn it on, how to know it works, and how the owner is warned a
-month before that certificate lapses.
+how it was turned on, how to know it works, and how the owner is warned a month
+before that certificate lapses. `LandingWritesStalled` fires when it stops writing, `LandingFetchesStalled` when
+only the job details (JDLs, traces) stop. After changing a source secret
+(certificate or password), wait for both ExternalSecrets to refresh (1h), then
+restart the collector: it reads them only at start.
 
 ## 1. What is in Git
 

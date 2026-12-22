@@ -205,7 +205,7 @@ landingDb:
 # orchestration chart has its own `mlclient.enabled`; switch both together
 # (hack/tests/test_mlclient.py renders the enabled state as `prod+mlclient`).
 mlclient:
-  enabled: false
+  enabled: true
   secret: landing-mon-user
 
 # Lakekeeper's Postgres secret-store encryption key lives in Secret

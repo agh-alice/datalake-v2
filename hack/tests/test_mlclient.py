@@ -94,14 +94,11 @@ class Gate(unittest.TestCase):
     (docs/runbooks/mlclient.md section 5), and that commit must leave lint
     green except for the one deliberate pin below."""
 
-    def test_production_is_pinned_off(self):
-        # PIN. Production keeps the collector off until the owner has renewed
-        # the grid certificate and provisioned `mlclient-grid` and
-        # `landing-mon-user`. The switch-on commit flips BOTH values.yaml gates
-        # and edits this test in the same change -- it is the one test that is
-        # supposed to fail then.
+    def test_production_is_on_in_both_charts(self):
+        # Switched on 2026-12-22, on the owner's word. Both gates or neither:
+        # the collector without its database half cannot log in.
         for chart in ("storage", "orchestration"):
-            self.assertIs(r.values_of(chart, ["values.yaml"])["mlclient"]["enabled"], False, chart)
+            self.assertIs(r.values_of(chart, ["values.yaml"])["mlclient"]["enabled"], True, chart)
 
     def test_kind_states_are_always_off(self):
         # no grid certificate on kind, and hack/kind-up.sh provisions neither
@@ -178,7 +175,9 @@ class Collector(unittest.TestCase):
         (init,) = deployment()["spec"]["template"]["spec"]["initContainers"]
         sql = " ".join(init["args"])
         self.assertIn("CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)", sql)
-        self.assertIn("CREATE INDEX IF NOT EXISTS mon_jdls_job_id_idx ON mon_jdls (job_id)", sql)
+        self.assertIn("IS NULL THEN CREATE INDEX mon_jdls_job_id_idx ON mon_jdls (job_id)", sql)
+        self.assertNotIn("CREATE INDEX IF NOT EXISTS", sql, "takes a lock on the table even when the index is there")
+        self.assertNotIn("$", sql, "Kubernetes expands $ in args")
         self.assertNotIn("last_update", sql, "indexing job_info.last_update would disable HOT updates on the ~530/s upsert path")
         e = env_of(init)
         collector = env_of(container(deployment()))
@@ -231,7 +230,8 @@ class Collector(unittest.TestCase):
     def test_resources_fit_the_heap_and_a_worker_node(self):
         c = container(deployment())
         heap = r.k8s_bytes(re.search(r"-Xmx(\d+)G", c["command"][2]).group(1) + "Gi")
-        self.assertEqual(c["resources"]["limits"], {"cpu": "16", "memory": "26Gi"})  # gen-1's, live
+        self.assertEqual(c["resources"]["limits"]["memory"], "26Gi")  # gen-1's, live
+        self.assertLess(int(c["resources"]["limits"]["cpu"]), WORKER_ALLOCATABLE_CPU, "must not be able to take a whole node")
         self.assertGreater(r.k8s_bytes(c["resources"]["limits"]["memory"]), heap * 1.25, "no room beside the Java heap")
         self.assertGreaterEqual(r.k8s_bytes(c["resources"]["requests"]["memory"]), heap)
         cpu = float(c["resources"]["requests"]["cpu"])
