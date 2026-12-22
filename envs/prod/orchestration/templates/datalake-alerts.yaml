@@ -33,6 +33,22 @@
 # `ruleNamespaceSelector: {}` (empty = all namespaces). Adoption of any
 # PrometheusRule here therefore depends ONLY on the `release: monitoring`
 # label (Task 3 Step 5 adds it), not on namespace placement.
+{{- /*
+FIRST-FAILURE GAP, closed 2026-12-23. Argo Workflows creates the
+argo_workflows_total_count{phase="Failed"} series only when the FIRST workflow
+fails, already at value 1. increase() needs two samples to see growth, so a
+series born at 1 reads as no increase: the first failure after every
+controller start (any config change, node drain or upgrade) never fired
+WorkflowFailed. Found on production 2026-12-23 with a real failed Workflow:
+the counter read 1, the alert stayed inactive. Each rule therefore also fires
+when a failure series has APPEARED inside its window (`M unless M offset W`).
+`sum without ()` drops __name__ so both sides of `or` carry identical label
+sets and a series that both appears and increases yields ONE alert, not a
+duplicate-labelset evaluation error. Covered by promtool unit tests
+(hack/tests/alert-rules/workflow-failure.test.yaml, run by
+hack/tests/test_alert_rules.py).
+*/ -}}
+{{- $failed := "argo_workflows_total_count{exported_namespace=\"datalake-orchestration\", phase=~\"Failed|Error\"}" }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -79,7 +95,7 @@ spec:
     - name: datalake-pipeline
       rules:
         - alert: WorkflowFailed
-          expr: increase(argo_workflows_total_count{exported_namespace="datalake-orchestration", phase=~"Failed|Error"}[1h]) > 0
+          expr: increase({{ $failed }}[1h]) > 0 or sum without () ({{ $failed }} unless {{ $failed }} offset 1h) > 0
           for: 5m
           labels:
             severity: warning
@@ -152,7 +168,7 @@ spec:
             incident: E4
 
         - alert: RetentionUnverifiedRows
-          expr: increase(argo_workflows_total_count{exported_namespace="datalake-orchestration", phase=~"Failed|Error"}[1h]) > 0
+          expr: increase({{ $failed }}[1h]) > 0 or sum without () ({{ $failed }} unless {{ $failed }} offset 1h) > 0
           for: 5m
           labels:
             severity: warning
@@ -225,7 +241,7 @@ spec:
         # the terminal `FRESHNESS CHECK FAILED: ...` summary (maintenance.py's
         # format_freshness_summary()/run_freshness_check()).
         - alert: IcebergSnapshotStale
-          expr: increase(argo_workflows_total_count{exported_namespace="datalake-orchestration", phase=~"Failed|Error"}[1h]) > 0
+          expr: increase({{ $failed }}[1h]) > 0 or sum without () ({{ $failed }} unless {{ $failed }} offset 1h) > 0
           for: 5m
           labels:
             severity: warning
@@ -266,7 +282,7 @@ spec:
         # header comment's claim, not assumed from memory; the literal is
         # retargeted to `datalake-orchestration` here per Plan 5 Task 1).
         - alert: WorkflowChronicFailure
-          expr: increase(argo_workflows_total_count{exported_namespace="datalake-orchestration", phase=~"Failed|Error"}[7d]) >= 3
+          expr: (sum without () ({{ $failed }} unless {{ $failed }} offset 7d) or increase({{ $failed }}[7d])) >= 3
           for: 5m
           labels:
             severity: critical
