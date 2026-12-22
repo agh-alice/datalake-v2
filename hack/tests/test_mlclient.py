@@ -3,8 +3,9 @@ orchestration tier (envs/prod/orchestration/templates/mlclient*.yaml) with its
 database role and password plumbing in the storage tier.
 
 Everything is gated by ONE value per chart, `mlclient.enabled`, default false:
-the grid certificate it authenticates with has expired and the owner has to
-renew it before the collector can run. With the gate off, production renders
+the owner has to provision the remote secrets (the grid certificate gen-1 runs
+with, and the database password) and accept the doubled JAliEn load before the
+collector runs; the certificate's expiry is watched once it does. With the gate off, production renders
 exactly what it rendered before this feature existed (the PR carries the
 byte-for-byte before/after proof); the overlay `values-mlclient.yaml` (one
 line, `mlclient.enabled: true`, in both charts) is the `prod+mlclient`
@@ -25,6 +26,8 @@ from __future__ import annotations
 import json
 import re
 import unittest
+
+import yaml
 
 import _render as r
 
@@ -63,36 +66,63 @@ def env_of(c):
     return {e["name"]: e for e in c["env"]}
 
 
+def enabled(env, chart):
+    """The merged `mlclient.enabled` of one chart in one environment."""
+    return r.values_of(chart, r.ENVIRONMENTS[env][chart])["mlclient"]["enabled"]
+
+
 class Gate(unittest.TestCase):
-    """Off everywhere except the opt-in overlay: production, the conditional
-    lake state and both kind modes (kind has no grid certificate)."""
+    """One gate per chart, default off. Everything below keys on the MERGED
+    value of each environment, not on the environment's name: the switch-on
+    commit is a flip of `mlclient.enabled` in the two values.yaml files
+    (docs/runbooks/mlclient.md section 5), and that commit must leave lint
+    green except for the one deliberate pin below."""
 
-    OFF = [e for e in r.ENVIRONMENTS if e != ON]
-
-    def test_default_is_false_in_both_charts(self):
+    def test_production_is_pinned_off(self):
+        # PIN. Production keeps the collector off until the owner has renewed
+        # the grid certificate and provisioned `mlclient-grid` and
+        # `landing-mon-user`. The switch-on commit flips BOTH values.yaml gates
+        # and edits this test in the same change -- it is the one test that is
+        # supposed to fail then.
         for chart in ("storage", "orchestration"):
-            vals = r.values_of(chart, ["values.yaml"])
-            self.assertIs(vals["mlclient"]["enabled"], False, chart)
+            self.assertIs(r.values_of(chart, ["values.yaml"])["mlclient"]["enabled"], False, chart)
 
-    def test_only_the_overlay_turns_it_on(self):
+    def test_kind_states_are_always_off(self):
+        # no grid certificate on kind, and hack/kind-up.sh provisions neither
+        # remote secret: kind's values-kind.yaml states `false` explicitly so
+        # that flipping production's gate cannot turn kind on
+        for env in ("kind", "kind-no-s3"):
+            for chart in ("storage", "orchestration"):
+                self.assertIs(enabled(env, chart), False, f"{env}/{chart}")
+
+    def test_the_two_charts_agree_in_every_environment(self):
+        # half a switch-on (collector without its database role, or the role
+        # without the collector) is a broken state, not an intermediate one
+        for env in r.ENVIRONMENTS:
+            self.assertEqual(enabled(env, "storage"), enabled(env, "orchestration"), env)
+
+    def test_the_overlay_is_the_enabled_state(self):
         for chart in ("storage", "orchestration"):
-            for env in r.ENVIRONMENTS:
-                vals = r.values_of(chart, r.ENVIRONMENTS[env][chart])
-                self.assertIs(vals["mlclient"]["enabled"], env == ON, f"{env}/{chart}")
+            self.assertIs(enabled(ON, chart), True, chart)
 
-    def test_nothing_renders_when_off(self):
-        for env in self.OFF:
+    def test_objects_render_exactly_when_enabled(self):
+        for env in r.ENVIRONMENTS:
+            on = enabled(env, "orchestration")
             orch = r.render_env(env, "orchestration")
             for kind, name in [("Deployment", "mlclient"), ("CronJob", "mlclient-restarter"),
                                ("ServiceAccount", "mlclient-restarter"), ("Role", "mlclient-restarter"),
                                ("RoleBinding", "mlclient-restarter"), ("ExternalSecret", "mlclient-grid"),
-                               ("ExternalSecret", "landing-mon-user")]:
-                self.assertNotIn(name, by_name(orch, kind), f"{env}: {kind}/{name} rendered with the gate off")
+                               ("ExternalSecret", "landing-mon-user"), ("Deployment", "mlclient-cert-exporter"),
+                               ("ConfigMap", "mlclient-cert-exporter"), ("ServiceAccount", "mlclient-cert-exporter"),
+                               ("Service", "mlclient-cert-exporter"), ("ServiceMonitor", "mlclient-cert-exporter"),
+                               ("PrometheusRule", "mlclient-cert-exporter")]:
+                self.assertEqual(name in by_name(orch, kind), on, f"{env}: {kind}/{name}")
             storage = r.render_env(env, "storage")
-            self.assertNotIn("landing-mon-user", by_name(storage, "ExternalSecret"), env)
+            self.assertEqual("landing-mon-user" in by_name(storage, "ExternalSecret"), on, env)
             cluster = landing_cluster(storage)
-            self.assertEqual([x["name"] for x in cluster["spec"]["managed"]["roles"]], ["landing_ro"], env)
-            self.assertNotIn("secret", cluster["spec"]["bootstrap"]["initdb"], env)
+            roles = [x["name"] for x in cluster["spec"]["managed"]["roles"]]
+            self.assertEqual(roles, ["landing_ro", "mon_user"] if on else ["landing_ro"], env)
+            self.assertEqual("secret" in cluster["spec"]["bootstrap"]["initdb"], on, env)
 
     def test_enabled_without_external_secrets_fails_the_render(self):
         # a Deployment whose Secrets nothing materialises would crash-loop
@@ -214,6 +244,125 @@ class Restarter(unittest.TestCase):
         self.assertIn("mlclient", by_name(r.render_env(ON, "orchestration"), "Deployment"))
 
 
+class CertificateWatch(unittest.TestCase):
+    """Expiry watch on the grid certificate: the owner rotates it by hand and
+    wants a month's warning. A tiny exporter reads the PEM through a read-only
+    Secret volume; it has no Kubernetes API access of any kind. The alert
+    expressions are unit-tested with promtool (test_alert_rules.py,
+    hack/tests/alert-rules/grid-certificate.test.yaml)."""
+
+    NAME = "mlclient-cert-exporter"
+
+    def docs(self):
+        return r.render_env(ON, "orchestration")
+
+    def dep(self):
+        return by_name(self.docs(), "Deployment")[self.NAME]
+
+    def test_image_is_pinned_by_digest_to_the_verified_release(self):
+        (c,) = self.dep()["spec"]["template"]["spec"]["containers"]
+        self.assertRegex(c["image"], DIGEST_PINNED)
+        self.assertEqual(c["image"], "quay.io/enix/x509-certificate-exporter@sha256:2b00f1cc16a0e942a91ca7e6683c796b7fcb0f599a6a5c86b585aa5557ebb92e")
+
+    def test_zero_kubernetes_api_permissions(self):
+        docs = self.docs()
+        pod = self.dep()["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], self.NAME)
+        self.assertIs(pod["automountServiceAccountToken"], False)
+        self.assertIs(by_name(docs, "ServiceAccount")[self.NAME]["automountServiceAccountToken"], False)
+        # nothing binds a Role to it, and the exporter has no Role of its own
+        for kind in ("RoleBinding", "ClusterRoleBinding"):
+            for rb in r.of_kind(docs, kind):
+                self.assertNotIn(self.NAME, [x.get("name") for x in rb.get("subjects", [])], rb["metadata"]["name"])
+        self.assertNotIn(self.NAME, by_name(docs, "Role"))
+        # the only Roles in the namespace are the pre-existing pipeline one and the restarter's
+        self.assertEqual(set(by_name(docs, "Role")), {"pipeline-runner", "mlclient-restarter"})
+
+    def test_locked_down_pod(self):
+        pod = self.dep()["spec"]["template"]["spec"]
+        self.assertIs(pod["securityContext"]["runAsNonRoot"], True)
+        self.assertEqual(pod["securityContext"]["runAsUser"], 65534)
+        (c,) = pod["containers"]
+        sc = c["securityContext"]
+        self.assertIs(sc["readOnlyRootFilesystem"], True)
+        self.assertIs(sc["allowPrivilegeEscalation"], False)
+        self.assertEqual(sc["capabilities"], {"drop": ["ALL"]})
+        self.assertIn("requests", c["resources"])
+        self.assertIn("memory", c["resources"]["limits"])
+        self.assertNotIn("env", c, "the exporter takes no secret through the environment")
+
+    def test_it_sees_the_certificate_only_through_a_read_only_volume_without_the_key(self):
+        pod = self.dep()["spec"]["template"]["spec"]
+        (c,) = pod["containers"]
+        vols = {v["name"]: v for v in pod["volumes"]}
+        mounts = {m["name"]: m for m in c["volumeMounts"]}
+        self.assertEqual(set(vols), {"config", "grid"})
+        self.assertEqual(vols["grid"]["secret"]["secretName"], "mlclient-grid")
+        # usercert.pem only: not userkey.pem, not the passphrase
+        self.assertEqual(vols["grid"]["secret"]["items"], [{"key": "usercert.pem", "path": "usercert.pem"}])
+        for m in mounts.values():
+            self.assertIs(m["readOnly"], True, m["name"])
+        self.assertNotIn("subPath", mounts["grid"], "a subPath mount never receives the renewed Secret")
+
+    def test_config_watches_exactly_the_mounted_pem(self):
+        cm = by_name(self.docs(), "ConfigMap")[self.NAME]
+        conf = yaml.safe_load(cm["data"]["config.yaml"])
+        (src,) = conf["sources"]
+        self.assertEqual((src["kind"], src["name"], src["formats"]), ("file", "grid-certificate", ["pem"]))
+        pod = self.dep()["spec"]["template"]["spec"]
+        (c,) = pod["containers"]
+        mount = {m["name"]: m["mountPath"] for m in c["volumeMounts"]}
+        self.assertEqual(src["paths"], [mount["grid"] + "/usercert.pem"])
+        self.assertEqual(c["args"], [f"--config={mount['config']}/config.yaml"])
+        # no personal name in an alert: subject cut to O, issuer to CN
+        self.assertEqual(conf["metrics"], {"exposeSubjectFields": ["O"], "exposeIssuerFields": ["CN"]})
+
+    def test_service_and_servicemonitor_are_adopted_by_the_platform_prometheus(self):
+        docs = self.docs()
+        svc = by_name(docs, "Service")[self.NAME]
+        sm = by_name(docs, "ServiceMonitor")[self.NAME]
+        self.assertEqual(sm["metadata"]["labels"]["release"], "monitoring")
+        self.assertLessEqual(sm["spec"]["selector"]["matchLabels"].items(), svc["metadata"]["labels"].items())
+        self.assertEqual([e["port"] for e in sm["spec"]["endpoints"]], [p["name"] for p in svc["spec"]["ports"]])
+        self.assertEqual(svc["spec"]["selector"], self.dep()["spec"]["template"]["metadata"]["labels"])
+        (cport,) = self.dep()["spec"]["template"]["spec"]["containers"][0]["ports"]
+        self.assertEqual(svc["spec"]["ports"][0]["targetPort"], cport["name"])
+
+    def test_rules_are_labelled_and_thresholded_as_the_owner_asked(self):
+        rule = by_name(self.docs(), "PrometheusRule")[self.NAME]
+        self.assertEqual(rule["metadata"]["labels"]["release"], "monitoring")
+        alerts = {a["alert"]: a for g in rule["spec"]["groups"] for a in g["rules"]}
+        self.assertEqual(set(alerts), {"GridCertificateExpiresInAMonth", "GridCertificateExpiresInAWeek",
+                                       "GridCertificateReadErrors", "GridCertificateNotMonitored"})
+        self.assertIn(f"< {30 * 86400}", alerts["GridCertificateExpiresInAMonth"]["expr"])
+        self.assertEqual(alerts["GridCertificateExpiresInAMonth"]["labels"]["severity"], "warning")
+        self.assertIn(f"< {7 * 86400}", alerts["GridCertificateExpiresInAWeek"]["expr"])
+        self.assertEqual(alerts["GridCertificateExpiresInAWeek"]["labels"]["severity"], "critical")
+        self.assertIn("absent(", alerts["GridCertificateNotMonitored"]["expr"])
+        self.assertTrue(alerts["GridCertificateNotMonitored"]["for"])
+        self.assertIn("x509_source_errors_total", alerts["GridCertificateReadErrors"]["expr"])
+        for name, a in alerts.items():
+            # every selector is scoped to this exporter, not to any certificate in the cluster
+            self.assertIn(f'job="{self.NAME}"', a["expr"], name)
+            self.assertIn('namespace="datalake-orchestration"', a["expr"], name)
+            d = a["annotations"]["description"]
+            self.assertIn("docs/runbooks/mlclient.md", d, name)
+        for name in ("GridCertificateExpiresInAMonth", "GridCertificateExpiresInAWeek"):
+            d = alerts[name]["annotations"]["description"]
+            self.assertIn("CERN CA portal", d, name)
+            self.assertIn("same DN", d, name)
+            self.assertIn("mlclient-grid", d, name)
+            self.assertIn("eso-secret-source-datalake", d, name)
+
+    def test_thresholds_follow_the_values(self):
+        docs = r.render("orchestration", ("values.yaml", "values-mlclient.yaml"),
+                        ("mlclient.certWatch.warnDays=45", "mlclient.certWatch.criticalDays=10"))
+        rule = by_name(docs, "PrometheusRule")[self.NAME]
+        alerts = {a["alert"]: a for g in rule["spec"]["groups"] for a in g["rules"]}
+        self.assertIn(f"< {45 * 86400}", alerts["GridCertificateExpiresInAMonth"]["expr"])
+        self.assertIn(f"< {10 * 86400}", alerts["GridCertificateExpiresInAWeek"]["expr"])
+
+
 class ExternalSecrets(unittest.TestCase):
     def es(self, chart, name):
         return by_name(r.render_env(ON, chart), "ExternalSecret")[name]
@@ -330,11 +479,11 @@ class NoSecretMaterial(unittest.TestCase):
                     self.assertIsNone(pat.search(text), f"{chart}: {d['kind']}/{d['metadata']['name']} matches {pat.pattern}")
 
     def test_no_secret_object_is_rendered_by_the_new_templates(self):
-        off = {(d["kind"], d["metadata"]["name"]) for d in r.render_env("prod", "orchestration")}
+        off = {(d["kind"], d["metadata"]["name"]) for d in r.render("orchestration", ("values.yaml",), ("mlclient.enabled=false",))}
         on = {(d["kind"], d["metadata"]["name"]) for d in r.render_env(ON, "orchestration")}
         self.assertEqual([k for k, _ in on - off if k == "Secret"], [])
         self.assertNotIn("Secret", {k for k, _ in on})
-        off_s = {(d["kind"], d["metadata"]["name"]) for d in r.render_env("prod", "storage")}
+        off_s = {(d["kind"], d["metadata"]["name"]) for d in r.render("storage", ("values.yaml",), ("mlclient.enabled=false",))}
         on_s = {(d["kind"], d["metadata"]["name"]) for d in r.render_env(ON, "storage")}
         self.assertEqual([k for k, _ in on_s - off_s if k == "Secret"], [])
 

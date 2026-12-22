@@ -180,8 +180,8 @@ landingDb:
 # under CNPG's declarative management with a password from the remote key
 # `secret` (an ExternalSecret in this namespace, templates/external-secrets.yaml)
 # and makes the same Secret the cluster's application secret, so CNPG has ONE
-# source for the owner's password. Default FALSE: the collector's grid
-# certificate has expired, nothing may run until the owner renews it. The
+# source for the owner's password. Default FALSE: nothing may run until the
+# owner has provisioned the remote secrets and given the go-ahead. The
 # orchestration chart has its own `mlclient.enabled`; switch both together
 # (hack/tests/test_mlclient.py renders the enabled state as `prod+mlclient`).
 mlclient:

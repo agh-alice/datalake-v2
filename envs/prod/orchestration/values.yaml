@@ -55,10 +55,11 @@ landingDbCluster: landing
 # docs/runbooks/mlclient.md. Templates: mlclient.yaml,
 # mlclient-restarter.yaml, mlclient-external-secrets.yaml.
 #
-# `enabled` is the gate, default FALSE in every environment: the grid
-# certificate generation 1 authenticates with has expired and the owner has to
-# renew it (and provision the remote secrets `mlclient-grid` and
-# `landing-mon-user`) before the collector can run. It is a pair with the
+# `enabled` is the gate, default FALSE in every environment: the owner has to
+# provision the remote secrets `mlclient-grid` (the grid certificate gen-1 runs
+# with now: renewed, CERN CA 2, valid until 2028-01-17 per the owner) and
+# `landing-mon-user`, and accept that JAliEn load doubles, before the collector
+# runs. The certificate's expiry is watched (certWatch below). It is a pair with the
 # storage chart's own `mlclient.enabled` (the database owner role and its
 # password): switch both in the same change. Not enabled on kind either (no
 # grid certificate there). With it false nothing below renders.
@@ -87,6 +88,20 @@ mlclient:
   # Daily restart, gen-1's schedule (midnight; the controller's time zone).
   restart:
     schedule: "0 0 * * *"
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 64Mi}
+  # Expiry watch on the grid certificate (templates/mlclient-certificate-watch.yaml):
+  # the owner rotates it BY HAND (nothing renews a CERN grid certificate
+  # automatically) and wants one month's warning. A tiny exporter Deployment
+  # reads the certificate from the same Secret through a read-only volume --
+  # no ServiceAccount token, no Role, no Kubernetes API access of any kind --
+  # and the PrometheusRule alerts `warnDays` and `criticalDays` before the end
+  # of the certificate's validity, plus when the exporter goes blind.
+  certWatch:
+    warnDays: 30
+    criticalDays: 7
+    scrapeInterval: 5m
     resources:
       requests: {cpu: 10m, memory: 32Mi}
       limits: {memory: 64Mi}
@@ -139,6 +154,15 @@ images:
   ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:898ae4ee94a4a255ee8e973dce1a3fe65a226f2d08cb0b25a243862e06948767"
   mlclient: "groundnuty/mlclient@sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d"
   kubectl: "registry.k8s.io/kubectl@sha256:b0d792e0d8dfb9bb1b922b78b23137e2a34bb6f9667640353a9d2aadd1fd7761"
+  # certExporter: enix/x509-certificate-exporter v4.2.7 (released 2026-12-18),
+  # the default `scratch` variant (no shell), multi-arch index digest.
+  # Resolved 2026-12-22 two ways that agree: the quay.io tag API
+  # (tag 4.2.7 -> manifest_digest) and the registry v2 manifest endpoint
+  # (Docker-Content-Digest of quay.io/enix/x509-certificate-exporter:4.2.7).
+  # The cosign signature the project publishes (docs/hardening.md) was NOT
+  # verified here: no cosign on the build host. Consumed by
+  # templates/mlclient-certificate-watch.yaml.
+  certExporter: "quay.io/enix/x509-certificate-exporter@sha256:2b00f1cc16a0e942a91ca7e6683c796b7fcb0f599a6a5c86b585aa5557ebb92e"
 
 # CronWorkflow scheduling (Plan 2 Task 4). Consumed by
 # templates/ingest-cronworkflows.yaml's `.Values.ingest.schedules.*`.

@@ -23,10 +23,11 @@ class LandingRoRole(unittest.TestCase):
     def role(self, env):
         landing = [c for c in r.of_kind(r.render_env(env, "storage"), "Cluster") if c["spec"]["bootstrap"]["initdb"]["database"] == "mon_data"][0]
         roles = {x["name"]: x for x in landing["spec"]["managed"]["roles"]}
-        # `mon_user` (the database owner) is added only by the opt-in MLClient
-        # state (hack/tests/test_mlclient.py owns that role's tests); every
+        # `mon_user` (the database owner) is added only where the MLClient gate
+        # is on (hack/tests/test_mlclient.py owns that role's tests); every
         # other environment manages exactly this one role.
-        expected = {"landing_ro", "mon_user"} if env == "prod+mlclient" else {"landing_ro"}
+        mlclient = r.values_of("storage", r.ENVIRONMENTS[env]["storage"])["mlclient"]["enabled"]
+        expected = {"landing_ro", "mon_user"} if mlclient else {"landing_ro"}
         self.assertEqual(set(roles), expected, env)
         return roles["landing_ro"]
 

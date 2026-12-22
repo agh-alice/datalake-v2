@@ -1,7 +1,7 @@
 {{- /*
 MLClient collector (values.yaml `mlclient`, docs/runbooks/mlclient.md): the
 generation-1 Deployment ported with the same behaviour. Gated by
-`mlclient.enabled` (default false: the grid certificate has expired).
+`mlclient.enabled` (default false until the owner provisions the remote secrets).
 
 Same as gen-1 (helm/mlclient/templates/clients.yaml, read from its templates
 only): the image build that ran in production (66ff27d, here pinned by digest),
