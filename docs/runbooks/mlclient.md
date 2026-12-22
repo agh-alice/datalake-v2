@@ -69,8 +69,9 @@ What it does to the database, same measurement: ~530 upserts a second into
 `landingDb.maxConnections` in the storage chart leaves room for ingest, Trino
 and monitoring beside that.
 
-The init container `schema` creates `mon_jdls` with an index on `job_id` before
-the collector starts. The image creates that table without one; gen-1's was
+The init container `schema` creates `mon_jdls` with an index on `job_id` and a
+running number `seq` (which copy of a duplicate JDL came last) before the
+collector starts. The image creates that table without one; gen-1's was
 added by hand. Retention deletes by `job_id` and would otherwise scan the whole
 table for every batch.
 

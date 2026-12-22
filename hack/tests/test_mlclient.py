@@ -176,6 +176,7 @@ class Collector(unittest.TestCase):
         sql = " ".join(init["args"])
         self.assertIn("CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)", sql)
         self.assertIn("IS NULL THEN CREATE INDEX mon_jdls_job_id_idx ON mon_jdls (job_id)", sql)
+        self.assertIn("ALTER TABLE mon_jdls ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY", sql, "the ingest orders duplicate JDLs by it")
         self.assertNotIn("CREATE INDEX IF NOT EXISTS", sql, "takes a lock on the table even when the index is there")
         self.assertNotIn("$", sql, "Kubernetes expands $ in args")
         self.assertNotIn("last_update", sql, "indexing job_info.last_update would disable HOT updates on the ~530/s upsert path")
