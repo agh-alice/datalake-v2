@@ -40,7 +40,7 @@ flowchart LR
     end
     subgraph trino [trino namespace]
         TR[Trino\nlake + landing catalogs]
-        CV[lake.contract.*\nviews -- apply-views, manual/one-off]
+        CV[lake.contract.*\nviews -- apply-views, end of every nightly]
     end
 
     PG -->|connectorx / sqlalchemy\nvia dlt sql_database| RN
@@ -57,7 +57,7 @@ flowchart LR
     CF -->|max committed_at\nper $snapshots| TR
     LK -->|storage-profile| S3
     RN -.->|writes data+metadata\nAND _dlt_* bookkeeping| S3
-    TR -->|iceberg REST + vended creds| LK
+    TR -->|iceberg REST| LK
     LK -.->|CREATE OR REPLACE VIEW| CV
 ```
 
@@ -75,7 +75,8 @@ dlt involved on those paths).
 **The query layer (Plan 3): Trino, contract views, extraction.** Trino
 (`apps/infra/trino.yaml`, chart 1.40.0/appVersion 476 -- kind-only pin, see
 that file's comment) serves two catalogs: `lake` (Iceberg REST -> Lakekeeper,
-vended S3 credentials, the same tables this pipeline writes) and `landing`
+S3 credentials vended on kind, a static key in production; the same tables this
+pipeline writes) and `landing`
 (PostgreSQL federation -> the landing cluster, `landing` in production,
 read-only role `landing_ro`, created declaratively by the landing CNPG
 `Cluster` itself -- the dual-run comparison surface Plan 4 needs). A
@@ -86,11 +87,10 @@ original dtypes-contract column spellings (`LPMPassName`, `TTL`, `Packages`,
 views.py`, applied via `alice-ingest apply-views` (idempotent `CREATE OR
 REPLACE VIEW`; `--strict` exits 2 on drift between the static
 `contract_columns.py` mapping and live `jdl__*` columns -- Plan 4's cutover
-gate). Unlike `run-nightly`/`run-sitesonar`/`run-maintenance`,
-**`apply-views` is NOT wired into any CronWorkflow today** -- it is a manual,
-one-off step (`hack/run-ingest-once.sh` runs it after `run-nightly` on
-every kind clean-room, since the views live in Lakekeeper's own Postgres and
-do not survive a `kind-down`). Weekly maintenance's Trino half
+gate). It is the last step of every `ingest-nightly`, so that a broken contract is
+noticed; on an empty lake `ingest.allowUnseenFields` lets it work before every JDL
+field has been seen (`docs/runbooks/bootstrap-cyfronet.md` §8.7). On kind
+`hack/run-ingest-once.sh` also runs it by hand after `run-nightly`. Weekly maintenance's Trino half
 (`run-trino-maintenance`, `TRINO_MAINTENANCE_RETENTION_THRESHOLD`) is the
 load-bearing physical file GC pyiceberg 0.11.1 cannot do on its own (section
 2's env-var table; `maintenance.py`'s module docstring has the full
@@ -108,8 +108,8 @@ missing -- `pipeline.py`'s `_REQUIRED_ENV_VARS` / `_check_required_env`):
 |---|---|---|
 | `PG_URL` | landing PostgreSQL connection string (the landing cluster) | CNPG `landing-app` secret's `uri` |
 | `S3_ENDPOINT` | S3-compatible endpoint | `http://minio.minio.svc:9000` |
-| `S3_ACCESS_KEY` | S3 access key id | `minio-creds` Secret |
-| `S3_SECRET_KEY` | S3 secret access key | `minio-creds` Secret |
+| `S3_ACCESS_KEY` | S3 access key id; from the remote Secret `lake-s3`, not `ingest-env` | `minio-creds` Secret |
+| `S3_SECRET_KEY` | S3 secret access key; likewise | `minio-creds` Secret |
 | `S3_BUCKET` | bucket **+ Lakekeeper storage-profile key-prefix** backing the warehouse -- NOT just the bucket name (see `hack/kind-up.sh`'s "CRITICAL FINDING" comment) | `warehouse/lakekeeper-warehouse` |
 | `LAKEKEEPER_URI` | Lakekeeper base URI, no `/catalog` suffix (appended by the code) | `http://lakekeeper.lakekeeper.svc:8181` |
 | `LAKEKEEPER_WAREHOUSE` | Lakekeeper warehouse name | `default` |
@@ -126,7 +126,7 @@ Optional, with defaults:
 | `MAINTENANCE_OLDER_THAN_DAYS` | `7` | `maintenance.py` (snapshot-expiry cutoff, distinct from `RETENTION_DAYS`) |
 | `TRINO_MAINTENANCE_RETENTION_THRESHOLD` | `7d` | `maintenance.py`'s `run_trino()` (Trino `expire_snapshots`/`remove_orphan_files` retention arg -- `7d` sits exactly at Trino's connector-enforced minimum, see `maintenance.py`'s module docstring, "Retention floor") |
 | `MAINTENANCE_FORCE` | unset | `maintenance.py`'s `run_trino()` -- set to `1` to skip the P3T3 review Important 1 nightly-vs-maintenance overlap guard (`check_nightly_overlap_guard()`) and proceed with Trino maintenance regardless of whether `ingest-nightly` is currently Running. An operator's explicit "I know what I'm doing" override for a manual trigger (e.g. after confirming nightly is idle, or accepting the Iceberg-OCC-mediated conflict risk for a one-off run); the guard itself already fails open (proceeds with a warning) if the Kubernetes API is unreachable, so this var is for a KNOWN-running nightly, not a broken guard. |
-| `FRESHNESS_MAX_AGE_HOURS` | `26` | `maintenance.py`'s `run_freshness_check()` (`check-freshness`, `ingest-nightly`'s third DAG step, after `run-retention` -- design D11 completion, "Data-layer freshness gate" in `maintenance.py`'s module docstring). Per-table `max(committed_at)` from `lake.alice."<table>$snapshots"` (job_info, trace, mon_jdls_parsed) is compared against `now() - FRESHNESS_MAX_AGE_HOURS`; any table older than that (or missing entirely) fails the step non-zero, which fails the owning Workflow and surfaces through the existing `WorkflowFailed` alert. Default `26` = the 24h nightly cadence plus a 2h buffer, matching `IcebergIngestStale`'s window in `chart/templates/datalake-alerts.yaml`. |
+| `FRESHNESS_MAX_AGE_HOURS` | `26` | `maintenance.py`'s `run_freshness_check()` (`check-freshness`, `ingest-nightly`'s third DAG step, after `run-retention` -- design D11 completion, "Data-layer freshness gate" in `maintenance.py`'s module docstring). Per-table `max(committed_at)` from `lake.alice."<table>$snapshots"` (job_info, trace, mon_jdls_parsed) is compared against `now() - FRESHNESS_MAX_AGE_HOURS`; any table older than that (or missing entirely) fails the step non-zero, which fails the owning Workflow and surfaces through the existing `WorkflowFailed` alert. Default `26` = the 24h nightly cadence plus a 2h buffer, matching `IcebergIngestStale`'s window in `envs/prod/orchestration/templates/datalake-alerts.yaml`. |
 
 For a run by hand only (`docs/runbooks/backfill.md`):
 
@@ -200,21 +200,19 @@ Commands:
   2; `views.py`'s module docstring has the full view-storage-path evidence).
   `--strict` exits 2 instead of only warning when live `jdl__*` columns with
   no contract-mapping counterpart are found (drift detection -- Plan 4's
-  cutover gate). **Not on any schedule** -- see the query-layer paragraph in
-  section 1 for why this command must be re-run manually after any full
-  cluster reset. Requires `TRINO_URI`.
+  cutover gate). Exits 2 and leaves the views alone when a column they need is
+  missing, or holds only a part of the values because dlt put others into a type
+  variant. `APPLY_VIEWS_ALLOW_UNSEEN=true` tolerates JDL fields that no job has
+  had yet (`views.py`, "First use"). Requires `TRINO_URI`.
 
-The scheduled `CronWorkflow`s (`chart/templates/ingest-cronworkflows.yaml`)
+The scheduled `CronWorkflow`s (`envs/prod/orchestration/templates/ingest-cronworkflows.yaml`)
 run `run-nightly`/`run-sitesonar`/`run-maintenance` on
 `.Values.ingest.schedules.{nightly,sitesonar,maintenance}` (kind/default:
-`02:00`, `03:00`, Sunday `04:00`). `ingest-nightly` is a 3-step DAG:
-`run-nightly` -> `run-retention` -> `check-freshness`, each gated on the
+`02:00`, `03:00`, Sunday `04:00`). `ingest-nightly` is a 4-step DAG:
+`run-nightly` -> `run-retention` -> `check-freshness` -> `apply-views`, each gated on the
 previous step's success (hard dependencies, not a race).
 `ingest-maintenance` is a 2-step DAG: `run-maintenance` (pyiceberg) ->
 `run-trino-maintenance` (Trino physical GC), same hard-dependency shape.
-`apply-views` is invoked manually only (`hack/run-ingest-once.sh` on kind;
-an equivalent one-shot Workflow on cyfronet -- see section 3's example
-pattern above).
 
 ## 4. Watermark state location
 

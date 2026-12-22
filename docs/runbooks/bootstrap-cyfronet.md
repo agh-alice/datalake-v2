@@ -780,10 +780,10 @@ replaced ones after 7 days: further back, single tables may be unreadable.
 
 `ingest.enabled` stays `false` until all of this is true:
 
-- The open ingest fixes are merged (pull request #8). As it was written, retention
-  deletes the only correct job statuses from the landing database.
-- A new ingest image is built from a `main` that has them **and** the
-  `apply-views` change that came with this section, and `images.ingest` points to it.
+- `images.ingest` points to an image built from a `main` that has the ingest fixes
+  (pull request #8, merged 2026-12-22) **and** the `apply-views` change that came with
+  this section. The image pinned before that is the old one: its retention deletes the
+  only correct job statuses from the landing database.
 - The backups run and a restore has worked (steps 9 and 10): retention deletes.
 - If Trino has the read-only key: there is another way to run the compaction.
 - The remote Secret `ingest-env` exists. `S3_BUCKET` is `<bucket>/<keyPrefix>`,
