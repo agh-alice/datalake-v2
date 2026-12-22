@@ -1,37 +1,35 @@
 {{- /*
 MLClient collector (values.yaml `mlclient`, docs/runbooks/mlclient.md): the
-generation-1 Deployment ported with the same behaviour. Gated by
-`mlclient.enabled` (default false until the owner provisions the remote secrets).
+generation-1 collector, running in parallel with gen-1 against our own
+`landing` database. Gated by `mlclient.enabled`.
 
-Same as gen-1 (helm/mlclient/templates/clients.yaml, read from its templates
-only): the image build that ran in production (66ff27d, here pinned by digest),
-command `/bin/bash -c "sleep 10; yes $PEM_PASSPHRASE | ./run.sh"` (run.sh feeds
-the key passphrase to the JAliEn/Globus loader on stdin and copies /root/certs
-to /root/.globus), env SITES / POSTGRES_HOST / POSTGRES_PORT / POSTGRES_USER /
-POSTGRES_PASSWORD / POSTGRES_DB / PEM_PASSPHRASE, the certificate Secret
-mounted at /root/certs as usercert.pem + userkey.pem, gen-1's resources, one
-replica, runs as root (the image writes /root/.globus; baseline PodSecurity
-allows it).
+SOURCE OF TRUTH: the Deployment that actually runs on gen-1
+(monalisa-client/mlclient-site-all, read live 2026-12-22), NOT the Helm chart
+in agh-alice/MLClient_postgres. That chart is stale: it lists six CERN farms,
+2 CPUs and 4 GiB and starts ./run.sh; the live collector subscribes to every
+site (`*`), was given 16 CPUs and 26 GiB, and bypasses run.sh with its own
+command line (16 GiB heap). The image's source is not in that repository
+either (no commit 66ff27d), so read behaviour from the image, not the repo.
 
-Different, on purpose and not visible to the collector:
-  - POSTGRES_PASSWORD and PEM_PASSPHRASE come from Secrets (gen-1 rendered
-    them from Helm values as plain values / env literals); both Secrets are
-    materialised by ExternalSecrets (mlclient-external-secrets.yaml).
-  - POSTGRES_HOST is the in-cluster landing database, not gen-1's VM.
-  - strategy Recreate: a rolling update would run two collectors on the same
-    grid identity and database while the new pod starts. Gen-1 restarted by
-    deleting the pod, which is the same replace-one-with-one.
-  - imagePullPolicy IfNotPresent: the image is digest-pinned, and `Always`
-    would hit Docker Hub's anonymous rate limit on every daily restart.
-  - the Secret volume projects only the two PEM files (`items`): run.sh copies
-    the whole mount into /root/.globus and the passphrase must not go there.
-Placement: none -- the orchestration tier's general-purpose nodes, like every
-other workload in this chart (no nodeSelector, no tolerations).
+Identical to the live Deployment: image (66ff27d, pinned by digest), command
+line, SITES, APMON_CONFIG, limits, one replica, strategy Recreate, certificate
+Secret at /root/certs, root user (it writes /root/.globus).
 
-Egress: the namespace has no NetworkPolicy of any kind (live check,
-2026-12-22), so MonALISA (Jini lookup, dynamic ports) and JAliEn
-(alice-jcentral.cern.ch, aliendb10.cern.ch) are limited only by the nodes' own
-network path.
+Different, on purpose:
+  - POSTGRES_HOST is our landing database; the password comes from a Secret
+    (gen-1 has it as a literal in the Deployment).
+  - CPU request is values-driven and lower than gen-1's 16: our largest nodes
+    have 16 allocatable CPUs in total, so a 16-CPU request can never schedule.
+  - imagePullPolicy IfNotPresent: digest-pinned, and `Always` would spend
+    Docker Hub's anonymous rate limit on every restart.
+  - the init container `schema` (below) creates `mon_jdls` with an index on
+    job_id. The image creates that table WITHOUT any index; gen-1's was added
+    by hand. Our retention deletes from it by job_id, which without the index
+    is a sequential scan of the largest table for every batch.
+    job_info.last_update is deliberately NOT indexed: the collector updates it
+    about 530 times a second, and an index would disable HOT updates.
+
+Egress: the namespace has no NetworkPolicy (live check, 2026-12-22).
 */}}
 {{- if .Values.mlclient.enabled }}
 {{- if not .Values.externalSecrets.enabled }}
@@ -56,12 +54,60 @@ spec:
       labels:
         app: mlclient
     spec:
+      initContainers:
+        # Same column definitions as the image's own CREATE TABLE IF NOT
+        # EXISTS (read out of its class files 2026-12-22), so the collector's
+        # statement is a no-op afterwards. Idempotent on every restart.
+        - name: schema
+          image: {{ .Values.images.psql }}
+          imagePullPolicy: IfNotPresent
+          command: ["psql", "--no-psqlrc", "--set=ON_ERROR_STOP=1"]
+          args:
+            - --command=CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)
+            - --command=CREATE INDEX IF NOT EXISTS mon_jdls_job_id_idx ON mon_jdls (job_id)
+          env:
+            - name: PGHOST
+              value: {{ printf "%s-rw.datalake-storage.svc" .Values.landingDbCluster | quote }}
+            - name: PGPORT
+              value: {{ .Values.mlclient.postgres.port | quote }}
+            - name: PGUSER
+              value: {{ .Values.mlclient.postgres.user | quote }}
+            - name: PGDATABASE
+              value: {{ .Values.mlclient.postgres.database | quote }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: landing-mon-user
+                  key: password
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 26
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
       containers:
         - name: client
           image: {{ .Values.images.mlclient }}
           imagePullPolicy: IfNotPresent
-          command: ["/bin/bash"]
-          args: ["-c", "sleep 10; yes $PEM_PASSPHRASE | ./run.sh"]
+          # Verbatim from the live gen-1 Deployment.
+          command:
+            - /bin/sh
+            - -c
+            - |
+              sleep 10; set -e ; mkdir -p /root/.globus ;  cp /root/certs/..data/userkey.pem /root/.globus/ ; cp -r /root/certs/..data/usercert.pem /root/.globus/ ; chmod -R 777 /root/.globus ; envsubst < conf/App.properties.template > conf/App.properties ; echo "$PEM_PASSPHRASE" | java \
+                  -server -XX:CompileThreshold=500 \
+                  -classpath "bin:lib/*" \
+                  -Djava.security.policy=conf/policy.all \
+                  -Dlia.Monitor.ConfigURL=file:conf/App.properties \
+                  -Djava.util.logging.config.class=lia.Monitor.monitor.LoggerConfigClass \
+                  -Dalien.jobs.Trace.url= \
+                  -Dsites="${SITES}" \
+                  -Xmx16G \
+                  -Xms16G \
+                  -XX:ActiveProcessorCount=32 \
+                  SimpleClient ;
           env:
             - name: PEM_PASSPHRASE
               valueFrom:
@@ -70,6 +116,8 @@ spec:
                   key: pem-passphrase
             - name: SITES
               value: {{ .Values.mlclient.sites | quote }}
+            - name: APMON_CONFIG
+              value: {{ .Values.mlclient.apmonConfig | quote }}
             - name: POSTGRES_HOST
               value: {{ printf "%s-rw.datalake-storage.svc" .Values.landingDbCluster | quote }}
             - name: POSTGRES_PORT
