@@ -44,7 +44,7 @@ global:
   #
   # NOT gated here: the ingest (envs/prod/orchestration, `ingest.enabled`).
   lake:
-    enabled: false
+    enabled: true  # since 2026-12-22; the warehouse was created and checked first
     endpoint: https://s3p.cloud.cyfronet.pl
     region: us-east-1
     # `bucket` and `keyPrefix` cannot be changed once the warehouse exists.
