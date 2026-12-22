@@ -293,20 +293,30 @@ from the tenant cluster's own object state and from GitHub.
   old render pointed Lakekeeper at a database that no longer existed, so its
   migration hook (an Argo `Sync` hook with **no deadline**, retrying
   `wait-for-db` up to 100 times per pass and restarting) held the operation
-  open; after it was made to fail, the Application synced the old revision
-  again instead of the new hydrated commit, while compute and orchestration
-  had taken the new one. Signs: `lakekeeper-config-envs` still names the old
-  database host; objects that exist only in the new render are absent.
-  Recovery, both in our control: (1) a new commit on `main`, which makes the
-  hydrator write a new hydrated commit (its `hydrator.metadata` records the
-  dry SHA, so every dry commit changes the branch) and gives every
-  Application a new target; (2) end the stale operation by failing its hook,
-  `kubectl -n datalake-storage patch job lakekeeper-db-migration-1
-  --type=merge -p '{"spec":{"activeDeadlineSeconds":30}}'`, which deletes
-  nothing — Argo recreates the hook itself (`before-hook-creation`).
-  Prevention: hydrate before the Applications exist, i.e. let the hydrator
+  open. Compute and orchestration took the new render; storage did not.
+  **Why failing the hook once is not enough:** Argo CD 3.5 gives every
+  automated sync operation a built-in `Retry: {Limit: 5}` (controller
+  `autoSync`, used unless `spec.syncPolicy.retry` is set), and a retry
+  replays the operation's ORIGINAL revision. Each failed hook therefore
+  brought the same stale operation back. Signs: `lakekeeper-config-envs`
+  still names the old database host, a new hook Job appears minutes after
+  the previous one failed, and objects that the new render no longer
+  contains (old-named PodMonitors) are never pruned.
+  Recovery, in our control and deleting nothing: fail each stale retry's
+  hook — `kubectl -n datalake-storage patch job lakekeeper-db-migration-1
+  --type=merge -p '{"spec":{"activeDeadlineSeconds":30}}'` — only while
+  `lakekeeper-config-envs` still names the OLD host, until the retries run
+  out; auto-sync then targets the new revision (it differs from the failed
+  one) and Argo replaces the hook itself (`before-hook-creation`). On
+  2026-12-22 two failed retries were enough. A new commit on `main` does
+  **not** help when the rendered manifests are unchanged: the hydrator then
+  records the dry SHA as a git note (`refs/notes/hydrator.metadata`) on the
+  existing hydrated commit and the target revision does not move.
+  Prevention: (1) hydrate before the Applications exist — let the hydrator
   write the new render to `environments/prod` first, then create or restore
-  the ApplicationSet.
+  the ApplicationSet; (2) the platform's ApplicationSet should set
+  `syncPolicy.retry` with `refresh: true`, so retries pick up the latest
+  revision instead of replaying a stale one.
 - **Nothing syncs at all, `environments/prod` doesn't exist:** the
   platform's ApplicationSet hasn't been switched to `sourceHydrator` yet
   (§2) — this is their side, not ours to debug further.
