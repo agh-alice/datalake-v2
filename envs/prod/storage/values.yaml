@@ -210,9 +210,10 @@ landingDb:
 # out of that is hack/db-backups.sh stop, NOT `enabled: false`. Everything else, too:
 # docs/runbooks/bootstrap-cyfronet.md, section 8.
 #
-# The bucket is a separate one, with a separate key (remote Secret `db-backup-s3`,
-# properties `access-key-id` and `secret-access-key`): whoever holds the lake's
-# key must not be able to delete the backups. `catalog` holds the lake's S3 key
+# The bucket is a separate one, and so is the remote Secret (`db-backup-s3`, properties
+# `access-key-id` and `secret-access-key`), so that it can have a key of its own: whoever
+# holds the lake's key should not be able to delete the backups. NOT SO TODAY: one key
+# serves everything (docs/runbooks/bootstrap-cyfronet.md, 8.5). `catalog` holds the lake's S3 key
 # too, encrypted with `lakekeeper-pg-encryption`; a restore needs that Secret, and
 # it is not in the backup.
 backups:
@@ -254,7 +255,7 @@ backups:
     retention: 30d
     waitingWal: 16
   # Per sidecar, one in every instance pod. Requests and limits because the
-  # platform's ResourceQuota wants them on every container.
+  # platform may set a ResourceQuota (none today), which wants them on every container.
   # Measured with Barman 3.20.1: 78 MiB for a WAL upload, of which four run at once
   # after an S3 outage, and 253 MiB for a base backup. Together with a deletion of
   # old backups about 700 MiB, the plugin itself not counted.
