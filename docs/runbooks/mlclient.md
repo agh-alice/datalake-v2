@@ -134,8 +134,9 @@ kubectl -n eso-secret-source-datalake create secret generic landing-mon-user \
 After changing either secret, refresh all ExternalSecrets that read it (they do
 it by themselves within an hour), then restart the collector: it reads them only
 at start. **A failed login silences it for good**: it stops trying and logs
-nothing. The liveness probe restarts it after three minutes without a database
-connection, so a mismatch heals once both sides have the new password.
+nothing; the same happens after a database failover. The container `watch`
+checks every 10 seconds that rows still arrive, and the liveness probe restarts
+the collector after a minute without any, so both heal by themselves.
 
 ## 4. Certificate expiry: the check, and the alarm
 
