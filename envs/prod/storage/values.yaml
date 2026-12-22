@@ -205,7 +205,7 @@ landingDb:
 # orchestration chart has its own `mlclient.enabled`; switch both together
 # (hack/tests/test_mlclient.py renders the enabled state as `prod+mlclient`).
 mlclient:
-  enabled: false
+  enabled: true
   secret: landing-mon-user
 
 # Lakekeeper's Postgres secret-store encryption key lives in Secret
@@ -346,3 +346,9 @@ lakekeeper:
   # never renders either -- confirmed by inspecting the chart's own
   # values.yaml comment for that field, not just the empty-diff render.
   # Namespace-only confirmed; Step 1 does not block this chart.
+
+# Who may connect to this tier's pods (templates/network-policies.yaml).
+networkPolicies:
+  enabled: true
+  # Where a helper pod labelled datalake.agh.edu.pl/lake-client may run.
+  clientNamespaces: [datalake-storage, datalake-compute, datalake-orchestration]

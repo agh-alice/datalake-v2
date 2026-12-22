@@ -77,6 +77,15 @@ class AlertRuleUnitTests(unittest.TestCase):
             check = subprocess.run([self.promtool, "check", "rules", "full.yaml"], cwd=tmp, capture_output=True, text=True)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
+    def test_landing_writes_alert(self) -> None:
+        """A collector that hangs while its pod stays Running is noticed."""
+        groups = production_rule_groups("storage")
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": groups}, sort_keys=False))
+            shutil.copy(TESTS_DIR / "landing-writes.test.yaml", Path(tmp, "landing-writes.test.yaml"))
+            test = subprocess.run([self.promtool, "test", "rules", "landing-writes.test.yaml"], cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

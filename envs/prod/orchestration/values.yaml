@@ -64,7 +64,7 @@ landingDbCluster: landing
 # password): switch both in the same change. Not enabled on kind either (no
 # grid certificate there). With it false nothing below renders.
 mlclient:
-  enabled: false
+  enabled: true
   # Every site, as the live gen-1 collector subscribes (its Helm chart in Git
   # still lists six CERN farms; that is not what runs). Handed over as -Dsites.
   sites: "*"
@@ -82,20 +82,23 @@ mlclient:
     user: mon_user
   # Measured on the live gen-1 pod over 43.7 h (2026-12-22): 8.1 cores on
   # average, bursts throttled at its 16-CPU limit, 10.7 GiB peak with a 16 GiB
-  # maximum heap (-Xmx16G in the command line). Limits are gen-1's. The request
+  # maximum heap (-Xmx16G in the command line). The memory
+  # limit is gen-1's; the CPU limit is 14, not 16, because 16 is ALL of a worker
+  # node here, and Prometheus, Argo and the network agent run on it too. The request
   # sits above the average and must stay below 16: a worker node has 16
   # allocatable CPUs in total. Revisit in the first-month right-sizing review.
   resources:
     requests: {cpu: "10", memory: 20Gi}
-    limits: {cpu: "16", memory: 26Gi}
+    limits: {cpu: "14", memory: 26Gi}
   # Daily restart at midnight (controller's time zone): design decision D8, a
   # guard against the DB-writer hang that silently stopped gen-1 in May 2026.
   # Gen-1 itself no longer runs its restarter.
   restart:
     schedule: "0 0 * * *"
     resources:
-      requests: {cpu: 10m, memory: 32Mi}
-      limits: {memory: 64Mi}
+      requests: {cpu: 10m, memory: 64Mi}
+      # kubectl reads the whole API discovery on start; 64Mi was a guess.
+      limits: {memory: 256Mi}
   # Expiry watch on the grid certificate (templates/mlclient-certificate-watch.yaml):
   # the owner rotates it BY HAND (nothing renews a CERN grid certificate
   # automatically) and wants one month's warning. A tiny exporter Deployment
@@ -106,7 +109,9 @@ mlclient:
   certWatch:
     warnDays: 30
     criticalDays: 7
-    scrapeInterval: 5m
+    # Not 5m: that is exactly how long Prometheus remembers a sample, so one late
+    # scrape would make the certificate vanish and reset the alerts.
+    scrapeInterval: 1m
     resources:
       requests: {cpu: 10m, memory: 32Mi}
       limits: {memory: 64Mi}
@@ -329,3 +334,7 @@ ingest:
 #                          non-secret (final review R1) -- required per-command by
 #                          check-freshness/run-trino-maintenance/apply-views, see
 #                          docs/runbooks/ingestion-pipeline.md section 2
+
+# Who may connect to this tier's pods (templates/network-policies.yaml).
+networkPolicies:
+  enabled: true
