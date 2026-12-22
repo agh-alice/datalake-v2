@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "f12b102f098681dcc869bc4b6a13afb771cb88eb",
+  "drySha": "de3043430568d436f7c3e05b41c1fea2e626dde4",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T03:26:06Z",
-  "subject": "Merge: production readiness - July PostgreSQL tuning, new cluster names, declarative landing_ro, S3 gate (PR #1)",
-  "body": "Production readiness: PG tuning, new DB names, landing_ro, S3 gate\n"
+  "date": "2026-12-22T05:15:22Z",
+  "subject": "Merge: workflow-failure alerts fire on the first failure after a controller start (PR #2)",
+  "body": "fix: workflow-failure alerts fire on the first failure after a controller start\n"
 }
