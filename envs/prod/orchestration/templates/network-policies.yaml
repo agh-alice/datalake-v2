@@ -1,25 +1,50 @@
-{{- /* Nothing here serves other pods; only Prometheus scrapes. The echo receiver
-exists on kind only and is what Alertmanager posts to. See the storage chart's
-network-policies.yaml. */}}
+{{- /* Nothing here serves other pods, except the certificate watch to
+Prometheus and, on kind only, the echo receiver to Alertmanager. Reasons and
+conventions: the storage chart's network-policies.yaml. */}}
 {{- if .Values.networkPolicies.enabled }}
+{{- if .Values.mlclient.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mlclient-cert-exporter
+  namespace: datalake-orchestration
+spec:
+  podSelector:
+    matchLabels: {app: mlclient-cert-exporter}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: prometheus}}
+      ports: [{port: 9793, protocol: TCP}]
+{{- end }}
+{{- if .Values.echoReceiver.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: echo-receiver
+  namespace: datalake-orchestration
+spec:
+  podSelector:
+    matchLabels: {app: echo-receiver}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: alertmanager}}
+      ports: [{port: 8080, protocol: TCP}]
+{{- end }}
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: default-deny-ingress
   namespace: datalake-orchestration
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   podSelector: {}
   policyTypes: [Ingress]
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: from-monitoring
-  namespace: datalake-orchestration
-spec:
-  podSelector: {}
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
 {{- end }}

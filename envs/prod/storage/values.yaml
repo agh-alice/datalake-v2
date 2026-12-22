@@ -350,3 +350,5 @@ lakekeeper:
 # Who may connect to this tier's pods (templates/network-policies.yaml).
 networkPolicies:
   enabled: true
+  # Where a helper pod labelled datalake.agh.edu.pl/lake-client may run.
+  clientNamespaces: [datalake-storage, datalake-compute, datalake-orchestration]

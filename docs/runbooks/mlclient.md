@@ -85,13 +85,13 @@ table for every batch.
 - **No overlap inside the new cluster.** `strategy: Recreate` and the daily
   restart both replace one pod with one pod; there is never a second collector
   on the new database.
-- **Network.** `datalake-orchestration` has no NetworkPolicy of any kind
-  (checked 2026-12-22: no `NetworkPolicy`, `CiliumNetworkPolicy` or
-  `CiliumClusterwideNetworkPolicy` object in the cluster), so nothing in the
-  cluster blocks egress to MonALISA (Jini lookup, dynamic ports) or to JAliEn
-  (`alice-jcentral.cern.ch`, `aliendb10.cern.ch`). Whether the nodes' own network
-  path reaches CERN has **not** been tested; the first start is that test
-  (section 5).
+- **Network.** Our NetworkPolicies restrict incoming connections only, so
+  nothing in the cluster blocks the way out to MonALISA (Jini lookup, dynamic
+  ports) or JAliEn. The endpoints gen-1's collector was connected to
+  (`aliendb1.cern.ch:6001`, `pcapiserv08.cern.ch:8098`) and
+  `alice-jcentral.cern.ch:8098` were reachable from this namespace on
+  2026-12-22. The landing database admits this pod by its label
+  `app: mlclient`.
 
 ## 3. Provision the two remote secrets (owner)
 

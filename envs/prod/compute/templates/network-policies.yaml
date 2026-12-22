@@ -1,15 +1,17 @@
 {{- /* Trino has no authentication: whoever reaches it reads `landing` as
-landing_ro, and later the lake. Only our own workflows may. See the storage
-chart's network-policies.yaml. */}}
+landing_ro, and later the lake. Only our own workflows may, and helper pods that
+opt in. Reasons and conventions: the storage chart's network-policies.yaml. */}}
+{{- define "datalake.np.workflows" -}}
+- namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
+  podSelector: {matchExpressions: [{key: workflows.argoproj.io/workflow, operator: Exists}]}
+{{- end }}
+{{- define "datalake.np.helpers" -}}
+- namespaceSelector:
+    matchExpressions:
+      - {key: kubernetes.io/metadata.name, operator: In, values: {{ toJson .Values.networkPolicies.clientNamespaces }}}
+  podSelector: {matchLabels: {datalake.agh.edu.pl/lake-client: "true"}}
+{{- end }}
 {{- if .Values.networkPolicies.enabled }}
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: default-deny-ingress
-  namespace: datalake-compute
-spec:
-  podSelector: {}
-  policyTypes: [Ingress]
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -17,12 +19,25 @@ metadata:
   name: trino
   namespace: datalake-compute
 spec:
-  podSelector: {}
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: trino}
   policyTypes: [Ingress]
   ingress:
-    # coordinator and (future) workers among themselves, and our workflows
     - from:
-        - podSelector: {}
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
+        # coordinator and (future) workers among themselves
+        - podSelector: {matchLabels: {app.kubernetes.io/name: trino}}
+        {{- include "datalake.np.workflows" . | nindent 8 }}
+        {{- include "datalake.np.helpers" . | nindent 8 }}
       ports: [{port: 8080, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: datalake-compute
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
 {{- end }}

@@ -141,3 +141,8 @@ lakekeeperDb:
 # (hack/tests/test_mlclient.py asserts both kind states stay off.)
 mlclient:
   enabled: false
+
+# kind's warehouse bootstrap runs beside MinIO, where the credentials are
+# (hack/lakekeeper-warehouse.sh).
+networkPolicies:
+  clientNamespaces: [datalake-storage, datalake-compute, datalake-orchestration, minio]

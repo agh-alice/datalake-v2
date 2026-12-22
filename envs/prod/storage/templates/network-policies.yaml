@@ -3,75 +3,76 @@ Who may connect to the databases and the Iceberg catalog. Nothing else in the
 cluster may: Lakekeeper runs without authentication (allow-all) and will hold
 the lake's S3 keys, so the network is what protects it.
 
+ONE policy per workload, holding everything that workload needs. A pod is cut
+off from whatever is not allowed yet the moment the first policy selects it, so
+rules for one workload spread over several objects mean an outage while they
+are applied one by one. The catch-all comes last (sync wave 1) for that reason.
+
 Written from the connections observed live (Cilium Hubble, 2026-12-22) plus the
-ones that only happen in bad moments: a new replica being cloned (CNPG's job
-pods carry `cnpg.io/cluster` too), a failover, a migration hook. Kubelet probes
-come from the node itself and are always allowed by Cilium. Ingress only: what
-these pods may reach is not restricted.
+ones that only happen in bad moments: a replica being cloned (CNPG's job pods
+carry `cnpg.io/cluster` too), a failover, a migration hook. The operator needs
+both 8000 and 5432 (CloudNativePG 1.30, docs/src/networking.md). Kubelet probes
+come from the node and are always allowed by Cilium. Ingress only; and
+`kubectl port-forward`/`exec` bypass this, they are governed by RBAC.
+
+Helper pods (runbooks, hack/) opt in with the label
+`datalake.agh.edu.pl/lake-client: "true"`, in the namespaces listed in
+`networkPolicies.clientNamespaces`.
 */}}
+{{- define "datalake.np.workflows" -}}
+- namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
+  podSelector: {matchExpressions: [{key: workflows.argoproj.io/workflow, operator: Exists}]}
+{{- end }}
+{{- define "datalake.np.helpers" -}}
+- namespaceSelector:
+    matchExpressions:
+      - {key: kubernetes.io/metadata.name, operator: In, values: {{ toJson .Values.networkPolicies.clientNamespaces }}}
+  podSelector: {matchLabels: {datalake.agh.edu.pl/lake-client: "true"}}
+{{- end }}
+{{- define "datalake.np.trino" -}}
+- namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-compute}}
+  podSelector: {matchLabels: {app.kubernetes.io/name: trino}}
+{{- end }}
+{{- define "datalake.np.prometheus" -}}
+- namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+  podSelector: {matchLabels: {app.kubernetes.io/name: prometheus}}
+{{- end }}
 {{- if .Values.networkPolicies.enabled }}
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: default-deny-ingress
-  namespace: datalake-storage
-spec:
-  podSelector: {}
-  policyTypes: [Ingress]
+{{- range $cluster := list .Values.landingDb.name .Values.lakekeeperDb.name }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: databases
+  name: {{ $cluster }}
   namespace: datalake-storage
 spec:
   podSelector:
-    matchExpressions: [{key: cnpg.io/cluster, operator: Exists}]
+    matchLabels: {cnpg.io/cluster: {{ $cluster }}}
   policyTypes: [Ingress]
   ingress:
-    # replication, cloning, instance-to-instance status
+    # its own instances: replication, cloning, status
     - from:
-        - podSelector:
-            matchExpressions: [{key: cnpg.io/cluster, operator: Exists}]
-      ports: [{port: 5432, protocol: TCP}, {port: 8000, protocol: TCP}]
-    # the CloudNativePG operator
-    - from:
+        - podSelector: {matchLabels: {cnpg.io/cluster: {{ $cluster }}}}
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cnpg-system}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: cloudnative-pg}}
       ports: [{port: 5432, protocol: TCP}, {port: 8000, protocol: TCP}]
     - from:
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+        {{- include "datalake.np.prometheus" $ | nindent 8 }}
       ports: [{port: 9187, protocol: TCP}]
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: landing-clients
-  namespace: datalake-storage
-spec:
-  podSelector:
-    matchLabels: {cnpg.io/cluster: {{ .Values.landingDb.name }}}
-  policyTypes: [Ingress]
-  ingress:
-    # Trino; ingest, retention and the MLClient collector
+    # clients
     - from:
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-compute}}
+        {{- if eq $cluster $.Values.landingDb.name }}
+        {{- include "datalake.np.trino" $ | nindent 8 }}
+        {{- include "datalake.np.workflows" $ | nindent 8 }}
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
-      ports: [{port: 5432, protocol: TCP}]
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: catalog-clients
-  namespace: datalake-storage
-spec:
-  podSelector:
-    matchLabels: {cnpg.io/cluster: {{ .Values.lakekeeperDb.name }}}
-  policyTypes: [Ingress]
-  ingress:
-    # Lakekeeper and its migration hook, both named `lakekeeper`
-    - from:
+          podSelector: {matchLabels: {app: mlclient}}
+        {{- include "datalake.np.helpers" $ | nindent 8 }}
+        {{- else }}
+        # Lakekeeper and its migration hook carry the same name label
         - podSelector: {matchLabels: {app.kubernetes.io/name: lakekeeper}}
+        {{- end }}
       ports: [{port: 5432, protocol: TCP}]
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -84,10 +85,22 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-compute}}
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
+        {{- include "datalake.np.trino" . | nindent 8 }}
+        {{- include "datalake.np.workflows" . | nindent 8 }}
+        {{- include "datalake.np.helpers" . | nindent 8 }}
       ports: [{port: 8181, protocol: TCP}]
     - from:
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+        {{- include "datalake.np.prometheus" . | nindent 8 }}
       ports: [{port: 9000, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: datalake-storage
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
 {{- end }}

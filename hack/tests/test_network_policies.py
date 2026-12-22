@@ -1,11 +1,13 @@
 """Who may connect to our pods, evaluated from the rendered NetworkPolicies.
 
-A small evaluator of the NetworkPolicy semantics used here (ingress only,
-matchLabels, `Exists`, numeric ports) answers "can X reach Y on port P", so the
-tests state access in plain terms and fail whether a rule is missing, too wide,
-or selects nothing because a label or cluster name changed. The same table was
-checked with real connections on kind, 2026-12-22, including re-cloning a
-destroyed replica with the policies on.
+A small evaluator of the NetworkPolicy semantics used here answers "can X reach
+Y on port P", so the tests state access in plain terms and fail whether a rule
+is missing, too wide, or selects nothing because a label or name changed. It
+refuses anything it does not model rather than guess. Pod labels are taken from
+the rendered workloads where the charts set them.
+
+The same table was checked with real connections on kind (its kindnet enforces
+policies), 2026-12-22, including re-cloning a destroyed replica.
 """
 
 from __future__ import annotations
@@ -14,69 +16,144 @@ import unittest
 
 import _render as r
 
-TIERS = ("storage", "compute", "orchestration")
-LANDING = {"cnpg.io/cluster": "landing", "cnpg.io/podRole": "instance"}
-CATALOG = {"cnpg.io/cluster": "catalog", "cnpg.io/podRole": "instance"}
-LAKEKEEPER = {"app.kubernetes.io/name": "lakekeeper"}
+ON = "prod+mlclient"
 S, C, O = "datalake-storage", "datalake-compute", "datalake-orchestration"
+HELPER = {"datalake.agh.edu.pl/lake-client": "true"}
+WORKFLOW = {"workflows.argoproj.io/workflow": "ingest-nightly-123"}  # set by Argo Workflows
+PROMETHEUS = {"app.kubernetes.io/name": "prometheus"}  # set by prometheus-operator
+OPERATOR = {"app.kubernetes.io/name": "cloudnative-pg"}
 
 
-def matches(selector: dict | None, labels: dict) -> bool:
-    selector = selector or {}
-    return all(labels.get(k) == v for k, v in (selector.get("matchLabels") or {}).items()) and all(
-        e["operator"] == "Exists" and e["key"] in labels for e in selector.get("matchExpressions") or []
-    )
+def pod_labels(tier: str, kind: str, name: str) -> dict:
+    (found,) = [d for d in r.of_kind(r.render_env(ON, tier), kind) if d["metadata"]["name"].startswith(name)]
+    return found["spec"]["template"]["metadata"]["labels"]
 
 
-def policies():
-    return [p for t in TIERS for p in r.of_kind(r.render_env("prod", t), "NetworkPolicy")]
+def instance_of(database: str) -> dict:
+    """What CloudNativePG puts on the pods of the cluster holding `database`."""
+    (found,) = [c for c in r.of_kind(r.render_env(ON, "storage"), "Cluster")
+                if c["spec"]["bootstrap"]["initdb"]["database"] == database]
+    return {"cnpg.io/cluster": found["metadata"]["name"]}
 
 
-def allowed(src_ns: str, src: dict, dst_ns: str, dst: dict, port: int) -> bool:
-    selecting = [p for p in policies() if p["metadata"]["namespace"] == dst_ns and matches(p["spec"]["podSelector"], dst)]
+def matches(selector: dict, labels: dict) -> bool:
+    unknown = set(selector) - {"matchLabels", "matchExpressions"}
+    assert not unknown, f"evaluator does not model {unknown}"
+    for e in selector.get("matchExpressions") or []:
+        assert e["operator"] in ("Exists", "In"), f"evaluator does not model {e}"
+        if e["key"] not in labels or (e["operator"] == "In" and labels[e["key"]] not in e["values"]):
+            return False
+    return all(labels.get(k) == v for k, v in (selector.get("matchLabels") or {}).items())
+
+
+def peer_matches(peer: dict, src_ns: str, src: dict, dst_ns: str) -> bool:
+    unknown = set(peer) - {"namespaceSelector", "podSelector"}
+    assert peer and not unknown, f"evaluator does not model {peer}"
+    in_ns = (matches(peer["namespaceSelector"], {"kubernetes.io/metadata.name": src_ns})
+             if "namespaceSelector" in peer else src_ns == dst_ns)
+    return in_ns and matches(peer.get("podSelector", {}), src)
+
+
+def allowed(policies: list[dict], src_ns: str, src: dict, dst_ns: str, dst: dict, port: int) -> bool:
+    selecting = [p["spec"] for p in policies
+                 if p["metadata"]["namespace"] == dst_ns and matches(p["spec"]["podSelector"], dst)]
     if not selecting:
         return True  # not isolated
-    for p in selecting:
-        for rule in p["spec"].get("ingress") or []:
-            if rule.get("ports") and port not in [x["port"] for x in rule["ports"]]:
+    for spec in selecting:
+        assert spec["policyTypes"] == ["Ingress"], spec
+        for rule in spec.get("ingress") or []:
+            if "ports" in rule and port not in [p["port"] for p in rule["ports"]]:
                 continue
-            for peer in rule.get("from") or [{}]:
-                ns_ok = (matches(peer["namespaceSelector"], {"kubernetes.io/metadata.name": src_ns})
-                         if "namespaceSelector" in peer else src_ns == dst_ns)
-                if ns_ok and matches(peer.get("podSelector"), src):
-                    return True
+            # No `from` means EVERYONE, inside and outside the cluster.
+            if not rule.get("from") or any(peer_matches(p, src_ns, src, dst_ns) for p in rule["from"]):
+                return True
     return False
 
 
 class NetworkPolicies(unittest.TestCase):
-    def test_every_tier_denies_by_default(self):
-        for ns in (S, C, O):
-            self.assertFalse(allowed("default", {}, ns, {"any": "pod"}, 1234), ns)
+    @classmethod
+    def setUpClass(cls):
+        cls.policies = [p for t in ("storage", "compute", "orchestration")
+                        for p in r.of_kind(r.render_env(ON, t), "NetworkPolicy")]
+        cls.landing, cls.catalog = instance_of("mon_data"), instance_of("lakekeeper")
+        cls.lakekeeper = pod_labels("storage", "Deployment", "lakekeeper")
+        cls.migration = pod_labels("storage", "Job", "lakekeeper-db-migration")
+        cls.trino = pod_labels("compute", "Deployment", "trino-coordinator")
+        (collector,) = [d for d in r.of_kind(r.render_env(ON, "orchestration"), "Deployment") if d["metadata"]["name"] == "mlclient"]
+        cls.collector = collector["spec"]["template"]["metadata"]["labels"]
+        cls.watch = pod_labels("orchestration", "Deployment", "mlclient-cert-exporter")
+
+    def can(self, *args) -> bool:
+        return allowed(self.policies, *args)
+
+    def services(self):
+        return ((S, self.landing, 5432), (S, self.catalog, 5432), (S, self.lakekeeper, 8181), (C, self.trino, 8080))
 
     def test_strangers_reach_nothing(self):
-        for ns, labels in (("default", {}), ("vc-someone", {"app": "x"}), ("argo-workflows", {})):
-            for dst_ns, dst, port in ((S, LANDING, 5432), (S, CATALOG, 5432), (S, LAKEKEEPER, 8181), (C, {}, 8080)):
-                self.assertFalse(allowed(ns, labels, dst_ns, dst, port), (ns, dst, port))
+        strangers = [("default", {}), ("vc-someone", {"app": "x"}), ("argo-workflows", {}), ("monitoring", {"app": "grafana"}),
+                     # a label alone is not enough outside our namespaces
+                     ("default", HELPER), ("default", WORKFLOW), ("default", self.trino), ("default", self.landing),
+                     # nor is the namespace alone
+                     (S, {}), (C, {}), (O, {}), (O, self.watch)]
+        for ns, labels in strangers:
+            for dst in self.services():
+                self.assertFalse(self.can(ns, labels, *dst), (ns, labels, dst))
+
+    def test_every_other_pod_is_closed(self):
+        for ns in (S, C, O):
+            self.assertFalse(self.can("default", {}, ns, {"some": "new-pod"}, 1234), ns)
 
     def test_what_has_to_work(self):
         for src_ns, src, dst_ns, dst, port, why in (
-            (C, {}, S, LANDING, 5432, "Trino reads landing"),
-            (O, {}, S, LANDING, 5432, "ingest, retention, the collector"),
-            (C, {}, S, LAKEKEEPER, 8181, "Trino reads the lake"),
-            (O, {}, S, LAKEKEEPER, 8181, "ingest writes the lake"),
-            (O, {}, C, {}, 8080, "maintenance and freshness go through Trino"),
-            (S, LAKEKEEPER, S, CATALOG, 5432, "Lakekeeper's own database"),
-            (S, LANDING, S, LANDING, 5432, "replication"),
-            (S, {"cnpg.io/cluster": "landing", "cnpg.io/jobRole": "join"}, S, LANDING, 5432, "cloning a new replica"),
-            (S, CATALOG, S, CATALOG, 8000, "instance status"),
-            ("cnpg-system", {}, S, LANDING, 8000, "the operator"),
-            ("monitoring", {}, S, CATALOG, 9187, "database metrics"),
+            (C, self.trino, S, self.landing, 5432, "Trino reads landing"),
+            (C, self.trino, S, self.lakekeeper, 8181, "Trino reads the lake"),
+            (C, self.trino, C, self.trino, 8080, "Trino workers"),
+            (O, WORKFLOW, S, self.landing, 5432, "ingest and retention"),
+            (O, WORKFLOW, S, self.lakekeeper, 8181, "ingest writes the lake"),
+            (O, WORKFLOW, C, self.trino, 8080, "maintenance and freshness"),
+            (O, self.collector, S, self.landing, 5432, "the collector writes landing"),
+            (S, self.lakekeeper, S, self.catalog, 5432, "Lakekeeper's own database"),
+            (S, self.migration, S, self.catalog, 5432, "Lakekeeper's migration hook"),
+            (S, self.landing, S, self.landing, 5432, "replication"),
+            (S, {**self.landing, "cnpg.io/jobRole": "join"}, S, self.landing, 5432, "cloning a new replica"),
+            (S, self.catalog, S, self.catalog, 8000, "instance status"),
+            ("cnpg-system", OPERATOR, S, self.landing, 8000, "the operator"),
+            ("cnpg-system", OPERATOR, S, self.catalog, 5432, "the operator"),
+            ("monitoring", PROMETHEUS, S, self.catalog, 9187, "database metrics"),
+            ("monitoring", PROMETHEUS, S, self.lakekeeper, 9000, "Lakekeeper metrics"),
+            ("monitoring", PROMETHEUS, O, self.watch, 9793, "certificate expiry"),
+            (O, HELPER, S, self.lakekeeper, 8181, "helper pods that opt in"),
         ):
-            self.assertTrue(allowed(src_ns, src, dst_ns, dst, port), why)
+            self.assertTrue(self.can(src_ns, src, dst_ns, dst, port), why)
 
-    def test_only_lakekeeper_reaches_the_catalog_database(self):
-        for ns in (C, O, "monitoring"):
-            self.assertFalse(allowed(ns, {}, S, CATALOG, 5432), ns)
+    def test_nobody_gets_more_than_they_need(self):
+        for src_ns, src, dst_ns, dst, port, why in (
+            (S, self.landing, S, self.catalog, 5432, "the two databases are separate"),
+            (S, self.catalog, S, self.landing, 8000, "the two databases are separate"),
+            (C, self.trino, S, self.catalog, 5432, "only Lakekeeper uses the catalog database"),
+            (O, WORKFLOW, S, self.catalog, 5432, "only Lakekeeper uses the catalog database"),
+            (O, HELPER, S, self.catalog, 5432, "only Lakekeeper uses the catalog database"),
+            (O, self.collector, S, self.lakekeeper, 8181, "the collector has no business in the lake"),
+            (O, self.collector, C, self.trino, 8080, "the collector has no business in Trino"),
+            ("monitoring", PROMETHEUS, S, self.landing, 5432, "metrics only"),
+        ):
+            self.assertFalse(self.can(src_ns, src, dst_ns, dst, port), why)
+
+    def test_each_workload_gets_all_its_rules_at_once(self):
+        """Rules of one workload spread over several policies would cut it off
+        while they are applied one after the other."""
+        for ns, labels, _ in self.services():
+            names = [p["metadata"]["name"] for p in self.policies if p["metadata"]["namespace"] == ns
+                     and p["spec"]["podSelector"] and matches(p["spec"]["podSelector"], labels)]
+            self.assertEqual(len(names), 1, names)
+        for p in self.policies:
+            if not p["spec"]["podSelector"]:
+                self.assertEqual(p["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"], "1")
+
+    def test_a_rule_without_a_source_is_caught(self):
+        """The evaluator itself: omitting `from` opens the port to everyone."""
+        spec = {"podSelector": {}, "policyTypes": ["Ingress"], "ingress": [{"ports": [{"port": 5432}]}]}
+        self.assertTrue(allowed([{"metadata": {"namespace": S}, "spec": spec}], "default", {}, S, {}, 5432))
 
 
 if __name__ == "__main__":
