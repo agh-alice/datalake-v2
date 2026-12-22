@@ -364,7 +364,7 @@ fi
 # endpoints, DNS names updated to the three-tier namespaces (Plan 5 Task
 # 1). Plan 5 Task 3 moved this Secret onto a real ExternalSecret
 # (namespace `datalake-orchestration`, envs/prod/orchestration/templates/
-# external-secrets.yaml) resolving 10 named properties off a remote Secret
+# external-secrets.yaml) resolving 9 named properties off a remote Secret
 # `ingest-env` in eso-secret-source -- created here instead of directly in
 # the target namespace.
 #
@@ -399,7 +399,6 @@ else
     --from-literal=S3_REGION="local-01" \
     --from-literal=LAKEKEEPER_URI="http://lakekeeper.datalake-storage.svc:8181" \
     --from-literal=LAKEKEEPER_WAREHOUSE="default" \
-    --from-literal=RETENTION_DAYS="14" \
     --from-literal=TRINO_URI="http://trino.datalake-compute.svc:8080"
   echo "ingest-env remote secret created"
 fi

@@ -79,6 +79,7 @@ spec:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            - {name: RETENTION_DAYS, value: {{ .Values.ingest.retentionDays | quote }}}
           args: ["run-nightly"]
           resources:
             {{- toYaml .Values.ingest.resources.nightly | nindent 12 }}
@@ -89,6 +90,7 @@ spec:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            - {name: RETENTION_DAYS, value: {{ .Values.ingest.retentionDays | quote }}}
           args: ["run-retention"]
           resources:
             {{- toYaml .Values.ingest.resources.retention | nindent 12 }}

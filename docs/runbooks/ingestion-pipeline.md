@@ -120,7 +120,7 @@ Optional, with defaults:
 |---|---|---|
 | `TRINO_URI` | none -- required, but checked per-command rather than at pipeline startup (final review R1; NOT in `pipeline.py`'s `_REQUIRED_ENV_VARS`) | `maintenance.py`'s `run_trino()`/`run_freshness_check()` (`run-trino-maintenance`, `check-freshness`) and `views.py`'s `run()` (`apply-views`) -- each raises its own `SystemExit: required env var TRINO_URI is not set` the first time it needs a `TrinoClient`, since those three commands are the only ones that talk to Trino; `run-nightly`/`run-retention`/`run-maintenance` never touch it. |
 | `S3_REGION` | `local-01` | `pipeline.py`, `retention.py` (any non-empty string satisfies the S3 SDK; MinIO ignores it) |
-| `RETENTION_DAYS` | `14` (owner decision 2026-07-12) | `retention.py` |
+| `RETENTION_DAYS` | `14` (owner decision 2026-07-12) | `retention.py`, and `run-nightly` for the rows it reads again. The CronWorkflow sets it from `ingest.retentionDays`. |
 | `SITESONAR_URL` | `http://alimonitor.cern.ch/download/kalana/` | `sitesonar.py` |
 | `SITESONAR_LIMIT` | unset (no limit) | `sitesonar.py`'s `_resolve_limit()`: the newest files one `run-sitesonar` fetches, like its `--limit` option, which wins if both are given. The CronWorkflow always sets it, from `ingest.sitesonarLimit` (7 in production, 5 on kind). Unlimited, a first run fetches five years: 1,903 files, about 300 GB unpacked (2026-12-22). Files older than the newest one fetched are never fetched later. |
 | `MAINTENANCE_OLDER_THAN_DAYS` | `7` | `maintenance.py` (snapshot-expiry cutoff, distinct from `RETENTION_DAYS`) |

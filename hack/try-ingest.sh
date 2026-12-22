@@ -36,6 +36,7 @@ done
 [ "$#" -gt 0 ] || usage
 
 image="$(yq -r .images.ingest envs/prod/orchestration/values.yaml)"
+retention="$(yq -r .ingest.retentionDays envs/prod/orchestration/values.yaml)"
 name="try-ingest-$(date +%H%M%S)"
 run='import sys, alice_ingest.pipeline as p; sys.exit(p.main(sys.argv[1:]))'
 quote() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
@@ -72,6 +73,7 @@ spec:
         - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
         - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
         - {name: APPLY_VIEWS_ALLOW_UNSEEN, value: "true"}
+        - {name: RETENTION_DAYS, value: "$retention"}
 $extra
       resources: {requests: {cpu: "1", memory: 2Gi}, limits: {memory: 4Gi}}
       volumeMounts: [{name: source, mountPath: /checkout/alice_ingest}]

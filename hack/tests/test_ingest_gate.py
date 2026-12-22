@@ -60,6 +60,24 @@ class IngestGate(unittest.TestCase):
                             self.assertLessEqual(int(limit), 30, env)
                             self.assertIs(workflow["spec"]["suspend"], env == "prod", "values.yaml says why")
 
+    def test_the_retention_in_git_is_the_one_that_counts(self):
+        """Until 2026-12-22 it came from a hand-made Secret, and the value in Git did nothing."""
+        for step in ("run-nightly", "run-retention"):
+            docs = r.render("orchestration", ("values.yaml",), ("ingest.retentionDays=7",))
+            nightly = next(d for d in r.of_kind(docs, "CronWorkflow") if d["metadata"]["name"] == "ingest-nightly")
+            container = next(t["container"] for t in nightly["spec"]["workflowSpec"]["templates"] if t["name"] == step)
+            self.assertIn({"name": "RETENTION_DAYS", "value": "7"}, container["env"])
+
+    def test_external_secrets_state_the_servers_defaults(self):
+        """Otherwise Argo CD sees a difference for ever, and tries to correct it."""
+        for tier in ("storage", "compute", "orchestration"):
+            for secret in r.of_kind(r.render_env("prod", tier), "ExternalSecret"):
+                name = secret["metadata"]["name"]
+                self.assertEqual(secret["spec"]["target"].get("creationPolicy"), "Owner", name)
+                for entry in secret["spec"]["data"]:
+                    given = {k: entry["remoteRef"].get(k) for k in ("conversionStrategy", "decodingStrategy", "metadataPolicy")}
+                    self.assertEqual(given, {"conversionStrategy": "Default", "decodingStrategy": "None", "metadataPolicy": "None"}, name)
+
     def test_the_gate_is_one_value(self):
         vals = r.values_of("orchestration", ["values.yaml"])
         self.assertIs(vals["ingest"]["enabled"], True)
