@@ -67,9 +67,9 @@ spec:
               template: check-freshness
               dependencies: [run-retention]
             # Last, so that a broken contract cannot hold up anything else. Every
-            # night, because the views serve NULL for a JDL field until the first
-            # run after its column has appeared (alice_ingest/views.py, "First
-            # use"). A contract that is really broken fails the Workflow.
+            # night, so that a broken contract is noticed (it fails the Workflow),
+            # and because during the first weeks columns are still appearing
+            # (values.yaml, `ingest.allowUnseenFields`).
             - name: apply-views
               template: apply-views
               dependencies: [check-freshness]
@@ -106,8 +106,10 @@ spec:
           image: {{ .Values.images.ingest }}
           envFrom:
             - secretRef: {name: ingest-env}
+          {{- if .Values.ingest.allowUnseenFields }}
           env:
             - {name: APPLY_VIEWS_ALLOW_UNSEEN, value: "true"}
+          {{- end }}
           args: ["apply-views"]
           # A handful of statements sent to Trino, like check-freshness.
           resources:

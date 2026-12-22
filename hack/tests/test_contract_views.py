@@ -3,7 +3,8 @@ views.py, "First use"): what the first nightly on an empty lake runs.
 
 Here and not in ingest/tests because the nightly workflow that sets the variable
 is a chart template: `Nightly` below ties the two together. The behaviour without
-the variable is covered by ingest/tests/test_views.py and has not changed.
+the variable is covered by ingest/tests/test_views.py; new there is only that type
+variants are refused, tested here.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import re
 import sys
 import types
 import unittest
@@ -27,11 +29,19 @@ JDLS = "mon_jdls_parsed"
 
 
 class FakeTrino:
-    def __init__(self, tables):
+    def __init__(self, tables, in_place=None):
         self.tables = tables
+        self.in_place = in_place or {}
         self.created: dict[str, str] = {}
+        self.schema = False
 
     def run(self, sql, poll_interval=1.0):
+        if sql == "CREATE SCHEMA IF NOT EXISTS lake.contract":
+            self.schema = True
+        if "information_schema.views" in sql:
+            if not self.schema:
+                raise views.TrinoQueryError("Namespace with name 'contract' does not exist")
+            return [[name, stored(ddl)] for name, ddl in self.in_place.items()]
         if sql.startswith("SHOW COLUMNS FROM "):
             table = sql.rsplit(".", 1)[1]
             if table not in self.tables:
@@ -42,6 +52,13 @@ class FakeTrino:
         return []
 
 
+def stored(ddl):
+    """What Trino 480 gives back of a view: its SELECT, reformatted, without
+    comments (seen on a real one, 2026-12-22)."""
+    select = re.sub(r" -- .*", "", ddl.split(" AS\n", 1)[1])
+    return re.sub(r"(\"\S+\"|VARCHAR\)) AS (\"\S+\")", r"\1 \2", select)
+
+
 def everything():
     return {
         table: [c for c in spec.columns.values() if c is not None] + list(spec.passthrough)
@@ -50,8 +67,8 @@ def everything():
 
 
 class AllowUnseen(unittest.TestCase):
-    def apply(self, tables, strict=False, value="true"):
-        trino = FakeTrino(tables)
+    def apply(self, tables, strict=False, value="true", in_place=None):
+        trino = FakeTrino(tables, in_place)
         out = io.StringIO()
         original = views.TrinoClient
         views.TrinoClient = lambda base_uri: trino
@@ -87,6 +104,8 @@ class AllowUnseen(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("jdl__nkeep", created[JDLS])
         self.assertNotIn("serves NULL", out)
+        self.assertIn("is without 1 column(s) outside the contract that no job has had yet: [jdl__nkeep]", out)
+        self.assertEqual(self.apply(self.without("jdl__nkeep"), strict=True)[0], 2)
 
     def test_the_column_is_used_as_soon_as_it_exists(self):
         self.assertIn("NULL AS VARCHAR) AS \"JobTag\"", self.apply(self.without("jdl__job_tag"))[1][JDLS])
@@ -99,8 +118,38 @@ class AllowUnseen(unittest.TestCase):
     def test_without_unseen_fields_strict_passes(self):
         self.assertEqual(self.apply(everything(), strict=True)[0], 0)
 
-    def assert_broken(self, tables, table, reason):
-        code, created, out = self.apply(tables)
+    def test_what_the_view_serves_never_becomes_null_or_disappears(self):
+        _, first_night, _ = self.apply(self.without("jdl__job_tag", "jdl__price", "jdl__nkeep"))
+        # The second night: a tag has come, a price still not. Nothing is broken.
+        code, second_night, out = self.apply(self.without("jdl__price", "jdl__nkeep"), in_place=first_night)
+        self.assertEqual(code, 0, out)
+        self.assertIn('"jdl__job_tag" AS "JobTag"', second_night[JDLS])
+        # The third: the parser loses the tag again. "Not seen yet" is not true.
+        self.assert_broken(
+            self.without("jdl__job_tag", "jdl__price"), JDLS, "jdl__job_tag is missing, and the view in place serves it",
+            in_place=second_night,
+        )
+        # The same for a column outside the contract.
+        _, complete, _ = self.apply(everything())
+        self.assert_broken(self.without("jdl__nkeep"), JDLS, "jdl__nkeep is missing, and the view in place", complete)
+
+    def test_a_similar_name_in_the_view_is_not_the_column(self):
+        # jdl__lpm_pass and jdl__lpm_pass_name are both real.
+        _, in_place, _ = self.apply(self.without("jdl__lpm_pass"))
+        self.assertIn("jdl__lpm_pass_name", in_place[JDLS])
+        self.assertEqual(self.apply(self.without("jdl__lpm_pass"), in_place=in_place)[0], 0)
+
+    def test_a_type_variant_is_broken_in_every_mode(self):
+        for table, column in ((JDLS, "jdl__ttl__v_bigint"), (JDLS, "jdl__nkeep__v_text"), ("trace", "walltime__v_double")):
+            tables = everything()
+            tables[table].append(column)
+            self.assert_broken(tables, table, f"{column} holds values of another type")
+            code, created, out = self.apply(tables, value="")
+            self.assertEqual((code, created), (2, {}), "without the variable no view is touched at all")
+            self.assertIn(f"contract broken: lake.alice.{table}.{column}", out)
+
+    def assert_broken(self, tables, table, reason, in_place=None):
+        code, created, out = self.apply(tables, in_place=in_place)
         self.assertEqual(code, 2)
         self.assertEqual(set(created), set(views.TABLE_SPECS) - {table}, "the other views must still be applied")
         self.assertIn(f"lake.contract.{table} NOT applied, contract broken: ", out)
@@ -145,16 +194,26 @@ class AllowUnseen(unittest.TestCase):
 
 
 class Nightly(unittest.TestCase):
-    def test_the_nightly_applies_the_views_last_and_tolerates_unseen_fields(self):
-        docs = r.render_env("kind", "orchestration")  # the one state with the ingest on
+    def test_the_nightly_applies_the_views_last(self):
+        container = self.container()
+        self.assertEqual(container["args"], ["apply-views"])
+
+    def test_unseen_fields_are_tolerated_only_when_said(self):
+        self.assertIs(r.values_of("orchestration", ["values.yaml"])["ingest"]["allowUnseenFields"], False)
+        self.assertNotIn("env", self.container())
+        self.assertEqual(
+            self.container("ingest.allowUnseenFields=true")["env"], [{"name": views.ALLOW_UNSEEN_ENV, "value": "true"}]
+        )
+
+    def container(self, *sets):
+        # kind is the one state with the ingest on.
+        docs = r.render("orchestration", tuple(r.ENVIRONMENTS["kind"]["orchestration"]), sets)
         (nightly,) = [d for d in r.of_kind(docs, "CronWorkflow") if d["metadata"]["name"] == "ingest-nightly"]
         templates = {t["name"]: t for t in nightly["spec"]["workflowSpec"]["templates"]}
         tasks = templates["main"]["dag"]["tasks"]
         self.assertEqual(tasks[-1], {"name": "apply-views", "template": "apply-views", "dependencies": ["check-freshness"]})
         self.assertNotIn("apply-views", [d for t in tasks for d in t.get("dependencies", [])])
-        container = templates["apply-views"]["container"]
-        self.assertEqual(container["args"], ["apply-views"])
-        self.assertEqual(container["env"], [{"name": views.ALLOW_UNSEEN_ENV, "value": "true"}])
+        return templates["apply-views"]["container"]
 
 
 if __name__ == "__main__":
