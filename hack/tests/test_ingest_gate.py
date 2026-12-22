@@ -1,9 +1,8 @@
 """The ingest CronWorkflows and the `ingest-env` ExternalSecret are gated by
-ONE value, `ingest.enabled` (envs/prod/orchestration/values.yaml). Off in
-production until Cyfronet S3 exists (nothing the pipeline writes to can be
-provided before that, so a synced CronWorkflow would just fail every night
-and an `ingest-env` ExternalSecret with no remote secret would sit red);
-on in kind, where MinIO stands in. `lake` catalog: only ever present in the
+ONE value, `ingest.enabled` (envs/prod/orchestration/values.yaml). On in
+production since 2026-12-22 (docs/runbooks/bootstrap-cyfronet.md, 8.7); on in
+kind, where MinIO stands in for S3, and off in kind without it, whatever
+production says. `lake` catalog: only ever present in the
 kind (MinIO) state and the prod+lake (G2) state.
 """
 
@@ -21,24 +20,24 @@ def names(docs, kind):
 
 
 class IngestGate(unittest.TestCase):
-    def test_prod_has_no_ingest_workloads(self):
+    def test_prod_has_all_three_cronworkflows_and_the_secret(self):
         docs = r.render_env("prod", "orchestration")
-        self.assertEqual(names(docs, "CronWorkflow") & CRON_NAMES, set())
-        self.assertNotIn("ingest-env", names(docs, "ExternalSecret"))
+        self.assertEqual(names(docs, "CronWorkflow"), CRON_NAMES, "these three and nothing else")
+        self.assertIn("ingest-env", names(docs, "ExternalSecret"))
 
-    def test_prod_has_no_ingest_dependent_leftovers(self):
-        # nothing renders that exists only to serve the ingest workflows'
-        # missing secret; the generic workflow alerts and the pipeline-runner
-        # RBAC stay (they are harmless and the RBAC is shared).
-        docs = r.render_env("prod", "orchestration")
-        self.assertEqual(names(docs, "CronWorkflow"), set(), "prod runs no CronWorkflow at all until S3 exists")
+    def test_switched_off_leaves_nothing_behind(self):
+        # An `ingest-env` ExternalSecret alone would sit red without its remote
+        # Secret. The workflow alerts and the pipeline-runner RBAC stay.
+        docs = r.render("orchestration", ("values.yaml",), ("ingest.enabled=false",))
+        self.assertEqual(names(docs, "CronWorkflow"), set())
+        self.assertNotIn("ingest-env", names(docs, "ExternalSecret"))
 
     def test_kind_has_all_three_cronworkflows_and_the_secret(self):
         docs = r.render_env("kind", "orchestration")
         self.assertEqual(names(docs, "CronWorkflow") & CRON_NAMES, CRON_NAMES)
         self.assertIn("ingest-env", names(docs, "ExternalSecret"))
 
-    def test_kind_no_s3_matches_prod_for_ingest(self):
+    def test_kind_without_s3_does_not_follow_production(self):
         docs = r.render_env("kind-no-s3", "orchestration")
         self.assertEqual(names(docs, "CronWorkflow") & CRON_NAMES, set())
         self.assertNotIn("ingest-env", names(docs, "ExternalSecret"))
@@ -48,7 +47,7 @@ class IngestGate(unittest.TestCase):
 
     def test_the_gate_is_one_value(self):
         vals = r.values_of("orchestration", ["values.yaml"])
-        self.assertIs(vals["ingest"]["enabled"], False)
+        self.assertIs(vals["ingest"]["enabled"], True)
         kind = r.values_of("orchestration", r.ENVIRONMENTS["kind"]["orchestration"])
         self.assertIs(kind["ingest"]["enabled"], True)
         no_s3 = r.values_of("orchestration", r.ENVIRONMENTS["kind-no-s3"]["orchestration"])

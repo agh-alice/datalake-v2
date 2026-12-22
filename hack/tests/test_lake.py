@@ -141,8 +141,8 @@ class On(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "global.lake.bucket is empty"):
             on("global.lake.bucket=")
 
-    def test_the_ingest_stays_off(self):
-        docs = r.render_env(ON, "orchestration")
+    def test_the_ingest_has_its_own_gate(self):
+        docs = r.render("orchestration", ("values.yaml",), ("ingest.enabled=false",))
         self.assertEqual(r.of_kind(docs, "CronWorkflow"), [])
         self.assertNotIn("ingest-env", secret_sources(docs))
 

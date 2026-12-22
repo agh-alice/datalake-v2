@@ -189,18 +189,10 @@ images:
 # field exists so the intended value is visible in Git even though the
 # actual runtime value is set out-of-band.
 ingest:
-  # THE gate for everything that needs object storage: the three ingest
-  # CronWorkflows (templates/ingest-cronworkflows.yaml) and the `ingest-env`
-  # ExternalSecret (templates/external-secrets.yaml). OFF in production until
-  # Cyfronet S3 exists (plan gate G2): the pipeline's destination is an
-  # Iceberg warehouse on S3, so nothing it runs can succeed before that, and
-  # a synced-but-failing CronWorkflow plus an ExternalSecret with no remote
-  # secret behind it are exactly the red, noisy Applications that train
-  # people to ignore red. values-kind.yaml turns it on (MinIO stands in for
-  # S3 there); values-kind-no-s3.yaml turns it back off for the kind mode
-  # that runs without MinIO, so that mode renders exactly what production
-  # renders. NOT part of switching the lake on: what has to be true first, and
-  # the steps, are in docs/runbooks/bootstrap-cyfronet.md, section 8.
+  # The gate for everything the pipeline runs: three CronWorkflows and the
+  # `ingest-env` ExternalSecret. On in production since 2026-12-22; what has to be
+  # true first, on a new installation, is in docs/runbooks/bootstrap-cyfronet.md,
+  # section 8.7. kind decides for itself (values-kind.yaml, values-kind-s3.yaml).
   #
   # allowUnseenFields: for the first weeks on an empty lake, when most rare JDL
   # fields have no column yet. The nightly then creates the consumer's views anyway,
@@ -210,13 +202,13 @@ ingest:
   #
   # Alerts: the staleness alerts that select these CronWorkflows by name
   # (IcebergIngestStale, SiteSonarStale, IcebergMaintenanceStale in
-  # templates/datalake-alerts.yaml) stay rendered while this is off: their
+  # templates/datalake-alerts.yaml) are rendered also while this is off: their
   # `increase(argo_workflows_cronworkflows_triggered_total{name=...}) == 0`
   # selects a series that does not exist yet, so they evaluate to an empty
   # vector and cannot fire. They start meaning something the moment the
   # CronWorkflows exist.
-  enabled: false
-  allowUnseenFields: false
+  enabled: true
+  allowUnseenFields: true
   # Independent-review finding (2026-08-07): base default empty string --
   # `{{- if .Values.ingest.sitesonarLimit }}` in templates/
   # external-secrets.yaml only renders the SITESONAR_LIMIT data: entry when

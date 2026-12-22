@@ -52,7 +52,13 @@ echoReceiver:
 # ExternalSecret is unchanged; hack/kind-up.sh provisions the matching
 # remote-secret literal so kind's ESO sync actually has SITESONAR_LIMIT to
 # resolve.
+#
+# `enabled` and `allowUnseenFields` are stated, so that production's values do
+# not decide them here: without MinIO there is nothing to write to
+# (values-kind-s3.yaml switches it on), and kind's fixture has every field.
 ingest:
+  enabled: false
+  allowUnseenFields: false
   sitesonarLimit: "5"
   schedules:
     nightly: "0 */6 * * *"

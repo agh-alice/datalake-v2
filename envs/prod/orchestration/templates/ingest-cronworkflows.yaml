@@ -11,9 +11,8 @@
 # Plan 5 Task 1: retargeted from the old umbrella chart's `argo-workflows`
 # namespace to `datalake-orchestration` (Plan 5's orchestration tier).
 #
-# The whole file is gated by `.Values.ingest.enabled` (values.yaml): off in
-# production until S3 exists, on in kind. One value gates all three
-# CronWorkflows here and the `ingest-env` ExternalSecret they consume.
+# The whole file is gated by `.Values.ingest.enabled` (values.yaml). One value
+# gates all three CronWorkflows here and the `ingest-env` ExternalSecret they consume.
 {{- /* botocore adds checksum headers and trailers that S3 servers other than AWS may
 reject. hack/lake-warehouse.sh checks the warehouse with the same two settings. */}}
 {{- define "datalake.ingest.s3Env" -}}

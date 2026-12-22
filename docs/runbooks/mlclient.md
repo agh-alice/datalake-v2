@@ -305,8 +305,8 @@ Consequences to know:
   an existing one stays, with the old password, matching nothing. Anything that
   builds a connection string from `landing-app` (the `PG_URL` recipe in
   `ingestion-pipeline.md` §2 and `bootstrap-cyfronet.md` §3a) must use the
-  password of `landing-mon-user` instead. The ingest pipeline is off (no S3), so
-  nothing breaks today.
+  password of `landing-mon-user` instead. The remote Secret `ingest-env` holds it
+  inside `PG_URL`: change both together, or the nightly cannot log in.
 - The managed role also pins `mon_user`'s attributes: a manual `ALTER ROLE
   mon_user NOLOGIN` is reverted.
 - Anything that connects as `mon_user` with the old password stops working at the
