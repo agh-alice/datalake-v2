@@ -75,7 +75,22 @@ kubectl -n argocd label secret datalake-v2-repo-write argocd.argoproj.io/secret-
 # (CloudNativePG, External Secrets, Argo Workflows, Dex, kube-prometheus-
 # stack) + MinIO, all moved to environments/kind/{project.yaml,infra/}.
 kubectl apply -f environments/kind/project.yaml
-kubectl apply -f environments/kind/infra/
+# Every file in infra/ is an Argo CD Application (no CRD dependency) EXCEPT
+# cluster-secret-store.yaml: a ClusterSecretStore needs the external-secrets
+# CRD *and* its validating webhook, both of which only exist once the
+# external-secrets Application has synced and is Healthy -- which is exactly
+# what the guarded wait + apply further down does (that file's own header
+# says "NOT applied by an ArgoCD Application ... hack/kind-up.sh applies this
+# manifest directly with kubectl, after polling for the CRD"). A directory-wide
+# `kubectl apply -f environments/kind/infra/` also tried it here, on a cold
+# cluster, and aborted the whole script (set -e) with either `no matches for
+# kind "ClusterSecretStore"` (CRD absent, fresh cluster) or `failed calling
+# webhook ... connection refused` (CRD present, ESO pods still pulling).
+# Found by the 2026-12-22 clean-room rebuild (kind-revival-2026-12).
+for f in environments/kind/infra/*.yaml; do
+  [ "$(basename "$f")" = cluster-secret-store.yaml ] && continue
+  kubectl apply -f "$f"
+done
 
 # The three tenant namespaces -- platform-owned in prod (created with the
 # platform's own labels before this repo's Applications ever sync); kind
