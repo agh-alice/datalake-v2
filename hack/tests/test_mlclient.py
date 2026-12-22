@@ -175,7 +175,9 @@ class Collector(unittest.TestCase):
         (init,) = deployment()["spec"]["template"]["spec"]["initContainers"]
         sql = " ".join(init["args"])
         self.assertIn("CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)", sql)
-        self.assertIn("CREATE INDEX IF NOT EXISTS mon_jdls_job_id_idx ON mon_jdls (job_id)", sql)
+        self.assertIn("IS NULL THEN CREATE INDEX mon_jdls_job_id_idx ON mon_jdls (job_id)", sql)
+        self.assertNotIn("CREATE INDEX IF NOT EXISTS", sql, "takes a lock on the table even when the index is there")
+        self.assertNotIn("$", sql, "Kubernetes expands $ in args")
         self.assertNotIn("last_update", sql, "indexing job_info.last_update would disable HOT updates on the ~530/s upsert path")
         e = env_of(init)
         collector = env_of(container(deployment()))
@@ -228,7 +230,8 @@ class Collector(unittest.TestCase):
     def test_resources_fit_the_heap_and_a_worker_node(self):
         c = container(deployment())
         heap = r.k8s_bytes(re.search(r"-Xmx(\d+)G", c["command"][2]).group(1) + "Gi")
-        self.assertEqual(c["resources"]["limits"], {"cpu": "16", "memory": "26Gi"})  # gen-1's, live
+        self.assertEqual(c["resources"]["limits"]["memory"], "26Gi")  # gen-1's, live
+        self.assertLess(int(c["resources"]["limits"]["cpu"]), WORKER_ALLOCATABLE_CPU, "must not be able to take a whole node")
         self.assertGreater(r.k8s_bytes(c["resources"]["limits"]["memory"]), heap * 1.25, "no room beside the Java heap")
         self.assertGreaterEqual(r.k8s_bytes(c["resources"]["requests"]["memory"]), heap)
         cpu = float(c["resources"]["requests"]["cpu"])

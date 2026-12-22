@@ -1,4 +1,4 @@
-# promtool unit tests for LandingWritesStalled (run by hack/tests/test_alert_rules.py
+# promtool unit tests for LandingWritesStalled and LandingFetchesStalled (run by hack/tests/test_alert_rules.py
 # against the production render). landing-1 is the primary, landing-2 a replica,
 # whose counters do not move.
 rule_files: [rules.yaml]
@@ -50,3 +50,27 @@ tests:
         alertname: LandingWritesStalled
         exp_alerts:
           - exp_labels: {severity: critical, cluster: landing, namespace: datalake-storage, job: datalake-storage/landing, datname: mon_data}
+  - name: jdls-stop-while-events-go-on
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_pg_stat_database_tup_updated{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1"}', values: '0+31800x160'}
+      - {series: 'cnpg_pg_stat_database_tup_inserted{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1"}', values: '0+600x160'}
+      - {series: 'cnpg_landing_tables_n_tup_ins{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1",relname="mon_jdls"}', values: '0+200x60 12000x100'}
+      - {series: 'cnpg_landing_tables_n_tup_ins{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1",relname="trace"}', values: '0+200x160'}
+      - {series: 'cnpg_landing_tables_n_tup_ins{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1",relname="job_info"}', values: '0x160'}
+    alert_rule_test:
+      - {eval_time: 60m, alertname: LandingFetchesStalled, exp_alerts: []}
+      - {eval_time: 150m, alertname: LandingWritesStalled, exp_alerts: []}
+      - eval_time: 150m
+        alertname: LandingFetchesStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, cluster: landing, namespace: datalake-storage, job: datalake-storage/landing, relname: mon_jdls}
+  - name: per-table-metric-missing-fires
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_pg_stat_database_tup_updated{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1"}', values: '0+31800x60'}
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: LandingFetchesStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, cluster: landing, namespace: datalake-storage, job: datalake-storage/landing, relname: mon_jdls}

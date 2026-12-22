@@ -18,7 +18,10 @@ its bootstrap password.
 The grid certificate is the one gen-1 runs with now (renewed: the owner reports
 CERN CA 2, valid until 17 January 2028; check it, section 4). Everything below is
 how it was turned on, how to know it works, and how the owner is warned a month
-before that certificate lapses. `LandingWritesStalled` fires when it stops writing.
+before that certificate lapses. `LandingWritesStalled` fires when it stops writing, `LandingFetchesStalled` when
+only the job details (JDLs, traces) stop. After changing a source secret
+(certificate or password), wait for both ExternalSecrets to refresh (1h), then
+restart the collector: it reads them only at start.
 
 ## 1. What is in Git
 

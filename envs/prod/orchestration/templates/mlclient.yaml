@@ -12,7 +12,7 @@ command line (16 GiB heap). The image's source is not in that repository
 either (no commit 66ff27d), so read behaviour from the image, not the repo.
 
 Identical to the live Deployment: image (66ff27d, pinned by digest), command
-line, SITES, APMON_CONFIG, limits, one replica, strategy Recreate, certificate
+line, SITES, APMON_CONFIG, memory limit, one replica, strategy Recreate, certificate
 Secret at /root/certs, root user (it writes /root/.globus).
 
 Different, on purpose:
@@ -65,7 +65,9 @@ spec:
           command: ["psql", "--no-psqlrc", "--set=ON_ERROR_STOP=1"]
           args:
             - --command=CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)
-            - --command=CREATE INDEX IF NOT EXISTS mon_jdls_job_id_idx ON mon_jdls (job_id)
+            # Not CREATE INDEX IF NOT EXISTS: that locks the table against writers
+            # before it looks whether there is anything to do, on every restart.
+            - --command=DO 'BEGIN IF to_regclass(''mon_jdls_job_id_idx'') IS NULL THEN CREATE INDEX mon_jdls_job_id_idx ON mon_jdls (job_id); END IF; END'
           env:
             - name: PGHOST
               value: {{ printf "%s-rw.datalake-storage.svc" .Values.landingDbCluster | quote }}
