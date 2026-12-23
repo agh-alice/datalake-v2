@@ -100,9 +100,9 @@ namespaces.
   2021 (1,903 files, about 300 GB unpacked) has to be loaded in portions, if it is needed.
 - `ingest.allowUnseenFields` is on while rare JDL fields have not appeared yet. Off again
   when the nightly's log names none (`bootstrap-cyfronet.md`, 8.7).
-- **Details lag behind.** The collector fetches 5 to 6 job descriptions a second, and more
-  jobs than that appear. On the first evening, jobs that had ended five hours before had
-  theirs, the newest almost none, and the queue was growing. What that does to the training
+- **Details lag behind, and more every hour.** The collector fetches 5 to 6 job descriptions a
+  second, and more jobs than that appear. Jobs got theirs after five hours on the first
+  evening and after nine hours the following night. What that does to the training
   data has not been looked at. More collectors: `docs/capacity/`, and ask CERN first.
 - A job that is DONE, removed by retention and then resubmitted keeps DONE.
 - Memory at larger volumes: a review expects `lake.replace_rows` and `lake.Reader` to need
