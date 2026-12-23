@@ -108,6 +108,14 @@ final class Units {
         check(!Pulse.allTurn(), "not noticed after eleven minutes");
     }
 
+    static void aThreadThatHangsFromTheBeginningIsNoticed(Path dir) throws Exception {
+        Fetcher.start("hangs", () -> Thread.sleep(3_600_000));
+        Pulse.sleep(8_000_000_000L);
+        check(Pulse.allTurn(), "too early");
+        Pulse.sleep(3_000_000_000L);
+        check(!Pulse.allTurn(), "not noticed after eleven minutes");
+    }
+
     private static void window(Brake brake, int answers, double seconds, int failures) throws Exception {
         for (int i = 1; i < answers; i++) queue(brake, seconds);
         for (int i = 0; i < failures; i++) brake.failed();
@@ -201,6 +209,19 @@ final class Units {
         work.found(jdl, System.nanoTime(), rows());
         work.lineUp();
         check(work.summary().isEmpty() && work.next() == null, "forgotten once it is not missing any more");
+    }
+
+    static void whatIsNotWrittenIsAskedAgain(Path dir) throws Exception {
+        Work.Missing jdl = new Work.Missing(Kind.JDL, false, 0);
+        Work work = new Work(jdl);
+        work.found(jdl, System.nanoTime(), rows(1, 2));
+        work.lineUp();
+        List<Work.Job> asked = List.of(one(work), one(work));
+        work.written(asked.get(0)); // then the lease ends
+        check(work.dropped(asked) == 1, "only the other one");
+        work.found(jdl, System.nanoTime(), rows(1));
+        work.lineUp();
+        check(one(work).id == asked.get(1).id && work.next() == null, "the other one, once");
     }
 
     static void anOutageDoesNotUseUpTries(Path dir) throws Exception {

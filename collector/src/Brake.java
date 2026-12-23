@@ -75,9 +75,14 @@ final class Brake {
     }
 
     boolean leased() {
+        return whichLease() != 0;
+    }
+
+    /** 0 without a lease; else its beginning, which is another one after every interruption. */
+    long whichLease() {
         long[] l = lease;
         long now = System.nanoTime();
-        return l != null && now - l[0] >= 0 && l[1] - now > 0;
+        return l != null && now - l[0] >= 0 && l[1] - now > 0 ? l[0] : 0;
     }
 
     /** Requests a second allowed at this moment. */

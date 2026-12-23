@@ -41,14 +41,23 @@ all connections together. Opening a connection counts as a request. 0 in either:
 - A request is sent while holding a lock, and the next one waits its turn, so there are no bursts.
 - It starts at a quarter of the limit. It halves its speed when answers take three times as long as usual
   or more than 1% fail, down to 1/64, and goes back up by half every 30 seconds.
-- An answer has a minute, a new connection 20 seconds. Then it hangs up.
+- An answer has a minute, a new connection 20 seconds, 3 of them to reach the server; until it has, nobody else asks.
+  Then it hangs up.
 - After a connection that failed, or never brought an answer, the next is opened after 1, 2, 4 ... seconds, up
   to 5 minutes, one at a time.
 - **Two fetchers never ask at the same time**, also when the database fails over or vanishes. The one at work
   has a lock in the database, asks every 2 seconds whether it still has it, and 15 seconds after the last yes
-  it stops and hangs up, by its own clock. Whoever gets the lock waits 20 seconds first. So nothing is asked
-  for 20 seconds after every start and every failover. (A program that is frozen cannot hang up: its connections
-  stay open, silent, until it wakes up.)
+  it stops and hangs up, by its own clock. What it has not written by then it drops. Whoever gets the lock waits
+  45 seconds first. So nothing is asked for 45 seconds after every start and every failover. (A program that is
+  frozen cannot hang up: its connections stay open, silent, until it wakes up.)
+- Why 45: when the primary of `landing` is cut off, there can be two primaries for a while, each with a lock of its
+  own. CloudNativePG 1.30 (`docs/src/failover.md`, `instance_manager.md`) lets a replica take over once it has seen the
+  primary's Lease unchanged for 15 seconds. It shuts down a primary that reaches neither the Kubernetes API nor any other
+  instance, by its liveness probe: every 10 seconds, three failures, then `smartShutdownTimeout: 15`, so after up to about
+  50 seconds. On the live cluster, 2026-12-23: `.spec.probes.liveness.isolationCheck.enabled` is `true` and the Lease
+  `landing` has `leaseDurationSeconds: 15`. The second fetcher begins at about second 60. This is
+  from the documentation and the settings; nobody has cut off a primary to see it. **Whoever changes one of these values
+  has to look at `BEFORE_THE_FIRST` in `Fetcher.java`.**
 - More than 120 requests a second or 8 connections, the most CERN has been told of, are refused twice: by
   `values.schema.json` and by the program. Limits above 0 while the collector's own loops are on do not render.
 
@@ -148,7 +157,7 @@ kubectl -n datalake-orchestration port-forward svc/job-details-fetcher 9404 & cu
 | Alert | Means |
 |---|---|
 | `LandingFetchesStalled` (storage chart) | no rows arrive, whoever should fetch them |
-| `LandingWritesStalled` (storage chart) | the collector hangs. With the fetcher on it goes by HOT updates, which only the collector makes, and so does the probe that restarts it |
+| `LandingWritesStalled` (storage chart) | the collector hangs. With the fetcher on it counts the jobs whose `last_update`, which only the collector writes, is less than a minute old. The probe that restarts the collector goes by the same column. If the collector is well all the same, look whether the metric `cnpg_landing_collector_jobs_heard_of` is there: it needs `GRANT SELECT ON job_info TO pg_monitor`, which the fetcher's init container gives at every start |
 | `JobDetailsLate` | more jobs than the limit allows; twice the number of new jobs a second is needed |
 | `JobDetailsSlowedDown` | half an hour at less than half speed: CERN is slow or failing, or somebody has stopped it, or the database is away |
 | `JobDetailsWithoutStatus` | CERN's lists lack more than a sixth of our jobs. If nearly all: `GetPS` does not work for us, go back |
@@ -161,11 +170,12 @@ kubectl -n datalake-orchestration port-forward svc/job-details-fetcher 9404 & cu
 | connections break, answers fail or are slow | slower at once, then back by itself; the jobs concerned are asked about again |
 | CERN is away | one attempt every 5 minutes at most; afterwards the newest jobs first |
 | the program or its node dies | the next one starts with what the database says is missing |
-| the database fails over | no requests until 20 seconds after it is back; what the new primary has lost is fetched again |
+| the database fails over | no requests until 45 seconds after it is back; answers not yet written are dropped and asked for again, like what the new primary has lost |
 | one of its threads hangs | after ten minutes the kubelet restarts it (`/healthz`). Not because CERN or the database is away |
 | one of its looks at the database fails | the others go on; the log and `looks_failed_total` say so |
 | the grid certificate expires | no new connections, and it does not start again: `mlclient.md`, section 4 |
-| an answer nobody can read | it costs that job five questions, and no other job its details |
+| an answer nobody can read, or too large for the memory | it costs that job five questions, and no other job its details |
+| the memory is full for three answers in a row, or the image's classes are not the ones ours were built with | the program ends, and the kubelet starts it again: look for the reason in the log of the previous container |
 
 ## 7. Known limits
 

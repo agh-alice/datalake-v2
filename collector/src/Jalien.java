@@ -4,6 +4,7 @@ import alien.catalogue.access.AuthorizationFactory;
 import alien.user.AliEnPrincipal;
 import alien.user.JAKeyStore;
 
+import java.io.BufferedOutputStream;
 import java.io.Closeable;
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -41,11 +42,12 @@ import javax.net.ssl.SSLSocketFactory;
  * everything when the lease ends, before another fetcher may begin.
  */
 final class Jalien implements Closeable {
-    static final AtomicInteger OPEN = new AtomicInteger();
     /** The most CERN has been told of. More needs their answer, and then another version of this program. */
     static final int MOST_CONNECTIONS = 8;
 
     private static final long TO_CONNECT = Time.steady(20);
+    /** Of that, for reaching the server at all: meanwhile nobody else may ask, see connect(). */
+    private static final long TO_REACH = Time.steady(3);
     private static final long TO_WRITE = Time.steady(10);
     private static final long TO_ANSWER = Time.nanos(60);
     /** CERN drops a connection nobody has used for 15 minutes. */
@@ -70,7 +72,10 @@ final class Jalien implements Closeable {
     private final Brake brake;
     private final Metrics metrics;
 
-    // for watch(); the bare connection, because closing it never waits, as closing TLS can
+    // For watch(), which decides and hangs up while holding `gate`, as a question begins while holding it: so it cannot hang
+    // up on one that has just begun. Nobody waits for the network with it. `plain` is the bare connection, because
+    // closing it never waits, as closing TLS can.
+    private final Object gate = new Object();
     private volatile Socket plain;
     private volatile long deadline;
     private SSLSocket socket;
@@ -94,14 +99,30 @@ final class Jalien implements Closeable {
         for (;; Thread.sleep(50)) {
             Pulse.beat();
             for (Jalien connection : ALL) {
-                Socket s = connection.plain;
-                if (s == null || s.isClosed()) continue;
-                boolean late = System.nanoTime() - connection.deadline > 0;
-                if (!late && brake.leased()) continue;
-                if (late) Log.line("hanging up: a connection took too long, or nobody has used it for long");
-                hangUp(s);
+                if (connection.endIfDue()) Log.line("hung up: a connection took too long, or nobody has used it for long");
             }
         }
+    }
+
+    /** @return whether it was for being late, not for the end of the lease */
+    private boolean endIfDue() {
+        synchronized (gate) {
+            Socket s = plain;
+            if (s == null || s.isClosed()) return false;
+            boolean late = System.nanoTime() - deadline > 0;
+            if (late || !brake.leased()) hangUp(s);
+            return late;
+        }
+    }
+
+    /** Lets go of what belonged to a connection that watch() has closed: up to ENOUGH_READ of memory. */
+    void tidy() {
+        Socket s = plain;
+        if (s != null && s.isClosed()) close();
+    }
+
+    static long open() {
+        return ALL.stream().map(connection -> connection.plain).filter(s -> s != null && !s.isClosed()).count();
     }
 
     private static void hangUp(Socket s) {
@@ -133,7 +154,7 @@ final class Jalien implements Closeable {
         }
     }
 
-    /** The connection was closed here while it was waiting for its turn. */
+    /** The connection was closed here, or the lease has ended, while it was waiting for its turn. */
     private static final class Closed extends IOException {
         private static final long serialVersionUID = 1;
     }
@@ -155,8 +176,8 @@ final class Jalien implements Closeable {
         for (;;) {
             Object answer = null;
             try {
-                if (socket != null && (read.total > ENOUGH_READ || System.nanoTime() - lastUsed > IDLE)) close();
-                if (socket == null) connect();
+                if (plain != null && (read.total > ENOUGH_READ || System.nanoTime() - lastUsed > IDLE)) close();
+                if (plain == null) connect();
                 T request = question.apply(user);
                 answer = ask(kind, request);
                 @SuppressWarnings("unchecked")
@@ -165,6 +186,9 @@ final class Jalien implements Closeable {
                 return same;
             } catch (Closed e) {
                 // with a new connection, then
+            } catch (IOException e) {
+                if (!hasAnswered && !(e instanceof NoConnection) && brake.leased()) wasted();
+                throw e;
             } finally {
                 if (answer == null) close();
             }
@@ -174,9 +198,13 @@ final class Jalien implements Closeable {
     private Object ask(Kind kind, Request request) throws IOException, InterruptedException {
         long[] sent = new long[1];
         brake.send(() -> {
-            if (plain.isClosed()) throw new Closed();
-            within(TO_WRITE);
-            out.writeUnshared(request);
+            synchronized (gate) {
+                if (plain.isClosed()) throw new Closed();
+                within(TO_WRITE);
+            }
+            out.writeUnshared(request); // into the buffer
+            // The last thing before the bytes go out: this program may have stood still at any point up to here.
+            if (!brake.leased()) throw new Closed();
             out.flush();
             sent[0] = System.nanoTime();
             within(TO_ANSWER);
@@ -208,18 +236,21 @@ final class Jalien implements Closeable {
             // The library asks CERN's LDAP who we are when the first request is created, and again for
             // every request until it has got an answer. So no request is created before that.
             if (user == null) {
-                brake.send(() -> { });
-                user = AuthorizationFactory.getDefaultUser();
+                brake.send(() -> user = AuthorizationFactory.getDefaultUser());
                 if (user == null) throw new IOException("CERN's LDAP did not say whose certificate this is");
             }
             InetAddress[] addresses = InetAddress.getAllByName(host);
             InetAddress address = addresses[ThreadLocalRandom.current().nextInt(addresses.length)];
-            brake.send(() -> { });
-            open(address);
+            // A turn lasts until the server is reached: if that takes long, nobody else may have asked meanwhile, or the
+            // connection would come on top of the requests of a later second.
+            brake.send(() -> reach(address));
+            speak(address);
             metrics.asked(Kind.CONNECT, "ok");
+        } catch (Closed e) {
+            throw e;
         } catch (IOException | RuntimeException e) {
             close();
-            wasted();
+            if (brake.leased()) wasted();
             metrics.asked(Kind.CONNECT, "failed");
             brake.failed();
             throw new NoConnection(e);
@@ -232,20 +263,24 @@ final class Jalien implements Closeable {
         nextAttempt = System.nanoTime() + Time.nanos(Math.min(300, 1 << Math.min(WASTED.getAndIncrement(), 10)));
     }
 
-    private void open(InetAddress address) throws IOException {
-        within(TO_CONNECT);
+    private void reach(InetAddress address) throws IOException {
         Socket s = new Socket();
-        plain = s;
-        OPEN.incrementAndGet();
-        // In this order: whatever watch() does not see here yet, it does not have to close.
-        if (!brake.leased()) throw new IOException("the lease has ended");
-        s.connect(new InetSocketAddress(address, port), (int) (TO_CONNECT / 1_000_000));
+        synchronized (gate) {
+            plain = s;
+            within(TO_CONNECT);
+        }
+        if (!brake.leased()) throw new Closed();
+        s.connect(new InetSocketAddress(address, port), (int) (TO_REACH / 1_000_000));
+    }
+
+    private void speak(InetAddress address) throws IOException {
+        Socket s = plain;
         s.setTcpNoDelay(true);
         socket = (SSLSocket) tls.createSocket(s, address.getHostAddress(), port, true);
         socket.startHandshake();
         read = new Counted(socket.getInputStream());
         in = new ObjectInputStream(read);
-        out = new ObjectOutputStream(socket.getOutputStream());
+        out = new ObjectOutputStream(new BufferedOutputStream(socket.getOutputStream(), 1 << 16)); // nothing goes out before flush()
         out.flush();
         lastUsed = System.nanoTime();
         within(2 * IDLE);
@@ -256,7 +291,6 @@ final class Jalien implements Closeable {
     public void close() {
         Socket s = plain;
         if (s == null) return;
-        if (out != null && !hasAnswered && brake.leased()) wasted();
         if (socket != null) {
             within(TO_WRITE); // says goodbye, if there is still anybody
             hangUp(socket);
@@ -266,7 +300,6 @@ final class Jalien implements Closeable {
         socket = null;
         in = null;
         out = null;
-        OPEN.decrementAndGet();
     }
 
     private static final class Counted extends FilterInputStream {

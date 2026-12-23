@@ -96,7 +96,7 @@ final class Metrics {
         }
         one(s, "limit_requests_per_second", "gauge", "The limit", brake.limit());
         one(s, "allowed_requests_per_second", "gauge", "What the brake allows now", brake.inForce());
-        one(s, "connections", "gauge", "Open connections to CERN", Jalien.OPEN.get());
+        one(s, "connections", "gauge", "Open connections to CERN", Jalien.open());
         one(s, "answers_unwritten", "gauge", "Answers waiting for the database", unwritten);
         one(s, "looks_failed_total", "counter", "Looks at the database that failed", looksFailed);
         one(s, "last_look_timestamp_seconds", "gauge", "When the jobs were last lined up", lastLook);

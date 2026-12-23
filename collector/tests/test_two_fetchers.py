@@ -62,3 +62,24 @@ def test_the_limit_holds_for_both_together(image, key, server, landing, tmp_path
     assert busiest <= RATE
     assert most <= CONNECTIONS
     assert len(requests) > 10 * RATE * 0.5, "one of them went on"
+
+
+def test_an_answer_from_before_replaces_nothing(image, key, server, landing, tmp_path):
+    """A status is under way when the first fetcher loses the database. When it is back, somebody else is at work, and
+    has written a newer one."""
+    (job,) = world.make(1, time.time() - 3600, 1, (90_000, 90_000), troubles={})  # it is still running
+    landing.execute("INSERT INTO job_info (job_id, site, last_update) VALUES (%s, 'Made-Up', now() - interval '20 min')", (job.id,))
+    stub = rig.Stub(image, key, [job], tmp_path)
+    stub.tell("delay 2000")
+    road = rig.SlowRoad(server, 0)
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "first", RATE, CONNECTIONS, FASTER, road=road)
+    rig.wait_for(lambda: any(r.kind == "GetPS" for r in stub.requests()), 30)
+    road.cut = True  # the database does not notice, so the lock stays where it is, as if another one had it
+    landing.execute("UPDATE job_info SET status = 'ERROR_E' WHERE job_id = %s", (job.id,))
+    time.sleep(8)
+    road.cut = False
+    rig.wait_for(lambda: "another fetcher is at work" in fetcher.log.read_text(), 30)
+    time.sleep(8)
+    fetcher.kill()
+    assert landing.rows("SELECT status FROM job_info") == [("ERROR_E",)]
+    assert "not written" in fetcher.log.read_text()

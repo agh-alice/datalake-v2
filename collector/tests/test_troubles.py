@@ -35,9 +35,8 @@ def test_with_a_limit_of_0_it_only_looks(image, key, landing, some_jobs, tmp_pat
     stub = rig.Stub(image, key, some_jobs, tmp_path)
     for name, rate, connections in (("no-rate", 0, 4), ("no-connections", 10, 0)):
         fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, name, rate, connections, 30)
-        rig.wait_for(lambda: fetcher.log.exists() and "at most" in fetcher.log.read_text(), 20)
-        time.sleep(3)
-        metrics = fetcher.metrics()
+        rig.wait_for(lambda: "at most" in fetcher.log.read_text(), 20)
+        metrics = rig.wait_for(lambda: (m := fetcher.metrics()).get('job_details_jobs_waiting{kind="jdl",backlog="true"}') and m, 20)
         assert metrics['job_details_jobs_waiting{kind="jdl",backlog="true"}'] == 60
         assert metrics['job_details_jobs_waiting{kind="status",backlog="true"}'] == 60
         fetcher.kill()
@@ -126,10 +125,11 @@ def test_when_most_answers_are_errors_it_slows_down_and_stays_slow(image, key, l
     fetcher.kill()
 
 
-def test_a_list_of_jobs_with_none_of_ours(image, key, landing, some_jobs, tmp_path):
+@pytest.mark.parametrize("answer", ["nobody", "nolist"])
+def test_a_list_of_jobs_with_none_of_ours_or_no_list(image, key, landing, some_jobs, tmp_path, answer):
     """Whether GetPS works for us only CERN can show. If it does not, that has to be seen, and jobs still get their trace."""
     stub = rig.Stub(image, key, some_jobs, tmp_path)
-    stub.tell("nobody yes")
+    stub.tell(f"{answer} yes")
     fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
     rig.wait_for(lambda: landing.rows("SELECT count(*) FROM trace")[0][0] == 60, 120)
     metrics = fetcher.metrics()
@@ -139,16 +139,47 @@ def test_a_list_of_jobs_with_none_of_ours(image, key, landing, some_jobs, tmp_pa
     assert metrics['job_details_status_jobs_total{listed="true"}'] == 0 and metrics['job_details_status_jobs_total{listed="false"}'] >= 60
 
 
-def test_a_submit_time_of_0_replaces_none(image, key, landing, some_jobs, tmp_path):
-    known, unknown = some_jobs[0].id, some_jobs[1].id
-    landing.execute("UPDATE job_info SET job_submit_timestamp = 1234567890 WHERE job_id = %s", (known,))
+def test_a_submit_time_of_0_or_less_replaces_none(image, key, landing, some_jobs, tmp_path):
+    known, unknown = [[j.id for j in some_jobs[at : at + 2]] for at in (0, 2)]  # each time 0 for one and -1 for the other
+    landing.execute("UPDATE job_info SET job_submit_timestamp = 1234567890 WHERE job_id = ANY(%s)", (known,))
     stub = rig.Stub(image, key, some_jobs, tmp_path)
     stub.tell("undated yes")
     fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
     rig.wait_for(lambda: complete(landing) == 60, 60)
     fetcher.kill()
     times = dict(landing.rows("SELECT job_id, job_submit_timestamp FROM job_info"))
-    assert (times[known], times[unknown]) == (1234567890, 0), "and 0 where there is none, like the collector"
+    assert {times[j] for j in known} == {1234567890}
+    assert {times[j] for j in unknown} == {0}, "where there is none, like the collector"
+
+
+def test_one_huge_trace_does_not_end_it(image, key, landing, some_jobs, tmp_path):
+    """There is not enough memory for it. The job is given up, and everybody else gets their details."""
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    stub.tell(f"huge {some_jobs[30].id}")
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60, ["-Xmx60m"])
+    rig.wait_for(lambda: complete(landing) == 59, 60)
+    rig.wait_for(lambda: "OutOfMemoryError" in fetcher.log.read_text(), 20)
+    assert fetcher.process.poll() is None
+    fetcher.kill()
+
+
+def test_a_memory_that_stays_full_ends_it(image, key, landing, some_jobs, tmp_path):
+    """A new start helps, and is seen. To go on would look like many jobs without details."""
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    stub.tell("huge 0")
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60, ["-Xmx60m"])
+    assert fetcher.process.wait(60) != 0
+    assert "OutOfMemoryError" in fetcher.log.read_text()
+
+
+def test_an_image_that_does_not_fit_ends_it(image, key, landing, some_jobs, tmp_path):
+    """With another Trace than ours expects, every job would be given up, one after the other, by a program that looks well."""
+    (tmp_path / "Trace.java").write_text("public class Trace { public Trace(long job) { } }")
+    other = image.compile(tmp_path, tmp_path / "other", image.collector)
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60, first=other)
+    assert fetcher.process.wait(60) != 0
+    assert "NoSuchMethodError" in fetcher.log.read_text()
 
 
 def test_a_look_that_always_fails_does_not_stop_the_others(image, key, landing, some_jobs, tmp_path):
@@ -170,7 +201,7 @@ def test_a_look_that_always_fails_does_not_stop_the_others(image, key, landing, 
 
 
 def test_without_room_for_traces_it_ends_and_blames_nobody(image, key, landing, some_jobs, tmp_path):
-    """The next start clears the directory. To go on would look like CERN failing, and cost the jobs their tries."""
+    """The next start begins with an empty directory. To go on would look like CERN failing, and cost the jobs their tries."""
     stub = rig.Stub(image, key, some_jobs, tmp_path)
     fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
     rig.wait_for(lambda: (fetcher.state / "traces/compact.sh").exists(), 20)
@@ -227,6 +258,7 @@ def test_it_is_well_while_the_database_is_away(image, key, server, landing, some
     time.sleep(13)
     asked = len(stub.requests())
     assert fetcher.page("healthz") == "true", "after more than ten minutes; restarting it would not help"
+    assert fetcher.metrics()["job_details_connections"] == 0, "it has hung up"
     server._serve()
     rig.wait_for(lambda: complete(landing) == 60, 60)
     fetcher.kill()

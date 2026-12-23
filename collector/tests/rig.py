@@ -102,7 +102,7 @@ class SlowRoad:
 
     def _open(self):
         while True:
-            client, _ = self.door.accept()
+            client, _ = self._accept()
             if self.cut:
                 self.lost.append(client)
                 continue
@@ -116,6 +116,9 @@ class SlowRoad:
             under_way = queue.Queue()
             for target, args in ((self._receive, (client, under_way)), (self._deliver, (under_way, database)), (self._back, (database, client))):
                 threading.Thread(target=target, args=args, daemon=True).start()
+
+    def _accept(self):
+        return self.door.accept()
 
     def _receive(self, client, under_way):
         data = b"-"
@@ -200,7 +203,7 @@ class Stub:
 
 
 class Fetcher:
-    def __init__(self, image: Image, key: Key, port: int, landing, work: Path, name: str, rate, connections, faster=1, options=(), road=None):
+    def __init__(self, image: Image, key: Key, port: int, landing, work: Path, name: str, rate, connections, faster=1, options=(), road=None, first=None):
         self.state = work / f"{name}-state"
         self.state.mkdir(exist_ok=True)
         self.metrics_port = free_port()
@@ -213,7 +216,7 @@ class Fetcher:
         }  # fmt: skip
         options = ["-Xmx1g", f"-Dfetcher.faster={faster}", f"-Djava.io.tmpdir={self.state}", *key.options, *options]
         with self.log.open("a") as log:
-            self.process = image.java("Fetcher", options=options, first=image.guard, env=env, stdin=subprocess.PIPE, stdout=log, stderr=log, text=True)
+            self.process = image.java("Fetcher", options=options, first=first or image.guard, env=env, stdin=subprocess.PIPE, stdout=log, stderr=log, text=True)
         self.process.stdin.write(PASSPHRASE + "\n")
         self.process.stdin.close()
 

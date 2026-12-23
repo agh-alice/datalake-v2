@@ -16,11 +16,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.function.BooleanSupplier;
 
 /** One connection to the landing database, used by one thread and opened again whenever it breaks. */
 final class Landing implements Closeable {
     /** Any number; it only has to be the same in every fetcher. */
     private static final long ONLY_ONE_FETCHER = 7_216_035_144L;
+
+    /** Not written, because the writing was no longer allowed. */
+    static final class Dropped extends Exception {
+        private static final long serialVersionUID = 1;
+    }
 
     interface Row {
         void read(long job, int seconds);
@@ -31,6 +37,7 @@ final class Landing implements Closeable {
     private final int patience;
     private Connection db;
     private boolean only;
+    private BooleanSupplier allowed = () -> false;
 
     /** @param patience seconds after which a silent database counts as away */
     Landing(String url, Properties login, double patience) {
@@ -83,9 +90,15 @@ final class Landing implements Closeable {
         db.setAutoCommit(true);
     }
 
-    /** Runs one statement; tries again for as long as it takes when the database, not the statement, is the problem. */
-    private void write(String statement, Object[]... columns) throws SQLException, InterruptedException {
+    /** @param allowed asked before every statement and every repetition; when it says no, that one is Dropped */
+    void writeWhile(BooleanSupplier allowed) {
+        this.allowed = allowed;
+    }
+
+    /** Runs one statement; tries again when the database, not the statement, is the problem, for as long as it is allowed. */
+    private void write(String statement, Object[]... columns) throws SQLException, InterruptedException, Dropped {
         for (double wait = 1;; wait = Math.min(10, wait * 2)) {
+            if (!allowed.getAsBoolean()) throw new Dropped();
             Pulse.beat();
             try (PreparedStatement s = open().prepareStatement(statement)) {
                 for (int i = 0; i < columns.length; i++) s.setArray(i + 1, db.createArrayOf(columns[i] instanceof Long[] ? "bigint" : "text", columns[i]));
@@ -100,9 +113,9 @@ final class Landing implements Closeable {
         }
     }
 
-    void writeStatuses(Collection<Job> jobs) throws SQLException, InterruptedException {
+    void writeStatuses(Collection<Job> jobs) throws SQLException, InterruptedException, Dropped {
         write(Rows.STATUSES, jobs.stream().map(j -> j.queueId).toArray(Long[]::new), jobs.stream().map(Job::getStatusName).toArray(String[]::new),
-                jobs.stream().map(j -> j.received).toArray(Long[]::new));
+                jobs.stream().map(j -> j.received > 0 ? j.received : null).toArray(Long[]::new));
     }
 
     /**
@@ -110,7 +123,7 @@ final class Landing implements Closeable {
      * loses a row, or writes it twice, when it stops in between. If the database refuses one for what is in it, the others are
      * written in halves, and that one gets its flag only, as with the collector.
      */
-    void writeDetails(Kind kind, Map<Long, Object[]> rows) throws SQLException, InterruptedException {
+    void writeDetails(Kind kind, Map<Long, Object[]> rows) throws SQLException, InterruptedException, Dropped {
         try {
             Long[] jobs = rows.keySet().toArray(new Long[0]);
             Object[][] full = rows.values().stream().filter(Objects::nonNull).toArray(Object[][]::new);

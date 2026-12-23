@@ -142,6 +142,17 @@ final class Work {
         return null;
     }
 
+    /** The answer about these was not written, for those where nothing has come of it. @return how many that are */
+    synchronized int dropped(Collection<Job> question) {
+        int dropped = 0;
+        for (Job job : question) {
+            if (!job.asked) continue;
+            job.asked = false;
+            dropped++;
+        }
+        return dropped;
+    }
+
     /** Its row is written. */
     synchronized void written(Job job) {
         useful.merge(job.next, 1L, Long::sum);

@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -37,9 +38,15 @@ final class Fetcher {
     /**
      * How long, in seconds, a confirmation that no other fetcher is at work counts. The one that has it stops by its own
      * clock after that, whatever has become of the database, and the next one waits longer than that before it begins.
+     *
+     * Three times as long, because of the one case in which two of them can have the lock: two primaries. When a primary is
+     * cut off, CloudNativePG lets a replica take over after 15 seconds, and shuts the old one down after up to 50
+     * (docs/runbooks/job-details-fetcher.md, section 2). So the next fetcher begins at about second 60.
      */
     private static final double LEASE = 15;
-    private static final double BEFORE_THE_FIRST = LEASE + 5;
+    private static final double BEFORE_THE_FIRST = 45;
+    /** So many answers in a row without enough memory for them: then it is not one huge trace. */
+    private static final int OUT_OF_MEMORY = 3;
 
     /** Something done over and over: every so many seconds, and more seldom, but at least every minute, when it takes long. */
     private static class Turn {
@@ -91,13 +98,12 @@ final class Fetcher {
     private final Rows rows = new Rows(Paths.get(need("STATE_DIR"), "traces"));
     private final String url = "jdbc:postgresql://" + need("POSTGRES_HOST") + ":" + need("POSTGRES_PORT") + "/" + need("POSTGRES_DB");
     private final Properties login = new Properties();
-    /** Whether this fetcher has the lock: then it looks, and after BEFORE_THE_FIRST it asks. */
-    private volatile boolean chosen;
+    private final AtomicInteger outOfMemory = new AtomicInteger(); // in a row
 
     private Fetcher() throws IOException {
         login.setProperty("user", need("POSTGRES_USER"));
         login.setProperty("password", need("POSTGRES_PASSWORD"));
-        writer = new Writer(new Landing(url, login, 90), work);
+        writer = new Writer(new Landing(url, login, 30), work, brake); // what it writes at the end of a lease is over before the next one begins
     }
 
     private String need(String name) {
@@ -138,12 +144,13 @@ final class Fetcher {
         for (int i = 0; i < connections && brake.limit() > 0; i++) start("fetch-" + i, () -> fetch(new Jalien(server, brake, metrics)));
     }
 
-    private interface Endless {
+    interface Endless {
         void run() throws InterruptedException;
     }
 
-    private static void start(String name, Endless task) {
+    static void start(String name, Endless task) {
         new Thread(() -> {
+            Pulse.beat(); // from here on it is expected to turn
             try {
                 task.run();
             } catch (InterruptedException e) {
@@ -157,26 +164,24 @@ final class Fetcher {
      * is not enough for that: after a failover, or when the network is cut, the database gives it to the next one while this
      * one still believes it has it. So a yes from the database counts for LEASE seconds from when it was asked, and whoever
      * gets the lock waits until any yes given before has run out.
-     *
-     * That leaves two primaries at once, each with a lock of its own. CloudNativePG prevents it: a primary that sees neither
-     * Kubernetes nor its replicas shuts down.
      */
     private void hold(Landing db) throws InterruptedException {
         String said = "";
+        boolean had = false;
         long from = 0;
         for (;; Pulse.sleep(Time.steady(2))) {
             long asked = System.nanoTime();
             String say;
             try {
                 boolean yes = db.only();
-                if (yes && !chosen) from = System.nanoTime() + Time.steady(BEFORE_THE_FIRST);
+                if (yes && !had) from = System.nanoTime() + Time.steady(BEFORE_THE_FIRST);
                 if (yes) brake.lease(from, asked + Time.steady(LEASE));
                 else brake.endLease();
-                chosen = yes;
+                had = yes;
                 say = yes ? "no other fetcher is at work: this one begins after " + (int) BEFORE_THE_FIRST + " seconds" : "another fetcher is at work: waiting for it to end";
             } catch (SQLException e) {
                 brake.endLease();
-                chosen = false;
+                had = false;
                 db.close();
                 say = "no database, so no requests: " + e.getMessage();
             }
@@ -189,12 +194,12 @@ final class Fetcher {
     private void look(Landing db) throws InterruptedException {
         Turn lineUp = new Turn(0);
         for (;; Pulse.sleep(Time.nanos(5))) {
-            if (!chosen) {
+            if (!brake.leased()) {
                 work.stop();
                 continue;
             }
-            for (Look look : looks) if (look.due()) lookAt(look, db);
-            if (!lineUp.due()) continue;
+            for (Look look : looks) if (look.due() && brake.leased()) lookAt(look, db);
+            if (!lineUp.due() || !brake.leased()) continue;
             long began = System.nanoTime();
             work.lineUp();
             metrics.looked(work.summary(), writer.waiting());
@@ -222,6 +227,7 @@ final class Fetcher {
         for (;; Pulse.beat()) {
             List<Work.Job> jobs = work.next();
             if (jobs != null) fetch(jobs, cern);
+            else cern.tidy();
         }
     }
 
@@ -231,10 +237,15 @@ final class Fetcher {
             if (kind == Kind.STATUS) statuses(jobs, cern);
             else details(jobs, kind, cern);
             metrics.asked(kind, "ok");
+            outOfMemory.set(0);
+        } catch (LinkageError e) {
+            throw e; // the program does not fit the image: no job is to blame, and it ends
         } catch (Rows.Nothing e) {
             metrics.asked(kind, "in_vain");
             inVain(jobs, kind, e, jobs.size() > 1);
-        } catch (IOException | ServerException | RuntimeException | Error e) { // Error: too large, or too deep for the parser
+        } catch (IOException | ServerException | RuntimeException | Error e) { // Error: too deep for the parser, or too large
+            // One huge trace must not restart the program for ever: it is given up. A memory that stays full must.
+            if (e instanceof OutOfMemoryError && outOfMemory.incrementAndGet() >= OUT_OF_MEMORY) throw (OutOfMemoryError) e;
             // Whatever CERN fails to do counts, however often for the same job. That we cannot read an answer does not.
             if (e instanceof ServerException || e instanceof IOException && !(e instanceof Jalien.NoConnection || e instanceof Jalien.Unreadable)) brake.failed();
             metrics.asked(kind, "failed");
@@ -251,22 +262,24 @@ final class Fetcher {
 
     private void details(List<Work.Job> one, Kind kind, Jalien cern) throws Rows.Nothing, IOException, ServerException, InterruptedException {
         long job = one.get(0).id;
+        long lease = brake.whichLease();
         Object[] row = kind == Kind.JDL
                 ? rows.jdl(job, cern.ask(kind, user -> new GetJDL(user, job, true)).getJDL())
                 : rows.trace(job, cern.ask(kind, user -> new GetTraceLog(user, job)).getTraceLog());
-        writer.write(new Writer.Answer(kind, one, row, null));
+        writer.write(new Writer.Answer(lease, kind, one, row, null));
     }
 
     private void statuses(List<Work.Job> jobs, Jalien cern) throws Rows.Nothing, IOException, ServerException, InterruptedException {
+        long lease = brake.whichLease();
         List<Long> ids = jobs.stream().map(j -> j.id).collect(Collectors.toList());
         List<Job> answer = cern.ask(Kind.STATUS, user -> new GetPS(user, null, null, null, null, null, ids, null, ids.size())).returnPS();
-        if (answer == null) throw new Rows.Nothing("no list of jobs");
+        if (answer == null) answer = List.of(); // no list at all is as good as an empty one
         Map<Long, Job> known = new HashMap<>();
         for (Job job : answer) if (job.status() != null) known.put(job.queueId, job);
         Map<Boolean, List<Work.Job>> listed = jobs.stream().collect(Collectors.partitioningBy(j -> known.containsKey(j.id)));
         metrics.listed(listed.get(true).size(), listed.get(false).size());
         if (listed.get(true).isEmpty() && jobs.size() > 1) throw new Rows.Nothing("CERN lists none of these jobs");
         work.notListed(listed.get(false));
-        if (!listed.get(true).isEmpty()) writer.write(new Writer.Answer(Kind.STATUS, listed.get(true), null, known));
+        if (!listed.get(true).isEmpty()) writer.write(new Writer.Answer(lease, Kind.STATUS, listed.get(true), null, known));
     }
 }

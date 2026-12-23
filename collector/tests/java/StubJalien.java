@@ -44,7 +44,8 @@ import javax.net.ssl.TrustManagerFactory;
  *
  * Arguments: key store, its password, the jobs (see world.py), a log of everything that arrives. Commands on standard
  * input: "delay MS", "errors SHARE", "breaks SHARE", "refuse yes|no", "hang yes|no", "drip yes|no" (a byte now and then),
- * "nobody yes|no" (questions about the status are answered with an empty list), "undated yes|no" (submit times of 0), "drop".
+ * "nobody yes|no" (questions about the status are answered with an empty list), "nolist yes|no" (with none at all),
+ * "undated yes|no" (submit times of 0 and -1), "huge JOB" (its trace has 40 MB; 0: all have), "drop".
  */
 final class StubJalien {
     /** A class the client does not have. */
@@ -70,7 +71,9 @@ final class StubJalien {
     private static volatile boolean hang;
     private static volatile boolean drip;
     private static volatile boolean nobody;
+    private static volatile boolean nolist;
     private static volatile boolean undated;
+    private static volatile long huge = -1;
     private static PrintWriter log;
 
     public static void main(String[] args) throws Exception {
@@ -145,7 +148,9 @@ final class StubJalien {
                 if (c[0].equals("hang")) hang = c[1].equals("yes");
                 if (c[0].equals("drip")) drip = c[1].equals("yes");
                 if (c[0].equals("nobody")) nobody = c[1].equals("yes");
+                if (c[0].equals("nolist")) nolist = c[1].equals("yes");
                 if (c[0].equals("undated")) undated = c[1].equals("yes");
+                if (c[0].equals("huge")) huge = Long.parseLong(c[1]);
                 if (c[0].equals("drop")) for (Socket s : OPEN) s.close();
             }
         } catch (Exception e) {
@@ -222,7 +227,7 @@ final class StubJalien {
                 if (nobody || k == null || k.trouble.equals("unknown")) continue;
                 jobs.add(k.trouble.equals("garbage") ? new Foreign() : job(id, k));
             }
-            set(o, "jobs", jobs);
+            set(o, "jobs", nolist ? null : jobs);
             return true;
         }
         long id;
@@ -235,7 +240,7 @@ final class StubJalien {
         if (k == null) return true;
         if (k.trouble.equals("hangup")) return false;
         if (o instanceof GetJDL) set(o, "jdl", k.jdl);
-        if (o instanceof GetTraceLog) set(o, "trace", k.trace);
+        if (o instanceof GetTraceLog) set(o, "trace", huge == 0 || huge == id ? k.trace + "\n".repeat(40_000_000) : k.trace);
         if (o instanceof GetJob && !k.trouble.equals("unknown")) set(o, "job", job(id, k));
         return true;
     }
@@ -243,7 +248,7 @@ final class StubJalien {
     private static Job job(long id, Known k) throws Exception {
         Job job = new Job();
         job.queueId = id;
-        job.received = undated ? 0 : k.received;
+        job.received = undated ? -(id % 2) : k.received;
         JobStatus status = JobStatus.WAITING;
         for (int i = 0; i < k.from.length; i++) if (System.currentTimeMillis() >= k.from[i]) status = k.status[i];
         set(job, "status", status);
@@ -256,7 +261,9 @@ final class StubJalien {
     }
 
     private static Field field(Object o, String name) throws Exception {
-        Field f = o.getClass().getDeclaredField(name);
+        Class<?> c = o.getClass();
+        while (!c.getName().startsWith("alien.")) c = c.getSuperclass(); // one of our tests asks with a class of its own
+        Field f = c.getDeclaredField(name);
         f.setAccessible(true);
         return f;
     }
