@@ -137,7 +137,13 @@ spec:
             capabilities: {drop: [ALL]}
       containers:
         - name: client
+          {{- if .Values.mlclient.detailLoops }}
           image: {{ .Values.images.mlclient }}
+          {{- else }}
+          # The same image with one class more, which starts the collector with its
+          # three detail loops switched off: templates/job-details-fetcher.yaml.
+          image: {{ required "mlclient.detailLoops is off: images.fetcher has to be the digest from the workflow collector-image" .Values.images.fetcher }}
+          {{- end }}
           imagePullPolicy: IfNotPresent
           # Verbatim from the live gen-1 Deployment.
           command:
@@ -146,7 +152,7 @@ spec:
             - |
               sleep 10; set -e ; mkdir -p /root/.globus ;  cp /root/certs/..data/userkey.pem /root/.globus/ ; cp -r /root/certs/..data/usercert.pem /root/.globus/ ; chmod -R 777 /root/.globus ; envsubst < conf/App.properties.template > conf/App.properties ; echo "$PEM_PASSPHRASE" | java \
                   -server -XX:CompileThreshold=500 \
-                  -classpath "bin:lib/*" \
+                  -classpath "{{ if not .Values.mlclient.detailLoops }}fetcher:{{ end }}bin:lib/*" \
                   -Djava.security.policy=conf/policy.all \
                   -Dlia.Monitor.ConfigURL=file:conf/App.properties \
                   -Djava.util.logging.config.class=lia.Monitor.monitor.LoggerConfigClass \
@@ -155,7 +161,7 @@ spec:
                   -Xmx16G \
                   -Xms16G \
                   -XX:ActiveProcessorCount=32 \
-                  SimpleClient ;
+                  {{ if .Values.mlclient.detailLoops }}SimpleClient{{ else }}CollectorWithoutLoops{{ end }} ;
           env:
             - name: PEM_PASSPHRASE
               valueFrom:
