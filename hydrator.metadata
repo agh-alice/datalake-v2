@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "c118827e77c6eff8a245b04d858e7de7356802a0",
+  "drySha": "0753dfbf627214d434fcbf9b5641a971572b6009",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T17:03:32Z",
-  "subject": "Merge: the nightly runs the image with Python 3.14 and the newest libraries (PR #52)",
-  "body": "chore: the nightly runs the image with Python 3.14 and the newest libraries\n"
+  "date": "2026-12-23T17:17:56Z",
+  "subject": "Merge: Trino 484 (PR #43)",
+  "body": "chore: Trino 484\n"
 }

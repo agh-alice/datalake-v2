@@ -58,7 +58,7 @@ data:
     iceberg.rest-catalog.security=OAUTH2
     iceberg.rest-catalog.oauth2.token=dummy
     iceberg.rest-catalog.vended-credentials-enabled=false
-    fs.native-s3.enabled=true
+    fs.s3.enabled=true
     s3.endpoint=https://s3p.cloud.cyfronet.pl
     s3.region=us-east-1
     s3.path-style-access=true
@@ -76,8 +76,8 @@ metadata:
     app.kubernetes.io/instance: datalake-compute
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: trino
-    app.kubernetes.io/version: "480"
-    helm.sh/chart: trino-1.42.2
+    app.kubernetes.io/version: "484"
+    helm.sh/chart: trino-1.45.0
   name: trino-catalog
   namespace: datalake-compute
 ---
@@ -120,8 +120,8 @@ metadata:
     app.kubernetes.io/instance: datalake-compute
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: trino
-    app.kubernetes.io/version: "480"
-    helm.sh/chart: trino-1.42.2
+    app.kubernetes.io/version: "484"
+    helm.sh/chart: trino-1.45.0
   name: trino-coordinator
   namespace: datalake-compute
 ---
@@ -134,8 +134,8 @@ metadata:
     app.kubernetes.io/instance: datalake-compute
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: trino
-    app.kubernetes.io/version: "480"
-    helm.sh/chart: trino-1.42.2
+    app.kubernetes.io/version: "484"
+    helm.sh/chart: trino-1.45.0
   name: trino-schemas-volume-coordinator
   namespace: datalake-compute
 ---
@@ -147,8 +147,8 @@ metadata:
     app.kubernetes.io/instance: datalake-compute
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: trino
-    app.kubernetes.io/version: "480"
-    helm.sh/chart: trino-1.42.2
+    app.kubernetes.io/version: "484"
+    helm.sh/chart: trino-1.45.0
   name: trino
   namespace: datalake-compute
 spec:
@@ -171,8 +171,8 @@ metadata:
     app.kubernetes.io/instance: datalake-compute
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: trino
-    app.kubernetes.io/version: "480"
-    helm.sh/chart: trino-1.42.2
+    app.kubernetes.io/version: "484"
+    helm.sh/chart: trino-1.45.0
   name: trino-worker
   namespace: datalake-compute
 spec:
@@ -195,8 +195,8 @@ metadata:
     app.kubernetes.io/instance: datalake-compute
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: trino
-    app.kubernetes.io/version: "480"
-    helm.sh/chart: trino-1.42.2
+    app.kubernetes.io/version: "484"
+    helm.sh/chart: trino-1.45.0
     trino.io/network-policy-protection: disabled
   name: trino-coordinator
   namespace: datalake-compute
@@ -212,15 +212,15 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/catalog-config: 0e602c9b08455cd9c1a85620aefeaf8de6b1df86d06a0f1cf4fde02cfe92c019
-        checksum/coordinator-config: 5040cf01c05fbad9b928d813099c3f978e097c107d9f42e90864298f2f88e50f
+        checksum/catalog-config: 52e63189baf79093012fedeba6ea32787bd738f8d24e24af2c4ead26a0d807ca
+        checksum/coordinator-config: e6d14103979d48b1022176c7fce1db47e3dc71c29afbe5dc1b6abab01a6d8407
       labels:
         app.kubernetes.io/component: coordinator
         app.kubernetes.io/instance: datalake-compute
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/name: trino
-        app.kubernetes.io/version: "480"
-        helm.sh/chart: trino-1.42.2
+        app.kubernetes.io/version: "484"
+        helm.sh/chart: trino-1.45.0
         trino.io/network-policy-protection: disabled
     spec:
       affinity:
@@ -237,7 +237,7 @@ spec:
           envFrom:
             - secretRef:
                 name: landing-ro-and-lake
-          image: trinodb/trino@sha256:1565e8cac299a32dd9177a4da2d748da4ceb9f1560a9c409d1d18fd72ea5253e
+          image: trinodb/trino@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
           imagePullPolicy: IfNotPresent
           lifecycle: {}
           livenessProbe:
@@ -392,8 +392,8 @@ metadata:
     app.kubernetes.io/instance: datalake-compute
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: trino
-    app.kubernetes.io/version: "480"
-    helm.sh/chart: trino-1.42.2
+    app.kubernetes.io/version: "484"
+    helm.sh/chart: trino-1.45.0
     test: connection
   name: trino-test-connection
 spec:
@@ -406,6 +406,6 @@ spec:
         - --no-progress
       command:
         - trino
-      image: trinodb/trino@sha256:1565e8cac299a32dd9177a4da2d748da4ceb9f1560a9c409d1d18fd72ea5253e
+      image: trinodb/trino@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
       name: cli
   restartPolicy: Never
