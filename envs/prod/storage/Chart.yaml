@@ -17,11 +17,8 @@ dependencies:
   # retired apps/infra/lakekeeper.yaml standalone ArgoCD Application (the
   # tenant AppProject's clusterResourceWhitelist: [] and three-Application
   # shape no longer allow third-party charts as their own Applications).
-  # Newest stable -- verified 2026-08-06 via `helm repo add lakekeeper
-  # https://lakekeeper.github.io/lakekeeper-charts/ && helm search repo
-  # lakekeeper/lakekeeper --versions`: 0.11.0 (appVersion 0.12.2) is newest,
-  # same chart version the retired Application already pinned (Plan 3) --
-  # no upstream version change here, only the vendoring mechanism.
+  # Newest stable (2026-12-23): 0.16.0. It would run Lakekeeper 0.15.1; the newer
+  # 0.15.3 is set in values.yaml (`lakekeeper.catalog.image.tag`).
   - name: lakekeeper
-    version: "0.11.0"
+    version: "0.16.0"
     repository: https://lakekeeper.github.io/lakekeeper-charts/
