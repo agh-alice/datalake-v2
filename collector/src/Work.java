@@ -41,8 +41,8 @@ final class Work {
         long overSince;
         long seen; // the last look that has named it
         volatile int part = BATCH; // with how many others it may be asked about, see inVain
-        volatile boolean tried; // asked about what is next, without a useful answer
-        volatile int tries; // those that count, see inVain
+        volatile int vain; // questions about what is next without a useful answer; those in parts left out
+        volatile int tries; // those of them that count, see inVain
         volatile int goesOn;
         long usefulThen;
 
@@ -256,7 +256,7 @@ final class Work {
         } else {
             job.asked = false;
             job.tries = 0;
-            job.tried = false;
+            job.vain = 0;
             job.part = BATCH;
             double minutes = job.wantsTrace ? Math.min(60, Math.pow(2, job.goesOn)) : 120 * Math.pow(2, job.goesOn);
             job.goesOn++;
@@ -270,7 +270,7 @@ final class Work {
         job.next = Kind.TRACE;
         job.asked = false;
         job.tries = 0;
-        job.tried = false;
+        job.vain = 0;
         job.goesOn = 0;
         job.usefulThen = 0;
         job.due = System.nanoTime();
@@ -287,7 +287,8 @@ final class Work {
     /**
      * No answer, or none of any use. Asked again after 10 seconds, 80 seconds, 11 minutes and then every hour,
      * and given up after five tries. But a try counts only if there has been a useful answer since the last one, to a
-     * question of this kind: when CERN is out of order, that is not the job's fault, and it is asked again after 80 seconds.
+     * question of this kind: when CERN is out of order, that is not the job's fault, and it is asked again after 80 seconds,
+     * then twice as long, and so on up to 10 minutes.
      *
      * One job with an answer nobody can read spoils it for all that were asked about with it. So these are
      * asked about again at once, in parts of a fifth, which finds it in four steps, and does not count as a try; unless
@@ -306,7 +307,6 @@ final class Work {
         long ofAnyKind = useful.values().stream().mapToLong(n -> n).sum();
         for (Job job : question) {
             job.asked = false;
-            job.tried = true;
             if (inParts) {
                 job.part = Math.max(1, question.size() / 5);
                 job.due = System.nanoTime();
@@ -316,9 +316,10 @@ final class Work {
             boolean onlyStatus = job.next == Kind.STATUS && job.wantsTrace;
             long now = onlyStatus ? ofAnyKind : useful.getOrDefault(job.next, 0L);
             boolean counts = now > job.usefulThen || onlyStatus && !oneOfThem; // the latter: CERN did answer
+            job.vain++;
             if (counts) job.tries++;
             job.usefulThen = now;
-            job.due = System.nanoTime() + Time.nanos(counts ? Math.min(3600, 10 * Math.pow(8, job.tries - 1)) : 80);
+            job.due = System.nanoTime() + Time.nanos(counts ? Math.min(3600, 10 * Math.pow(8, job.tries - 1)) : Math.min(600, 40 * Math.pow(2, job.vain)));
             if (job.tries < TRIES) continue;
             if (onlyStatus) {
                 traceNext(job);
@@ -351,7 +352,7 @@ final class Work {
                 String state = givenUp ? GIVEN_UP : job.asked || job.due - now <= 0 ? WAITING : LATER;
                 long[] s = summary.computeIfAbsent(Arrays.asList(next, job.backlog, state), k -> new long[2]);
                 s[0]++;
-                if (!job.asked && !job.tried && job.goesOn == 0) s[1] = Math.max(s[1], (now - (next == Kind.TRACE ? job.due : job.since)) / 1_000_000_000L);
+                if (!job.asked && job.vain == 0 && job.goesOn == 0) s[1] = Math.max(s[1], (now - (next == Kind.TRACE ? job.due : job.since)) / 1_000_000_000L);
             }
         }
         return summary;

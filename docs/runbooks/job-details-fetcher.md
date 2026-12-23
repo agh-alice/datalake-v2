@@ -29,7 +29,7 @@ connections and writes the same rows into the same tables. Source: `collector/`.
   relies on both after a failover (`ingest/src/alice_ingest/pipeline.py`).
 - A question without a useful answer is repeated after 10 seconds, 80 seconds, 11 minutes and an hour,
   then the job is given up; or, if it was about its status, goes on to its trace. While CERN answers nobody, tries do
-  not count, and the next comes after 80 seconds. A restart forgets who was given up. If one job spoils the answer about the status of 500, the others are
+  not count, and the next comes after 80 seconds, and later up to 10 minutes. A restart forgets who was given up. If one job spoils the answer about the status of 500, the others are
   asked about again at once, in parts, and that does not count either.
 - Rows are the collector's to the last character, backslashes included: `collector/tests/test_rows.py`
   compares them with what the collector's own code writes. Like the collector, it sets the flag without

@@ -450,8 +450,11 @@ final class Units {
         for (int i = 0; i < 4; i++) work.inVain(both, true); // cut up, again and again
         Work.Job job = both.get(0);
         check(job.tries == 0 && job.next == Kind.STATUS && secondsUntil(job) <= 0, "asked again at once", job.tries, secondsUntil(job));
-        for (int i = 0; i < 9; i++) work.inVain(List.of(job), true); // nobody gets an answer
-        check(job.next == Kind.STATUS && secondsUntil(job) > 70 && secondsUntil(job) <= 80, "after 80 seconds, not after an hour", secondsUntil(job));
+        for (int i = 0; i < 9; i++) { // nobody gets an answer
+            work.inVain(List.of(job), true);
+            double seconds = Math.min(600, 80 << i);
+            check(job.next == Kind.STATUS && secondsUntil(job) > seconds - 10 && secondsUntil(job) <= seconds, "after 80 seconds, up to 10 minutes", i, secondsUntil(job));
+        }
         for (int i = 1; i <= Work.TRIES; i++) { // CERN answers again, but nothing about the status
             check(job.next == Kind.STATUS, "goes on to its trace too early", i);
             work.lineUp();
