@@ -189,7 +189,7 @@ images:
   # fetcher: `mlclient` above plus our classes (collector/), built by the workflow
   # collector-image on every change of them on `main`, which prints the digest. Used
   # by nothing while `fetcher.enabled` is false and `mlclient.detailLoops` true.
-  fetcher: "ghcr.io/agh-alice/datalake-v2-collector@sha256:d87916c8db73145ee2537cc759b2d2076b2ae072ca0e9b5da2ef68aff315ac9c"
+  fetcher: "ghcr.io/agh-alice/datalake-v2-collector@sha256:64a19e17cced8fb17afcc9901935b15839d5f37f71182daeb24fd84a9442d8e0"
   # psql: the landing cluster's own PostgreSQL image (client and server cannot
   # drift; hack/tests/test_mlclient.py asserts it equals the storage chart's).
   psql: "ghcr.io/cloudnative-pg/postgresql:16.16-202612210809-standard-trixie@sha256:d113a4d06ea216c8a52a971f538f73008a94c5ddcc717617c5496b3ea6501264"
