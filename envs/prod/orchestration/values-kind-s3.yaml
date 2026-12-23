@@ -12,3 +12,9 @@
 # S3.
 ingest:
   enabled: true
+  # MinIO in place of production's S3; the other settings are the same. Bucket and
+  # key prefix are those of hack/lib/warehouse-config.sh.
+  settings:
+    S3_ENDPOINT: http://minio.minio.svc:9000
+    S3_BUCKET: warehouse/lakekeeper-warehouse
+    S3_REGION: local-01

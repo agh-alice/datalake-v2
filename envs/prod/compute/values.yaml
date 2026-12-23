@@ -70,7 +70,7 @@ trino:
   # end up giving this whole compute chart -- same reasoning and same
   # "<release>-trino" fallback risk as
   # envs/prod/storage/values.yaml's lakekeeper.fullnameOverride comment.
-  # envs/prod/orchestration/values.yaml's ingest-env contract doc already
+  # envs/prod/orchestration/values.yaml's `ingest.settings.TRINO_URI`
   # assumes trino.datalake-compute.svc:8080 (chart's default
   # service.port, unchanged here).
   fullnameOverride: trino

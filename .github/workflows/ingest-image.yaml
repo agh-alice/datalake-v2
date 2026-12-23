@@ -25,6 +25,8 @@ jobs:
           context: ingest
           push: true
           tags: ghcr.io/agh-alice/datalake-v2-ingest:${{ github.sha }}
+          # Which commit the image is: hack/check-ingest-pin.sh reads it back.
+          labels: org.opencontainers.image.revision=${{ github.sha }}
       # Digest is printed, not auto-committed: the chart change is the
       # deploy and must stay reviewable in the rendered-branch diff
       # (deliberate manual pin -- brief Step 6).

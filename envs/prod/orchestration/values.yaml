@@ -222,6 +222,17 @@ ingest:
   # CronWorkflows exist.
   enabled: true
   allowUnseenFields: true
+  # The pipeline's plain settings, `env` of every step. PG_URL and the S3 key are not
+  # here: they are the Secret `ingest-env`. Bucket (with the key prefix), endpoint,
+  # region and warehouse are the lake's, envs/prod/compute's `global.lake`;
+  # hack/tests/test_ingest_gate.py compares them.
+  settings:
+    S3_ENDPOINT: https://s3p.cloud.cyfronet.pl
+    S3_BUCKET: alice-datalake-v2-lake/warehouse
+    S3_REGION: us-east-1
+    LAKEKEEPER_URI: http://lakekeeper.datalake-storage.svc:8181
+    LAKEKEEPER_WAREHOUSE: default
+    TRINO_URI: http://trino.datalake-compute.svc:8080
   # The newest files one Site Sonar run fetches; one appears per day. Without a
   # limit the first run would fetch all 1,903 since 2021 in one go, about 300 GB
   # unpacked, on a node with 40 GB free (measured 2026-12-22). OLDER FILES ARE
@@ -324,29 +335,17 @@ ingest:
 # repo can write). remoteRef uses `property` (not just `key`, which the
 # illustrative sketch this replaces omitted) -- ESO's Kubernetes provider
 # JSON-encodes the WHOLE remote Secret when `property` is absent (verified
-# against external-secrets.io/latest/provider/kubernetes); every item below
-# points at the single remote Secret `ingest-env` in eso-secret-source-datalake,
-# selecting one field each via `property`.
+# against external-secrets.io/latest/provider/kubernetes); every item there
+# selects one field of a remote Secret in eso-secret-source-datalake via
+# `property`.
 #
 # Env-var contract (docs/runbooks/ingestion-pipeline.md owns the
-# authoritative table) with in-cluster DNS names updated for the
-# three-tier split -- S3/object-storage VALUES are still TO VERIFY against
-# real cyfronet/platform credentials (Plan 4 gate G2); the delivery
-# MECHANISM (this ExternalSecret) is Plan 5 Task 3's job and is done:
-#   PG_URL                postgresql://mon_user:<REDACTED>@landing-rw.datalake-storage:5432/mon_data   # `<landingDb.name>-rw` (renamed from mon-data-rw, 2026-12-22)
-#   S3_ENDPOINT            <platform/cyfronet S3 endpoint>              # TO VERIFY
-#   (S3_ACCESS_KEY and S3_SECRET_KEY are not in `ingest-env`: the ExternalSecret
-#   takes them from the remote Secret `lake-s3`.)
-#   S3_BUCKET              <bucket>/<key-prefix>                       # TO VERIFY --
-#                          bucket AND key-prefix both required, see
-#                          hack/kind-up.sh's "CRITICAL FINDING" comment
-#   S3_REGION              <region, or any non-empty string>            # TO VERIFY
-#   LAKEKEEPER_URI         http://lakekeeper.datalake-storage.svc:8181   # namespace updated, Plan 5 Task 1
-#   LAKEKEEPER_WAREHOUSE   default
-#   TRINO_URI              http://trino.datalake-compute.svc:8080       # namespace updated, Plan 5 Task 1;
-#                          non-secret (final review R1) -- required per-command by
-#                          check-freshness/run-trino-maintenance/apply-views, see
-#                          docs/runbooks/ingestion-pipeline.md section 2
+# authoritative table). Only what is secret is in `ingest-env`:
+#   PG_URL        postgresql://mon_user:<REDACTED>@landing-rw.datalake-storage:5432/mon_data   # `<landingDb.name>-rw` (renamed from mon-data-rw, 2026-12-22)
+#   S3_ACCESS_KEY, S3_SECRET_KEY
+#                 not from the remote Secret `ingest-env` but from `lake-s3`
+# Everything else is plain `env` from the values above: `ingest.settings`,
+# `ingest.retentionDays`, `ingest.sitesonarLimit`.
 
 # Who may connect to this tier's pods (templates/network-policies.yaml).
 networkPolicies:

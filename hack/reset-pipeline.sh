@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=lib/ingest-env.sh
+. hack/lib/ingest-env.sh
 
 # Destructive-action guard (P2T6 review): this wipes the ENTIRE alice Iceberg
 # namespace + dlt S3 state for whatever cluster the current kubectl context
@@ -41,7 +43,7 @@ fi
 # To get back what somebody dropped by mistake, do NOT run this: Lakekeeper keeps
 # it for 30 days (docs/runbooks/backfill.md, section 5).
 #
-# Runs in a throwaway pod with the ingest's image and its Secret, because
+# Runs in a throwaway pod with the ingest's image, settings and Secret, because
 # Lakekeeper only answers inside the cluster.
 #
 # Per-object delete (task-3-report.md finding 3): s3fs's bulk
@@ -55,6 +57,7 @@ if kubectl -n datalake-orchestration get workflows.argoproj.io -o jsonpath='{ran
   echo "reset-pipeline: REFUSING while this runs: it would go on writing into what is being deleted"; exit 1
 fi
 INGEST_IMAGE=$(yq -r '.images.ingest' envs/prod/orchestration/values.yaml)
+INGEST_ENV=$(ingest_env)
 kubectl -n datalake-orchestration delete pod reset-pipeline --ignore-not-found >/dev/null 2>&1
 # Single-quoted delimiter (fully literal) + sed placeholder substitution --
 # same pattern as hack/lakekeeper-warehouse.sh, and for the same reason: an
@@ -66,7 +69,7 @@ kubectl -n datalake-orchestration delete pod reset-pipeline --ignore-not-found >
 # found", harmless only because the result lands inside a Python comment).
 # Quoting the delimiter turns the whole body inert to the shell; the one
 # real host-side variable (the image ref) is injected via sed instead.
-cat <<'PODYAML' | sed "s|__INGEST_IMAGE__|${INGEST_IMAGE}|" | kubectl -n datalake-orchestration apply -f -
+cat <<'PODYAML' | sed "s|__INGEST_IMAGE__|${INGEST_IMAGE}|; s|__INGEST_ENV__|${INGEST_ENV}|" | kubectl -n datalake-orchestration apply -f -
 apiVersion: v1
 kind: Pod
 metadata:
@@ -79,10 +82,9 @@ spec:
       image: __INGEST_IMAGE__
       envFrom:
         - secretRef: {name: ingest-env}
-      env:
-        # As in templates/ingest-cronworkflows.yaml: Cyfronet's S3 needs both.
-        - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
-        - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
+      # The nightly's (hack/lib/ingest-env.sh): the settings, and what Cyfronet's S3
+      # needs of botocore.
+      env: __INGEST_ENV__
       command:
         - python
         - -c

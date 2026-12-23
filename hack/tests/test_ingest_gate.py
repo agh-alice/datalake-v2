@@ -8,15 +8,29 @@ kind (MinIO) state and the prod+lake (G2) state.
 
 from __future__ import annotations
 
+import re
 import unittest
 
 import _render as r
 
 CRON_NAMES = {"ingest-nightly", "ingest-sitesonar", "ingest-maintenance"}
+SETTINGS = {"S3_ENDPOINT", "S3_BUCKET", "S3_REGION", "LAKEKEEPER_URI", "LAKEKEEPER_WAREHOUSE", "TRINO_URI"}
+SECRETS = {"PG_URL", "S3_ACCESS_KEY", "S3_SECRET_KEY"}
 
 
 def names(docs, kind):
     return {d["metadata"]["name"] for d in r.of_kind(docs, kind)}
+
+
+def steps(env):
+    """[(step, its container, its `env` as a dict)] of the three CronWorkflows."""
+    return [
+        (template["name"], container, {e["name"]: e["value"] for e in container.get("env", [])})
+        for workflow in r.of_kind(r.render_env(env, "orchestration"), "CronWorkflow")
+        if workflow["metadata"]["name"] in CRON_NAMES
+        for template in workflow["spec"]["workflowSpec"]["templates"]
+        if (container := template.get("container"))
+    ]
 
 
 class IngestGate(unittest.TestCase):
@@ -87,6 +101,43 @@ class IngestGate(unittest.TestCase):
         self.assertIs(kind["ingest"]["enabled"], True)
         no_s3 = r.values_of("orchestration", r.ENVIRONMENTS["kind-no-s3"]["orchestration"])
         self.assertIs(no_s3["ingest"]["enabled"], False)
+
+
+class Settings(unittest.TestCase):
+    """The plain settings are `env` from `ingest.settings`; the Secret holds only
+    what is secret."""
+
+    def test_every_step_has_all_of_them(self):
+        for env in ("prod", "kind"):
+            self.assertEqual(len(steps(env)), 7, env)
+            for name, container, given in steps(env):
+                self.assertEqual({k for k in SETTINGS if given.get(k)}, SETTINGS, (env, name))
+                self.assertEqual(container["envFrom"], [{"secretRef": {"name": "ingest-env"}}], (env, name))
+
+    def test_the_external_secret_asks_for_the_three_secrets_only(self):
+        for env in ("prod", "kind"):
+            docs = r.of_kind(r.render_env(env, "orchestration"), "ExternalSecret")
+            (secret,) = [d for d in docs if d["metadata"]["name"] == "ingest-env"]
+            self.assertEqual({d["secretKey"] for d in secret["spec"]["data"]}, SECRETS, env)
+
+    def test_production_writes_where_its_lake_is(self):
+        lake = r.values_of("compute", ["values.yaml"])["global"]["lake"]
+        for name, _, given in steps("prod"):
+            self.assertEqual(given["S3_BUCKET"], f"{lake['bucket']}/{lake['keyPrefix']}", name)
+            self.assertEqual(given["S3_ENDPOINT"], lake["endpoint"], name)
+            self.assertEqual(given["S3_REGION"], lake["region"], name)
+            self.assertEqual(given["LAKEKEEPER_WAREHOUSE"], lake["warehouse"], name)
+
+    def test_kind_writes_into_the_minio_warehouse(self):
+        # hack/lakekeeper-warehouse.sh makes the warehouse from these two.
+        config = (r.REPO_ROOT / "hack" / "lib" / "warehouse-config.sh").read_text()
+        bucket, prefix = (re.search(rf'^{k}="(.+)"$', config, re.M)[1] for k in ("WAREHOUSE_BUCKET", "WAREHOUSE_KEY_PREFIX"))
+        (catalog,) = [d for d in r.of_kind(r.render_env("kind", "compute"), "ConfigMap") if d["metadata"]["name"] == "trino-catalog"]
+        lake = dict(line.split("=", 1) for line in catalog["data"]["lake.properties"].splitlines() if line.strip())
+        for name, _, given in steps("kind"):
+            self.assertEqual(given["S3_BUCKET"], f"{bucket}/{prefix}", name)
+            self.assertEqual(given["S3_ENDPOINT"], lake["s3.endpoint"], name)
+            self.assertEqual(given["S3_REGION"], lake["s3.region"], name)
 
 
 class LakeCatalog(unittest.TestCase):

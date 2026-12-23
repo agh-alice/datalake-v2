@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# shellcheck source=lib/warehouse-config.sh
-. hack/lib/warehouse-config.sh
 # shellcheck source=lib/cluster-names.sh
 . hack/lib/cluster-names.sh
 
@@ -356,20 +354,17 @@ else
 fi
 
 
-# Ingest job env Secret (Plan 2 Task 3): the env-var contract consumed by
-# ingest/src/alice_ingest/pipeline.py (_REQUIRED_ENV_VARS). PG_URL is read
-# verbatim from the CNPG "-app" secret's `uri` key, now in namespace
-# `datalake-storage` (Plan 5 Task 1). S3 creds come from minio-creds; the
-# rest are static values matching hack/lakekeeper-warehouse.sh's
-# endpoints, DNS names updated to the three-tier namespaces (Plan 5 Task
-# 1). Plan 5 Task 3 moved this Secret onto a real ExternalSecret
-# (namespace `datalake-orchestration`, envs/prod/orchestration/templates/
-# external-secrets.yaml) resolving 9 named properties off a remote Secret
-# `ingest-env` in eso-secret-source -- created here instead of directly in
-# the target namespace.
+# Ingest job env Secret (Plan 2 Task 3): what is secret in the env-var contract
+# of ingest/src/alice_ingest/pipeline.py. PG_URL is read verbatim from the CNPG
+# "-app" secret's `uri` key, now in namespace `datalake-storage` (Plan 5 Task 1).
+# Plan 5 Task 3 moved this Secret onto a real ExternalSecret (namespace
+# `datalake-orchestration`, envs/prod/orchestration/templates/
+# external-secrets.yaml) resolving PG_URL off a remote Secret `ingest-env` in
+# eso-secret-source -- created here instead of directly in the target namespace.
+# The plain settings are in Git: values.yaml, on kind values-kind-s3.yaml.
 #
 # Skipped in --no-s3 mode: the ingest CronWorkflows and this ExternalSecret are
-# gated off there (orchestration `ingest.enabled`), and the S3 values need MinIO.
+# gated off there (orchestration `ingest.enabled`), and the S3 key needs MinIO.
 # The S3 key has a remote Secret of its own, `lake-s3`, as in production; the same
 # ExternalSecret reads it. On every run, so that an older kind cluster gets it too.
 if [ -z "$NO_S3" ]; then
@@ -393,13 +388,7 @@ else
   done
   PG_URL=$(kubectl -n datalake-storage get secret "${LANDING_DB}-app" -o jsonpath='{.data.uri}' | base64 -d)
   kubectl -n eso-secret-source create secret generic ingest-env \
-    --from-literal=PG_URL="$PG_URL" \
-    --from-literal=S3_ENDPOINT="http://minio.minio.svc:9000" \
-    --from-literal=S3_BUCKET="${WAREHOUSE_BUCKET}/${WAREHOUSE_KEY_PREFIX}" \
-    --from-literal=S3_REGION="local-01" \
-    --from-literal=LAKEKEEPER_URI="http://lakekeeper.datalake-storage.svc:8181" \
-    --from-literal=LAKEKEEPER_WAREHOUSE="default" \
-    --from-literal=TRINO_URI="http://trino.datalake-compute.svc:8080"
+    --from-literal=PG_URL="$PG_URL"
   echo "ingest-env remote secret created"
 fi
 
