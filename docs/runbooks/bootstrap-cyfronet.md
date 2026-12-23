@@ -828,9 +828,10 @@ use path-style; Lakekeeper and Trino are told to.
   and brought back, rows deleted and repaired, the lake wiped and loaded again.
 - An alert fired for the first real failure, nine minutes after it.
 - Two control-plane snapshots were downloaded from S3 and unpacked with `etcdutl`.
-- The control plane was rebuilt from such a snapshot, with the same k3s in a sealed
-  container: 17 seconds for the restore, 18 for the start, every Secret readable
-  (platform repository, `docs/CONTROL-PLANE-RESTORE.md`).
+
+**The control plane** was rebuilt from such a snapshot on 2026-12-22, not on the real
+system: the same k3s in a sealed container. 17 seconds for the restore, 18 for the
+start, every Secret readable (platform repository, `docs/CONTROL-PLANE-RESTORE.md`).
 
 **The recovery of 8.6**, on 2026-12-23 at 02:51 UTC: `catalog` with
 `hack/recover_database.py` as written. 96 seconds from the new Cluster object to two
