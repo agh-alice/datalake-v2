@@ -80,5 +80,9 @@ spec:
     {{- end }}
       database: lakekeeper
       owner: lakekeeper
+  # As on landing: Lakekeeper keeps idle connections and never closes them, so with the
+  # default of 180 s every stop of the primary was three minutes without a catalog
+  # (measured 2026-12-23).
+  smartShutdownTimeout: 15
   # Plan 5 Task 3 Step 5: enablePodMonitor retired -- see
   # templates/landing-db.yaml's identical comment.
