@@ -125,10 +125,11 @@ fetcher:
   maxRequestsPerSecond: 0
   maxConnections: 0
   server: alice-jcentral.cern.ch:8098
-  # Memory: the heap (-Xmx2g in the template) and room beside it. CPU: 0.4 of one at
-  # 80 requests a second (collector/tests, 2026-12-23).
+  # Measured with collector/tests, 2026-12-23: 0.2 CPUs and 0.7 GB at 80 requests a
+  # second, 1.4 GB with a day's backlog at that load (3.4 million jobs). The limit is
+  # the heap (-Xmx2g in the template), the traces kept in memory, and some room.
   resources:
-    requests: {cpu: 500m, memory: 1Gi}
+    requests: {cpu: 250m, memory: 1Gi}
     limits: {memory: 3Gi}
 
 # echo-receiver: kind-only Slack-webhook stand-in the `slack-datalake`

@@ -80,7 +80,8 @@ Every stage is a commit. Go on only when its checks hold.
 | 3 | 50 and 4 | a full day; the backlog of the last day is gone after 8 to 11 hours |
 | 4 | up to 120 and 8 | only when more jobs come. First shorten the retention or enlarge `landing`: at 40 jobs a second with all details, 14 days do not fit (`docs/capacity/`) |
 
-Stage 2 restarts the collector with another image: `images.mlclient` plus our classes. Its log then says
+In stage 2 the limit is just what today's 12 new jobs a second need: the backlog stays, and `JobDetailsLate`
+may fire. It restarts the collector with another image: `images.mlclient` plus our classes. Its log then says
 `the collector's own three loops are switched off`. How: each loop has a thread of its own, and
 `CollectorWithoutLoops` gives that thread a task that never ends before it starts the collector.
 
