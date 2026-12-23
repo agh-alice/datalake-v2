@@ -20,10 +20,14 @@ connections and writes the same rows into the same tables. Source: `collector/`.
 - Jobs that have just ended come first, then new ones, then the backlog; the newest first.
 - **The database is the only work list.** It is read again every 5 seconds, so a restart or a failover
   loses nothing. A row and its flag are written together or not at all.
+- No connection to CERN waits for the database: one thread writes whatever has arrived, in one statement.
+  With writes of 50 ms, one connection still made 21 requests a second, and eight kept to a limit of 120
+  (`collector/tests/test_rate.py`). It uses two database connections in all.
 - Only jobs with a report in the last 24 hours, and `last_update` is never written: the nightly ingest
   relies on both after a failover (`ingest/src/alice_ingest/pipeline.py`).
 - A question without a useful answer is repeated after 10 seconds, 80 seconds, 11 minutes and an hour,
   then the job is given up. While CERN answers nobody, tries do not count. A restart forgets who was given up.
+  If one job spoils the answer about the status of 500, the others are asked about again at once, in parts.
 - Rows are the collector's to the last character, backslashes included: `collector/tests/test_rows.py`
   compares them with what the collector's own code writes. Like the collector, it sets the flag without
   a row when the database cannot take one (a job type longer than 255 characters).
@@ -36,7 +40,8 @@ all connections together. Opening a connection counts as a request. 0 in either:
 - A request is sent while holding a lock, and the next one waits its turn, so there are no bursts.
 - It starts at a quarter of the limit. It halves its speed when answers take three times as long as usual
   or more than 1% fail, down to 1/64, and goes back up by half every 30 seconds.
-- Failed connections are retried after 1, 2, 4 ... seconds, up to 5 minutes, one at a time.
+- After a connection that failed, or never brought an answer, the next is opened after 1, 2, 4 ... seconds, up
+  to 5 minutes, one at a time.
 - Only one fetcher works at any time: it holds a lock in the database. Without the database it asks nothing.
 - The chart refuses more than 120 requests a second or 8 connections, the most CERN has been told of, and
   refuses limits above 0 while the collector's own loops are on.
@@ -106,6 +111,7 @@ kubectl -n datalake-orchestration port-forward svc/job-details-fetcher 9404 & cu
 | `jobs_waiting{kind, backlog}`, `jobs_given_up{kind}` | counted in the database at every look |
 | `oldest_unasked_seconds{kind, backlog}` | the longest any job has waited for its first question |
 | `limit_requests_per_second`, `allowed_requests_per_second` | the limit, and what the brake allows now |
+| `answers_unwritten` | at 500 the database is too slow or away, and the questions wait for it |
 | `connections`, `last_look_timestamp_seconds` | |
 
 | Alert | Means |
@@ -140,5 +146,6 @@ kubectl -n datalake-orchestration port-forward svc/job-details-fetcher 9404 & cu
 `collector/tests/run.sh IMAGE` runs all tests, in a network namespace without a way out, with the image's own
 Java and library, a stub of CERN's server and a real PostgreSQL 16. **Never point it at a CERN host.** The
 acceptance test (`test_acceptance.py`, about six minutes) plays 40 new jobs a second through slow answers,
-errors, broken connections, a restart and a failover, with all waiting times six times shorter. A merged change
+errors, broken connections, a restart and a failover, with writes that take 50 ms and all waiting times six times
+shorter. A merged change
 runs nowhere until `images.fetcher` has the new digest.
