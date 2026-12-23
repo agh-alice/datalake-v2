@@ -64,6 +64,14 @@ bursts throttled at 16; 10.7 GiB peak memory with a 16 GiB maximum heap. Limits
 are gen-1's (16 CPU / 26 GiB); the request is 10 CPU / 20 GiB, because a worker
 node has 16 allocatable CPUs in total.
 
+**One difference from gen-1:** `-XX:+DisableExplicitGC`. A thread of its database library
+(`DBConnectionWrapper$CleanupThread`) forced a full garbage collection every few seconds, and
+each stopped the program for 3 seconds: 42% of the time on 2026-12-23. With the switch the
+memory is cleaned only when the 16 GiB heap needs it, so the pod's memory climbs to about
+that and stays there. Look at it with `jstat -gc <pid> 1000 10` in the container: `FGC` must
+not go up. If the memory does not level off below the limit, use
+`-XX:+ExplicitGCInvokesConcurrent` instead.
+
 What it does to the database, same measurement: ~530 upserts a second into
 `job_info`, and **up to 43 connections at once** (median 10). Check
 `landingDb.maxConnections` in the storage chart leaves room for ingest, Trino
