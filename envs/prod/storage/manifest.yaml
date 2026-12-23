@@ -602,11 +602,16 @@ spec:
       checkpoint_completion_target: "0.9"
       checkpoint_timeout: 30min
       effective_cache_size: 5GB
+      idle_in_transaction_session_timeout: 10min
       max_connections: "100"
       max_slot_wal_keep_size: 20GB
       max_wal_size: 4GB
       shared_buffers: 2GB
       synchronous_commit: "off"
+      tcp_keepalives_count: "4"
+      tcp_keepalives_idle: "60"
+      tcp_keepalives_interval: "15"
+      tcp_user_timeout: "180000"
       wal_compression: lz4
       work_mem: 16MB
   resources:

@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "c9ac0eddb14f21eef5dd9f9f3ccaf611152f9460",
+  "drySha": "a7e7f39644f0a3b9fc5fd5d2cf33cd98fa5eabae",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T14:51:59Z",
-  "subject": "Merge: a missing entry in the secret store no longer takes the working copy away (PR #40)",
-  "body": "fix: a missing entry in the secret store no longer takes the working copy away\n"
+  "date": "2026-12-23T15:37:03Z",
+  "subject": "Merge: a dead client's session leaves landing after minutes, not hours (PR #39)",
+  "body": "fix: a dead client's session leaves landing after minutes, not hours\n"
 }
