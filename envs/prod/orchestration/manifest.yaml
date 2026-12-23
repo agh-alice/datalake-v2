@@ -1205,9 +1205,9 @@ spec:
       rules:
         - alert: JobDetailsLate
           annotations:
-            description: More jobs arrive than the fetcher may ask about. Compare job_details_allowed_requests_per_second, the limit in force, with twice the number of new jobs a second. If the brake has lowered it, JobDetailsSlowedDown says so. After a day the details are lost.
+            description: 'For its JDL a job waits since it appeared; for its status since its last report (it is asked about after five minutes); for its trace since CERN has said that it has ended. Jobs that are silent and still run do not count. So more jobs arrive or end than the fetcher may ask about: compare job_details_allowed_requests_per_second, the limit in force, with twice the number of new jobs a second. If the brake has lowered it, JobDetailsSlowedDown says so. After a day the details are lost.'
             runbook: docs/runbooks/job-details-fetcher.md
-            summary: CERN has not been asked for the {{ $labels.kind }} of new jobs for 20 minutes
+            summary: Jobs wait for more than 20 minutes for the first question about their {{ $labels.kind }}
           expr: max by (kind) (job_details_oldest_unasked_seconds{namespace="datalake-orchestration", job="job-details-fetcher", backlog="false"}) > 1200
           for: 15m
           labels:
@@ -1236,6 +1236,15 @@ spec:
             runbook: docs/runbooks/job-details-fetcher.md
             summary: Most questions about the status of jobs fail
           expr: sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status", result="failed"}[1h])) > 20 and sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status", result="failed"}[1h])) > 0.5 * sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status"}[1h]))
+          for: 15m
+          labels:
+            severity: warning
+        - alert: JobDetailsLooksFail
+          annotations:
+            description: Its looks at the database fail, or it has not passed its jobs for 15 minutes. It goes on with the jobs it knows, and new ones get no details. Its log names the query and the reason.
+            runbook: docs/runbooks/job-details-fetcher.md
+            summary: The job details fetcher cannot see which jobs lack something
+          expr: sum by (namespace) (increase(job_details_looks_failed_total{namespace="datalake-orchestration", job="job-details-fetcher"}[30m])) > 5 or max by (namespace) (time() - job_details_last_look_timestamp_seconds{namespace="datalake-orchestration", job="job-details-fetcher"}) > 900
           for: 15m
           labels:
             severity: warning

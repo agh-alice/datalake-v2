@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "1dd8379a2126eb600ba8303f4efbbfc08921ebba",
+  "drySha": "a94766ec2e044a47269f88041e02a489663cc130",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T20:34:26Z",
-  "subject": "Merge: the job details fetcher checks failed jobs last and rarely (PR #57)",
-  "body": "fix: the job details fetcher checks failed jobs last and rarely\n"
+  "date": "2026-12-23T21:13:13Z",
+  "subject": "Merge: the rest of the final review for the job details fetcher (PR #58)",
+  "body": "fix: the rest of the fetcher's review: tries, the brake, what waits, the runbook\n"
 }
