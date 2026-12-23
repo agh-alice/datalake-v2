@@ -153,7 +153,7 @@ echoReceiver:
 # /bin/kubectl, no shell. Consumed by templates/mlclient-restarter.yaml.
 images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
-  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:3c549d42c7c0d7e48a217a51fbf4b3f9fda5eedf18938392ea6618b5c8f8c802"
+  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:967ecb774fff3269e4b8c1c1ae71664a577c94b74e539224184b11f824296829"
   mlclient: "groundnuty/mlclient@sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d"
   # psql: the landing cluster's own PostgreSQL image (client and server cannot
   # drift; hack/tests/test_mlclient.py asserts it equals the storage chart's).
