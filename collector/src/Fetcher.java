@@ -8,7 +8,6 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -208,10 +207,9 @@ final class Fetcher {
 
     private void lookAt(Look look, Landing db) {
         long began = System.nanoTime();
-        List<long[]> found = new ArrayList<>();
         try {
-            db.read(look.query, (job, seconds) -> found.add(new long[] {job, seconds}));
-            work.found(look.missing, began, found);
+            db.read(look.query, (job, seconds) -> work.found(look.missing, began, job, seconds));
+            work.foundAll(look.missing, began);
         } catch (SQLException e) {
             // The others go on, and this one has its next turn like after any other look.
             db.close();

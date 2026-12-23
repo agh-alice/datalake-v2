@@ -209,5 +209,6 @@ Open before going beyond stage 2:
 Java and library, a stub of CERN's server and a real PostgreSQL 16. **Never point it at a CERN host.** The
 acceptance test (`test_acceptance.py`, about six minutes) plays 40 new jobs a second through slow answers,
 errors, broken connections, a restart and a failover, with writes that take 50 ms and all waiting times six times
-shorter. `test_two_fetchers.py` runs two at once through failovers. A merged change
+shorter. `test_two_fetchers.py` runs two at once through failovers, `test_backlog.py` measures the rate with one and with
+five million jobs waiting. A merged change
 runs nowhere until `images.fetcher` has the new digest.

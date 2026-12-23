@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: acceptance test, tests: "acceptance or off_switch"}
-          - {name: everything else, tests: "not acceptance and not off_switch"}
+          - {name: acceptance test, tests: "acceptance or off_switch or backlog"}
+          - {name: everything else, tests: "not acceptance and not off_switch and not backlog"}
     name: job details fetcher, ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
