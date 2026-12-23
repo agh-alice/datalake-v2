@@ -542,7 +542,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:3c549d42c7c0d7e48a217a51fbf4b3f9fda5eedf18938392ea6618b5c8f8c802
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:967ecb774fff3269e4b8c1c1ae71664a577c94b74e539224184b11f824296829
           resources:
             limits:
               ephemeral-storage: 20Gi
@@ -577,7 +577,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:3c549d42c7c0d7e48a217a51fbf4b3f9fda5eedf18938392ea6618b5c8f8c802
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:967ecb774fff3269e4b8c1c1ae71664a577c94b74e539224184b11f824296829
           resources:
             limits:
               ephemeral-storage: 5Gi
@@ -606,7 +606,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:3c549d42c7c0d7e48a217a51fbf4b3f9fda5eedf18938392ea6618b5c8f8c802
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:967ecb774fff3269e4b8c1c1ae71664a577c94b74e539224184b11f824296829
           resources:
             limits:
               ephemeral-storage: 1Gi
@@ -637,7 +637,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:3c549d42c7c0d7e48a217a51fbf4b3f9fda5eedf18938392ea6618b5c8f8c802
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:967ecb774fff3269e4b8c1c1ae71664a577c94b74e539224184b11f824296829
           resources:
             limits:
               ephemeral-storage: 1Gi
@@ -693,7 +693,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:3c549d42c7c0d7e48a217a51fbf4b3f9fda5eedf18938392ea6618b5c8f8c802
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:967ecb774fff3269e4b8c1c1ae71664a577c94b74e539224184b11f824296829
           resources:
             limits:
               ephemeral-storage: 20Gi
@@ -755,7 +755,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:3c549d42c7c0d7e48a217a51fbf4b3f9fda5eedf18938392ea6618b5c8f8c802
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:967ecb774fff3269e4b8c1c1ae71664a577c94b74e539224184b11f824296829
           resources:
             limits:
               ephemeral-storage: 1Gi
@@ -784,7 +784,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:3c549d42c7c0d7e48a217a51fbf4b3f9fda5eedf18938392ea6618b5c8f8c802
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:967ecb774fff3269e4b8c1c1ae71664a577c94b74e539224184b11f824296829
           resources:
             limits:
               ephemeral-storage: 1Gi

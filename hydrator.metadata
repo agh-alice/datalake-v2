@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "c37188c83fdba027f325a16e287fd412def40e89",
+  "drySha": "366d0c1dc4e2368829d7ca70584e0b215c1ca2e7",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T03:35:32Z",
-  "subject": "Merge: the collector no longer freezes (PR #30)",
-  "body": "fix: the collector no longer freezes for 3 seconds every few seconds\n"
+  "date": "2026-12-23T03:56:45Z",
+  "subject": "Merge: the ingest image that says which commit it is (PR #33)",
+  "body": "chore: the ingest image that says which commit it is\n"
 }
