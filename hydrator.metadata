@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "a7e7f39644f0a3b9fc5fd5d2cf33cd98fa5eabae",
+  "drySha": "2b1c871d706e1452419d38f8d6974795f6fe1a3d",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T15:37:03Z",
-  "subject": "Merge: a dead client's session leaves landing after minutes, not hours (PR #39)",
-  "body": "fix: a dead client's session leaves landing after minutes, not hours\n"
+  "date": "2026-12-23T15:38:55Z",
+  "subject": "Merge: the job details fetcher at 120 requests a second (PR #41)",
+  "body": "feat: the job details fetcher at 120 requests a second over 8 connections\n"
 }
