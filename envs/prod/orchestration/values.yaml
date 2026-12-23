@@ -178,7 +178,8 @@ echoReceiver:
 # registry API (Docker Hub v2 manifest endpoint, tag 66ff27d ->
 # Docker-Content-Digest; the Hub tags API agrees). Consumed by
 # templates/mlclient.yaml.
-# kubectl: registry.k8s.io/kubectl:v1.36.2 (the cluster runs k3s v1.36.2), the
+# kubectl: registry.k8s.io/kubectl:v1.37.4, the version the cluster goes to (k3s
+# v1.37.4; one minor release apart is supported, so it works with 1.36, too), the
 # index digest from registry.k8s.io's manifest endpoint; entrypoint
 # /bin/kubectl, no shell. Consumed by templates/mlclient-restarter.yaml.
 images:
@@ -192,7 +193,7 @@ images:
   # psql: the landing cluster's own PostgreSQL image (client and server cannot
   # drift; hack/tests/test_mlclient.py asserts it equals the storage chart's).
   psql: "ghcr.io/cloudnative-pg/postgresql:19.0-202612210809-standard-trixie@sha256:3cf030e4f55fe5cc8f1ca8b8cd8ae0de8f6a3e532500a6d6e4c13131e99f559c"
-  kubectl: "registry.k8s.io/kubectl@sha256:b0d792e0d8dfb9bb1b922b78b23137e2a34bb6f9667640353a9d2aadd1fd7761"
+  kubectl: "registry.k8s.io/kubectl@sha256:ffa73f706fa1bd37dee6b5300670334b0275a8754ac263f7623b1ff51e219c21"
   # certExporter: enix/x509-certificate-exporter v4.2.7 (released 2026-12-18),
   # the default `scratch` variant (no shell), multi-arch index digest.
   # Resolved 2026-12-22 two ways that agree: the quay.io tag API
