@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import collections
 import os
+import queue
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -85,6 +87,63 @@ class Key:
         self.env = {"X509_USER_CERT": str(self.cert), "X509_USER_KEY": str(self.key)}
 
 
+class SlowRoad:
+    """A way to the database on which every statement takes `seconds` longer: the collector's writes were measured at 30 to
+    70 ms each. Like the database's Service, it keeps its address in a failover."""
+
+    def __init__(self, server: PostgresServer, seconds: float):
+        self.server, self.seconds = server, seconds
+        self.door = socket.create_server(("127.0.0.1", 0))
+        self.port = self.door.getsockname()[1]
+        threading.Thread(target=self._open, daemon=True).start()
+
+    def _open(self):
+        while True:
+            client, _ = self.door.accept()
+            try:
+                database = socket.create_connection(("127.0.0.1", self.server.port))
+            except OSError:
+                client.close()
+                continue
+            for s in (client, database):
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            under_way = queue.Queue()
+            for target, args in ((self._receive, (client, under_way)), (self._deliver, (under_way, database)), (self._back, (database, client))):
+                threading.Thread(target=target, args=args, daemon=True).start()
+
+    def _receive(self, client, under_way):
+        data = b"-"
+        while data:
+            try:
+                data = client.recv(1 << 20)
+            except OSError:
+                data = b""
+            under_way.put((time.monotonic() + self.seconds, data))
+
+    @staticmethod
+    def _deliver(under_way, database):
+        while True:
+            due, data = under_way.get()
+            time.sleep(max(0, due - time.monotonic()))
+            try:
+                if data:
+                    database.sendall(data)
+                    continue
+            except OSError:
+                pass
+            database.close()
+            return
+
+    @staticmethod
+    def _back(database, client):
+        try:
+            while data := database.recv(1 << 20):
+                client.sendall(data)
+        except OSError:
+            pass
+        client.close()
+
+
 Request = collections.namedtuple("Request", "at kind connection jobs")
 
 
@@ -113,7 +172,7 @@ class Stub:
 
 
 class Fetcher:
-    def __init__(self, image: Image, key: Key, port: int, landing, work: Path, name: str, rate, connections, faster=1, options=()):
+    def __init__(self, image: Image, key: Key, port: int, landing, work: Path, name: str, rate, connections, faster=1, options=(), road=None):
         self.state = work / f"{name}-state"
         self.state.mkdir(exist_ok=True)
         self.metrics_port = free_port()
@@ -121,7 +180,7 @@ class Fetcher:
         env = {
             "PATH": os.environ["PATH"], "HOME": str(self.state), "STATE_DIR": str(self.state), "JALIEN_SERVER": f"127.0.0.1:{port}",
             "MAX_REQUESTS_PER_SECOND": str(rate), "MAX_CONNECTIONS": str(connections), "METRICS_PORT": str(self.metrics_port),
-            "POSTGRES_HOST": "127.0.0.1", "POSTGRES_PORT": str(landing.server.port), "POSTGRES_DB": landing.name,
+            "POSTGRES_HOST": "127.0.0.1", "POSTGRES_PORT": str((road or landing.server).port), "POSTGRES_DB": landing.name,
             "POSTGRES_USER": "mon_user", "POSTGRES_PASSWORD": "unused", **key.env,
         }  # fmt: skip
         options = ["-Xmx1g", f"-Dfetcher.faster={faster}", f"-Djava.io.tmpdir={self.state}", *key.options, *options]
@@ -133,6 +192,12 @@ class Fetcher:
     def metrics(self) -> dict[str, float]:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{self.metrics_port}/metrics", timeout=5) as r:
             return {k: float(v) for k, v in (line.rsplit(" ", 1) for line in r.read().decode().splitlines() if not line.startswith("#"))}
+
+    def cpu_seconds(self) -> float:
+        return sum(int(x) for x in Path(f"/proc/{self.process.pid}/stat").read_text().rsplit(")")[-1].split()[11:13]) / os.sysconf("SC_CLK_TCK")
+
+    def most_memory_mb(self) -> int:
+        return next(int(line.split()[1]) // 1024 for line in Path(f"/proc/{self.process.pid}/status").read_text().splitlines() if line.startswith("VmHWM"))
 
     def kill(self) -> None:
         self.process.send_signal(signal.SIGKILL)

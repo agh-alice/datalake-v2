@@ -31,8 +31,9 @@ final class Work {
         boolean asked;
         boolean over; // written, or given up
         long overSince;
-        int tries; // that count, see inVain
+        int part = BATCH; // with how many others it may be asked about, see inVain
         int vain;
+        int tries; // those of the above that count
         int goesOn;
         long usefulThen;
 
@@ -43,6 +44,10 @@ final class Work {
             this.backlog = backlog;
             this.since = since;
             this.due = now;
+        }
+
+        boolean failedBefore() {
+            return vain > 0;
         }
 
         boolean givenUp() {
@@ -74,7 +79,8 @@ final class Work {
     private final Map<Kind, Long> useful = new EnumMap<>(Kind.class);
     private Deque<Job> line = new ArrayDeque<>();
     private Deque<Job> statusLine = new ArrayDeque<>();
-    private long nextStatuses = System.nanoTime();
+    private long lastStatuses = System.nanoTime() - Time.nanos(15);
+    private int failedTogether; // status questions in a row
 
     Work(Missing... all) {
         this.all = Arrays.asList(all);
@@ -109,8 +115,7 @@ final class Work {
             }
         }
         due.sort(ORDER);
-        // those with the same number of tries together, see below
-        statuses.sort(Comparator.<Job>comparingInt(j -> j.tries).thenComparing(ORDER));
+        statuses.sort(Comparator.<Job>comparingInt(j -> j.part).thenComparing(ORDER));
         line = new ArrayDeque<>(due.subList(0, Math.min(LINE, due.size())));
         statusLine = new ArrayDeque<>(statuses.subList(0, Math.min(LINE, statuses.size())));
         notifyAll();
@@ -127,13 +132,12 @@ final class Work {
         if (line.isEmpty() && statusLine.isEmpty()) wait(200);
         long now = System.nanoTime();
         List<Job> question = new ArrayList<>();
-        if (!statusLine.isEmpty() && (now - nextStatuses >= 0 || statusLine.size() >= BATCH)) {
-            // One job with an answer nobody can read spoils it for all 500. So each time a question fails it is
-            // asked again in parts, a fifth of the size: at the fifth try every job is asked about alone.
-            int tries = statusLine.peek().tries;
-            int size = (int) (BATCH / Math.pow(5, tries));
-            while (!statusLine.isEmpty() && question.size() < Math.max(1, size) && statusLine.peek().tries == tries) question.add(statusLine.poll());
-            nextStatuses = now + Time.nanos(15);
+        int part = statusLine.isEmpty() ? 0 : statusLine.peek().part;
+        // 500 jobs are work for CERN's database: a few times a minute, also when many are waiting.
+        boolean tooSoon = now - lastStatuses < Time.nanos(statusLine.size() >= BATCH ? 5 : 15);
+        if (part > 0 && (part < BATCH || !tooSoon)) {
+            while (!statusLine.isEmpty() && question.size() < part && statusLine.peek().part == part) question.add(statusLine.poll());
+            if (part == BATCH) lastStatuses = now;
         } else if (!line.isEmpty()) {
             question.add(line.poll());
         }
@@ -163,9 +167,11 @@ final class Work {
             job.asked = false;
             job.tries = 0;
             job.vain = 0;
+            job.part = BATCH;
             job.due = System.nanoTime() + Time.nanos(60 * Math.min(60, Math.pow(2, job.goesOn++)));
         }
         useful.merge(Kind.STATUS, 1L, Long::sum);
+        failedTogether = 0;
     }
 
     private static void traceNext(Job job) {
@@ -179,34 +185,41 @@ final class Work {
 
     /** CERN does not list these any more. What they have left is a trace, and that says itself whether they have ended. */
     synchronized void notListed(Collection<Job> jobs) {
-        List<Job> known = new ArrayList<>();
         for (Job job : jobs) {
             if (job.wantsTrace) traceNext(job);
-            else known.add(job);
+            else inVain(List.of(job));
         }
-        inVain(known);
     }
 
     /**
-     * No answer, or none of any use. Tried again after 1, 4 and 16 minutes, then every hour, and given up
-     * after five tries; a job without a readable status still gets its trace. But a try counts only if a
-     * question of this kind has had a useful answer since the last one: when CERN is out of order, that is
-     * not the job's fault.
+     * No answer, or none of any use. Asked again after 10 seconds, 80 seconds, 11 minutes and then every hour,
+     * and given up after five tries. But a try counts only if a question of this kind has had a useful answer
+     * since the last one: when CERN is out of order, that is not the job's fault.
      *
+     * One job with an answer nobody can read spoils it for all that were asked about with it. So these are
+     * asked about again at once, in parts of a fifth, which finds it in four steps; unless questions about the
+     * status keep failing, whoever they are about.
+     *
+     * After five questions about its status in vain, a job goes on to its trace, which also says whether it has
+     * ended. The status is asked for again afterwards.
+     *
+     * @param question the jobs that were asked about together
      * @return the number of jobs given up
      */
-    synchronized int inVain(Collection<Job> jobs) {
+    synchronized int inVain(Collection<Job> question) {
         int givenUp = 0;
-        for (Job job : jobs) {
+        boolean inParts = question.size() > 1 && ++failedTogether <= 10;
+        for (Job job : question) {
             long now = useful.getOrDefault(job.next, 0L);
             if (now > job.usefulThen) job.tries++;
             job.usefulThen = now;
             job.asked = false;
-            job.due = System.nanoTime() + Time.nanos(60 * Math.min(60, Math.pow(4, job.vain++)));
-            if (job.tries < TRIES) continue;
+            if (inParts) job.part = Math.max(1, question.size() / 5);
+            job.due = System.nanoTime() + (inParts ? 0 : Time.nanos(Math.min(3600, 10 * Math.pow(8, job.vain))));
+            job.vain++;
             if (job.next == Kind.STATUS && job.wantsTrace) {
-                traceNext(job);
-            } else {
+                if (job.vain >= TRIES) traceNext(job);
+            } else if (job.tries >= TRIES) {
                 job.over = true;
                 givenUp++;
             }
@@ -214,14 +227,10 @@ final class Work {
         return givenUp;
     }
 
-    /** Not asked after all. */
-    synchronized void putBack(Collection<Job> jobs) {
-        for (Job job : jobs) job.asked = false;
-    }
-
     /**
      * Jobs without all their details, still being tried or given up: {kind, backlog, given up} to {how many,
-     * longest wait in seconds}. Those that have them, and are only checked for a second start, do not count.
+     * how long the oldest has waited, in seconds, without having been asked about even once}. Those that have
+     * their details, and are only checked for a second start, do not count.
      */
     synchronized Map<List<Object>, long[]> summary() {
         Map<List<Object>, long[]> summary = new HashMap<>();
@@ -231,7 +240,7 @@ final class Work {
                 if (job.over && !job.givenUp() || job.next == Kind.STATUS && !job.wantsTrace) continue;
                 long[] s = summary.computeIfAbsent(Arrays.asList(job.next, job.backlog, job.givenUp()), k -> new long[2]);
                 s[0]++;
-                s[1] = Math.max(s[1], (now - job.since) / 1_000_000_000L);
+                if (!job.asked && !job.failedBefore() && job.goesOn == 0) s[1] = Math.max(s[1], (now - job.since) / 1_000_000_000L);
             }
         }
         return summary;

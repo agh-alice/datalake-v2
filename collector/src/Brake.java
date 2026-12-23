@@ -24,8 +24,12 @@ final class Brake {
         void send() throws IOException;
     }
 
-    /** 5% slower than allowed: up to 50 ms of delay on the way cannot push more than the limit into one second. */
+    /**
+     * 5% slower than allowed, and a request that was sent late may be followed by the next up to 10 ms sooner. So the
+     * requests of a full second always take at least 1.04 seconds, and delays of up to 40 ms on the way do no harm.
+     */
     private static final double MARGIN = 1.05;
+    private static final long LATE = 10_000_000;
     /** A program that keeps crashing never gets beyond this speed. */
     private static final double FIRST_SPEED = 0.25;
     private static final double LOWEST_SPEED = 1 / 64.0;
@@ -33,7 +37,8 @@ final class Brake {
     private static final double TOO_MANY_FAILURES = 0.01;
     /** What counts as usual creeps up this much per window, so that a CERN slower for good is accepted after an hour or two. */
     private static final double GETTING_USED_TO = 1.01;
-    private static final int ENOUGH_ANSWERS = 5;
+    /** Fewer answers, or failures, in one window say nothing. */
+    private static final int ENOUGH = 5;
 
     private final double limit;
     private final Path stopFile;
@@ -83,7 +88,7 @@ final class Brake {
             try {
                 request.send();
             } finally {
-                next = System.nanoTime() + (long) (MARGIN / allowed * 1e9);
+                next = Math.max(next, System.nanoTime() - LATE) + (long) (MARGIN / allowed * 1e9);
             }
         } finally {
             turn.unlock();
@@ -107,18 +112,18 @@ final class Brake {
         for (Map.Entry<Kind, List<Double>> e : times.entrySet()) {
             List<Double> all = e.getValue();
             answers += all.size();
-            if (all.size() < ENOUGH_ANSWERS) continue;
+            // a question about the status is for 1 to 500 jobs: how long it takes says little
+            if (all.size() < ENOUGH || e.getKey() == Kind.STATUS) continue;
             Collections.sort(all);
             double median = all.get(all.size() / 2);
             double normal = Math.min(median, usual.getOrDefault(e.getKey(), median) * GETTING_USED_TO);
             usual.put(e.getKey(), normal);
             slow |= median > TOO_SLOW * normal;
         }
-        // a single broken connection is no reason
-        boolean failing = failures > 1 && failures > TOO_MANY_FAILURES * (answers + failures);
+        boolean failing = failures >= ENOUGH && failures > TOO_MANY_FAILURES * (answers + failures);
         double before = speed;
         if (slow || failing) speed = Math.max(LOWEST_SPEED, speed / 2);
-        else if (answers > 0) speed = Math.min(1, speed * 1.25);
+        else if (answers > 0) speed = Math.min(1, speed * 1.5);
         if (speed < before) {
             Log.line("slowing down to %.1f requests a second: %d answers, %d failures, %s", limit * speed, answers, failures,
                     slow ? "answers take more than " + (int) TOO_SLOW + " times as long as usual" : "too many failures");

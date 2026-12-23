@@ -23,6 +23,7 @@ RATE, CONNECTIONS = 120, 8
 PER_SECOND, SECONDS = 40, 150
 REPORT_EVERY = 120 / FASTER  # a running job is heard of every two minutes
 ALLOWED = 7 * 60 / FASTER
+WRITE = 0.05  # what a write to the database takes, not scaled either
 
 
 class Collector(threading.Thread):
@@ -88,9 +89,10 @@ def test_acceptance(image, key, server, landing, tmp_path):
     jobs = world.make(PER_SECOND * SECONDS, begin, PER_SECOND, (20, 60), again_after=20)
     stub = rig.Stub(image, key, jobs, tmp_path)
     collector, watch = Collector(landing, jobs), Watch(landing)
+    road = rig.SlowRoad(server, WRITE)
 
     def fetcher(name):
-        return rig.Fetcher(image, key, stub.port, landing, tmp_path, name, RATE, CONNECTIONS, FASTER)
+        return rig.Fetcher(image, key, stub.port, landing, tmp_path, name, RATE, CONNECTIONS, FASTER, road=road)
 
     events = []
 
@@ -120,10 +122,10 @@ def test_acceptance(image, key, server, landing, tmp_path):
     one.kill()
     at(98, "the first is started again")
     one = fetcher("one")
-    at(118, "a replica is ready")
+    at(110, "and killed again, so that the other one has to cope alone")
+    one.kill()
+    at(122, "the database fails over to a replica that lacks the last moments")
     server.copy_to_replica()
-    at(122, "the database fails over to it")
-    lost_from = time.time()
     server.fail_over()
     landing.close()
     at(140, "CERN takes no connections and drops those it has")
@@ -131,13 +133,18 @@ def test_acceptance(image, key, server, landing, tmp_path):
     stub.tell("drop")
     at(145, "CERN is back")
     stub.tell("refuse no")
+    at(155, "40 seconds of measuring what it needs")
+    cpu = two.cpu_seconds()
+    at(195, "measured")
+    cpu = (two.cpu_seconds() - cpu) / 40
 
     fine = [j for j in jobs if j.trouble not in world.HOPELESS and j.trouble != "again"]
     last = max(j.reports(REPORT_EVERY)[-1] for j in jobs)
     at(last - begin + ALLOWED + 10, "the end")
+    finished = time.time()
     watch.stopped = True
     metrics = two.metrics()
-    one.kill()
+    memory = two.most_memory_mb()
     two.kill()
     ours = rig.rows(landing)
     requests = stub.requests()
@@ -162,6 +169,7 @@ def test_acceptance(image, key, server, landing, tmp_path):
         "requests per job": round(len(requests) / len(jobs), 2),
         "most questions about one job": {k: max(n for (kind, _), n in asks.items() if kind == k) for k in ("GetJDL", "GetTraceLog", "GetPS")},
         "asked again for a JDL or trace": sum(n - 1 for (kind, job), n in asks.items() if kind != "GetPS" and n > 1),
+        "CPUs in use, most memory in MB (heap limit 1 GB)": [round(cpu, 2), memory],
         "events": events,
     }
     print(json.dumps(result, indent=1))
@@ -185,10 +193,12 @@ def test_acceptance(image, key, server, landing, tmp_path):
     assert share >= 0.99
     assert metrics['job_details_jobs_waiting{kind="jdl",backlog="false"}'] <= 60  # hopeless ones
     # 4. nobody is asked about for ever: test_rows.py waits until they are given up
-    assert max(result["most questions about one job"].values()) <= 12
-    # 5. a job that failed, was started again and ended well
-    again = [j.id for j in jobs if j.trouble == "again" and j.id in ours["job_info"]]
-    assert again and all(ours["job_info"][j][2] == "DONE" for j in again)
+    most = result["most questions about one job"]
+    assert max(most["GetJDL"], most["GetTraceLog"]) <= 10, "five tries, and five more after a restart"
+    assert most["GetPS"] <= 20, "asked about with others, at growing intervals"
+    # 5. a job that failed, was started again and ended well; those are looked for every ten minutes only
+    again = [j.id for j in jobs if j.trouble == "again" and j.second_run[1] + (5 + 10 + 1) * 60 / FASTER < finished]
+    assert len(again) >= 2 and all(ours["job_info"][j][2] == "DONE" for j in again)
 
 
 def most_connections(requests) -> int:

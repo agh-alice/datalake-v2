@@ -18,6 +18,7 @@ final class Metrics {
     private final Map<String, Double> sums = new TreeMap<>();
     private Map<List<Object>, long[]> jobs = Map.of();
     private long lastLook;
+    private int unwritten;
 
     Metrics(Brake brake) {
         this.brake = brake;
@@ -47,8 +48,9 @@ final class Metrics {
         sums.merge("job_details_answer_seconds_sum" + labels + "}", seconds, Double::sum);
     }
 
-    synchronized void looked(Map<List<Object>, long[]> summary) {
+    synchronized void looked(Map<List<Object>, long[]> summary, int unwrittenAnswers) {
         jobs = summary;
+        unwritten = unwrittenAnswers;
         lastLook = System.currentTimeMillis() / 1000;
     }
 
@@ -59,7 +61,7 @@ final class Metrics {
         counters.forEach((series, value) -> s.append(series).append(' ').append(value).append('\n'));
         sums.forEach((series, value) -> s.append(series).append(' ').append(value).append('\n'));
         type(s, "job_details_jobs_waiting", "gauge");
-        type(s, "job_details_oldest_waiting_seconds", "gauge");
+        type(s, "job_details_oldest_unasked_seconds", "gauge");
         type(s, "job_details_jobs_given_up", "gauge");
         for (Kind kind : new Kind[] {Kind.STATUS, Kind.TRACE, Kind.JDL}) {
             long givenUp = 0;
@@ -67,7 +69,7 @@ final class Metrics {
                 String labels = "{kind=\"" + kind.label + "\",backlog=\"" + backlog + "\"} ";
                 long[] waiting = jobs.getOrDefault(List.of(kind, backlog, false), new long[2]);
                 s.append("job_details_jobs_waiting").append(labels).append(waiting[0]).append('\n');
-                s.append("job_details_oldest_waiting_seconds").append(labels).append(waiting[1]).append('\n');
+                s.append("job_details_oldest_unasked_seconds").append(labels).append(waiting[1]).append('\n');
                 givenUp += jobs.getOrDefault(List.of(kind, backlog, true), new long[2])[0];
             }
             if (kind != Kind.STATUS) s.append("job_details_jobs_given_up{kind=\"").append(kind.label).append("\"} ").append(givenUp).append('\n');
@@ -75,6 +77,7 @@ final class Metrics {
         gauge(s, "job_details_limit_requests_per_second", brake.limit());
         gauge(s, "job_details_allowed_requests_per_second", brake.inForce());
         gauge(s, "job_details_connections", Jalien.OPEN.get());
+        gauge(s, "job_details_answers_unwritten", unwritten);
         gauge(s, "job_details_last_look_timestamp_seconds", lastLook);
         return s.toString();
     }

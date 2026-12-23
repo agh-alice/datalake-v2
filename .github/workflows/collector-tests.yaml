@@ -1,0 +1,52 @@
+name: collector-tests
+# Every pull request, no path filter: see ingest-tests.yaml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: collector-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  fetcher:
+    name: job details fetcher
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: collector
+          push: false
+          load: true
+          tags: collector:pr
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ingest/requirements-dev.lock
+      - run: python -m pip install --quiet --require-hashes -r ingest/requirements-dev.lock
+      # As it will run: another user, nothing writable but its state directory, and here
+      # no network either. Without a database it must say so, and ask nothing.
+      - name: the image starts as the chart starts it
+        run: |
+          docker run --rm --network none --read-only --user 65534:65534 --tmpfs /run/fetcher:uid=65534 \
+            -e MAX_REQUESTS_PER_SECOND=1 -e MAX_CONNECTIONS=1 -e JALIEN_SERVER=127.0.0.1:1 -e METRICS_PORT=9404 \
+            -e POSTGRES_HOST=127.0.0.1 -e POSTGRES_PORT=1 -e POSTGRES_DB=x -e POSTGRES_USER=x -e POSTGRES_PASSWORD=x \
+            -e STATE_DIR=/run/fetcher -e X509_USER_CERT=/run/fetcher/usercert.pem -e X509_USER_KEY=/run/fetcher/userkey.pem \
+            collector:pr sh -c 'set -e; umask 077; cd /run/fetcher
+              openssl req -x509 -newkey rsa:2048 -days 1 -subj /CN=test -keyout userkey.pem -out usercert.pem -passout pass:test 2>/dev/null
+              cd /app; echo test | timeout 20 java -Duser.home=/run/fetcher -Djava.io.tmpdir=/run/fetcher -classpath "fetcher:bin$(printf ":%s" lib/*.jar)" Fetcher || true' | tee out.txt
+          grep -q "no database, so no requests" out.txt
+      - run: RESULT=$PWD/result.json collector/tests/run.sh collector:pr -v -s
+      - if: always()
+        run: |
+          {
+            echo "## Acceptance test"
+            echo '```'
+            cat result.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

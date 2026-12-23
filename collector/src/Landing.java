@@ -4,6 +4,11 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 
 /** One connection to the landing database, used by one thread and opened again whenever it breaks. */
@@ -34,78 +39,76 @@ final class Landing implements Closeable {
         this.login.setProperty("options", "-c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3 -c statement_timeout=60s");
     }
 
-    Connection open() throws SQLException {
+    private Connection open() throws SQLException {
         if (db == null) {
             db = DriverManager.getConnection(url, login);
-            db.setAutoCommit(false);
         }
         return db;
     }
 
     /**
      * Whether this is the only fetcher at work. The database keeps the lock for as long as the connection
-     * lives, so two of them can never use the limit twice, whatever Kubernetes does.
+     * lives, so two of them can never use the limit twice, whatever Kubernetes does. Fails if the
+     * connection, and so the lock, is gone.
      */
     boolean only() throws SQLException {
         open();
-        if (only) return true;
-        try (Statement s = db.createStatement(); ResultSet r = s.executeQuery("SELECT pg_try_advisory_lock(" + ONLY_ONE_FETCHER + ")")) {
+        try (Statement s = db.createStatement(); ResultSet r = s.executeQuery(only ? "SELECT true" : "SELECT pg_try_advisory_lock(" + ONLY_ONE_FETCHER + ")")) {
             r.next();
             only = r.getBoolean(1);
-            db.commit();
             return only;
         }
     }
 
     /** Reads (job, seconds) rows, a portion at a time: after a long break there can be a million. */
     void read(String query, Row row) throws SQLException {
-        try (Statement s = open().createStatement()) {
+        open().setAutoCommit(false); // otherwise the driver fetches everything at once
+        try (Statement s = db.createStatement()) {
             s.setFetchSize(10_000);
             try (ResultSet r = s.executeQuery(query)) {
                 while (r.next()) row.read(r.getLong(1), r.getInt(2));
             }
             db.commit();
         }
+        db.setAutoCommit(true);
     }
 
     /** Runs one statement; tries again for as long as it takes when the database, not the statement, is the problem. */
     void write(String statement) throws SQLException, InterruptedException {
-        run(null, statement);
-    }
-
-    /**
-     * Writes a job's row and its flag together, or neither: the collector writes one after the other, and
-     * loses the row, or writes it twice, when it stops in between. If the flag is set already, or the job
-     * is gone, nothing is written.
-     *
-     * @param insert null to set the flag only
-     * @return false if the database refused the row for what is in it. The collector then sets the flag
-     *         all the same, and so does this.
-     */
-    boolean writeDetails(String flag, long job, String insert) throws SQLException, InterruptedException {
-        String set = "UPDATE job_info SET " + flag + " = true WHERE job_id = " + job + " AND " + flag + " IS FALSE";
-        try {
-            run(set, insert);
-            return insert != null;
-        } catch (SQLException e) {
-            if (insert == null) throw e;
-            run(set, null);
-            return false;
-        }
-    }
-
-    private void run(String first, String then) throws SQLException, InterruptedException {
         for (double wait = 1;; wait = Math.min(10, wait * 2)) {
             try (Statement s = open().createStatement()) {
-                if ((first == null || s.executeUpdate(first) > 0) && then != null) s.executeUpdate(then);
-                db.commit();
+                s.executeUpdate(statement);
                 return;
             } catch (SQLException e) {
                 close();
                 if (refusesTheRow(e)) throw e;
-                Log.line("the database does not take a row, trying again: %s", e.getMessage());
+                Log.line("the database takes no rows, trying again: %s", e.getMessage());
             }
             Thread.sleep(Time.millis(wait));
+        }
+    }
+
+    /**
+     * Writes rows with their flags, see Rows.details. If the database refuses one for what is in it, the others are
+     * written in halves, and that one gets its flag only, as with the collector.
+     */
+    void writeDetails(Kind kind, Map<Long, String> rows) throws SQLException, InterruptedException {
+        try {
+            write(Rows.details(kind, rows));
+        } catch (SQLException e) {
+            List<Long> jobs = new ArrayList<>(rows.keySet());
+            if (jobs.size() == 1) {
+                if (rows.get(jobs.get(0)) == null) throw e;
+                Log.line("%s of %d: noted as done without a row, as the collector does with one it cannot write", kind.label, jobs.get(0));
+                writeDetails(kind, Collections.singletonMap(jobs.get(0), null));
+                return;
+            }
+            Map<Long, String> half = new LinkedHashMap<>(rows);
+            half.keySet().retainAll(jobs.subList(0, jobs.size() / 2));
+            writeDetails(kind, half);
+            half = new LinkedHashMap<>(rows);
+            half.keySet().retainAll(jobs.subList(jobs.size() / 2, jobs.size()));
+            writeDetails(kind, half);
         }
     }
 

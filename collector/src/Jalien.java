@@ -45,12 +45,13 @@ final class Jalien implements Closeable {
     /** Java's object streams keep everything they have read, at both ends, until the connection closes. */
     static final long ENOUGH_READ = 32L << 20;
 
-    // Shared by all connections and guarded by the class: only one is being opened at any time, and
-    // after a failure the next attempt, whoever makes it, waits longer and longer.
+    // Shared by all connections. Only one is being opened at any time (the class is the lock), and after one
+    // that failed, or never gave an answer, the next attempt, whoever makes it, waits longer and longer: a
+    // connection costs CERN more than a request.
     private static SSLSocketFactory tls;
     private static AliEnPrincipal user;
-    private static int failedAttempts;
-    private static long nextAttempt = System.nanoTime();
+    private static final AtomicInteger WASTED = new AtomicInteger();
+    private static volatile long nextAttempt = System.nanoTime();
 
     private final String host;
     private final int port;
@@ -62,6 +63,7 @@ final class Jalien implements Closeable {
     private ObjectInputStream in;
     private Counted read;
     private long lastUsed;
+    private boolean hasAnswered;
 
     Jalien(String server, Brake brake, Metrics metrics) {
         int colon = server.lastIndexOf(':');
@@ -69,6 +71,14 @@ final class Jalien implements Closeable {
         this.port = Integer.parseInt(server.substring(colon + 1));
         this.brake = brake;
         this.metrics = metrics;
+    }
+
+    static final class NoConnection extends IOException {
+        private static final long serialVersionUID = 1;
+
+        NoConnection(Exception why) {
+            super("no connection to CERN: " + why, why);
+        }
     }
 
     /** Reads the grid key (the library takes its passphrase from standard input). Contacts nobody. */
@@ -103,6 +113,8 @@ final class Jalien implements Closeable {
             if (answer == null || answer.getClass() != request.getClass() || !((Request) answer).getRequestID().equals(request.getRequestID())) {
                 throw new IOException("the answer is not to the question");
             }
+            if (!hasAnswered) WASTED.set(0);
+            hasAnswered = true;
             brake.answered(kind, seconds);
             metrics.answerTook(kind, seconds);
         } catch (ClassNotFoundException | RuntimeException e) {
@@ -122,7 +134,7 @@ final class Jalien implements Closeable {
 
     private void connect() throws IOException, InterruptedException {
         synchronized (Jalien.class) {
-            TimeUnit.NANOSECONDS.sleep(Math.max(0, nextAttempt - System.nanoTime()));
+            for (long wait; (wait = nextAttempt - System.nanoTime()) > 0;) TimeUnit.NANOSECONDS.sleep(wait);
             try {
                 // The library asks CERN's LDAP who we are when the first request is created, and again for
                 // every request until it has got an answer. So no request is created before that.
@@ -135,15 +147,19 @@ final class Jalien implements Closeable {
                 InetAddress address = addresses[ThreadLocalRandom.current().nextInt(addresses.length)];
                 brake.send(() -> { });
                 open(address);
-                failedAttempts = 0;
                 metrics.asked(Kind.CONNECT, "ok");
             } catch (IOException | RuntimeException e) {
                 close();
-                nextAttempt = System.nanoTime() + Time.nanos(Math.min(300, 1 << Math.min(failedAttempts++, 10)));
+                wasted();
                 metrics.asked(Kind.CONNECT, "failed");
-                throw new IOException("no connection to CERN: " + e, e);
+                brake.failed();
+                throw new NoConnection(e);
             }
         }
+    }
+
+    private static void wasted() {
+        nextAttempt = System.nanoTime() + Time.nanos(Math.min(300, 1 << Math.min(WASTED.getAndIncrement(), 10)));
     }
 
     private void open(InetAddress address) throws IOException {
@@ -162,11 +178,13 @@ final class Jalien implements Closeable {
         out.flush();
         secure.setSoTimeout(ANSWER_MS);
         lastUsed = System.nanoTime();
+        hasAnswered = false;
     }
 
     @Override
     public void close() {
         if (socket == null) return;
+        if (out != null && !hasAnswered) wasted();
         try {
             socket.close();
         } catch (IOException e) {
