@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import rig
 
+LOOKS = (rig.REPO / "collector/src/Fetcher.java").read_text()
+
 
 def test_indexes_serve_the_looks_and_leave_the_collectors_updates_cheap(server, landing):
     landing.execute(
-        "INSERT INTO job_info (job_id, site, jdl_set, trace_set, last_update) "
-        "SELECT i, 'x', i % 100 <> 0, i % 100 <> 0, now() - interval '10 min' FROM generate_series(1, 100000) i"
+        "INSERT INTO job_info (job_id, site, jdl_set, trace_set, status, last_update) "
+        "SELECT i, 'x', i % 100 <> 0, i % 100 <> 0, CASE WHEN i % 100 = 1 THEN 'ERROR_E' ELSE 'DONE' END, now() - interval '10 min' FROM generate_series(1, 100000) i"
     )
     landing.execute("VACUUM ANALYZE job_info")
-    for flag, index in (("jdl_set", "job_info_no_jdl_idx"), ("trace_set", "job_info_no_trace_idx")):
-        plan = "\n".join(r[0] for r in landing.rows(f"EXPLAIN SELECT job_id, 0 FROM job_info WHERE {flag} IS FALSE AND last_update > now() - '1 day'::interval"))
+    for missing, index in (
+        ("jdl_set IS FALSE", "job_info_no_jdl_idx"),
+        ("trace_set IS FALSE", "job_info_no_trace_idx"),
+        ("trace_set IS TRUE AND status IS DISTINCT FROM 'DONE'", "job_info_not_done_idx"),
+    ):
+        assert missing in LOOKS, "not what the program asks"
+        plan = "\n".join(r[0] for r in landing.rows(f"EXPLAIN SELECT job_id, 0 FROM job_info WHERE {missing} AND last_update > now() - '1 day'::interval"))
         assert index in plan, plan
     # HOT: an update that needs no change of any index. One look at last_update in an index, and there are none.
     landing.execute("ALTER TABLE job_info SET (fillfactor = 50)")

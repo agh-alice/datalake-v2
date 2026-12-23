@@ -1,14 +1,20 @@
+import alien.taskQueue.Job;
+
 import java.io.Closeable;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 
 /** One connection to the landing database, used by one thread and opened again whenever it breaks. */
@@ -22,34 +28,38 @@ final class Landing implements Closeable {
 
     private final String url;
     private final Properties login;
+    private final int patience;
     private Connection db;
     private boolean only;
 
-    Landing(String url, Properties login) {
+    /** @param patience seconds after which a silent database counts as away */
+    Landing(String url, Properties login, double patience) {
         this.url = url;
+        this.patience = (int) (Time.steady(patience) / 1_000_000);
         this.login = new Properties();
         this.login.putAll(login);
         this.login.setProperty("ApplicationName", "job-details-fetcher");
         this.login.setProperty("connectTimeout", "5");
-        this.login.setProperty("socketTimeout", "90");
+        this.login.setProperty("socketTimeout", "10"); // for the login; then `patience`
         this.login.setProperty("tcpKeepAlive", "true");
         // after a failover the old primary may still answer, as a replica
         this.login.setProperty("targetServerType", "primary");
-        // If this program's node vanishes, the server notices within a minute, and its replacement gets the lock.
+        // If this program's node vanishes, the server notices within a minute and gives the lock to its replacement.
         this.login.setProperty("options", "-c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3 -c statement_timeout=60s");
     }
 
     private Connection open() throws SQLException {
         if (db == null) {
             db = DriverManager.getConnection(url, login);
+            db.setNetworkTimeout(Runnable::run, patience);
         }
         return db;
     }
 
     /**
-     * Whether this is the only fetcher at work. The database keeps the lock for as long as the connection
-     * lives, so two of them can never use the limit twice, whatever Kubernetes does. Fails if the
-     * connection, and so the lock, is gone.
+     * Whether this connection holds the lock. The database gives it up when the connection ends, which this side may
+     * notice much later, and after a failover the new primary knows nothing of it. So a yes is worth something only for
+     * a while: Fetcher.hold.
      */
     boolean only() throws SQLException {
         open();
@@ -74,27 +84,47 @@ final class Landing implements Closeable {
     }
 
     /** Runs one statement; tries again for as long as it takes when the database, not the statement, is the problem. */
-    void write(String statement) throws SQLException, InterruptedException {
+    private void write(String statement, Object[]... columns) throws SQLException, InterruptedException {
         for (double wait = 1;; wait = Math.min(10, wait * 2)) {
-            try (Statement s = open().createStatement()) {
-                s.executeUpdate(statement);
+            Pulse.beat();
+            try (PreparedStatement s = open().prepareStatement(statement)) {
+                for (int i = 0; i < columns.length; i++) s.setArray(i + 1, db.createArrayOf(columns[i] instanceof Long[] ? "bigint" : "text", columns[i]));
+                s.executeUpdate();
                 return;
             } catch (SQLException e) {
                 close();
                 if (refusesTheRow(e)) throw e;
                 Log.line("the database takes no rows, trying again: %s", e.getMessage());
             }
-            Thread.sleep(Time.millis(wait));
+            Pulse.sleep(Time.nanos(wait));
         }
     }
 
+    void writeStatuses(Collection<Job> jobs) throws SQLException, InterruptedException {
+        write(Rows.STATUSES, jobs.stream().map(j -> j.queueId).toArray(Long[]::new), jobs.stream().map(Job::getStatusName).toArray(String[]::new),
+                jobs.stream().map(j -> j.received).toArray(Long[]::new));
+    }
+
     /**
-     * Writes rows with their flags, see Rows.details. If the database refuses one for what is in it, the others are
+     * Writes rows with their flags, in one statement: all of them or none. The collector writes one after the other, and
+     * loses a row, or writes it twice, when it stops in between. If the database refuses one for what is in it, the others are
      * written in halves, and that one gets its flag only, as with the collector.
      */
-    void writeDetails(Kind kind, Map<Long, String> rows) throws SQLException, InterruptedException {
+    void writeDetails(Kind kind, Map<Long, Object[]> rows) throws SQLException, InterruptedException {
         try {
-            write(Rows.details(kind, rows));
+            Long[] jobs = rows.keySet().toArray(new Long[0]);
+            Object[][] full = rows.values().stream().filter(Objects::nonNull).toArray(Object[][]::new);
+            if (full.length == 0) {
+                write(kind == Kind.JDL ? Rows.JDL_FLAGS : Rows.TRACE_FLAGS, new Object[][] {jobs});
+                return;
+            }
+            Object[][] columns = new Object[full[0].length + 1][];
+            columns[0] = jobs;
+            for (int c = 1; c < columns.length; c++) {
+                int column = c - 1;
+                columns[c] = Arrays.stream(full).map(row -> row[column]).toArray(full[0][column] instanceof Long ? Long[]::new : String[]::new);
+            }
+            write(kind == Kind.JDL ? Rows.JDLS : Rows.TRACES, columns);
         } catch (SQLException e) {
             List<Long> jobs = new ArrayList<>(rows.keySet());
             if (jobs.size() == 1) {
@@ -103,7 +133,7 @@ final class Landing implements Closeable {
                 writeDetails(kind, Collections.singletonMap(jobs.get(0), null));
                 return;
             }
-            Map<Long, String> half = new LinkedHashMap<>(rows);
+            Map<Long, Object[]> half = new LinkedHashMap<>(rows);
             half.keySet().retainAll(jobs.subList(0, jobs.size() / 2));
             writeDetails(kind, half);
             half = new LinkedHashMap<>(rows);
@@ -112,10 +142,10 @@ final class Landing implements Closeable {
         }
     }
 
-    /** Bad or too much data, a constraint, or a number like Infinity, which the collector writes without quotes. */
+    /** Bad or too much data, or a constraint. */
     static boolean refusesTheRow(SQLException e) {
         String state = String.valueOf(e.getSQLState());
-        return state.startsWith("22") || state.startsWith("23") || state.startsWith("54") || state.equals("42703");
+        return state.startsWith("22") || state.startsWith("23") || state.startsWith("54");
     }
 
     @Override

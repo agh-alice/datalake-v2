@@ -3,49 +3,65 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.TreeMap;
-import java.util.function.BooleanSupplier;
 
 /** What Prometheus reads, in its text format. How many jobs still wait is counted in the database, at every look. */
 final class Metrics {
     private static final double[] BUCKETS = {0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1, 2.5, 10, 60};
+    private static final Kind[] QUESTIONS = {Kind.STATUS, Kind.TRACE, Kind.JDL};
+
+    private static final class Times {
+        final long[] upTo = new long[BUCKETS.length];
+        long count;
+        double sum;
+    }
 
     private final Brake brake;
-    private final Map<String, Long> counters = new TreeMap<>();
-    private final Map<String, Double> sums = new TreeMap<>();
+    private final Map<String, Long> requests = new LinkedHashMap<>();
+    private final Map<Kind, Times> times = new EnumMap<>(Kind.class);
     private Map<List<Object>, long[]> jobs = Map.of();
+    private long listed;
+    private long notListed;
+    private long looksFailed;
     private long lastLook;
     private int unwritten;
 
     Metrics(Brake brake) {
         this.brake = brake;
         for (Kind kind : Kind.values()) {
-            for (String result : kind == Kind.CONNECT ? new String[] {"ok", "failed"} : new String[] {"ok", "in_vain", "failed"}) count(requests(kind, result), 0);
+            for (String result : kind == Kind.CONNECT ? new String[] {"ok", "failed"} : new String[] {"ok", "in_vain", "failed"}) requests.put(request(kind, result), 0L);
         }
+        for (Kind kind : QUESTIONS) times.put(kind, new Times());
     }
 
-    private static String requests(Kind kind, String result) {
-        return "job_details_requests_total{kind=\"" + kind.label + "\",result=\"" + result + "\"}";
-    }
-
-    private void count(String series, long by) {
-        counters.merge(series, by, Long::sum);
+    private static String request(Kind kind, String result) {
+        return "{kind=\"" + kind.label + "\",result=\"" + result + "\"}";
     }
 
     /** @param result ok, in_vain (an answer without what was asked for) or failed */
     synchronized void asked(Kind kind, String result) {
-        count(requests(kind, result), 1);
+        requests.merge(request(kind, result), 1L, Long::sum);
     }
 
     synchronized void answerTook(Kind kind, double seconds) {
-        String labels = "{kind=\"" + kind.label + "\"";
-        for (double b : BUCKETS) count("job_details_answer_seconds_bucket" + labels + ",le=\"" + b + "\"}", seconds <= b ? 1 : 0);
-        count("job_details_answer_seconds_bucket" + labels + ",le=\"+Inf\"}", 1);
-        count("job_details_answer_seconds_count" + labels + "}", 1);
-        sums.merge("job_details_answer_seconds_sum" + labels + "}", seconds, Double::sum);
+        Times t = times.get(kind);
+        for (int i = 0; i < BUCKETS.length; i++) if (seconds <= BUCKETS[i]) t.upTo[i]++;
+        t.count++;
+        t.sum += seconds;
+    }
+
+    /** Of the jobs in one question about the status, how many the answer names. */
+    synchronized void listed(int yes, int no) {
+        listed += yes;
+        notListed += no;
+    }
+
+    synchronized void lookFailed() {
+        looksFailed++;
     }
 
     synchronized void looked(Map<List<Object>, long[]> summary, int unwrittenAnswers) {
@@ -54,51 +70,71 @@ final class Metrics {
         lastLook = System.currentTimeMillis() / 1000;
     }
 
+    /** One family after the other, each with its type first, and the buckets in order: Prometheus insists. */
     synchronized String text() {
         StringBuilder s = new StringBuilder();
-        type(s, "job_details_requests_total", "counter");
-        type(s, "job_details_answer_seconds", "histogram");
-        counters.forEach((series, value) -> s.append(series).append(' ').append(value).append('\n'));
-        sums.forEach((series, value) -> s.append(series).append(' ').append(value).append('\n'));
-        type(s, "job_details_jobs_waiting", "gauge");
-        type(s, "job_details_oldest_unasked_seconds", "gauge");
-        type(s, "job_details_jobs_given_up", "gauge");
-        for (Kind kind : new Kind[] {Kind.STATUS, Kind.TRACE, Kind.JDL}) {
-            long givenUp = 0;
-            for (boolean backlog : new boolean[] {false, true}) {
-                String labels = "{kind=\"" + kind.label + "\",backlog=\"" + backlog + "\"} ";
-                long[] waiting = jobs.getOrDefault(List.of(kind, backlog, false), new long[2]);
-                s.append("job_details_jobs_waiting").append(labels).append(waiting[0]).append('\n');
-                s.append("job_details_oldest_unasked_seconds").append(labels).append(waiting[1]).append('\n');
-                givenUp += jobs.getOrDefault(List.of(kind, backlog, true), new long[2])[0];
-            }
-            if (kind != Kind.STATUS) s.append("job_details_jobs_given_up{kind=\"").append(kind.label).append("\"} ").append(givenUp).append('\n');
+        family(s, "requests_total", "counter", "Requests to CERN");
+        requests.forEach((labels, n) -> sample(s, "requests_total", labels, n));
+        family(s, "answer_seconds", "histogram", "How long CERN takes to answer");
+        times.forEach((kind, t) -> {
+            String label = "{kind=\"" + kind.label + "\"";
+            for (int i = 0; i < BUCKETS.length; i++) sample(s, "answer_seconds_bucket", label + ",le=\"" + BUCKETS[i] + "\"}", t.upTo[i]);
+            sample(s, "answer_seconds_bucket", label + ",le=\"+Inf\"}", t.count);
+            sample(s, "answer_seconds_sum", label + "}", t.sum);
+            sample(s, "answer_seconds_count", label + "}", t.count);
+        });
+        family(s, "status_jobs_total", "counter", "Jobs asked about for their status, and whether the answer names them");
+        sample(s, "status_jobs_total", "{listed=\"true\"}", listed);
+        sample(s, "status_jobs_total", "{listed=\"false\"}", notListed);
+        family(s, "jobs_waiting", "gauge", "Jobs that lack something, by what is asked for next");
+        waiting(s, "jobs_waiting", 0);
+        family(s, "oldest_unasked_seconds", "gauge", "The longest any job has waited for its first question");
+        waiting(s, "oldest_unasked_seconds", 1);
+        family(s, "jobs_given_up", "gauge", "Jobs of the last day that are not asked about any more");
+        for (Kind kind : new Kind[] {Kind.TRACE, Kind.JDL}) {
+            sample(s, "jobs_given_up", "{kind=\"" + kind.label + "\"}", jobs(kind, false, true)[0] + jobs(kind, true, true)[0]);
         }
-        gauge(s, "job_details_limit_requests_per_second", brake.limit());
-        gauge(s, "job_details_allowed_requests_per_second", brake.inForce());
-        gauge(s, "job_details_connections", Jalien.OPEN.get());
-        gauge(s, "job_details_answers_unwritten", unwritten);
-        gauge(s, "job_details_last_look_timestamp_seconds", lastLook);
+        one(s, "limit_requests_per_second", "gauge", "The limit", brake.limit());
+        one(s, "allowed_requests_per_second", "gauge", "What the brake allows now", brake.inForce());
+        one(s, "connections", "gauge", "Open connections to CERN", Jalien.OPEN.get());
+        one(s, "answers_unwritten", "gauge", "Answers waiting for the database", unwritten);
+        one(s, "looks_failed_total", "counter", "Looks at the database that failed", looksFailed);
+        one(s, "last_look_timestamp_seconds", "gauge", "When the jobs were last lined up", lastLook);
         return s.toString();
     }
 
-    private static void type(StringBuilder s, String name, String type) {
-        s.append("# TYPE ").append(name).append(' ').append(type).append('\n');
+    private long[] jobs(Kind kind, boolean backlog, boolean givenUp) {
+        return jobs.getOrDefault(List.of(kind, backlog, givenUp), new long[2]);
     }
 
-    private static void gauge(StringBuilder s, String name, double value) {
-        type(s, name, "gauge");
-        s.append(name).append(String.format(Locale.ROOT, " %.3f%n", value));
+    private void waiting(StringBuilder s, String name, int what) {
+        for (Kind kind : QUESTIONS) {
+            for (boolean backlog : new boolean[] {false, true}) sample(s, name, "{kind=\"" + kind.label + "\",backlog=\"" + backlog + "\"}", jobs(kind, backlog, false)[what]);
+        }
+    }
+
+    private static void one(StringBuilder s, String name, String type, String help, double value) {
+        family(s, name, type, help);
+        sample(s, name, "", value);
+    }
+
+    private static void family(StringBuilder s, String name, String type, String help) {
+        s.append("# HELP job_details_").append(name).append(' ').append(help).append(".\n# TYPE job_details_").append(name).append(' ').append(type).append('\n');
+    }
+
+    private static void sample(StringBuilder s, String name, String labels, double value) {
+        s.append("job_details_").append(name).append(labels).append(String.format(Locale.ROOT, value == Math.rint(value) ? " %.0f\n" : " %.6f\n", value));
     }
 
     /** /metrics for Prometheus, /healthz for the kubelet. */
-    void serve(int port, BooleanSupplier healthy) throws IOException {
+    void serve(int port) throws IOException {
         HttpServer http = HttpServer.create(new InetSocketAddress(port), 0);
         http.createContext("/", exchange -> {
             boolean health = exchange.getRequestURI().getPath().equals("/healthz");
-            byte[] body = (health ? String.valueOf(healthy.getAsBoolean()) : text()).getBytes(StandardCharsets.UTF_8);
+            boolean well = !health || Pulse.allTurn();
+            byte[] body = (health ? String.valueOf(well) : text()).getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
-            exchange.sendResponseHeaders(health && !healthy.getAsBoolean() ? 503 : 200, body.length);
+            exchange.sendResponseHeaders(well ? 200 : 503, body.length);
             exchange.getResponseBody().write(body);
             exchange.close();
         });

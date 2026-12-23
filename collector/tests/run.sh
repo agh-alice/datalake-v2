@@ -34,7 +34,7 @@ elif unshare --user --map-root-user --net true 2>/dev/null; then
 elif [ "${GITHUB_ACTIONS-}" = true ]; then
   # Ubuntu's AppArmor forbids the above; the runner has sudo, which drops the environment.
   sudo unshare --net sh -c "$inner" sh sudo -u "$(id -un)" \
-    env "COLLECTOR_ROOT=$COLLECTOR_ROOT" "RESULT=${RESULT-}" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH-}" "${tests[@]}"
+    env "COLLECTOR_ROOT=$COLLECTOR_ROOT" "RESULT=${RESULT-}" "REQUIRE_PROMTOOL=${REQUIRE_PROMTOOL-}" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH-}" "${tests[@]}"
 else
   echo "this user may not create a network namespace: run it as in .github/workflows/collector-tests.yaml" >&2
   exit 1

@@ -147,8 +147,8 @@ def test_acceptance(image, key, server, landing, tmp_path):
     memory = two.most_memory_mb()
     two.kill()
     ours = rig.rows(landing)
+    time.sleep(1)
     requests = stub.requests()
-    stub.stop()
 
     # --- the measurements, before anything can fail
     recorded = [j for j in fine if j.id in ours["job_info"]]
@@ -156,7 +156,7 @@ def test_acceptance(image, key, server, landing, tmp_path):
     share = sum(w <= ALLOWED for w in waited) / len(waited)
     asks = collections.Counter((r.kind, job) for r in requests for job in r.jobs)
     questions = collections.Counter(r.kind for r in requests)
-    open_at_once = most_connections(requests)
+    open_at_once = stub.most_connections()
     result = {
         "jobs": len(jobs),
         "not recorded, lost in the failover before their next report": len(fine) - len(recorded),
@@ -199,21 +199,3 @@ def test_acceptance(image, key, server, landing, tmp_path):
     # 5. a job that failed, was started again and ended well; those are looked for every ten minutes only
     again = [j.id for j in jobs if j.trouble == "again" and j.second_run[1] + (5 + 10 + 1) * 60 / FASTER < finished]
     assert len(again) >= 2 and all(ours["job_info"][j][2] == "DONE" for j in again)
-
-
-def most_connections(requests) -> int:
-    """How many were in use at once, each from its opening to its last question."""
-    used: dict[int, list[float]] = {}
-    changes = []
-    for r in requests:
-        if r.kind == "connect" and r.connection in used:  # a port used again
-            changes += [(used[r.connection][0], 1), (used[r.connection][1], -1)]
-            del used[r.connection]
-        used.setdefault(r.connection, [r.at, r.at])[1] = r.at
-    for first, last in used.values():
-        changes += [(first, 1), (last, -1)]
-    most = now = 0
-    for _, change in sorted(changes):
-        now += change
-        most = max(most, now)
-    return most

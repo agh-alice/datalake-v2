@@ -10,9 +10,12 @@ import alien.taskQueue.JobStatus;
 import java.io.BufferedReader;
 import java.io.FileInputStream;
 import java.io.FileWriter;
+import java.io.FilterOutputStream;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.Serializable;
 import java.lang.reflect.Field;
@@ -40,7 +43,8 @@ import javax.net.ssl.TrustManagerFactory;
  * Java object streams, strictly one after the other per connection, as DispatchSSLServer does it.
  *
  * Arguments: key store, its password, the jobs (see world.py), a log of everything that arrives. Commands on standard
- * input: "delay MS", "errors SHARE", "breaks SHARE", "refuse yes|no", "hang yes|no", "drop".
+ * input: "delay MS", "errors SHARE", "breaks SHARE", "refuse yes|no", "hang yes|no", "drip yes|no" (a byte now and then),
+ * "nobody yes|no" (questions about the status are answered with an empty list), "undated yes|no" (submit times of 0), "drop".
  */
 final class StubJalien {
     /** A class the client does not have. */
@@ -64,6 +68,9 @@ final class StubJalien {
     private static volatile double breaks;
     private static volatile boolean refuse;
     private static volatile boolean hang;
+    private static volatile boolean drip;
+    private static volatile boolean nobody;
+    private static volatile boolean undated;
     private static PrintWriter log;
 
     public static void main(String[] args) throws Exception {
@@ -104,8 +111,12 @@ final class StubJalien {
         while (true) {
             Socket s = server.accept();
             log("connect", s, "");
-            if (refuse) s.close();
-            else thread(() -> serve(s));
+            if (refuse) {
+                s.close();
+                log("closed", s, "");
+            } else {
+                thread(() -> serve(s));
+            }
         }
     }
 
@@ -132,6 +143,9 @@ final class StubJalien {
                 if (c[0].equals("breaks")) breaks = Double.parseDouble(c[1]);
                 if (c[0].equals("refuse")) refuse = c[1].equals("yes");
                 if (c[0].equals("hang")) hang = c[1].equals("yes");
+                if (c[0].equals("drip")) drip = c[1].equals("yes");
+                if (c[0].equals("nobody")) nobody = c[1].equals("yes");
+                if (c[0].equals("undated")) undated = c[1].equals("yes");
                 if (c[0].equals("drop")) for (Socket s : OPEN) s.close();
             }
         } catch (Exception e) {
@@ -144,7 +158,7 @@ final class StubJalien {
         try {
             OPEN.add(s);
             s.setTcpNoDelay(true);
-            ObjectOutputStream out = new ObjectOutputStream(s.getOutputStream());
+            ObjectOutputStream out = new ObjectOutputStream(new Dripping(s.getOutputStream()));
             out.flush();
             ObjectInputStream in = new ObjectInputStream(s.getInputStream());
             while (true) {
@@ -163,10 +177,34 @@ final class StubJalien {
             // the client went away
         } finally {
             OPEN.remove(s);
+            log("closed", s, "");
             try {
                 s.close();
             } catch (Exception e) {
                 // it is gone either way
+            }
+        }
+    }
+
+    private static final class Dripping extends FilterOutputStream {
+        Dripping(OutputStream out) {
+            super(out);
+        }
+
+        @Override
+        public void write(byte[] b, int from, int length) throws IOException {
+            if (!drip) {
+                out.write(b, from, length);
+                return;
+            }
+            for (int i = 0; i < length; i++) {
+                out.write(b[from + i]);
+                out.flush();
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    throw new IOException(e);
+                }
             }
         }
     }
@@ -181,7 +219,7 @@ final class StubJalien {
             List<Object> jobs = new ArrayList<>();
             for (Long id : ids((GetPS) o)) {
                 Known k = JOBS.get(id);
-                if (k == null || k.trouble.equals("unknown")) continue;
+                if (nobody || k == null || k.trouble.equals("unknown")) continue;
                 jobs.add(k.trouble.equals("garbage") ? new Foreign() : job(id, k));
             }
             set(o, "jobs", jobs);
@@ -205,7 +243,7 @@ final class StubJalien {
     private static Job job(long id, Known k) throws Exception {
         Job job = new Job();
         job.queueId = id;
-        job.received = k.received;
+        job.received = undated ? 0 : k.received;
         JobStatus status = JobStatus.WAITING;
         for (int i = 0; i < k.from.length; i++) if (System.currentTimeMillis() >= k.from[i]) status = k.status[i];
         set(job, "status", status);

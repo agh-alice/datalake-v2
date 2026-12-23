@@ -21,12 +21,18 @@ final class Units {
 
     // --- Brake. These run with -Dfetcher.faster=60: a window of 30 s is half a second.
 
+    private static final AtomicInteger SENT = new AtomicInteger();
+
     private static List<Long> hammer(Brake brake, int threads, double seconds) throws Exception {
         List<Long> sent = Collections.synchronizedList(new ArrayList<>());
+        SENT.set(0);
         for (int i = 0; i < threads; i++) {
             Thread t = new Thread(() -> {
                 try {
-                    while (true) brake.send(() -> sent.add(System.nanoTime()));
+                    while (true) {
+                        brake.send(() -> sent.add(System.nanoTime()));
+                        SENT.incrementAndGet();
+                    }
                 } catch (Exception e) {
                     throw new IllegalStateException(e);
                 }
@@ -38,30 +44,68 @@ final class Units {
         return new ArrayList<>(sent);
     }
 
-    static void theLimitHolds(Path dir) throws Exception {
-        Brake brake = new Brake(50, dir.resolve("stop"));
-        brake.open(true);
-        for (int i = 0; i < 10; i++) { // up to full speed
-            Thread.sleep(510);
-            brake.answered(Kind.JDL, 0.05);
-        }
-        check(brake.inForce() == 50, "full speed", brake.inForce());
-        List<Long> sent = hammer(brake, 16, 6);
-        check(sent.size() > 250, "it does send", sent.size());
-        for (int i = 50; i < sent.size(); i++) check(sent.get(i) - sent.get(i - 50) > 1_000_000_000L, "51 requests within a second, at", i);
-        Files.createFile(dir.resolve("stop"));
-        Thread.sleep(100);
-        int before = hammer(brake, 1, 0.1).size();
-        check(hammer(brake, 1, 1).size() == 0 && before == 0, "sent after the stop");
+    private static Brake brake(double limit, Path dir) {
+        Brake brake = new Brake(limit, dir.resolve("stop"));
+        brake.lease(System.nanoTime(), System.nanoTime() + 3_600_000_000_000L);
+        return brake;
     }
 
-    static void nothingIsSentWithoutALimit(Path dir) throws Exception {
-        for (double limit : new double[] {0, -1, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
-            Brake brake = new Brake(limit, dir.resolve("stop"));
-            brake.open(true);
-            check(hammer(brake, 4, 0.5).isEmpty(), "sent with a limit of", limit);
+    static void theLimitHolds(Path dir) throws Exception {
+        for (int limit : new int[] {50, 120}) {
+            Brake brake = brake(limit, dir);
+            for (int i = 0; i < 10; i++) { // up to full speed
+                Thread.sleep(510);
+                brake.answered(Kind.JDL, 0.05);
+            }
+            check(brake.inForce() == limit, "full speed", brake.inForce());
+            List<Long> sent = hammer(brake, 16, 5);
+            check(sent.size() > 4.6 * limit, "it does send", sent.size());
+            for (int i = limit; i < sent.size(); i++) check(sent.get(i) - sent.get(i - limit) > 1_000_000_000L, "one too many within a second, at", i);
+            Files.createFile(dir.resolve("stop"));
+            Thread.sleep(50);
+            int before = SENT.get(); // by the 16 threads, which are still at it
+            Thread.sleep(1000);
+            check(SENT.get() == before, "sent after the stop", SENT.get() - before);
+            Files.delete(dir.resolve("stop"));
+            Thread.sleep(500);
+            check(SENT.get() > before, "goes on afterwards");
+            brake.endLease();
         }
-        check(hammer(new Brake(100, dir.resolve("stop")), 4, 0.5).isEmpty(), "sent before the database was asked");
+    }
+
+    static void nothingIsSentWithoutALimitOrALease(Path dir) throws Exception {
+        check(hammer(brake(0, dir), 4, 0.5).isEmpty(), "sent with a limit of 0");
+        for (double limit : new double[] {-1, 120.5, 500, Double.NaN, Double.POSITIVE_INFINITY}) {
+            try {
+                brake(limit, dir);
+            } catch (IllegalArgumentException e) {
+                continue;
+            }
+            check(false, "accepted a limit of", limit);
+        }
+        Brake brake = new Brake(100, dir.resolve("stop"));
+        check(hammer(brake, 4, 0.3).isEmpty(), "sent before the database was asked");
+        long now = System.nanoTime();
+        brake.lease(now + 500_000_000L, now + 1_000_000_000L);
+        Thread.sleep(400);
+        check(SENT.get() == 0, "sent before the lease begins");
+        Thread.sleep(400);
+        int during = SENT.get();
+        check(during > 0, "sent nothing during the lease");
+        Thread.sleep(250);
+        int end = SENT.get();
+        Thread.sleep(500);
+        check(SENT.get() == end, "sent after the lease, which nobody ended");
+    }
+
+    static void aThreadThatHangsIsNoticed(Path dir) throws Exception {
+        Pulse.beat();
+        Thread hangs = new Thread(Pulse::beat); // once, and never again
+        hangs.start();
+        Pulse.sleep(8_000_000_000L); // eight minutes in fast motion
+        check(Pulse.allTurn(), "too early");
+        Pulse.sleep(3_000_000_000L);
+        check(!Pulse.allTurn(), "not noticed after eleven minutes");
     }
 
     private static void window(Brake brake, int answers, double seconds, int failures) throws Exception {
@@ -80,8 +124,7 @@ final class Units {
     }
 
     static void itSlowsDownByItself(Path dir) throws Exception {
-        Brake brake = new Brake(100, dir.resolve("stop"));
-        brake.open(true);
+        Brake brake = brake(100, dir);
         check(brake.inForce() == 25, "starts at a quarter", brake.inForce());
         for (int i = 0; i < 4; i++) window(brake, 100, 0.05, 0);
         check(brake.inForce() == 100, "never more than the limit", brake.inForce());

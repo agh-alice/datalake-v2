@@ -11,7 +11,13 @@ concurrency:
   cancel-in-progress: true
 jobs:
   fetcher:
-    name: job details fetcher
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: acceptance test, tests: "acceptance or off_switch"}
+          - {name: everything else, tests: "not acceptance and not off_switch"}
+    name: job details fetcher, ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -29,6 +35,11 @@ jobs:
           cache: pip
           cache-dependency-path: ingest/requirements-dev.lock
       - run: python -m pip install --quiet --require-hashes -r ingest/requirements-dev.lock
+      # As in lint.yaml: Prometheus's own check of the metrics.
+      - run: |
+          curl -sfL -o prom.tgz https://github.com/prometheus/prometheus/releases/download/v3.13.2/prometheus-3.13.2.linux-amd64.tar.gz
+          echo "0e8c4d46101bd025ea8265e377d2caabc57f488fc1be1c367f37db69ea41be6f  prom.tgz" | sha256sum -c -
+          tar -xzf prom.tgz --strip-components=1 prometheus-3.13.2.linux-amd64/promtool && sudo mv promtool /usr/local/bin/ && rm prom.tgz
       # As it will run: another user, nothing writable but its state directory, and here
       # no network either. Without a database it must say so, and ask nothing.
       - name: the image starts as the chart starts it
@@ -41,9 +52,13 @@ jobs:
               openssl req -x509 -newkey rsa:2048 -days 1 -subj /CN=test -keyout userkey.pem -out usercert.pem -passout pass:test 2>/dev/null
               cd /app; echo test | timeout 20 java -Duser.home=/run/fetcher -Djava.io.tmpdir=/run/fetcher -classpath "fetcher:bin$(printf ":%s" lib/*.jar)" Fetcher || true' | tee out.txt
           grep -q "no database, so no requests" out.txt
-      - run: RESULT=$PWD/result.json collector/tests/run.sh collector:pr -v -s
+      - run: collector/tests/run.sh collector:pr -v -s -k "${{ matrix.tests }}"
+        env:
+          RESULT: ${{ github.workspace }}/result.json
+          REQUIRE_PROMTOOL: "1"
       - if: always()
         run: |
+          [ -f result.json ] || exit 0
           {
             echo "## Acceptance test"
             echo '```'

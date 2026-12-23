@@ -31,7 +31,7 @@ def rate(image, key, server, tmp_path, name, write_takes: float, limit, connecti
 
 
 def test_a_slow_database_does_not_slow_down_the_requests(image, key, server, tmp_path):
-    fast = rate(image, key, server, tmp_path, "one-fast", 0, 1000, 1)
-    slow = rate(image, key, server, tmp_path, "one-slow", 0.05, 1000, 1)
+    fast = rate(image, key, server, tmp_path, "one-fast", 0, 120, 1)
+    slow = rate(image, key, server, tmp_path, "one-slow", 0.05, 120, 1)
     assert slow > 0.93 * fast  # with the write before the next question, as in the collector, it would be half
     assert rate(image, key, server, tmp_path, "eight", 0.05, 120, 8) > 0.9 * 120

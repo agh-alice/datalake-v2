@@ -46,10 +46,6 @@ final class Work {
             this.due = now;
         }
 
-        boolean failedBefore() {
-            return vain > 0;
-        }
-
         boolean givenUp() {
             return over && tries >= TRIES;
         }
@@ -93,7 +89,7 @@ final class Work {
         for (long[] row : rows) {
             Job job = missing.jobs.get(row[0]);
             // Written before that look and still missing: a failover has lost it.
-            boolean lost = job != null && job.over && !job.givenUp() && job.overSince < began;
+            boolean lost = job != null && job.over && !job.givenUp() && job.overSince - began < 0;
             if (job == null || lost) {
                 long waited = Math.min(row[1], 86_400) * 1_000_000_000L;
                 job = new Job(row[0], missing, missing.freshFor > 0 ? waited > missing.freshFor : !missing.known, now - waited, now);
@@ -241,7 +237,7 @@ final class Work {
                 if (job.over && !job.givenUp() || job.next == Kind.STATUS && !job.wantsTrace) continue;
                 long[] s = summary.computeIfAbsent(Arrays.asList(job.next, job.backlog, job.givenUp()), k -> new long[2]);
                 s[0]++;
-                if (!job.asked && !job.failedBefore() && job.goesOn == 0) s[1] = Math.max(s[1], (now - job.since) / 1_000_000_000L);
+                if (!job.asked && job.vain == 0 && job.goesOn == 0) s[1] = Math.max(s[1], (now - job.since) / 1_000_000_000L);
             }
         }
         return summary;

@@ -16,6 +16,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * the next one waits there until its time has come. So neither a pause of the JVM nor many threads
  * waking up at once can send a burst.
  *
+ * It lets nothing through without a lease: the right to ask, which ends by itself, by this program's own clock, unless
+ * the database has just confirmed that no other fetcher is at work (Fetcher.hold).
+ *
  * On top of that it slows down by itself: half the speed when answers take three times as long as
  * usual, or when more than 1% fail; then back up in small steps.
  */
@@ -23,6 +26,9 @@ final class Brake {
     interface Sending {
         void send() throws IOException;
     }
+
+    /** The most CERN has been told of. More needs their answer, and then another version of this program. */
+    static final int MOST_REQUESTS = 120;
 
     /**
      * 5% slower than allowed, and a request that was sent late may be followed by the next up to 10 ms sooner. So the
@@ -45,7 +51,7 @@ final class Brake {
     private final long window = Time.nanos(30);
     private final ReentrantLock turn = new ReentrantLock(true);
     private long next = System.nanoTime(); // guarded by turn
-    private volatile boolean open;
+    private volatile long[] lease; // from, until, by System.nanoTime(); null: none
     private volatile double speed = FIRST_SPEED;
 
     private final Map<Kind, List<Double>> times = new EnumMap<>(Kind.class);
@@ -53,20 +59,30 @@ final class Brake {
     private int failures;
     private long windowEnd = System.nanoTime() + window;
 
-    /** @param limit requests a second; 0, less, or not a number means none at all */
+    /** @param limit requests a second; 0 means none at all */
     Brake(double limit, Path stopFile) {
-        this.limit = limit > 0 && limit < Double.POSITIVE_INFINITY ? limit : 0;
+        if (!(limit >= 0 && limit <= MOST_REQUESTS)) throw new IllegalArgumentException(limit + " requests a second: 0 to " + MOST_REQUESTS + " are allowed");
+        this.limit = limit;
         this.stopFile = stopFile;
     }
 
-    /** Closed until the database has said that this is the only fetcher, and whenever it cannot be asked. */
-    void open(boolean yes) {
-        open = yes;
+    void lease(long from, long until) {
+        lease = new long[] {from, until};
+    }
+
+    void endLease() {
+        lease = null;
+    }
+
+    boolean leased() {
+        long[] l = lease;
+        long now = System.nanoTime();
+        return l != null && now - l[0] >= 0 && l[1] - now > 0;
     }
 
     /** Requests a second allowed at this moment. */
     double inForce() {
-        return open && limit > 0 && !Files.exists(stopFile) ? limit * speed : 0;
+        return leased() && !Files.exists(stopFile) ? limit * speed : 0;
     }
 
     double limit() {
@@ -75,7 +91,7 @@ final class Brake {
 
     /** Waits for its turn, however long that takes, and sends. */
     void send(Sending request) throws IOException, InterruptedException {
-        turn.lockInterruptibly();
+        Pulse.lock(turn);
         try {
             double allowed;
             for (;;) {
@@ -84,11 +100,13 @@ final class Brake {
                 if (allowed > 0 && wait <= 0) break;
                 // short naps, so that a stop or a new speed is noticed
                 TimeUnit.NANOSECONDS.sleep(allowed > 0 ? Math.min(wait, 200_000_000L) : 200_000_000L);
+                Pulse.beat();
             }
             try {
                 request.send();
             } finally {
-                next = Math.max(next, System.nanoTime() - LATE) + (long) (MARGIN / allowed * 1e9);
+                long earliest = System.nanoTime() - LATE;
+                next = (next - earliest > 0 ? next : earliest) + (long) (MARGIN / allowed * 1e9);
             }
         } finally {
             turn.unlock();
@@ -101,12 +119,13 @@ final class Brake {
     }
 
     synchronized void failed() {
+        if (!leased()) return; // that was us, hanging up at the end of the lease
         failures++;
         judge();
     }
 
     private void judge() {
-        if (System.nanoTime() < windowEnd) return;
+        if (System.nanoTime() - windowEnd < 0) return;
         int answers = 0;
         boolean slow = false;
         for (Map.Entry<Kind, List<Double>> e : times.entrySet()) {

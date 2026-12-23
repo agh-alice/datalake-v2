@@ -19,6 +19,8 @@ TROUBLES = {
     607: "garbage",  # its status cannot be read, nor that of any job in the same answer
     707: "unknown",  # the server does not know its status
     807: "odd trace",
+    857: "bare",  # a JDL without a job type, a trace with nothing but its end
+    877: "infinite",  # a number in the trace that is too large: the collector sets the flag and writes no row
     907: "again",  # fails, is started again, and ends well
 }
 #: these never get all their details, whoever asks
@@ -80,7 +82,7 @@ def _jdl(rng: random.Random, i: int, trouble: str) -> str | None:
     Price = {rng.choice(["1.0", "2.5E3", "0.30000000000000004", "12345678901234567890"])};
     CPUCores = "{rng.choice([1, 2, 8])}";
     LPMRunNumber = {rng.randrange(500000, 600000)};
-    LPMJobTypeID = {job_type};
+    {"" if trouble == "bare" else f"LPMJobTypeID = {job_type};"}
     Requirements = ( member(other.Packages,"VO_ALICE@O2sim::v1-1") ) && ( other.TTL > 72000 );
     {rng.choice(["", 'Empty = "";', "EmptyList = {{ }};".format(), "Nothing = ;", "lpmpassname = \"pass1\";"])}
 """
@@ -103,6 +105,8 @@ def _trace(rng: random.Random, job: Job, faster_start: int) -> str:
     for n in range(1, rng.randrange(1, 60)):
         cpu += rng.uniform(0, 70)
         lines.append(f"{t + 12 + 60 * n} [proc      ]: 00:{n % 60:02d}:00 {60 * n} {rng.uniform(5, 130):.2f} 2.20 {cpu:.2f} {rng.uniform(1e2, 4e3):.2f} {rng.uniform(1e3, 9e3):.2f} 16 6 2095 289.11")
+    if job.trouble == "infinite":
+        lines = [line for line in lines if "[proc" not in line] + [f"{t + 14} [proc      ]: 00:01:00 60 {'9' * 60} 1 5.0 1 1 1 "]
     if job.trouble == "odd trace":
         lines += ["no time in front of this one", "  99999999999 [state ]: from the future", f"{t + 14} [proc      ]: 00:01:00 1 {'9' * 60} 1 {'9' * 60} 1 1 "]
     end = t + 4000
@@ -110,6 +114,8 @@ def _trace(rng: random.Random, job: Job, faster_start: int) -> str:
     if job.trouble != "no end":
         state = job.status if job.status in ("DONE", "DONE_WARN", "EXPIRED") else "ERROR_E"
         lines.append(f"{end + 30} [state     ]: Job state transition from SAVING to {state} |=| procinfotime: {end + 30} ")
+    if job.trouble == "bare":
+        lines = lines[-1:]
     if rng.random() < 0.1:
         rng.shuffle(lines)  # they do not always arrive in order
     return "\n".join(lines) + "\n"

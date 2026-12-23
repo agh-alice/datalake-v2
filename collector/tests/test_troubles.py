@@ -22,6 +22,15 @@ def complete(landing) -> int:
     return landing.rows("SELECT count(*) FROM job_info WHERE jdl_set AND trace_set AND status IS NOT NULL")[0][0]
 
 
+@pytest.mark.parametrize("rate, connections", [("500 ", 4), ("121", 4), ("1e2", 4), ("-1", 4), ("50d", 4), ("50", "20 "), ("50", 9), ("50", 2.5)])
+def test_a_limit_above_what_cern_was_told_or_not_a_plain_number_stops_it(image, key, landing, some_jobs, tmp_path, rate, connections):
+    """The chart checks, too, but reads some texts as 0 that Java reads as a number: "500 " passed it once."""
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", rate, connections, 30)
+    assert fetcher.process.wait(20) != 0
+    assert not stub.requests()
+
+
 def test_with_a_limit_of_0_it_only_looks(image, key, landing, some_jobs, tmp_path):
     stub = rig.Stub(image, key, some_jobs, tmp_path)
     for name, rate, connections in (("no-rate", 0, 4), ("no-connections", 10, 0)):
@@ -56,14 +65,120 @@ def test_a_server_that_takes_questions_and_never_answers(image, key, landing, so
     stub = rig.Stub(image, key, some_jobs, tmp_path)
     stub.tell("hang yes")
     fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, faster)
-    rig.wait_for(lambda: "Read timed out" in fetcher.log.read_text(), 30)
+    rig.wait_for(lambda: "hanging up" in fetcher.log.read_text(), 30)
     time.sleep(8)
     asked = [r for r in stub.requests() if r.kind != "connect"]
     assert len(asked) <= 4 * 12, "each connection asks once per answer time at most"
+    time.sleep(4)
+    assert fetcher.page("healthz") == "true", "after more than ten minutes; restarting it would not help"
     stub.tell("hang no")
     stub.tell("drop")
     rig.wait_for(lambda: complete(landing) == 60, 90)
     fetcher.kill()
+
+
+def test_answers_that_come_a_byte_at_a_time(image, key, landing, some_jobs, tmp_path):
+    """Java's timeout starts again with every byte. Such an answer would hold its connection for ever."""
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
+    rig.wait_for(lambda: len(stub.requests()) > 20, 30)
+    stub.tell("drip yes")
+    time.sleep(6)
+    stub.tell("drip no")
+    rig.wait_for(lambda: complete(landing) == 60, 60)
+    fetcher.kill()
+
+
+def test_a_handshake_that_comes_a_byte_at_a_time(image, key, landing, some_jobs, tmp_path):
+    came, gone = [], []
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def drip():
+        while True:
+            connection, _ = server.accept()
+            came.append(time.time())
+            try:
+                connection.sendall(b"\x16\x03\x03\x40\x00")  # the beginning of 16 KB of handshake
+                while True:
+                    connection.sendall(b"\0")
+                    time.sleep(0.1)
+            except OSError:
+                gone.append(time.time())
+
+    threading.Thread(target=drip, daemon=True).start()
+    fetcher = rig.Fetcher(image, key, server.getsockname()[1], landing, tmp_path, "fetcher", 100, 4, 60)
+    rig.wait_for(lambda: len(gone) >= 3, 40)
+    assert all(2 <= g - c < 4 for c, g in zip(came, gone)), "20 seconds, ten times faster"
+    fetcher.kill()
+
+
+def test_when_most_answers_are_errors_it_slows_down_and_stays_slow(image, key, landing, some_jobs, tmp_path):
+    """Also when they are about the same few jobs again and again."""
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    stub.tell("errors 0.9")
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
+    rig.wait_for(lambda: "slowing down" in fetcher.log.read_text(), 30)
+    seen = []
+    for _ in range(20):
+        time.sleep(0.5)  # a window of the brake
+        seen.append(fetcher.metrics()["job_details_allowed_requests_per_second"])
+    assert max(seen) <= 25, "it began at a quarter of the limit, and nothing has been any better since"
+    fetcher.kill()
+
+
+def test_a_list_of_jobs_with_none_of_ours(image, key, landing, some_jobs, tmp_path):
+    """Whether GetPS works for us only CERN can show. If it does not, that has to be seen, and jobs still get their trace."""
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    stub.tell("nobody yes")
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
+    rig.wait_for(lambda: landing.rows("SELECT count(*) FROM trace")[0][0] == 60, 120)
+    metrics = fetcher.metrics()
+    fetcher.kill()
+    assert "CERN lists none of these jobs" in fetcher.log.read_text()
+    assert metrics['job_details_requests_total{kind="status",result="in_vain"}'] > 0
+    assert metrics['job_details_status_jobs_total{listed="true"}'] == 0 and metrics['job_details_status_jobs_total{listed="false"}'] >= 60
+
+
+def test_a_submit_time_of_0_replaces_none(image, key, landing, some_jobs, tmp_path):
+    known, unknown = some_jobs[0].id, some_jobs[1].id
+    landing.execute("UPDATE job_info SET job_submit_timestamp = 1234567890 WHERE job_id = %s", (known,))
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    stub.tell("undated yes")
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
+    rig.wait_for(lambda: complete(landing) == 60, 60)
+    fetcher.kill()
+    times = dict(landing.rows("SELECT job_id, job_submit_timestamp FROM job_info"))
+    assert (times[known], times[unknown]) == (1234567890, 0), "and 0 where there is none, like the collector"
+
+
+def test_a_look_that_always_fails_does_not_stop_the_others(image, key, landing, some_jobs, tmp_path):
+    """The third one is made to run into the time limit for statements, by a policy that recognizes it."""
+    landing.execute("""
+        CREATE FUNCTION trip() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN
+          IF current_query() LIKE 'SELECT%trace_set IS TRUE%' THEN RAISE query_canceled USING MESSAGE = 'made up'; END IF;
+          RETURN true;
+        END $$;
+        INSERT INTO job_info (job_id, site, jdl_set, trace_set, status, last_update) VALUES (1, 'x', true, true, 'ERROR_E', now() - interval '20 min');
+        ALTER TABLE job_info ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+        CREATE POLICY slow ON job_info USING (trip());
+    """)
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
+    rig.wait_for(lambda: complete(landing) == 61, 60)
+    assert fetcher.metrics()["job_details_looks_failed_total"] > 0
+    fetcher.kill()
+
+
+def test_without_room_for_traces_it_ends_and_blames_nobody(image, key, landing, some_jobs, tmp_path):
+    """The next start clears the directory. To go on would look like CERN failing, and cost the jobs their tries."""
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
+    rig.wait_for(lambda: (fetcher.state / "traces/compact.sh").exists(), 20)
+    (fetcher.state / "traces").chmod(0o500)
+    assert fetcher.process.wait(60) != 0
+    (fetcher.state / "traces").chmod(0o700)
+    log = fetcher.log.read_text()
+    assert "ending" in log and "slowing down" not in log and "trace of" not in log
 
 
 def test_a_server_that_hangs_up_on_every_question(image, key, landing, some_jobs, tmp_path):
@@ -101,6 +216,21 @@ def test_nothing_is_asked_while_cern_does_not_say_who_we_are(image, landing, som
     fetcher.kill()
     assert not stub.requests()
     assert 4 <= len(lookups) <= 8, lookups
+
+
+def test_it_is_well_while_the_database_is_away(image, key, server, landing, some_jobs, tmp_path):
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
+    rig.wait_for(lambda: len(stub.requests()) > 20, 30)
+    landing.close()
+    server.stop()
+    time.sleep(13)
+    asked = len(stub.requests())
+    assert fetcher.page("healthz") == "true", "after more than ten minutes; restarting it would not help"
+    server._serve()
+    rig.wait_for(lambda: complete(landing) == 60, 60)
+    fetcher.kill()
+    assert stub.requests()[asked - 1].at < stub.requests()[asked].at - 8, "nothing was asked meanwhile"
 
 
 def test_the_guard_would_have_noticed(image, landing, some_jobs, tmp_path):

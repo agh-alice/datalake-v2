@@ -25,7 +25,9 @@ jobs:
           context: collector
           push: true
           tags: ghcr.io/agh-alice/datalake-v2-collector:${{ github.sha }}
-          labels: org.opencontainers.image.revision=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
       # Printed, not committed: the chart change is the deploy, as for the ingest image.
       - run: |
           {

@@ -94,6 +94,8 @@ class SlowRoad:
 
     def __init__(self, server: PostgresServer, seconds: float):
         self.server, self.seconds = server, seconds
+        self.cut = False  # from then on, whatever is sent in either direction gets lost, without an error for anybody
+        self.lost: list[socket.socket] = []
         self.door = socket.create_server(("127.0.0.1", 0))
         self.port = self.door.getsockname()[1]
         threading.Thread(target=self._open, daemon=True).start()
@@ -101,6 +103,9 @@ class SlowRoad:
     def _open(self):
         while True:
             client, _ = self.door.accept()
+            if self.cut:
+                self.lost.append(client)
+                continue
             try:
                 database = socket.create_connection(("127.0.0.1", self.server.port))
             except OSError:
@@ -121,11 +126,13 @@ class SlowRoad:
                 data = b""
             under_way.put((time.monotonic() + self.seconds, data))
 
-    @staticmethod
-    def _deliver(under_way, database):
+    def _deliver(self, under_way, database):
         while True:
             due, data = under_way.get()
             time.sleep(max(0, due - time.monotonic()))
+            if self.cut:
+                self.lost.append(database)
+                return
             try:
                 if data:
                     database.sendall(data)
@@ -135,14 +142,16 @@ class SlowRoad:
             hang_up(database)
             return
 
-    @staticmethod
-    def _back(database, client):
+    def _back(self, database, client):
         try:
-            while data := database.recv(1 << 20):
+            while (data := database.recv(1 << 20)) and not self.cut:
                 client.sendall(data)
         except OSError:
             pass
-        hang_up(client)
+        if self.cut:
+            self.lost.append(client)
+        else:
+            hang_up(client)
 
 
 def hang_up(s: socket.socket) -> None:
@@ -170,8 +179,20 @@ class Stub:
         found = []
         for line in self.log.read_text().splitlines():
             at, kind, connection, about = line.split("\t")
+            if kind == "closed":
+                continue
             found.append(Request(int(at) / 1000, kind, int(connection), [int(x) for x in about.split(",") if x.isdigit()]))
         return sorted(found)
+
+    def most_connections(self, begin: float = 0) -> int:
+        """How many were open at once, used or not, after `begin`."""
+        most = now = 0
+        for line in self.log.read_text().splitlines():
+            at, kind, *_ = line.split("\t")
+            before, now = now, now + {"connect": 1, "closed": -1}.get(kind, 0)
+            if int(at) / 1000 >= begin:
+                most = max(most, before, now)
+        return max(most, now)
 
     def stop(self) -> None:
         self.process.kill()
@@ -196,9 +217,12 @@ class Fetcher:
         self.process.stdin.write(PASSPHRASE + "\n")
         self.process.stdin.close()
 
+    def page(self, name: str) -> str:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{self.metrics_port}/{name}", timeout=5) as r:
+            return r.read().decode()
+
     def metrics(self) -> dict[str, float]:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{self.metrics_port}/metrics", timeout=5) as r:
-            return {k: float(v) for k, v in (line.rsplit(" ", 1) for line in r.read().decode().splitlines() if not line.startswith("#"))}
+        return {k: float(v) for k, v in (line.rsplit(" ", 1) for line in self.page("metrics").splitlines() if not line.startswith("#"))}
 
     def cpu_seconds(self) -> float:
         return sum(int(x) for x in Path(f"/proc/{self.process.pid}/stat").read_text().rsplit(")")[-1].split()[11:13]) / os.sysconf("SC_CLK_TCK")

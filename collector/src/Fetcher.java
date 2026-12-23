@@ -34,16 +34,42 @@ final class Fetcher {
     /** Running jobs mostly report every two minutes. */
     private static final double SILENT = 300;
 
-    /** One question to the database, asked at every look, or not more often than every so many seconds. */
-    private static final class Look {
-        final Work.Missing missing;
+    /**
+     * How long, in seconds, a confirmation that no other fetcher is at work counts. The one that has it stops by its own
+     * clock after that, whatever has become of the database, and the next one waits longer than that before it begins.
+     */
+    private static final double LEASE = 15;
+    private static final double BEFORE_THE_FIRST = LEASE + 5;
+
+    /** Something done over and over: every so many seconds, and more seldom, but at least every minute, when it takes long. */
+    private static class Turn {
         final double every;
-        final String query;
         long next = System.nanoTime();
 
-        Look(Work.Missing missing, double every, String query) {
-            this.missing = missing;
+        Turn(double every) {
             this.every = every;
+        }
+
+        boolean due() {
+            return System.nanoTime() - next >= 0;
+        }
+
+        /** With millions of jobs a look takes seconds. Neither this program nor the database is to spend much more than 5% of its time on it. */
+        void done(long began) {
+            long took = System.nanoTime() - began;
+            next = began + Time.nanos(every);
+            if (took > 1_000_000_000L) next = Math.max(next, began + took + Math.min(20 * took, Time.nanos(60)));
+        }
+    }
+
+    /** One question to the database. */
+    private static final class Look extends Turn {
+        final Work.Missing missing;
+        final String query;
+
+        Look(Work.Missing missing, double every, String query) {
+            super(every);
+            this.missing = missing;
             this.query = query;
         }
     }
@@ -51,11 +77,11 @@ final class Fetcher {
     private final Map<String, String> env = System.getenv();
     private final String silent = " AND last_update < now() - interval '" + Time.millis(SILENT) + " ms' AND " + LAST_DAY;
     private final String silentSince = "SELECT job_id, extract(epoch FROM now() - last_update)::int FROM job_info WHERE ";
-    /** The first two use the partial indexes the chart creates. */
+    /** Each has a partial index, which the chart creates. */
     private final Look[] looks = {
         new Look(new Work.Missing(Kind.JDL, false, 0), 0, "SELECT job_id, 0 FROM job_info WHERE jdl_set IS FALSE AND " + LAST_DAY),
         new Look(new Work.Missing(Kind.STATUS, true, 900), 0, silentSince + "trace_set IS FALSE" + silent),
-        // Failed jobs can be started again, and end differently. This reads the whole table, as each of the collector's loops did.
+        // Failed jobs can be started again, and end differently.
         new Look(new Work.Missing(Kind.STATUS, false, 900), 600, silentSince + "trace_set IS TRUE AND status IS DISTINCT FROM 'DONE'" + silent),
     };
     private final Work work = new Work(looks[0].missing, looks[1].missing, looks[2].missing);
@@ -65,12 +91,13 @@ final class Fetcher {
     private final Rows rows = new Rows(Paths.get(need("STATE_DIR"), "traces"));
     private final String url = "jdbc:postgresql://" + need("POSTGRES_HOST") + ":" + need("POSTGRES_PORT") + "/" + need("POSTGRES_DB");
     private final Properties login = new Properties();
-    private volatile long lastTurn = System.nanoTime();
+    /** Whether this fetcher has the lock: then it looks, and after BEFORE_THE_FIRST it asks. */
+    private volatile boolean chosen;
 
     private Fetcher() throws IOException {
         login.setProperty("user", need("POSTGRES_USER"));
         login.setProperty("password", need("POSTGRES_PASSWORD"));
-        writer = new Writer(new Landing(url, login), work);
+        writer = new Writer(new Landing(url, login, 90), work);
     }
 
     private String need(String name) {
@@ -79,8 +106,9 @@ final class Fetcher {
         return value;
     }
 
-    /** Not a number: the program stops here, and asks nothing. */
+    /** Digits only, so that this program and the chart that checks the limits read the same. Else it stops here, and asks nothing. */
     private double number(String name) {
+        if (!need(name).matches("\\d+(\\.\\d+)?")) throw new IllegalArgumentException(name + " is not a number: '" + need(name) + "'");
         return Double.parseDouble(need(name));
     }
 
@@ -95,71 +123,105 @@ final class Fetcher {
     }
 
     private void run() throws Exception {
-        int connections = (int) number("MAX_CONNECTIONS");
+        double connections = number("MAX_CONNECTIONS");
+        if (connections > Jalien.MOST_CONNECTIONS || connections != Math.rint(connections)) {
+            throw new IllegalArgumentException(connections + " connections: 0 to " + Jalien.MOST_CONNECTIONS + " are allowed");
+        }
         String server = need("JALIEN_SERVER"); // no default: nothing may reach CERN by accident
         Jalien.loadKey();
-        Log.line("at most %s requests a second over %d connections", env.get("MAX_REQUESTS_PER_SECOND"), connections);
-        metrics.serve(Integer.parseInt(need("METRICS_PORT")), () -> System.nanoTime() - lastTurn < 300_000_000_000L);
-        for (int i = 0; i < connections && brake.limit() > 0; i++) {
-            new Thread(() -> fetch(new Jalien(server, brake, metrics)), "fetch-" + i).start();
+        Log.line("at most %s requests a second over %.0f connections", env.get("MAX_REQUESTS_PER_SECOND"), connections);
+        metrics.serve(Integer.parseInt(need("METRICS_PORT")));
+        start("hold", () -> hold(new Landing(url, login, 10)));
+        start("look", () -> look(new Landing(url, login, 90)));
+        start("write", writer::run);
+        start("watch", () -> Jalien.watch(brake));
+        for (int i = 0; i < connections && brake.limit() > 0; i++) start("fetch-" + i, () -> fetch(new Jalien(server, brake, metrics)));
+    }
+
+    private interface Endless {
+        void run() throws InterruptedException;
+    }
+
+    private static void start(String name, Endless task) {
+        new Thread(() -> {
+            try {
+                task.run();
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e); // nobody does that
+            }
+        }, name).start();
+    }
+
+    /**
+     * Keeps this the only fetcher at work, so that two of them can never use the limit twice. The lock in the database
+     * is not enough for that: after a failover, or when the network is cut, the database gives it to the next one while this
+     * one still believes it has it. So a yes from the database counts for LEASE seconds from when it was asked, and whoever
+     * gets the lock waits until any yes given before has run out.
+     *
+     * That leaves two primaries at once, each with a lock of its own. CloudNativePG prevents it: a primary that sees neither
+     * Kubernetes nor its replicas shuts down.
+     */
+    private void hold(Landing db) throws InterruptedException {
+        String said = "";
+        long from = 0;
+        for (;; Pulse.sleep(Time.steady(2))) {
+            long asked = System.nanoTime();
+            String say;
+            try {
+                boolean yes = db.only();
+                if (yes && !chosen) from = System.nanoTime() + Time.steady(BEFORE_THE_FIRST);
+                if (yes) brake.lease(from, asked + Time.steady(LEASE));
+                else brake.endLease();
+                chosen = yes;
+                say = yes ? "no other fetcher is at work: this one begins after " + (int) BEFORE_THE_FIRST + " seconds" : "another fetcher is at work: waiting for it to end";
+            } catch (SQLException e) {
+                brake.endLease();
+                chosen = false;
+                db.close();
+                say = "no database, so no requests: " + e.getMessage();
+            }
+            if (!say.equals(said)) Log.line("%s", say);
+            said = say;
         }
-        new Thread(writer, "write").start();
-        look(new Landing(url, login));
     }
 
     /** Finds out what is missing, over and over. */
     private void look(Landing db) throws InterruptedException {
-        boolean waiting = false;
-        long nextLooks = System.nanoTime();
-        for (;; Thread.sleep(Time.millis(5))) {
-            try {
-                long began = System.nanoTime();
-                boolean only = db.only();
-                if (only && began - nextLooks >= 0) {
-                    for (Look look : looks) lookAt(look, db);
-                    work.lineUp();
-                    metrics.looked(work.summary(), writer.waiting());
-                    // With millions of jobs a look takes seconds. Then more seldom, so that neither this program nor
-                    // the database spends more than 5% of its time on it; there is enough in line meanwhile.
-                    long now = System.nanoTime();
-                    nextLooks = now - began > 1_000_000_000L ? now + 20 * (now - began) : now;
-                }
-                if (!only) {
-                    work.stop();
-                    if (!waiting) Log.line("another fetcher is at work: waiting for it to end");
-                }
-                waiting = !only;
-                brake.open(only);
-            } catch (SQLException e) {
-                // Without the database there is no way to know that we are alone, nor what is missing.
-                brake.open(false);
+        Turn lineUp = new Turn(0);
+        for (;; Pulse.sleep(Time.nanos(5))) {
+            if (!chosen) {
                 work.stop();
-                db.close();
-                nextLooks = System.nanoTime();
-                Log.line("no database, so no requests: %s", e.getMessage());
+                continue;
             }
-            lastTurn = System.nanoTime();
+            for (Look look : looks) if (look.due()) lookAt(look, db);
+            if (!lineUp.due()) continue;
+            long began = System.nanoTime();
+            work.lineUp();
+            metrics.looked(work.summary(), writer.waiting());
+            lineUp.done(began);
         }
     }
 
-    private void lookAt(Look look, Landing db) throws SQLException {
+    private void lookAt(Look look, Landing db) {
         long began = System.nanoTime();
-        if (look.next - began > 0) return;
         List<long[]> found = new ArrayList<>();
-        db.read(look.query, (job, seconds) -> found.add(new long[] {job, seconds}));
-        work.found(look.missing, began, found);
-        look.next = began + Time.nanos(look.every);
+        try {
+            db.read(look.query, (job, seconds) -> found.add(new long[] {job, seconds}));
+            work.found(look.missing, began, found);
+        } catch (SQLException e) {
+            // The others go on, and this one has its next turn like after any other look.
+            db.close();
+            metrics.lookFailed();
+            Log.line("a look at the database failed, %s: %s", look.query, e.getMessage());
+        }
+        look.done(began);
     }
 
     /** One connection to CERN: take a question, ask it, hand the answer to the writer. */
-    private void fetch(Jalien cern) {
-        try {
-            for (;;) {
-                List<Work.Job> jobs = work.next();
-                if (jobs != null) fetch(jobs, cern);
-            }
-        } catch (InterruptedException e) {
-            throw new IllegalStateException(e); // nobody does that
+    private void fetch(Jalien cern) throws InterruptedException {
+        for (;; Pulse.beat()) {
+            List<Work.Job> jobs = work.next();
+            if (jobs != null) fetch(jobs, cern);
         }
     }
 
@@ -171,10 +233,10 @@ final class Fetcher {
             metrics.asked(kind, "ok");
         } catch (Rows.Nothing e) {
             metrics.asked(kind, "in_vain");
-            inVain(jobs, kind, e, false);
+            inVain(jobs, kind, e, jobs.size() > 1);
         } catch (IOException | ServerException | RuntimeException | Error e) { // Error: too large, or too deep for the parser
-            // The second failure of the same job says something about the job, not about CERN.
-            if (!(e instanceof Jalien.NoConnection) && !jobs.get(0).failedBefore()) brake.failed();
+            // Whatever CERN fails to do counts, however often for the same job. That we cannot read an answer does not.
+            if (e instanceof ServerException || e instanceof IOException && !(e instanceof Jalien.NoConnection || e instanceof Jalien.Unreadable)) brake.failed();
             metrics.asked(kind, "failed");
             inVain(jobs, kind, e, true);
         }
@@ -189,7 +251,7 @@ final class Fetcher {
 
     private void details(List<Work.Job> one, Kind kind, Jalien cern) throws Rows.Nothing, IOException, ServerException, InterruptedException {
         long job = one.get(0).id;
-        String row = kind == Kind.JDL
+        Object[] row = kind == Kind.JDL
                 ? rows.jdl(job, cern.ask(kind, user -> new GetJDL(user, job, true)).getJDL())
                 : rows.trace(job, cern.ask(kind, user -> new GetTraceLog(user, job)).getTraceLog());
         writer.write(new Writer.Answer(kind, one, row, null));
@@ -202,6 +264,8 @@ final class Fetcher {
         Map<Long, Job> known = new HashMap<>();
         for (Job job : answer) if (job.status() != null) known.put(job.queueId, job);
         Map<Boolean, List<Work.Job>> listed = jobs.stream().collect(Collectors.partitioningBy(j -> known.containsKey(j.id)));
+        metrics.listed(listed.get(true).size(), listed.get(false).size());
+        if (listed.get(true).isEmpty() && jobs.size() > 1) throw new Rows.Nothing("CERN lists none of these jobs");
         work.notListed(listed.get(false));
         if (!listed.get(true).isEmpty()) writer.write(new Writer.Answer(Kind.STATUS, listed.get(true), null, known));
     }
