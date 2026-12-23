@@ -15,7 +15,12 @@ tests:
       - {series: 'job_details_allowed_requests_per_second{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '50x30 12.5x10 50x80'}
       - {series: 'job_details_jobs_given_up{namespace="datalake-orchestration",job="job-details-fetcher",kind="trace"}', values: '150x120'}
       - {series: 'job_details_requests_total{namespace="datalake-orchestration",job="job-details-fetcher",kind="trace",result="ok"}', values: '0+700x120'}
+      # a look now and then fails, and the time of the last one is that of the test
+      - {series: 'job_details_looks_failed_total{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '0x20 2x100'}
+      - {series: 'job_details_last_look_timestamp_seconds{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '0+60x120'}
     alert_rule_test:
+      - {eval_time: 50m, alertname: JobDetailsLooksFail, exp_alerts: []}
+      - {eval_time: 100m, alertname: JobDetailsLooksFail, exp_alerts: []}
       - {eval_time: 100m, alertname: JobDetailsLate, exp_alerts: []}
       - {eval_time: 38m, alertname: JobDetailsSlowedDown, exp_alerts: []}
       - {eval_time: 100m, alertname: JobDetailsSlowedDown, exp_alerts: []}
@@ -47,6 +52,27 @@ tests:
       - {eval_time: 30m, alertname: JobDetailsStatusFails, exp_alerts: []}
       - eval_time: 100m
         alertname: JobDetailsStatusFails
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: datalake-orchestration}
+  - name: one-of-its-looks-always-fails
+    interval: 1m
+    input_series:
+      - {series: 'job_details_looks_failed_total{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '0+1x120'}
+      - {series: 'job_details_last_look_timestamp_seconds{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '0+60x120'}
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: JobDetailsLooksFail
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: datalake-orchestration}
+  - name: it-does-not-look-any-more
+    interval: 1m
+    input_series:
+      - {series: 'job_details_looks_failed_total{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '0x120'}
+      - {series: 'job_details_last_look_timestamp_seconds{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '0+60x30 1800x90'}
+    alert_rule_test:
+      - {eval_time: 40m, alertname: JobDetailsLooksFail, exp_alerts: []}
+      - eval_time: 70m
+        alertname: JobDetailsLooksFail
         exp_alerts:
           - exp_labels: {severity: warning, namespace: datalake-orchestration}
   - name: with-a-limit-of-zero-it-is-quiet
