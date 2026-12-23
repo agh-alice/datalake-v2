@@ -193,6 +193,10 @@ class LandingMatchesJulyDesign(unittest.TestCase):
         # Against the change log's full page images (2026-12-23).
         self.assertEqual(p["wal_compression"], "lz4")
         self.assertEqual(p["checkpoint_timeout"], "30min")
+        # A dead client's session goes within minutes, not two hours (2026-12-23).
+        self.assertLessEqual(int(p["tcp_keepalives_idle"]) + int(p["tcp_keepalives_interval"]) * int(p["tcp_keepalives_count"]), 180)
+        self.assertEqual(p["tcp_user_timeout"], "180000")  # milliseconds
+        self.assertEqual(p["idle_in_transaction_session_timeout"], "10min")
         self.assertGreater(int(p["autovacuum_max_workers"]), 3, "autovacuum_max_workers must exceed PostgreSQL's default of 3")
         self.assertLess(float(p["autovacuum_vacuum_scale_factor"]), 0.2, "autovacuum_vacuum_scale_factor must be below the 0.2 default")
         # July said 60; raised 2026-12-22 after measuring the collector at 43.

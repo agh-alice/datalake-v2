@@ -183,6 +183,16 @@ landingDb:
     max_wal_size: "4GB"
     wal_compression: "lz4"
     checkpoint_timeout: "30min"
+    # A client that vanishes with its node: its session would stay for about two
+    # hours, and in an open transaction it keeps every old row version alive
+    # (2026-12-23: updates in place fell from 99.8% to 5%). So it goes after about
+    # three minutes. tcp_user_timeout, in milliseconds, is for one that vanishes in
+    # the middle of an answer; the last line for one that lives but does nothing.
+    tcp_keepalives_idle: "60"
+    tcp_keepalives_interval: "15"
+    tcp_keepalives_count: "4"
+    tcp_user_timeout: "180000"
+    idle_in_transaction_session_timeout: "10min"
     checkpoint_completion_target: "0.9"
     synchronous_commit: "off"
     autovacuum_max_workers: "6"
