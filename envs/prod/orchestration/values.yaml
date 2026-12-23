@@ -121,12 +121,12 @@ mlclient:
 # one before has shown decides. `enabled` has a twin in envs/prod/storage/values.yaml,
 # which lets the pod reach the database: switch both in the same change.
 fetcher:
-  enabled: true  # since 2026-12-23, on trial: stage 2
+  enabled: true  # since 2026-12-23, on trial: stage 4
   # For all connections together; opening one counts as a request. 0 in either: it
   # looks at the database and asks CERN nothing. Numbers, no more than 120 and 8, the
   # most CERN has been told about: values.schema.json and the program refuse the rest.
-  maxRequestsPerSecond: 15
-  maxConnections: 1
+  maxRequestsPerSecond: 50
+  maxConnections: 4
   # Only if CERN wants us to stop altogether: allows the collector's loops to be off
   # while the limits are 0. Job details are lost after a day of that.
   nobodyAsks: false
