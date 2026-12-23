@@ -344,7 +344,7 @@ kubectl -n datalake-orchestration logs deploy/mlclient -f
 
 **Switch off:** set both `mlclient.enabled` back to `false` and merge. The
 collector, restarter, expiry watch and both orchestration ExternalSecrets are
-pruned (the Secrets go with them: `deletionPolicy: Delete`), and so is the
+pruned (the Secrets go with them: `creationPolicy: Owner`), and so is the
 storage-side `landing-mon-user` ExternalSecret. In the storage chart the managed
 `mon_user` entry and `bootstrap.initdb.secret` disappear, so CNPG's application
 secret is `landing-app` again. What happens to `mon_user`'s password then depends
