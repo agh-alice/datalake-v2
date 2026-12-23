@@ -30,7 +30,7 @@ Order (sync waves): the Secret and the ObjectStores, then the Clusters, which ha
 wave and so wait until the Secret is there: a missing remote key leaves the databases
 as they are. The ScheduledBackups last, a Backup fails for good if the Cluster does not
 have the plugin yet. `enabled` restarts the databases, and Argo CD fails a sync during
-a switchover ("Degraded"); it may give up before the last wave. That is why the
+the restart ("Degraded"); it may give up before the last wave. That is why the
 directory comes in a second merge: it restarts nothing and gets through.
 
 Checked against the plugin's CRD at v0.16.0 and CloudNativePG 1.30's.
