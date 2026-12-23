@@ -70,6 +70,7 @@ hack/check-seam.sh envs/prod/storage envs/prod/compute envs/prod/orchestration \
   envs/prod/storage:values-mlclient.yaml \
   envs/prod/orchestration:values-mlclient.yaml \
   envs/prod/storage:values-fetcher.yaml \
+  envs/prod/orchestration:values-fetcher-looks.yaml \
   envs/prod/orchestration:values-fetcher.yaml \
   envs/prod/storage:values-kind.yaml \
   envs/prod/compute:values-kind.yaml \
@@ -119,7 +120,7 @@ for tier in "${TIERS[@]}"; do
     echo "== helm template + kubeconform ($tier, mlclient overlay -- the opt-in collector state) =="
     helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-mlclient.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
   fi
-  for overlay in lake backups fetcher; do
+  for overlay in lake backups fetcher-looks fetcher; do
     [ -f "$chart_dir/values-$overlay.yaml" ] || continue
     echo "== helm template + kubeconform ($tier, $overlay overlay -- a gate still off in production) =="
     helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-$overlay.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -

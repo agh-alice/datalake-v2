@@ -65,11 +65,16 @@ metadata:
 data:
   watch.sh: |
     # See the container `watch` in the Deployment mlclient.
+    {{- if not .Values.mlclient.detailLoops }}
+    # Only the collector adds rows and makes HOT updates (~500 a second). Those of the job
+    # details fetcher are never HOT: files/job-details-indexes.sql. New rows alone would be too
+    # few: 0.5 a second in quiet minutes (2026-12-23).
+    {{- end }}
     export PGCONNECT_TIMEOUT=5 PGOPTIONS='-c statement_timeout=5s'
     trap 'exit 0' TERM
     last=
     while true; do
-      now=$(psql -XAtc "select n_tup_ins + n_tup_upd from pg_stat_user_tables where relname = 'job_info'" 2>/dev/null)
+      now=$(psql -XAtc "select n_tup_ins + {{ if .Values.mlclient.detailLoops }}n_tup_upd{{ else }}n_tup_hot_upd{{ end }} from pg_stat_user_tables where relname = 'job_info'" 2>/dev/null)
       if [ -z "$now" ] || [ "$now" != "$last" ]; then touch /watch/rows-arriving; fi
       last=$now
       sleep 10 & wait $!

@@ -4,7 +4,9 @@ collector/tests."""
 
 from __future__ import annotations
 
+import copy
 import re
+import tempfile
 import unittest
 
 import yaml
@@ -12,6 +14,8 @@ import yaml
 import _render as r
 
 ON = "prod+fetcher"
+LOOKS = "prod+fetcher-looks"
+AS_BEFORE = "prod+mlclient"  # the collector with its loops, without the fetcher, whatever production has
 NAME = "job-details-fetcher"
 FILES = tuple(r.ENVIRONMENTS[ON]["orchestration"])
 
@@ -37,9 +41,15 @@ class Off(unittest.TestCase):
         self.assertIs(values["mlclient"]["detailLoops"], True)
 
     def test_off_nothing_of_it_is_rendered(self):
-        for env in set(r.ENVIRONMENTS) - {ON}:
+        for env, files in r.ENVIRONMENTS.items():
             for chart in ("storage", "orchestration"):
-                self.assertNotIn(NAME, yaml.safe_dump_all(r.render_env(env, chart)), f"{env}/{chart}")
+                enabled = r.values_of(chart, files[chart])["fetcher"]["enabled"]
+                self.assertEqual(NAME in yaml.safe_dump_all(r.render_env(env, chart)), enabled, f"{env}/{chart}")
+
+    def test_kind_stays_as_it_is_when_production_switches_it_on(self):
+        for stage in ("values-fetcher-looks.yaml", "values-fetcher.yaml"):  # standing in for a changed values.yaml
+            for chart, first in (("orchestration", stage), ("storage", "values-fetcher.yaml")):
+                self.assertEqual(r.render(chart, ("values.yaml", first, "values-kind.yaml")), r.render(chart, ("values.yaml", "values-kind.yaml")), stage)
 
     def test_the_two_charts_agree(self):
         for env, files in r.ENVIRONMENTS.items():
@@ -56,12 +66,24 @@ class Guards(unittest.TestCase):
         r.render("orchestration", FILES, ("mlclient.detailLoops=true", "fetcher.maxRequestsPerSecond=0"))  # it only looks
 
     def test_somebody_has_to_fetch(self):
-        self.fails("nobody would fetch", "fetcher.enabled=false")
+        for off in ("fetcher.enabled=false", "fetcher.maxRequestsPerSecond=0", "fetcher.maxConnections=0"):
+            self.fails("nobody would fetch", off)
+        r.render("orchestration", FILES, ("fetcher.maxRequestsPerSecond=0", "fetcher.nobodyAsks=true"))  # said in so many words
 
     def test_never_more_than_cern_has_been_told(self):
-        self.fails("ask first", "fetcher.maxRequestsPerSecond=121")
-        self.fails("ask first", "fetcher.maxConnections=9")
+        self.fails("maxRequestsPerSecond", "fetcher.maxRequestsPerSecond=121")
+        self.fails("maxConnections", "fetcher.maxConnections=9")
         r.render("orchestration", FILES, ("fetcher.maxRequestsPerSecond=120", "fetcher.maxConnections=8"))
+        source = "".join((r.REPO_ROOT / "collector/src" / f).read_text() for f in ("Brake.java", "Jalien.java"))
+        self.assertEqual(re.findall(r"int MOST_\w+ = (\d+);", source), ["120", "8"], "the program has the same ceilings")
+
+    def test_a_setting_that_helm_and_java_read_differently_is_refused(self):
+        # "500 " is 0 for Helm, so it passed every check, and 500 for Java. "false" is true for Helm.
+        for name, value in (("maxRequestsPerSecond", "500 "), ("maxRequestsPerSecond", "5e2"), ("maxConnections", "20 "), ("maxConnections", 2.5), ("enabled", "false")):
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
+                yaml.safe_dump({"fetcher": {name: value}}, f)
+                f.flush()
+                self.fails(name, files=(*FILES, f.name))
 
     def test_it_needs_the_image_and_the_collector(self):
         self.fails("images.fetcher", "images.fetcher=")
@@ -105,7 +127,7 @@ class On(unittest.TestCase):
     def test_index_script_does_not_block_the_collector(self):
         sql = named(self.docs, "ConfigMap")["data"]["indexes.sql"]
         statements = [line for line in sql.splitlines() if line.startswith("CREATE INDEX")]
-        self.assertEqual(len(statements), 2)
+        self.assertEqual(len(statements), 3)
         for s in statements:
             self.assertIn("CONCURRENTLY IF NOT EXISTS", s)
             self.assertNotIn("last_update", s)
@@ -117,15 +139,15 @@ class On(unittest.TestCase):
         self.assertEqual(service["spec"]["selector"], named(self.docs, "Deployment")["spec"]["template"]["metadata"]["labels"])
         metrics = (r.REPO_ROOT / "collector/src/Metrics.java").read_text()
         for rule in named(self.docs, "PrometheusRule")["spec"]["groups"][0]["rules"]:
-            for metric in re.findall(r"job_details_\w+", rule["expr"]):
-                self.assertIn(f'"{metric}', metrics)
+            for metric in re.findall(r"job_details_(\w+)", rule["expr"]):
+                self.assertRegex(metrics, f'(family|one)\\(s, "{metric}"')
 
 
 class Collector(unittest.TestCase):
     """The off switch changes the image and the class that is started, and nothing else."""
 
     def test_the_switch(self):
-        on, off = (pod(r.render_env(env, "orchestration"), "mlclient") for env in ("prod", ON))
+        on, off = (copy.deepcopy(pod(r.render_env(env, "orchestration"), "mlclient")) for env in (AS_BEFORE, ON))  # the render is cached
         a, b = on["containers"][0], off["containers"][0]
         self.assertTrue(b["image"].startswith("ghcr.io/agh-alice/datalake-v2-collector@sha256:"))
         self.assertIn('-classpath "fetcher:bin:lib/*"', b["command"][2])
@@ -133,6 +155,12 @@ class Collector(unittest.TestCase):
         b["command"][2] = b["command"][2].replace("fetcher:bin", "bin").replace("CollectorWithoutLoops", "SimpleClient")
         b["image"] = a["image"]
         self.assertEqual(on, off)
+
+    def test_its_probe_is_not_fooled_by_the_fetchers_writes(self):
+        script = {env: named(r.render_env(env, "orchestration"), "ConfigMap", "mlclient-watch")["data"]["watch.sh"] for env in (AS_BEFORE, LOOKS, ON)}
+        self.assertIn('"select n_tup_ins + n_tup_hot_upd from', script[ON])
+        self.assertIn('"select n_tup_ins + n_tup_upd from', script[AS_BEFORE])  # its own loops write there, too
+        self.assertEqual(script[AS_BEFORE], script[LOOKS])
 
     def test_our_image_is_the_collectors_plus_our_classes(self):
         base = re.search(r"^FROM (\S+) AS base$", (r.REPO_ROOT / "collector/Dockerfile").read_text(), re.M).group(1)

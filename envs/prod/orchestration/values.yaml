@@ -120,10 +120,13 @@ mlclient:
 fetcher:
   enabled: false
   # For all connections together; opening one counts as a request. 0 in either: it
-  # looks at the database and asks CERN nothing. The template refuses more than
-  # 120 and 8, the most CERN has been told about.
+  # looks at the database and asks CERN nothing. Numbers, no more than 120 and 8, the
+  # most CERN has been told about: values.schema.json and the program refuse the rest.
   maxRequestsPerSecond: 0
   maxConnections: 0
+  # Only if CERN wants us to stop altogether: allows the collector's loops to be off
+  # while the limits are 0. Job details are lost after a day of that.
+  nobodyAsks: false
   server: alice-jcentral.cern.ch:8098
   # Measured with collector/tests, 2026-12-23: 0.2 CPUs and 0.7 GB at 80 requests a
   # second, 1.4 GB with a day's backlog at that load (3.4 million jobs). The limit is

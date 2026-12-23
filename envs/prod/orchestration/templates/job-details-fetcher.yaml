@@ -6,21 +6,19 @@ the rows the collector's own loops would write.
 
 Off by default, and with limits of 0 it only looks at the database. The guards below
 make a render fail, in CI, rather than let two programs ask CERN for the same jobs,
-nobody ask at all, or anybody ask more than CERN has been told.
+or nobody ask at all. values.schema.json refuses limits above what CERN has been told,
+and so does the program.
 
-One pod, always: the limit is per program. Recreate ends the old one first, and a lock
-in the database makes any second one wait, whatever Kubernetes does.
+One pod: the limit is per program. Recreate ends the old one first. Should there be two all
+the same, a lease in the program lets only one of them ask (collector/src/Fetcher.java, hold).
 */}}
 {{- $f := .Values.fetcher }}
 {{- $asks := and $f.enabled (gt (float64 $f.maxRequestsPerSecond) 0.0) (gt (int $f.maxConnections) 0) }}
 {{- if and $asks .Values.mlclient.detailLoops }}
 {{- fail "the fetcher has limits above 0 and the collector's own loops are on (mlclient.detailLoops): both would ask CERN for the same jobs" }}
 {{- end }}
-{{- if and (not .Values.mlclient.detailLoops) (not $f.enabled) }}
-{{- fail "mlclient.detailLoops is off and fetcher.enabled too: nobody would fetch job details, and after a day they are lost" }}
-{{- end }}
-{{- if or (gt (float64 $f.maxRequestsPerSecond) 120.0) (gt (int $f.maxConnections) 8) }}
-{{- fail "CERN has been told of at most 120 requests a second over 8 connections: ask first, then change this line" }}
+{{- if and .Values.mlclient.enabled (not .Values.mlclient.detailLoops) (not $asks) (not $f.nobodyAsks) }}
+{{- fail "mlclient.detailLoops is off and the fetcher is off or has a limit of 0: nobody would fetch job details, and after a day they are lost. If that is meant, because CERN asks for it: fetcher.nobodyAsks" }}
 {{- end }}
 {{- if $f.enabled }}
 {{- if not .Values.mlclient.enabled }}
@@ -123,8 +121,8 @@ spec:
               valueFrom: {secretKeyRef: {name: landing-mon-user, key: password}}
           ports:
             - {name: metrics, containerPort: 9404}
-          # Alive means: it has tried to look at the database within five minutes. A
-          # database that is away, or a CERN that does not answer, is no reason to restart.
+          # Alive means: every one of its threads still turns. A database that is away, or a
+          # CERN that does not answer, is no reason to restart.
           livenessProbe:
             httpGet: {path: /healthz, port: metrics}
             initialDelaySeconds: 60
@@ -210,6 +208,18 @@ spec:
               CERN answers slowly or with errors, or somebody has stopped it (a file
               `stop`), or it has no database. Its log says which. Do not raise the
               limit; if CERN is the reason, ask there.
+            runbook: docs/runbooks/job-details-fetcher.md
+        - alert: JobDetailsWithoutStatus
+          expr: increase(job_details_status_jobs_total{{ $sel | replace "}" ", listed=\"false\"}" }}[1h]) > ignoring (listed) (100 + 0.2 * increase(job_details_status_jobs_total{{ $sel | replace "}" ", listed=\"true\"}" }}[1h]))
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: CERN's lists of jobs lack many of those we ask about
+            description: >-
+              Questions about the status (GetPS) are answered, but the answers do not name
+              the jobs. These get their JDL and trace, and no status and no submit time. If
+              it is nearly all of them, GetPS does not work for us: go back to the
+              collector's own loops, which ask in another way.
             runbook: docs/runbooks/job-details-fetcher.md
         - alert: JobDetailsGivenUp
           expr: sum by (kind) (job_details_jobs_given_up{{ $sel }}) > 100 + 0.05 * sum by (kind) (increase(job_details_requests_total{{ $sel | replace "}" ", result=\"ok\"}" }}[1d]))

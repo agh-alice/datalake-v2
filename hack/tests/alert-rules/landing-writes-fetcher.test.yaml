@@ -1,0 +1,22 @@
+# LandingWritesStalled while the job details fetcher is on (run by hack/tests/test_alert_rules.py against
+# the render of prod+fetcher). It writes ~240 rows a second at 120 requests, none of them a HOT update.
+rule_files: [rules.yaml]
+evaluation_interval: 1m
+tests:
+  - name: both-at-work
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_landing_tables_n_tup_hot_upd{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1",relname="job_info"}', values: '0+17000x90'}
+      - {series: 'cnpg_landing_tables_n_tup_hot_upd{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1",relname="trace"}', values: '0x90'}
+    alert_rule_test:
+      - {eval_time: 80m, alertname: LandingWritesStalled, exp_alerts: []}
+  - name: the-collector-hangs-and-the-fetcher-goes-on
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_landing_tables_n_tup_hot_upd{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1",relname="job_info"}', values: '0+17000x30 510000x60'}
+      - {series: 'cnpg_pg_stat_database_tup_updated{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1"}', values: '0+31800x30 954000+14400x60'}
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: LandingWritesStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, cluster: landing, namespace: datalake-storage, job: datalake-storage/landing}
