@@ -286,9 +286,9 @@ spec:
                 Fetcher
           env:
             - name: MAX_REQUESTS_PER_SECOND
-              value: "15"
+              value: "50"
             - name: MAX_CONNECTIONS
-              value: "1"
+              value: "4"
             - name: JALIEN_SERVER
               value: alice-jcentral.cern.ch:8098
             - name: METRICS_PORT
