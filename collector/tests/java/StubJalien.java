@@ -46,7 +46,7 @@ import javax.net.ssl.TrustManagerFactory;
  * input: "delay MS", "errors SHARE", "breaks SHARE", "refuse yes|no", "hang yes|no", "drip yes|no" (a byte now and then),
  * "nobody yes|no" (questions about the status are answered with an empty list), "nolist yes|no" (with none at all),
  * "undated yes|no" (submit times of 0 and -1), "huge JOB" (its trace has 40 MB; 0: all have),
- * "everybody yes|no" (a job it does not know gets the answers of one it knows), "drop".
+ * "everybody yes|no" (a job it does not know gets the answers of the first one in the list), "drop".
  */
 final class StubJalien {
     /** A class the client does not have. */
@@ -76,6 +76,7 @@ final class StubJalien {
     private static volatile boolean undated;
     private static volatile long huge = -1;
     private static volatile boolean everybody;
+    private static Known first;
     private static PrintWriter log;
 
     public static void main(String[] args) throws Exception {
@@ -94,6 +95,7 @@ final class StubJalien {
             job.trace = text(f[4]);
             job.trouble = f[5];
             JOBS.put(Long.parseLong(f[0]), job);
+            if (first == null) first = job;
         }
         log = new PrintWriter(new FileWriter(args[3]), true);
         KeyStore keys = KeyStore.getInstance("PKCS12");
@@ -250,7 +252,7 @@ final class StubJalien {
 
     private static Known known(long id) {
         Known k = JOBS.get(id);
-        return k == null && everybody ? JOBS.values().iterator().next() : k;
+        return k == null && everybody ? first : k;
     }
 
     private static Job job(long id, Known k) throws Exception {
