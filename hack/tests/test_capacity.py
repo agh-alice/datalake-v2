@@ -25,7 +25,7 @@ class Capacity(unittest.TestCase):
         """One table of 1 MB a second, no events."""
         model = {**MODEL, "tables": {"mon_jdls": {"now": 1000, "v1": 1, "bytes": 1000}}, "events_per_s": {"now": 0, "v1": 0},
                  "monalisa_gb": {"now": 0, "v1": 0}}
-        limit = {"disk": 1000, "wal": 136, "max_wal": 4, "connections": 100, "retention_days": 5, "backup_days": 7, "nightly_hours": 6}
+        limit = {"disk": 1000, "wal": 136, "max_wal": 4, "slot": 20, "connections": 100, "retention_days": 5, "backup_days": 7, "nightly_hours": 6}
         f = capacity.forecast(model, limit, {"tables": {"mon_jdls": [1000, 1000.0], "job_info": [0, 0.0]}, "events": 0, "monalisa": 0}, True)
         self.assertAlmostEqual(f["per_day"], 86.4)
         self.assertAlmostEqual(f["days_without_ingest"], 10)
@@ -46,6 +46,17 @@ class Capacity(unittest.TestCase):
         table = forecast(add_table=[capacity.table("samples=50,120")])
         self.assertAlmostEqual(table["per_day"] - base["per_day"], 50 * 120 * 86400 / 1e9)
         self.assertGreater(table["wal"], base["wal"])
+
+    def test_a_new_table_takes_time_at_night(self):
+        table = forecast(add_table=[capacity.table("samples=500,150")])
+        self.assertGreater(table["nightly_hours"], forecast()["nightly_hours"] + 0.3)
+
+    def test_questions_to_cern(self):
+        """Peaks above the ceiling wait, an average close to it never catches up."""
+        def said(**options):
+            f = forecast(all_details=True, **options)
+            return next(state for state, what, *_ in capacity.report(f, MODEL, LIMIT) if what == "questions to CERN")
+        self.assertEqual([said(), said(v1x=5), said(today=5)], ["ok", "tight", "FULL"])
 
     def test_the_document_shows_what_the_model_says(self):
         """So that new measurements cannot leave the README behind: `hack/capacity.py table`."""

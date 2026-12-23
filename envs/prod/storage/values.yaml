@@ -185,7 +185,7 @@ landingDb:
     checkpoint_timeout: "30min"
     # A client that vanishes with its node: its session would stay for about two
     # hours, and in an open transaction it keeps every old row version alive
-    # (2026-12-23: updates in place fell from 99.8% to 5%). So it goes after about
+    # (2026-12-23, tried on purpose: updates in place fell from 99.5% to 4%). So it goes after about
     # three minutes. tcp_user_timeout, in milliseconds, is for one that vanishes in
     # the middle of an answer; the last line for one that lives but does nothing.
     tcp_keepalives_idle: "60"

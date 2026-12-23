@@ -46,6 +46,7 @@ def limits() -> dict:
         "disk": gb(landing["storageSize"]) * 0.98,  # the file system's own share
         "wal": gb(landing["parameters"]["max_slot_wal_keep_size"]) + gb(landing["parameters"]["max_wal_size"]),
         "max_wal": gb(landing["parameters"]["max_wal_size"]),
+        "slot": gb(landing["parameters"]["max_slot_wal_keep_size"]),
         "connections": int(landing["maxConnections"]),
         "retention_days": int(orchestration["ingest"]["retentionDays"]),
         "backup_days": int(backups["landing"]["retention"].rstrip("d")),
@@ -91,6 +92,9 @@ def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
         collectors = max(1, -(-scenario["events"] * peak // model["collector"]["events_per_s"]))
     jalien = (scenario["tables"]["job_info"][0] * model["fetcher"]["requests_per_job"] if fetcher
               else collectors * model["collector"]["jalien_requests_per_s"])
+    loading = (scenario["tables"]["mon_jdls"][0] * model["nightly_s_per_1000_jdls"]
+               + sum(rows for name, (rows, _) in scenario["tables"].items() if name != "mon_jdls") * model["nightly_s_per_1000_rows"])
+    retention = scenario["tables"]["job_info"][0] * model["retention_s_per_1000_jobs"]
     return {
         "per_day": per_day,
         "wal": wal,
@@ -103,8 +107,11 @@ def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
         "files_per_day": wal * GB / 2**24,
         "archiver": wal * GB / DAY / 1e6 / model["archiver_mb_per_s"],
         "cpus": scenario["events"] * peak * model["database_cpu_ms_per_event"] / 1000,
-        "nightly_hours": (scenario["tables"]["mon_jdls"][0] * model["nightly_s_per_1000_jdls"]
-                          + scenario["tables"]["job_info"][0] * model["retention_s_per_1000_jobs"]) * DAY / 1000 / 3600,
+        "nightly_hours": (loading + retention) * DAY / 1000 / 3600,
+        # The first one after a failover reads the last three days again (pipeline.py, CATCH_UP_DAYS).
+        "nightly_after_failover_hours": (3 * loading + retention) * DAY / 1000 / 3600,
+        "hours_until_a_replica_is_lost": limit["slot"] / wal * 24,
+        "xids": scenario["events"] * model["xids_per_event"] * DAY,
         "lake_per_year": lake * 365,
         "years_of_s3": max(0.0, (model["limits"]["s3_gb"] - backups) / (lake * 365)),
         "days_after_s3_refuses_backups": max(0.0, limit["disk"] - limit["max_wal"] - size) / wal,
@@ -143,12 +150,22 @@ def report(f: dict, model: dict, limit: dict) -> list[tuple[str, str, str, str]]
                  "several rows in one statement, or larger database nodes"))
     rows.append((state(f["nightly_hours"] / limit["nightly_hours"], 0.5), "nightly, loading and retention",
                  f"{f['nightly_hours']:.1f} of {limit['nightly_hours']:.0f} hours", "parse in several processes"))
+    rows.append((state(f["nightly_after_failover_hours"] / limit["nightly_hours"], 0.9), "... the first one after a failover",
+                 f"{f['nightly_after_failover_hours']:.1f} of {limit['nightly_hours']:.0f} hours", "activeDeadlineSeconds.nightly, up to 10 hours: maintenance starts at 12:00 on Sundays"))
+    left = f["hours_until_a_replica_is_lost"]
+    rows.append(("tight" if left < 6 else "ok", "a replica that is away", f"has to be copied anew, or catch up from S3, after {left:.0f} hours",
+                 "max_slot_wal_keep_size, if the disk has room"))
+    rows.append(("ok" if f["xids"] < 1e9 else "tight", "landing database, transaction ids",
+                 f"{f['xids'] / 1e6:.0f} million a day: every table frozen again every {200e6 / f['xids'] * 24:.0f} hours",
+                 "several rows in one statement"))
     fit = model["limits"]["collectors_that_fit"]
     if f["fetcher"]:
         most = model["fetcher"]["max_requests_per_s"]
         rows.append((state(f["collectors"] / fit, 1.0), "collectors, recording the events", f"{f['collectors']:.0f}, {fit} fit",
                      "split the sites, or add a worker node (memory runs out first: 20 GiB requested each)"))
-        rows.append((state(f["jalien"] / most, 0.8), "questions to CERN", f"{f['jalien']:.0f} of {most} a second, {f['jalien_peak']:.0f} in peaks",
+        # In peaks jobs wait; an average close to the ceiling leaves no room to catch up.
+        waiting = "FULL" if f["jalien"] > 0.9 * most else "tight" if f["jalien_peak"] > most else "ok"
+        rows.append((waiting, "questions to CERN", f"{f['jalien']:.0f} of {most} a second, {f['jalien_peak']:.0f} in peaks",
                      "raise the ceiling in the program and in values.schema.json, in steps, and tell CERN"))
     else:
         rows.append((state(f["collectors"] / fit, 1.0), "collectors, as many details as today", f"{f['collectors']:.0f}, {fit} fit; {f['jalien']:.0f} requests/s to CERN",
@@ -199,7 +216,8 @@ def forecast_table() -> list[str]:
         "change log a day": lambda f: f"{f['wal']:.0f} GB",
         "collectors": lambda f: f"{f['collectors']:.0f}",
         f"questions to CERN a second (peaks), of {model['fetcher']['max_requests_per_s']}": lambda f: f"{f['jalien']:.0f} ({f['jalien_peak']:.0f})",
-        f"nightly with retention, of {limit['nightly_hours']:.0f} hours": lambda f: f"{f['nightly_hours']:.1f}",
+        f"nightly with retention, of {limit['nightly_hours']:.0f} hours (the first after a failover)": lambda f: f"{f['nightly_hours']:.1f} ({f['nightly_after_failover_hours']:.1f})",
+        "a replica that is away is lost after": lambda f: f"{f['hours_until_a_replica_is_lost']:.0f} hours",
         "S3, files in the backup bucket": lambda f: f"{round(f['backup_objects'], -3):,.0f}",
         f"S3, database backups, of {model['limits']['s3_gb'] / 1000:.0f} TB for everything": lambda f: f"{f['backups'] / 1000:.1f} TB",
         "S3, the lake, per year": lambda f: f"{f['lake_per_year'] / 1000:.1f} TB",
