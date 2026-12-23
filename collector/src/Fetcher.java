@@ -86,7 +86,7 @@ final class Fetcher {
     private final Look[] looks = {
         new Look(new Work.Missing(Kind.JDL, false, 0), 0, "SELECT job_id, 0 FROM job_info WHERE jdl_set IS FALSE AND " + LAST_DAY),
         new Look(new Work.Missing(Kind.STATUS, true, 900), 0, silentSince + "trace_set IS FALSE" + silent),
-        // Failed jobs can be started again, and end differently.
+        // Failed jobs can be started again, and end differently: Work.Missing.
         new Look(new Work.Missing(Kind.STATUS, false, 900), 600, silentSince + "trace_set IS TRUE AND status IS DISTINCT FROM 'DONE'" + silent),
     };
     private final Work work = new Work(looks[0].missing, looks[1].missing, looks[2].missing);

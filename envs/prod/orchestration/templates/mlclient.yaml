@@ -74,11 +74,18 @@ data:
       if [ -z "$now" ] || [ "$now" != "$last" ]; then touch /watch/rows-arriving; fi
       last=$now
     {{- else }}
-    # The job details fetcher writes to job_info, too, but last_update only the collector. No index, and none
-    # needed: a job that has just reported is found after some 10 ms; only when there is none, all of
-    # the table is read, in 0.2 to 0.4 s (750,000 rows, 2026-12-23).
+    # The job details fetcher writes to job_info, too, but last_update only the collector. It has no index, so
+    # this looks at the newest 100,000 jobs, through the primary key: 0.03 ms when the first of them has
+    # just reported, 0.3 s when none has, however large the table is (2026-12-23). Whatever the rate, many
+    # of the newest are running. Do not write it as job_id > max(job_id) - n: that reads the whole table.
+    #
+    # No answer says nothing about the collector: the database may be away. But not for ever: after some ten
+    # minutes of that the file is left to age for two and a half, so the collector is restarted, and so on.
+    unknown=0
     while true; do
-      if [ "$(psql -XAtc "select exists (select from job_info where last_update > now() - interval '10 s')" 2>/dev/null)" != f ]; then touch /watch/rows-arriving; fi
+      alive=$(psql -XAtc "select exists (select from (select last_update from job_info order by job_id desc limit 100000) newest where last_update > now() - interval '10 s')" 2>/dev/null)
+      case "$alive" in t|f) unknown=0 ;; *) unknown=$(( (unknown + 1) % 75 )) ;; esac
+      if [ "$alive" != f ] && [ "$unknown" -le 60 ]; then touch /watch/rows-arriving; fi
     {{- end }}
       sleep 10 & wait $!
     done
