@@ -13,11 +13,18 @@
 #
 # The whole file is gated by `.Values.ingest.enabled` (values.yaml). One value
 # gates all three CronWorkflows here and the `ingest-env` ExternalSecret they consume.
+# Every step gets PG_URL and the S3 key from that Secret, and the plain settings as
+# `env` from values.yaml's `ingest.settings`.
 {{- /* botocore adds checksum headers and trailers that S3 servers other than AWS may
 reject. hack/lake-warehouse.sh checks the warehouse with the same two settings. */}}
 {{- define "datalake.ingest.s3Env" -}}
 - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
 - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
+{{- end }}
+{{- define "datalake.ingest.settingsEnv" -}}
+{{- range $name, $value := .Values.ingest.settings }}
+- {name: {{ $name }}, value: {{ $value | quote }}}
+{{- end }}
 {{- end }}
 {{- if .Values.ingest.enabled }}
 ---
@@ -82,6 +89,7 @@ spec:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
             - {name: RETENTION_DAYS, value: {{ .Values.ingest.retentionDays | quote }}}
           args: ["run-nightly"]
           resources:
@@ -93,6 +101,7 @@ spec:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
             - {name: RETENTION_DAYS, value: {{ .Values.ingest.retentionDays | quote }}}
           args: ["run-retention"]
           resources:
@@ -102,6 +111,8 @@ spec:
           image: {{ .Values.images.ingest }}
           envFrom:
             - secretRef: {name: ingest-env}
+          env:
+            {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
           args: ["check-freshness"]
           resources:
             {{- toYaml .Values.ingest.resources.freshness | nindent 12 }}
@@ -110,8 +121,9 @@ spec:
           image: {{ .Values.images.ingest }}
           envFrom:
             - secretRef: {name: ingest-env}
-          {{- if .Values.ingest.allowUnseenFields }}
           env:
+            {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
+          {{- if .Values.ingest.allowUnseenFields }}
             - {name: APPLY_VIEWS_ALLOW_UNSEEN, value: "true"}
           {{- end }}
           args: ["apply-views"]
@@ -145,6 +157,7 @@ spec:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
             - name: SITESONAR_LIMIT
               value: {{ required "ingest.sitesonarLimit: without a limit the first run fetches five years" .Values.ingest.sitesonarLimit | quote }}
           args: ["run-sitesonar"]
@@ -203,6 +216,7 @@ spec:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
           args: ["run-maintenance"]
           resources:
             {{- toYaml .Values.ingest.resources.maintenance | nindent 12 }}
@@ -211,6 +225,8 @@ spec:
           image: {{ .Values.images.ingest }}
           envFrom:
             - secretRef: {name: ingest-env}
+          env:
+            {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
           args: ["run-trino-maintenance"]
           resources:
             {{- toYaml .Values.ingest.resources.trinoMaintenance | nindent 12 }}

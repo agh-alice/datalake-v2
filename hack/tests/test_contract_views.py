@@ -202,10 +202,11 @@ class Nightly(unittest.TestCase):
         # On in production for the first weeks (values.yaml says until when).
         self.assertIs(r.values_of("orchestration", ["values.yaml"])["ingest"]["allowUnseenFields"], True)
         # Not on kind: its fixture has every field, so a missing one is a fault.
-        self.assertNotIn("env", self.container())
-        self.assertEqual(
-            self.container("ingest.allowUnseenFields=true")["env"], [{"name": views.ALLOW_UNSEEN_ENV, "value": "true"}]
-        )
+        self.assertNotIn(views.ALLOW_UNSEEN_ENV, self.env())
+        self.assertEqual(self.env("ingest.allowUnseenFields=true")[views.ALLOW_UNSEEN_ENV], "true")
+
+    def env(self, *sets):
+        return {e["name"]: e["value"] for e in self.container(*sets)["env"]}
 
     def container(self, *sets):
         docs = r.render("orchestration", tuple(r.ENVIRONMENTS["kind"]["orchestration"]), sets)

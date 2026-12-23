@@ -101,17 +101,28 @@ script), see `docs/runbooks/ml-extraction.md`.
 
 ## 2. Env-var contract
 
+Only `PG_URL`, `S3_ACCESS_KEY` and `S3_SECRET_KEY` are secret. The steps get those
+three from the Secret `ingest-env` (`envFrom`;
+`envs/prod/orchestration/templates/external-secrets.yaml`). Everything else is
+plain `env` from Git, `envs/prod/orchestration/values.yaml`: `ingest.settings`
+(on kind, `values-kind-s3.yaml` over it), `ingest.retentionDays` and
+`ingest.sitesonarLimit`. A change there is a pull request, and the next run goes
+by it. A pod started by hand has to be given both: `hack/try-ingest.sh` takes the
+settings from your checkout, while `hack/run-ingest-once.sh`,
+`hack/reset-pipeline.sh` and `hack/kind-verify.sh` copy the deployed nightly's
+(`hack/lib/ingest-env.sh`).
+
 Required (pipeline exits non-zero via `SystemExit` at startup if any are
 missing -- `pipeline.py`'s `_REQUIRED_ENV_VARS` / `_check_required_env`):
 
-| Var | Meaning | kind value (hack/kind-up.sh) |
+| Var | Meaning | kind value |
 |---|---|---|
 | `PG_URL` | landing PostgreSQL connection string (the landing cluster) | CNPG `landing-app` secret's `uri` |
 | `S3_ENDPOINT` | S3-compatible endpoint | `http://minio.minio.svc:9000` |
 | `S3_ACCESS_KEY` | S3 access key id; from the remote Secret `lake-s3`, not `ingest-env` | `minio-creds` Secret |
 | `S3_SECRET_KEY` | S3 secret access key; likewise | `minio-creds` Secret |
-| `S3_BUCKET` | bucket **+ Lakekeeper storage-profile key-prefix** backing the warehouse -- NOT just the bucket name (see `hack/kind-up.sh`'s "CRITICAL FINDING" comment) | `warehouse/lakekeeper-warehouse` |
-| `LAKEKEEPER_URI` | Lakekeeper base URI, no `/catalog` suffix (appended by the code) | `http://lakekeeper.lakekeeper.svc:8181` |
+| `S3_BUCKET` | bucket **+ Lakekeeper storage-profile key-prefix** backing the warehouse -- NOT just the bucket name (that gives an InvalidLocation error). The compute chart's `global.lake` has the same pair; on kind `hack/lib/warehouse-config.sh` | `warehouse/lakekeeper-warehouse` |
+| `LAKEKEEPER_URI` | Lakekeeper base URI, no `/catalog` suffix (appended by the code) | `http://lakekeeper.datalake-storage.svc:8181` |
 | `LAKEKEEPER_WAREHOUSE` | Lakekeeper warehouse name | `default` |
 
 Optional, with defaults:
@@ -138,13 +149,14 @@ For a run by hand only (`docs/runbooks/backfill.md`):
 
 The image's `ENTRYPOINT` is `alice-ingest`; every subcommand below is
 `alice-ingest <command>` inside a pod with `envFrom: [{secretRef: {name:
-ingest-env}}]` under the `pipeline-runner` ServiceAccount, in the
-`datalake-orchestration` namespace -- same shape as `hack/run-ingest-once.sh`
-(which does exactly this for `run-nightly`) and `hack/kind-verify.sh`'s
-probes. Ad hoc example, `run-sitesonar` bounded to the single most recent
+ingest-env}}]` and the settings of section 2 as `env`, under the
+`pipeline-runner` ServiceAccount, in the `datalake-orchestration` namespace --
+same shape as `hack/run-ingest-once.sh` (which does exactly this for
+`run-nightly`) and `hack/kind-verify.sh`'s probes. Ad hoc example, `run-sitesonar` bounded to the single most recent
 file (the pattern used for its own e2e proof in Task 4):
 
 ```bash
+. hack/lib/ingest-env.sh
 IMAGE=$(yq -r '.images.ingest' envs/prod/orchestration/values.yaml)
 kubectl -n datalake-orchestration create -o name -f - <<EOF
 apiVersion: argoproj.io/v1alpha1
@@ -159,6 +171,7 @@ spec:
       container:
         image: $IMAGE
         envFrom: [{secretRef: {name: ingest-env}}]
+        env: $(ingest_env)
         args: ["run-sitesonar", "--limit", "1"]
 EOF
 ```

@@ -776,10 +776,11 @@ On in production since 2026-12-22. On a new installation `ingest.enabled` stays
 - `hack/db-backups.sh verify landing` says that it can be restored, and a restore has
   worked (steps 9b and 10): retention deletes.
 - If Trino has the read-only key: there is another way to run the compaction.
-- The remote Secret `ingest-env` exists. `S3_BUCKET` is `<bucket>/<keyPrefix>`,
-  both parts, `S3_REGION` is `us-east-1`; the S3 key is not in it, that comes from
-  `lake-s3`. The full list is in
-  `envs/prod/orchestration/templates/external-secrets.yaml`.
+- The remote Secret `ingest-env` exists, with `PG_URL`; the S3 key is not in it,
+  that comes from `lake-s3`. Everything else is in Git, `ingest.settings` in
+  `envs/prod/orchestration/values.yaml`: `S3_BUCKET` is `<bucket>/<keyPrefix>`,
+  both parts, and bucket, endpoint, region and warehouse are those of
+  `global.lake` in the compute chart.
 
 Switch `ingest.allowUnseenFields` on with it. The first nightly then also creates the
 consumer's views, although on an empty lake most rare JDL fields have no column yet:
