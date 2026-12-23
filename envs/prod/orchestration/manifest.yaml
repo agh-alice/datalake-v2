@@ -24,6 +24,29 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  name: job-details-fetcher
+  namespace: datalake-orchestration
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 9404
+          protocol: TCP
+  podSelector:
+    matchLabels:
+      app: job-details-fetcher
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "1"
   name: default-deny-ingress
@@ -50,6 +73,35 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: pipeline-runner
+  namespace: datalake-orchestration
+---
+apiVersion: v1
+data:
+  indexes.sql: |
+    -- For the job details fetcher (docs/runbooks/job-details-fetcher.md), run by psql before it starts.
+    -- Which jobs have no JDL, which no trace, and which have one but may be started again: without these
+    -- every look reads the whole table. CONCURRENTLY: the collector goes on writing.
+    --
+    -- None of them mentions last_update, on purpose: the collector changes it ~530 times a second, and an
+    -- index on it would make each change several times as expensive (no HOT updates). collector/tests check it.
+
+    -- CloudNativePG reads its metrics as a member of pg_monitor, which may not read tables. One of them counts
+    -- the jobs the collector has heard of (landing-metrics.yaml in the storage chart).
+    GRANT SELECT ON job_info TO pg_monitor;
+
+    -- An index whose creation was interrupted stays behind, broken.
+    SELECT format('DROP INDEX CONCURRENTLY %I', c.relname)
+    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE c.relname IN ('job_info_no_jdl_idx', 'job_info_no_trace_idx', 'job_info_not_done_idx') AND NOT i.indisvalid
+    \gexec
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS job_info_no_jdl_idx ON job_info (job_id) WHERE jdl_set IS FALSE;
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS job_info_no_trace_idx ON job_info (job_id) WHERE trace_set IS FALSE;
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS job_info_not_done_idx ON job_info (job_id) WHERE trace_set IS TRUE AND status IS DISTINCT FROM 'DONE';
+kind: ConfigMap
+metadata:
+  labels:
+    app: job-details-fetcher
+  name: job-details-fetcher
   namespace: datalake-orchestration
 ---
 apiVersion: v1
@@ -88,11 +140,11 @@ data:
     # See the container `watch` in the Deployment mlclient.
     export PGCONNECT_TIMEOUT=5 PGOPTIONS='-c statement_timeout=5s'
     trap 'exit 0' TERM
-    last=
+    # The job details fetcher writes to job_info, too, but last_update only the collector. No index, and none
+    # needed: a job that has just reported is found after some 10 ms; only when there is none, all of
+    # the table is read, in 0.2 to 0.4 s (750,000 rows, 2026-12-23).
     while true; do
-      now=$(psql -XAtc "select n_tup_ins + n_tup_upd from pg_stat_user_tables where relname = 'job_info'" 2>/dev/null)
-      if [ -z "$now" ] || [ "$now" != "$last" ]; then touch /watch/rows-arriving; fi
-      last=$now
+      if [ "$(psql -XAtc "select exists (select from job_info where last_update > now() - interval '10 s')" 2>/dev/null)" != f ]; then touch /watch/rows-arriving; fi
       sleep 10 & wait $!
     done
 kind: ConfigMap
@@ -169,6 +221,21 @@ apiVersion: v1
 kind: Service
 metadata:
   labels:
+    app: job-details-fetcher
+  name: job-details-fetcher
+  namespace: datalake-orchestration
+spec:
+  ports:
+    - name: metrics
+      port: 9404
+      targetPort: metrics
+  selector:
+    app: job-details-fetcher
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
     app: mlclient-cert-exporter
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -179,6 +246,172 @@ spec:
       targetPort: metrics
   selector:
     app: mlclient-cert-exporter
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: job-details-fetcher
+  name: job-details-fetcher
+  namespace: datalake-orchestration
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: job-details-fetcher
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: job-details-fetcher
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - command:
+            - /bin/sh
+            - -c
+            - |
+              set -e; umask 077
+              # What a crash has left would still be there, and could fill it for good. A stop stays a stop.
+              find "$STATE_DIR" -mindepth 1 ! -name stop -delete
+              cp /grid/usercert.pem /grid/userkey.pem "$STATE_DIR/"
+              printf '%s\n' "$PEM_PASSPHRASE" | java -Xmx2g \
+                -Dfile.encoding=UTF-8 \
+                -Djava.io.tmpdir="$STATE_DIR" \
+                -Duser.home="$STATE_DIR" \
+                -Djava.net.preferIPv4Stack=true \
+                -Dhostname=job-details-fetcher.local \
+                -classpath "fetcher:bin$(printf ':%s' lib/*.jar)" \
+                Fetcher
+          env:
+            - name: MAX_REQUESTS_PER_SECOND
+              value: "15"
+            - name: MAX_CONNECTIONS
+              value: "1"
+            - name: JALIEN_SERVER
+              value: alice-jcentral.cern.ch:8098
+            - name: METRICS_PORT
+              value: "9404"
+            - name: STATE_DIR
+              value: /run/fetcher
+            - name: X509_USER_CERT
+              value: /run/fetcher/usercert.pem
+            - name: X509_USER_KEY
+              value: /run/fetcher/userkey.pem
+            - name: PEM_PASSPHRASE
+              valueFrom:
+                secretKeyRef:
+                  key: pem-passphrase
+                  name: mlclient-grid
+            - name: POSTGRES_HOST
+              value: landing-rw.datalake-storage.svc
+            - name: POSTGRES_PORT
+              value: "5432"
+            - name: POSTGRES_USER
+              value: mon_user
+            - name: POSTGRES_DB
+              value: mon_data
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: landing-mon-user
+          image: ghcr.io/agh-alice/datalake-v2-collector@sha256:7c9303aebdc8df9d54989420025811dfe051bcb03b5d007da8c6b92c5a44e93b
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+          name: fetcher
+          ports:
+            - containerPort: 9404
+              name: metrics
+          resources:
+            limits:
+              memory: 3Gi
+            requests:
+              cpu: 250m
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /run/fetcher
+              name: state
+            - mountPath: /grid
+              name: grid
+              readOnly: true
+      initContainers:
+        - command:
+            - psql
+            - --no-psqlrc
+            - --set=ON_ERROR_STOP=1
+            - --file=/sql/indexes.sql
+          env:
+            - name: PGHOST
+              value: landing-rw.datalake-storage.svc
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              value: mon_user
+            - name: PGDATABASE
+              value: mon_data
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: landing-mon-user
+          image: ghcr.io/cloudnative-pg/postgresql:16.16-202612210809-standard-trixie@sha256:d113a4d06ea216c8a52a971f538f73008a94c5ddcc717617c5496b3ea6501264
+          imagePullPolicy: IfNotPresent
+          name: indexes
+          resources:
+            limits:
+              memory: 128Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /sql
+              name: sql
+              readOnly: true
+      securityContext:
+        fsGroup: 65534
+        runAsGroup: 65534
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 5
+      volumes:
+        - emptyDir:
+            medium: Memory
+            sizeLimit: 600Mi
+          name: state
+        - configMap:
+            name: job-details-fetcher
+          name: sql
+        - name: grid
+          secret:
+            defaultMode: 288
+            items:
+              - key: usercert.pem
+                path: usercert.pem
+              - key: userkey.pem
+                path: userkey.pem
+            secretName: mlclient-grid
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -281,7 +514,7 @@ spec:
             - |
               sleep 10; set -e ; mkdir -p /root/.globus ;  cp /root/certs/..data/userkey.pem /root/.globus/ ; cp -r /root/certs/..data/usercert.pem /root/.globus/ ; chmod -R 777 /root/.globus ; envsubst < conf/App.properties.template > conf/App.properties ; echo "$PEM_PASSPHRASE" | java \
                   -server -XX:CompileThreshold=500 \
-                  -classpath "bin:lib/*" \
+                  -classpath "fetcher:bin:lib/*" \
                   -Djava.security.policy=conf/policy.all \
                   -Dlia.Monitor.ConfigURL=file:conf/App.properties \
                   -Djava.util.logging.config.class=lia.Monitor.monitor.LoggerConfigClass \
@@ -291,7 +524,7 @@ spec:
                   -Xms16G \
                   -XX:ActiveProcessorCount=32 \
                   -XX:+DisableExplicitGC \
-                  SimpleClient ;
+                  CollectorWithoutLoops ;
           env:
             - name: PEM_PASSPHRASE
               valueFrom:
@@ -315,7 +548,7 @@ spec:
                   name: landing-mon-user
             - name: POSTGRES_DB
               value: mon_data
-          image: groundnuty/mlclient@sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d
+          image: ghcr.io/agh-alice/datalake-v2-collector@sha256:7c9303aebdc8df9d54989420025811dfe051bcb03b5d007da8c6b92c5a44e93b
           imagePullPolicy: IfNotPresent
           livenessProbe:
             exec:
@@ -957,6 +1190,54 @@ kind: PrometheusRule
 metadata:
   labels:
     release: monitoring
+  name: job-details-fetcher
+  namespace: datalake-orchestration
+spec:
+  groups:
+    - name: job-details-fetcher
+      rules:
+        - alert: JobDetailsLate
+          annotations:
+            description: More jobs arrive than the fetcher may ask about. Compare job_details_allowed_requests_per_second, the limit in force, with twice the number of new jobs a second. If the brake has lowered it, JobDetailsSlowedDown says so. After a day the details are lost.
+            runbook: docs/runbooks/job-details-fetcher.md
+            summary: CERN has not been asked for the {{ $labels.kind }} of new jobs for 20 minutes
+          expr: max by (kind) (job_details_oldest_unasked_seconds{namespace="datalake-orchestration", job="job-details-fetcher", backlog="false"}) > 1200
+          for: 15m
+          labels:
+            severity: warning
+        - alert: JobDetailsSlowedDown
+          annotations:
+            description: CERN answers slowly or with errors, or somebody has stopped it (a file `stop`), or it has no database. Its log says which. Do not raise the limit; if CERN is the reason, ask there.
+            runbook: docs/runbooks/job-details-fetcher.md
+            summary: The job details fetcher has run at less than half its speed for half an hour
+          expr: job_details_allowed_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"} < 0.5 * job_details_limit_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"}
+          for: 30m
+          labels:
+            severity: warning
+        - alert: JobDetailsWithoutStatus
+          annotations:
+            description: 'Questions about the status (GetPS) are answered, but the answers do not name the jobs. These get their JDL and trace, and no status and no submit time. If it is nearly all of them, GetPS does not work for us: go back to the collector''s own loops, which ask in another way.'
+            runbook: docs/runbooks/job-details-fetcher.md
+            summary: CERN's lists of jobs lack many of those we ask about
+          expr: increase(job_details_status_jobs_total{namespace="datalake-orchestration", job="job-details-fetcher", listed="false"}[1h]) > ignoring (listed) (100 + 0.2 * increase(job_details_status_jobs_total{namespace="datalake-orchestration", job="job-details-fetcher", listed="true"}[1h]))
+          for: 15m
+          labels:
+            severity: warning
+        - alert: JobDetailsGivenUp
+          annotations:
+            description: CERN answers, but five times without what was asked for. Perhaps the form of the answers has changed, or details appear later than an hour after a job has ended. A restart of the fetcher tries them all again.
+            runbook: docs/runbooks/job-details-fetcher.md
+            summary: More than 5% of the jobs get no {{ $labels.kind }}
+          expr: sum by (kind) (job_details_jobs_given_up{namespace="datalake-orchestration", job="job-details-fetcher"}) > 100 + 0.05 * sum by (kind) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", result="ok"}[1d]))
+          for: 15m
+          labels:
+            severity: warning
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  labels:
+    release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -999,6 +1280,21 @@ spec:
           for: 30m
           labels:
             severity: warning
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  labels:
+    release: monitoring
+  name: job-details-fetcher
+  namespace: datalake-orchestration
+spec:
+  endpoints:
+    - interval: 30s
+      port: metrics
+  selector:
+    matchLabels:
+      app: job-details-fetcher
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor

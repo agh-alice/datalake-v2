@@ -51,6 +51,12 @@ spec:
             matchLabels:
               app: mlclient
         - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: datalake-orchestration
+          podSelector:
+            matchLabels:
+              app: job-details-fetcher
+        - namespaceSelector:
             matchExpressions:
               - key: kubernetes.io/metadata.name
                 operator: In
@@ -233,6 +239,15 @@ data:
         - n_live_tup: {usage: GAUGE, description: Estimated live rows}
         - n_dead_tup: {usage: GAUGE, description: Estimated dead rows}
         - total_bytes: {usage: GAUGE, description: Size with indexes and TOAST}
+    # The job details fetcher writes to job_info, too, but last_update only the collector. Reads the whole
+    # table, in 0.1 s (750,000 rows, 2026-12-23). files/job-details-indexes.sql in the orchestration chart
+    # allows it to.
+    landing_collector:
+      primary: true
+      target_databases: [mon_data]
+      query: SELECT count(*) AS jobs_heard_of FROM job_info WHERE last_update > now() - interval '1 minute'
+      metrics:
+        - jobs_heard_of: {usage: GAUGE, description: Jobs the collector has had a report of in the last minute}
 kind: ConfigMap
 metadata:
   labels:
@@ -876,7 +891,7 @@ spec:
           annotations:
             description: Fewer than 50 rows a second were written to mon_data for 15 minutes (normal is about 530), or the metric is gone. Job data is not stored in V2 while this lasts. Check the pod and its log in datalake-orchestration, then the grid certificate, then the database (docs/runbooks/mlclient.md, sections 5 and 6).
             summary: The MLClient collector has almost or entirely stopped writing to landing
-          expr: sum by (namespace, job) (rate(cnpg_pg_stat_database_tup_inserted{namespace="datalake-storage", job="datalake-storage/landing", datname="mon_data"}[10m]) + rate(cnpg_pg_stat_database_tup_updated{namespace="datalake-storage", job="datalake-storage/landing", datname="mon_data"}[10m])) < 50 or absent(cnpg_pg_stat_database_tup_updated{namespace="datalake-storage", job="datalake-storage/landing", datname="mon_data"})
+          expr: max by (namespace, job) (cnpg_landing_collector_jobs_heard_of{namespace="datalake-storage", job="datalake-storage/landing"}) < 3000 or absent(cnpg_landing_collector_jobs_heard_of{namespace="datalake-storage", job="datalake-storage/landing"})
           for: 15m
           labels:
             cluster: landing
