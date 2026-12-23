@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.SQLException;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -59,10 +60,13 @@ final class Fetcher {
             return System.nanoTime() - next >= 0;
         }
 
-        /** With millions of jobs a look takes seconds. Neither this program nor the database is to spend much more than 5% of its time on it. */
-        void done(long began) {
+        /**
+         * With millions of jobs a look takes seconds. Neither this program nor the database is to spend much more than 5% of its
+         * time on it. One that failed is tried again after 15 seconds.
+         */
+        void done(long began, boolean well) {
             long took = System.nanoTime() - began;
-            next = began + Time.nanos(every);
+            next = began + Time.nanos(well ? every : Math.min(every, 15));
             if (took > 1_000_000_000L) next = Math.max(next, began + took + Math.min(20 * took, Time.nanos(60)));
         }
     }
@@ -86,8 +90,9 @@ final class Fetcher {
     private final Look[] looks = {
         new Look(new Work.Missing(Kind.JDL, false, 0), 0, "SELECT job_id, 0 FROM job_info WHERE jdl_set IS FALSE AND " + LAST_DAY),
         new Look(new Work.Missing(Kind.STATUS, true, 900), 0, silentSince + "trace_set IS FALSE" + silent),
-        // Failed jobs can be started again, and end differently: Work.Missing.
-        new Look(new Work.Missing(Kind.STATUS, false, 900), 600, silentSince + "trace_set IS TRUE AND status IS DISTINCT FROM 'DONE'" + silent),
+        // Failed jobs can be started again, and end differently: Work.Missing. This one reads those of all the days in the table,
+        // and the first question comes an hour after the last report.
+        new Look(new Work.Missing(Kind.STATUS, false, 900), 1800, silentSince + "trace_set IS TRUE AND status IS DISTINCT FROM 'DONE'" + silent),
     };
     private final Work work = new Work(looks[0].missing, looks[1].missing, looks[2].missing);
     private final Brake brake = new Brake(number("MAX_REQUESTS_PER_SECOND"), Paths.get(need("STATE_DIR"), "stop"));
@@ -201,22 +206,24 @@ final class Fetcher {
             long began = System.nanoTime();
             work.lineUp();
             metrics.looked(work.summary(), writer.waiting());
-            lineUp.done(began);
+            lineUp.done(began, true);
         }
     }
 
     private void lookAt(Look look, Landing db) {
         long began = System.nanoTime();
+        boolean well = false;
         try {
             db.read(look.query, (job, seconds) -> work.found(look.missing, began, job, seconds));
             work.foundAll(look.missing, began);
+            well = true;
         } catch (SQLException e) {
-            // The others go on, and this one has its next turn like after any other look.
+            // The others go on, and this one is tried again soon: JobDetailsLooksFail counts.
             db.close();
             metrics.lookFailed();
             Log.line("a look at the database failed, %s: %s", look.query, e.getMessage());
         }
-        look.done(began);
+        look.done(began, well);
     }
 
     /** One connection to CERN: take a question, ask it, hand the answer to the writer. */
@@ -239,19 +246,19 @@ final class Fetcher {
             throw e; // the program does not fit the image: no job is to blame, and it ends
         } catch (Rows.Nothing e) {
             metrics.asked(kind, "in_vain");
-            inVain(jobs, kind, e, jobs.size() > 1);
+            inVain(jobs, kind, e, jobs.size() > 1, false);
         } catch (IOException | ServerException | RuntimeException | Error e) { // Error: too deep for the parser, or too large
             // One huge trace must not restart the program for ever: it is given up. A memory that stays full must.
             if (e instanceof OutOfMemoryError && outOfMemory.incrementAndGet() >= OUT_OF_MEMORY) throw (OutOfMemoryError) e;
             // Whatever CERN fails to do counts, however often for the same job. That we cannot read an answer does not.
             if (e instanceof ServerException || e instanceof IOException && !(e instanceof Jalien.NoConnection || e instanceof Jalien.Unreadable)) brake.failed();
             metrics.asked(kind, "failed");
-            inVain(jobs, kind, e, true);
+            inVain(jobs, kind, e, true, true);
         }
     }
 
-    private void inVain(List<Work.Job> jobs, Kind kind, Throwable why, boolean tell) {
-        int givenUp = work.inVain(jobs);
+    private void inVain(List<Work.Job> jobs, Kind kind, Throwable why, boolean tell, boolean oneOfThem) {
+        int givenUp = work.inVain(jobs, oneOfThem);
         if (!tell && givenUp == 0) return;
         Log.line("%s of %d%s: %s%s", kind.label, jobs.get(0).id, jobs.size() > 1 ? " and " + (jobs.size() - 1) + " others" : "", why,
                 givenUp > 0 ? ". Giving up on " + givenUp : "");
@@ -271,6 +278,7 @@ final class Fetcher {
         if (answer == null) answer = List.of(); // no list at all is as good as an empty one
         Map<Long, Job> known = new HashMap<>();
         for (Job job : answer) if (job.status() != null) known.put(job.queueId, job);
+        known.keySet().retainAll(new HashSet<>(ids)); // nobody else's
         Map<Boolean, List<Work.Job>> listed = jobs.stream().collect(Collectors.partitioningBy(j -> known.containsKey(j.id)));
         metrics.listed(listed.get(true).size(), listed.get(false).size());
         if (listed.get(true).isEmpty() && jobs.size() > 1) throw new Rows.Nothing("CERN lists none of these jobs");

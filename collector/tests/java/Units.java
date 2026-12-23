@@ -150,6 +150,13 @@ final class Units {
         check(brake.inForce() == 50, "more than 1%", brake.inForce());
         window(brake, 10, 0.05, 4);
         check(brake.inForce() == 75, "four failures say nothing", brake.inForce());
+        window(brake, 100, 0.05, 0);
+        window(brake, 5, 0.002, 0); // a few answers from a cache
+        window(brake, 100, 0.05, 0);
+        check(brake.inForce() == 100, "the usual ones are not slow because of that", brake.inForce());
+        for (int i = 0; i < 30; i++) window(brake, 5, 0.002, 0); // for a quarter of an hour
+        window(brake, 100, 0.05, 0);
+        check(brake.inForce() == 100, "nor then", brake.inForce());
         for (int i = 0; i < 10; i++) window(brake, 1, 0.05, 5);
         check(brake.inForce() == 100 / 64.0, "all fail: a trickle is left, to notice when it is over", brake.inForce());
     }
@@ -366,7 +373,7 @@ final class Units {
         for (int i = 0; i < 9; i++) { // nobody gets an answer
             work.lineUp();
             Work.Job job = one(work);
-            check(work.inVain(List.of(job)) == 0, "given up in an outage");
+            check(work.inVain(List.of(job), true) == 0, "given up in an outage");
             job.due = System.nanoTime();
         }
         for (int i = 1; i <= Work.TRIES; i++) { // now others do
@@ -376,7 +383,7 @@ final class Units {
             Work.Job job = one(work);
             check(other.id == 2 && job.id == 1, "both", other.id, job.id);
             work.written(other);
-            check(work.inVain(List.of(job)) == (i == Work.TRIES ? 1 : 0), "given up at the fifth try, not at", i);
+            check(work.inVain(List.of(job), true) == (i == Work.TRIES ? 1 : 0), "given up at the fifth try, not at", i);
             job.due = System.nanoTime();
         }
         found(work, jdl, System.nanoTime(), rows(1));
@@ -416,7 +423,7 @@ final class Units {
                 if (q == null || q.get(0).next == Kind.TRACE) continue;
                 questions++;
                 if (q.stream().anyMatch(j -> j.id == 1)) {
-                    check(work.inVain(q) == 0, "given up without its trace");
+                    check(work.inVain(q, true) == 0, "given up without its trace");
                 } else {
                     answered += q.size();
                     for (Work.Job j : q) work.status(j, true, true);
@@ -424,6 +431,53 @@ final class Units {
             }
             check(answered == n - 1 && questions <= 25, "jobs, answered, with how many questions", n, answered, questions);
         }
+    }
+
+    private static double secondsUntil(Work.Job job) {
+        return (job.due - System.nanoTime()) * 60 / 1e9; // of the real ones, in fast motion
+    }
+
+    /** Whoever shares a question with a bad job, or is asked about while CERN answers nobody, has not used up a try. */
+    static void aTryCountsOnlyWhenItIsTheJobsOwn(Path dir) throws Exception {
+        Work.Missing jdl = new Work.Missing(Kind.JDL, false, 0);
+        Work.Missing trace = new Work.Missing(Kind.STATUS, true, 0);
+        Work work = new Work(jdl, trace);
+        found(work, jdl, System.nanoTime(), rows(7, 8, 9, 10, 11, 12));
+        found(work, trace, System.nanoTime(), rows(1, 2));
+        work.lineUp();
+        List<Work.Job> both = work.next();
+        check(both.size() == 2, "together", both.size());
+        for (int i = 0; i < 4; i++) work.inVain(both, true); // cut up, again and again
+        Work.Job job = both.get(0);
+        check(job.tries == 0 && job.next == Kind.STATUS && secondsUntil(job) <= 0, "asked again at once", job.tries, secondsUntil(job));
+        for (int i = 0; i < 9; i++) work.inVain(List.of(job), true); // nobody gets an answer
+        check(job.next == Kind.STATUS && secondsUntil(job) > 70 && secondsUntil(job) <= 80, "after 80 seconds, not after an hour", secondsUntil(job));
+        for (int i = 1; i <= Work.TRIES; i++) { // CERN answers again, but nothing about the status
+            check(job.next == Kind.STATUS, "goes on to its trace too early", i);
+            work.lineUp();
+            for (List<Work.Job> q; (q = work.next()) != null;) if (q.get(0).next == Kind.JDL) { work.written(q.get(0)); break; }
+            work.inVain(List.of(job), true);
+        }
+        check(job.next == Kind.TRACE, "goes on to its trace after five tries");
+    }
+
+    /** What the metrics say: whose turn has come, who is not due, and how long the first question has been overdue. */
+    static void whoStillRunsDoesNotCountAsWaiting(Path dir) throws Exception {
+        Work.Missing trace = new Work.Missing(Kind.STATUS, true, 7200 * 60);
+        Work work = new Work(trace);
+        List<long[]> jobs = List.of(new long[] {1, 3600}, new long[] {2, 3600}, new long[] {3, 3600});
+        found(work, trace, System.nanoTime(), jobs);
+        check(work.summary().get(Arrays.asList(Kind.STATUS, false, Work.WAITING))[1] == 3600, "for an hour, never asked about");
+        work.lineUp();
+        List<Work.Job> asked = work.next();
+        check(work.summary().get(Arrays.asList(Kind.STATUS, false, Work.WAITING))[0] == 3, "being asked about");
+        work.status(asked.get(0), false, false); // still runs
+        work.status(asked.get(1), true, true); // has ended
+        work.inVain(List.of(asked.get(2)), true);
+        java.util.Map<List<Object>, long[]> now = work.summary();
+        check(now.get(Arrays.asList(Kind.STATUS, false, Work.LATER))[0] == 2 && !now.containsKey(Arrays.asList(Kind.STATUS, false, Work.WAITING)), "two are not due");
+        long[] ended = now.get(Arrays.asList(Kind.TRACE, false, Work.WAITING));
+        check(ended[0] == 1 && ended[1] == 0, "waits for its trace since CERN has said that it has ended, not since its last report", ended[0], ended[1]);
     }
 
     /** If CERN cannot answer questions about the status at all, cutting them up would only make more of them. */
@@ -439,9 +493,9 @@ final class Units {
             List<Work.Job> q = work.next();
             if (q == null || q.get(0).next == Kind.TRACE) continue;
             questions++;
-            work.inVain(q);
+            work.inVain(q, true);
         }
-        check(questions < 150, "questions in five minutes", questions);
+        check(questions < 100, "questions in five minutes", questions);
     }
 
     // --- the off switch
