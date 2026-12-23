@@ -903,9 +903,10 @@ gone from the catalog, but dlt's own record of what it has loaded is not in the 
 does not go back. So if a nightly has run in between:
 `hack/try-ingest.sh -e INGEST_REREAD_SINCE=<a day before the change> run-nightly`.
 
-**0.12.2 to 0.15.3**, tried on a copy on 2026-12-23: all rows of all tables unchanged, the
-same answers for every table and view (0.15 no longer sends empty `storage-credentials`, nor
-storage settings with a view). It has to come **before** PostgreSQL 17 or newer: `pg_upgrade`
+**0.12.2 to 0.15.3**, tried on a copy on 2026-12-23: the rows of all tables that describe the
+lake unchanged (`warehouse`, `task` and `task_log` get new columns; those were not compared
+one by one), and the same answers for every table and view (0.15 no longer sends empty
+`storage-credentials`, nor storage settings with a view). It has to come **before** PostgreSQL 17 or newer: `pg_upgrade`
 cannot recreate a trigger of 0.12.2 (`BEFORE trigger's WHEN condition cannot reference NEW
 generated columns`), which 0.13 replaced.
 
