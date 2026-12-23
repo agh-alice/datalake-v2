@@ -15,7 +15,7 @@ Lakekeeper's Iceberg REST catalog.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install duckdb==1.5.4          # only dependency -- no pandas, no pyarrow
+pip install duckdb==2.0.1          # only dependency -- no pandas, no pyarrow; without AVX2: 1.5.6 (tools/README.md)
 ```
 
 ```bash
@@ -126,6 +126,11 @@ not "the views are missing" -- Trino reads them fine
 (`hack/kind-verify.sh`'s Trino probes), and `SHOW SCHEMAS FROM lake` /
 `duckdb_schemas()` list `contract` right alongside `alice` -- it's a client
 capability gap in DuckDB's own Iceberg extension.
+
+With DuckDB 2.0.1 (2026-12-23) the reason is another one: it reads views, but only
+those that carry SQL in its own dialect (`Cannot query Iceberg view "job_info": no SQL
+representation with dialect 'duckdb'`), and ours are written by Trino, in Trino's. The
+fallback works as before; the script's warning still names the old reason.
 
 **Practical effect today: every extraction falls back to `lake.alice.*`,**
 the raw dlt-normalized column names (`jdl__lpm_pass_name` instead of

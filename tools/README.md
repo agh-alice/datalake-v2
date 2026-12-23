@@ -18,13 +18,18 @@ the redesign repo's `research/2026-07-12_ml-consumer-data-contract.md`).
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-pip install duckdb==1.5.4
+pip install duckdb==2.0.1   # on a CPU without AVX2: duckdb==1.5.6, see below
 python extract_training_data.py \
   --output-dir ./training-data \
   --catalog-uri http://<lakekeeper-host>:8181/catalog \
   --token <bearer-token> \
   --warehouse default
 ```
+
+DuckDB 2.0.1 ends with `Illegal instruction` on a CPU without AVX2, our own
+`workers-*` nodes among them; in a pod choose `nodeSelector: {cpu: x86-64-v3}`. 1.5.6
+starts there. Both 1.5.4 and 2.0.1 gave the same three files, row by row, from
+953,190 jobs (2026-12-23, Lakekeeper 0.15.3).
 
 Full quickstart (including the port-forward commands for a kind dev
 cluster, the S3-endpoint override flags and why they're needed there, the
