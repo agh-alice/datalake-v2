@@ -20,11 +20,11 @@ trino:
     # Trino then uses the static key below for every request. Path-style is fixed
     # because Cyfronet's endpoint is known to accept it and wildcard DNS/TLS for
     # bucket host names was never confirmed.
-    # No checksum variables as for the other clients: Trino 480 itself asks its S3
-    # client for checksums only where S3 requires them, and for Content-MD5
-    # (S3FileSystemLoader.java, lines 177-179).
-    # Properties checked against https://trino.io/docs/480/object-storage/
-    # {metastores,file-system-s3}.html, and a real Trino 480 started with them.
+    # No checksum variables as for the other clients: Trino itself asks its S3 client
+    # for checksums only where S3 requires them, and for Content-MD5
+    # (S3FileSystemLoader.java). Tried with 484 on Cyfronet's S3: reads, writes,
+    # deletes and the weekly compaction (2026-12-23).
+    # Properties: https://trino.io/docs/484/object-storage/{metastores,file-system-s3}.html
     lake: |
       connector.name=iceberg
       iceberg.catalog.type=rest
@@ -33,7 +33,7 @@ trino:
       iceberg.rest-catalog.security=OAUTH2
       iceberg.rest-catalog.oauth2.token=dummy
       iceberg.rest-catalog.vended-credentials-enabled=false
-      fs.native-s3.enabled=true
+      fs.s3.enabled=true
       s3.endpoint={{ .Values.global.lake.endpoint }}
       s3.region={{ .Values.global.lake.region }}
       s3.path-style-access=true
