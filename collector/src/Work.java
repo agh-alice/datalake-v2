@@ -129,7 +129,6 @@ final class Work {
 
     /** The next question: one job, or up to 500 whose status is asked for together. Null if there is none at the moment. */
     synchronized List<Job> next() throws InterruptedException {
-        if (line.isEmpty() && statusLine.isEmpty()) wait(200);
         long now = System.nanoTime();
         List<Job> question = new ArrayList<>();
         int part = statusLine.isEmpty() ? 0 : statusLine.peek().part;
@@ -142,7 +141,9 @@ final class Work {
             question.add(line.poll());
         }
         for (Job job : question) job.asked = true;
-        return question.isEmpty() ? null : question;
+        if (!question.isEmpty()) return question;
+        wait(100); // for the next lineUp, or until it is time to ask about the status again
+        return null;
     }
 
     /** Its row is written. */

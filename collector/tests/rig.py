@@ -6,6 +6,7 @@ COLLECTOR_ROOT is a directory with the image's file system in it (README.md). Ev
 from __future__ import annotations
 
 import collections
+import contextlib
 import os
 import queue
 import signal
@@ -131,7 +132,7 @@ class SlowRoad:
                     continue
             except OSError:
                 pass
-            database.close()
+            hang_up(database)
             return
 
     @staticmethod
@@ -141,7 +142,13 @@ class SlowRoad:
                 client.sendall(data)
         except OSError:
             pass
-        client.close()
+        hang_up(client)
+
+
+def hang_up(s: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        s.shutdown(socket.SHUT_RDWR)  # close() alone tells nobody while another thread is reading from it
+    s.close()
 
 
 Request = collections.namedtuple("Request", "at kind connection jobs")

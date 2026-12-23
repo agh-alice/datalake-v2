@@ -119,10 +119,10 @@ final class Fetcher {
                     for (Look look : looks) lookAt(look, db);
                     work.lineUp();
                     metrics.looked(work.summary(), writer.waiting());
-                    // More seldom with millions of jobs, so that neither this program nor the database spends
-                    // more than 5% of its time on it. There is enough in line meanwhile.
+                    // With millions of jobs a look takes seconds. Then more seldom, so that neither this program nor
+                    // the database spends more than 5% of its time on it; there is enough in line meanwhile.
                     long now = System.nanoTime();
-                    nextLooks = now + 20 * (now - began);
+                    nextLooks = now - began > 1_000_000_000L ? now + 20 * (now - began) : now;
                 }
                 if (!only) {
                     work.stop();
