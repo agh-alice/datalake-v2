@@ -1065,7 +1065,7 @@ spec:
     name: datalake
   target:
     creationPolicy: Owner
-    deletionPolicy: Delete
+    deletionPolicy: Retain
     name: ingest-env
 ---
 apiVersion: external-secrets.io/v1
@@ -1102,7 +1102,7 @@ spec:
     name: datalake
   target:
     creationPolicy: Owner
-    deletionPolicy: Delete
+    deletionPolicy: Retain
     name: mlclient-grid
 ---
 apiVersion: external-secrets.io/v1
@@ -1125,7 +1125,7 @@ spec:
     name: datalake
   target:
     creationPolicy: Owner
-    deletionPolicy: Delete
+    deletionPolicy: Retain
     name: landing-mon-user
 ---
 apiVersion: monitoring.coreos.com/v1

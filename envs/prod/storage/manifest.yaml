@@ -672,7 +672,7 @@ spec:
     name: datalake
   target:
     creationPolicy: Owner
-    deletionPolicy: Delete
+    deletionPolicy: Retain
     name: lakekeeper-pg-encryption
 ---
 apiVersion: external-secrets.io/v1
@@ -695,7 +695,7 @@ spec:
     name: datalake
   target:
     creationPolicy: Owner
-    deletionPolicy: Delete
+    deletionPolicy: Retain
     name: landing-ro
     template:
       data:
@@ -730,7 +730,7 @@ spec:
     name: datalake
   target:
     creationPolicy: Owner
-    deletionPolicy: Delete
+    deletionPolicy: Retain
     name: landing-mon-user
     template:
       data:

@@ -5,6 +5,6 @@ To hydrate the manifests in this repository, run the following commands:
 ```shell
 git clone git@github.com:agh-alice/datalake-v2.git
 # cd into the cloned directory
-git checkout ed5e8a7f99aec96bd7b4a45e500ffc74da646461
+git checkout c9ac0eddb14f21eef5dd9f9f3ccaf611152f9460
 helm template . --name-template datalake-storage --namespace datalake-storage --values ./envs/prod/storage/values.yaml --include-crds
 ```

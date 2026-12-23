@@ -335,7 +335,7 @@ spec:
     name: datalake
   target:
     creationPolicy: Owner
-    deletionPolicy: Delete
+    deletionPolicy: Retain
     name: landing-ro
 ---
 apiVersion: external-secrets.io/v1
@@ -379,7 +379,7 @@ spec:
     name: datalake
   target:
     creationPolicy: Owner
-    deletionPolicy: Delete
+    deletionPolicy: Retain
     name: landing-ro-and-lake
 ---
 apiVersion: v1

@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "010f5970ca26f265ac226bacbff19c3af2fea462",
+  "drySha": "c9ac0eddb14f21eef5dd9f9f3ccaf611152f9460",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T14:30:29Z",
-  "subject": "Merge: the job details fetcher at 50 requests a second (PR #38)",
-  "body": "feat: the job details fetcher at 50 requests a second over 4 connections\n"
+  "date": "2026-12-23T14:51:59Z",
+  "subject": "Merge: a missing entry in the secret store no longer takes the working copy away (PR #40)",
+  "body": "fix: a missing entry in the secret store no longer takes the working copy away\n"
 }
