@@ -10,3 +10,5 @@
 # plus the one pin test, `Gate.test_production_is_pinned_off`.
 mlclient:
   enabled: true
+fetcher:
+  enabled: false

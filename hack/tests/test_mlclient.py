@@ -574,11 +574,11 @@ class NoSecretMaterial(unittest.TestCase):
                     self.assertIsNone(pat.search(text), f"{chart}: {d['kind']}/{d['metadata']['name']} matches {pat.pattern}")
 
     def test_no_secret_object_is_rendered_by_the_new_templates(self):
-        off = {(d["kind"], d["metadata"]["name"]) for d in r.render("orchestration", ("values.yaml",), ("mlclient.enabled=false",))}
+        off = {(d["kind"], d["metadata"]["name"]) for d in r.render("orchestration", ("values.yaml",), ("mlclient.enabled=false", "fetcher.enabled=false"))}
         on = {(d["kind"], d["metadata"]["name"]) for d in r.render_env(ON, "orchestration")}
         self.assertEqual([k for k, _ in on - off if k == "Secret"], [])
         self.assertNotIn("Secret", {k for k, _ in on})
-        off_s = {(d["kind"], d["metadata"]["name"]) for d in r.render("storage", ("values.yaml",), ("mlclient.enabled=false",))}
+        off_s = {(d["kind"], d["metadata"]["name"]) for d in r.render("storage", ("values.yaml",), ("mlclient.enabled=false", "fetcher.enabled=false"))}
         on_s = {(d["kind"], d["metadata"]["name"]) for d in r.render_env(ON, "storage")}
         self.assertEqual([k for k, _ in on_s - off_s if k == "Secret"], [])
 

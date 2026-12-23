@@ -8,5 +8,11 @@
 # `mlclient.enabled` to true in BOTH charts' values.yaml (storage: the owner
 # role and its password; orchestration: the collector and its expiry watch)
 # plus the one pin test, `Gate.test_production_is_pinned_off`.
+#
+# `detailLoops` is stated so that this stays the collector as generation 1 ran it, also
+# once production has it without its loops: that state is `prod+fetcher`.
 mlclient:
   enabled: true
+  detailLoops: true
+fetcher:
+  enabled: false

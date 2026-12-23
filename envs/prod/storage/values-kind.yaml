@@ -141,6 +141,8 @@ lakekeeperDb:
 # (hack/tests/test_mlclient.py asserts both kind states stay off.)
 mlclient:
   enabled: false
+fetcher:
+  enabled: false
 
 # Database backups: never on kind, which has neither the plugin nor a bucket for
 # them. Explicit for the same reason as mlclient above.

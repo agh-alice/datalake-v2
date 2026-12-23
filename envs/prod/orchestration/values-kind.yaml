@@ -48,3 +48,6 @@ ingest:
 # (hack/tests/test_mlclient.py asserts both kind states stay off.)
 mlclient:
   enabled: false
+# Lives on what the collector records, and on its Secrets.
+fetcher:
+  enabled: false
