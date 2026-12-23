@@ -59,7 +59,7 @@ mlclient:
   enabled: true
   # The collector's own three loops that fetch JDL, status and trace, one question at
   # a time. Off only together with `fetcher.enabled`, which then does their work.
-  detailLoops: true
+  detailLoops: false  # since 2026-12-23, on trial
   # Every site, as the live gen-1 collector subscribes (its Helm chart in Git
   # still lists six CERN farms; that is not what runs). Handed over as -Dsites.
   sites: "*"
@@ -121,12 +121,12 @@ mlclient:
 # one before has shown decides. `enabled` has a twin in envs/prod/storage/values.yaml,
 # which lets the pod reach the database: switch both in the same change.
 fetcher:
-  enabled: false
+  enabled: true  # since 2026-12-23, on trial: stage 2
   # For all connections together; opening one counts as a request. 0 in either: it
   # looks at the database and asks CERN nothing. Numbers, no more than 120 and 8, the
   # most CERN has been told about: values.schema.json and the program refuse the rest.
-  maxRequestsPerSecond: 0
-  maxConnections: 0
+  maxRequestsPerSecond: 15
+  maxConnections: 1
   # Only if CERN wants us to stop altogether: allows the collector's loops to be off
   # while the limits are 0. Job details are lost after a day of that.
   nobodyAsks: false
@@ -188,7 +188,7 @@ images:
   # fetcher: `mlclient` above plus our classes (collector/), built by the workflow
   # collector-image on every change of them on `main`, which prints the digest. Used
   # by nothing while `fetcher.enabled` is false and `mlclient.detailLoops` true.
-  fetcher: ""
+  fetcher: "ghcr.io/agh-alice/datalake-v2-collector@sha256:7c9303aebdc8df9d54989420025811dfe051bcb03b5d007da8c6b92c5a44e93b"
   # psql: the landing cluster's own PostgreSQL image (client and server cannot
   # drift; hack/tests/test_mlclient.py asserts it equals the storage chart's).
   psql: "ghcr.io/cloudnative-pg/postgresql:16.16-202612210809-standard-trixie@sha256:d113a4d06ea216c8a52a971f538f73008a94c5ddcc717617c5496b3ea6501264"
