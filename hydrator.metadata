@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "0753dfbf627214d434fcbf9b5641a971572b6009",
+  "drySha": "c6cb0f42cff011649ed78a06a1f6b176c8c4e6a6",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T17:17:56Z",
-  "subject": "Merge: Trino 484 (PR #43)",
-  "body": "chore: Trino 484\n"
+  "date": "2026-12-23T17:23:39Z",
+  "subject": "Merge: the catalog's backups go to a new directory before Lakekeeper 0.15 (PR #45)",
+  "body": "chore: the catalog's backups go to a new directory before Lakekeeper 0.15\n"
 }
