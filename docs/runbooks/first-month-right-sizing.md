@@ -115,7 +115,7 @@ sum by (pod) (increase(cnpg_pg_stat_bgwriter_checkpoints_req{job="datalake-stora
 ```
 
 Above about 0.1 on most days means `max_wal_size` (4GB) is being hit before
-`checkpoint_timeout`: raise it (the brief allows 2 to 4GB; going beyond means
+`checkpoint_timeout` (30min): raise it (the brief allows 2 to 4GB; going beyond means
 a conscious decision about volume headroom, the WAL lives on the same 100Gi
 volume as the data). Near 0 all month: it is generous, leave it.
 

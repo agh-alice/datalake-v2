@@ -63,9 +63,11 @@ chart in `agh-alice/MLClient_postgres` is stale (six CERN farms, 2 CPUs, 4 GiB,
 Everything here was read off the live object and the image on 2026-12-22.
 
 Measured on gen-1 (2026-12-22, 43.7 h of uptime): 8.1 CPU cores on average,
-bursts throttled at 16; 10.7 GiB peak memory with a 16 GiB maximum heap. Limits
-are gen-1's (16 CPU / 26 GiB); the request is 10 CPU / 20 GiB, because a worker
-node has 16 allocatable CPUs in total.
+bursts throttled at 16; 10.7 GiB peak memory with a 16 GiB maximum heap. The memory
+limit is gen-1's (26 GiB); the CPU limit is 14, not 16, which is all of a worker node.
+The request is 4 CPU / 20 GiB: here, with the switch below, the collector stayed below
+2.1 CPUs 99% of the time (two hours, 2026-12-23), and the memory holds the 16 GiB heap
+and what Java needs beside it.
 
 **One difference from gen-1:** `-XX:+DisableExplicitGC`. A thread of its database library
 (`DBConnectionWrapper$CleanupThread`) forced a full garbage collection every few seconds, and

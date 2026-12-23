@@ -36,6 +36,10 @@ primary.** The new copy needs its full volume size free in the Cinder quota (100
 `landing`; 86 were free on 2026-12-23), because the old volume is kept (`Retain`) until
 someone deletes it: delete that one first if there is no room.
 
+The copy starts only after a checkpoint on the primary: the one that is running and then
+one of its own, on `landing` up to an hour in all (`checkpoint_timeout` 30min).
+`psql -U postgres -c checkpoint` on the primary, while it waits, cuts that short.
+
 ```bash
 kubectl -n datalake-storage get pods -l cnpg.io/cluster=landing -L cnpg.io/instanceRole
 kubectl -n datalake-storage delete pvc/landing-N pod/landing-N     # N = the lost REPLICA

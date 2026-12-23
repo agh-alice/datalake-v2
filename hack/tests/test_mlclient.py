@@ -242,7 +242,9 @@ class Collector(unittest.TestCase):
         self.assertGreater(r.k8s_bytes(c["resources"]["limits"]["memory"]), heap * 1.25, "no room beside the Java heap")
         self.assertGreaterEqual(r.k8s_bytes(c["resources"]["requests"]["memory"]), heap)
         cpu = float(c["resources"]["requests"]["cpu"])
-        self.assertGreater(cpu, 8.1, "below the measured 43.7 h average")
+        # Not gen-1's 8.1 any more: with -XX:+DisableExplicitGC, 99% of two hours
+        # were below 2.1 CPUs here (2026-12-23).
+        self.assertGreater(cpu, 2.1, "below what the collector was measured to use")
         self.assertLess(cpu, WORKER_ALLOCATABLE_CPU - 1, "would never schedule on a worker node")
 
     def test_opening_a_connection_is_cheap(self):

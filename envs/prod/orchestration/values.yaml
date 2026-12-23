@@ -79,11 +79,13 @@ mlclient:
   # average, bursts throttled at its 16-CPU limit, 10.7 GiB peak with a 16 GiB
   # maximum heap (-Xmx16G in the command line). The memory
   # limit is gen-1's; the CPU limit is 14, not 16, because 16 is ALL of a worker
-  # node here, and Prometheus, Argo and the network agent run on it too. The request
-  # sits above the average and must stay below 16: a worker node has 16
-  # allocatable CPUs in total. Revisit in the first-month right-sizing review.
+  # node here, and Prometheus, Argo and the network agent run on it too.
+  # The CPU request follows what it uses here, not on gen-1: with
+  # -XX:+DisableExplicitGC it stayed below 2.1 CPUs 99% of the time (two hours,
+  # 2026-12-23), and what a pod requests is kept from every other pod. Revisit in
+  # the first-month right-sizing review.
   resources:
-    requests: {cpu: "10", memory: 20Gi}
+    requests: {cpu: "4", memory: 20Gi}
     limits: {cpu: "14", memory: 26Gi}
   # Daily restart at midnight (controller's time zone): design decision D8, a
   # guard against the DB-writer hang that silently stopped gen-1 in May 2026.

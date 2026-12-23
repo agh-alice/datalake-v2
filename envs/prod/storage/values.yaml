@@ -156,6 +156,15 @@ landingDb:
   #                           monolithic ETL's giant sorts and is a foot-gun here
   #   max_wal_size            4GB (brief: 2-4GB), with checkpoint_completion_target 0.9: fewer,
   #                           smoother checkpoints under the sustained update load
+  #   wal_compression         lz4, for the full page images: the change log was 40 to 48
+  #                           GB a day, about half of it full page images (2026-12-23)
+  #   checkpoint_timeout      30min, not 5: a page is logged whole once after each
+  #                           checkpoint, so fewer checkpoints, fewer images. max_wal_size
+  #                           still forces one earlier, after about 2GB of log. The price:
+  #                           recovery after a crash replays more, and a base backup (made
+  #                           on a replica) or a new replica first waits for checkpoints,
+  #                           now spread over 27 minutes each: up to an hour in all.
+  #                           A reload applies both settings, without a restart.
   #   autovacuum_*            the tables are update-heavy (9.5 B lifetime updates): scale factor
   #                           0.05 (default 0.2) vacuums job_info/trace before dead tuples pile
   #                           up, 6 workers (default 3) so the big tables do not starve the
@@ -172,6 +181,8 @@ landingDb:
     # can have several. The collector's upserts need almost none.
     work_mem: "16MB"
     max_wal_size: "4GB"
+    wal_compression: "lz4"
+    checkpoint_timeout: "30min"
     checkpoint_completion_target: "0.9"
     synchronous_commit: "off"
     autovacuum_max_workers: "6"
