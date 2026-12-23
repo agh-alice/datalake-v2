@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "366d0c1dc4e2368829d7ca70584e0b215c1ca2e7",
+  "drySha": "a7c41bd58b65ce62fdc37e17521b45c02d7e009f",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T03:56:45Z",
-  "subject": "Merge: the ingest image that says which commit it is (PR #33)",
-  "body": "chore: the ingest image that says which commit it is\n"
+  "date": "2026-12-23T05:29:24Z",
+  "subject": "Merge: the catalog database on PostgreSQL 16.16 (PR #31)",
+  "body": "chore: the catalog database on PostgreSQL 16.16\n"
 }
