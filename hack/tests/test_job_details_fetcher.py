@@ -37,7 +37,7 @@ def env_of(container):
 
 class Off(unittest.TestCase):
     def test_production_has_it_off_with_limits_of_zero(self):
-        # On the owner's word only, after CERN's: then change this test in the same commit.
+        # Whoever switches it on changes this test in the same commit. More than 15 and 1 only after CERN has agreed.
         values = r.values_of("orchestration", ["values.yaml"])
         self.assertEqual({k: values["fetcher"][k] for k in ("enabled", "maxRequestsPerSecond", "maxConnections")},
                          {"enabled": False, "maxRequestsPerSecond": 0, "maxConnections": 0})
@@ -103,7 +103,7 @@ class On(unittest.TestCase):
     def test_the_limits_reach_the_program(self):
         (container,) = pod(self.docs)["containers"]
         env = env_of(container)
-        self.assertEqual((env["MAX_REQUESTS_PER_SECOND"], env["MAX_CONNECTIONS"]), ("25", "2"))
+        self.assertEqual((env["MAX_REQUESTS_PER_SECOND"], env["MAX_CONNECTIONS"]), ("15", "1"))
         source = (r.REPO_ROOT / "collector/src/Fetcher.java").read_text()
         self.assertEqual(set(re.findall(r'(?:need|number)\("(\w+)"\)', source)) - set(env), set(), "a setting the program needs is missing")
 

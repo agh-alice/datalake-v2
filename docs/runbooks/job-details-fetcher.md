@@ -1,6 +1,8 @@
 # Runbook: the job details fetcher
 
-**Off.** It may ask CERN for something only after CERN has agreed and the owner has said when.
+**Up to 15 requests a second over one connection it may run in place of the collector's own three loops:** that is what
+these ask CERN today (15.5 a second, measured on 2026-12-23), and the owner has decided it. **More only after CERN has
+agreed.** What is switched on is in `envs/prod/orchestration/values.yaml`, `fetcher` and `mlclient.detailLoops`.
 
 The collector (`mlclient.md`) records that a job exists. Its details come from CERN's JAliEn: the
 JDL (job description), the status, and the trace (the job's log). The collector's own three loops ask
@@ -94,12 +96,12 @@ Every stage is a commit. Go on only when its checks hold.
 | Stage | Values | Go on when |
 |---|---|---|
 | 1. Look only. Asks CERN nothing | `images.fetcher` = the digest from the workflow `collector-image`; `fetcher.enabled: true` in **both** charts (storage lets it into the database); limits 0; the collector's loops stay on. Before that, check that the image can be pulled without a login, as below | its log says `at most 0 requests a second`; `job_details_jobs_waiting` agrees with the database; `LandingWritesStalled` is quiet |
-| 2. **After CERN's answer, on the owner's word** | `mlclient.detailLoops: false`, 25 requests a second, 2 connections | one hour: answers as fast as on the first day (median about 45 ms), under 1% failed; **of the first query in section 5, `status` and `submitted` above 95**, and the second one finds no difference |
-| 3 | 50 and 4 | a full day; the backlog of the last day is gone after 8 to 11 hours |
-| 4 | up to 120 and 8 | only when more jobs come. First shorten the retention or enlarge `landing`: at 40 jobs a second with all details, 14 days do not fit (`docs/capacity/`) |
+| 2. In place of the collector's loops, with no more than they ask | `mlclient.detailLoops: false`, 15 requests a second, 1 connection | one hour: answers as fast as on the first day (median about 45 ms), under 1% failed; **of the first query in section 5, `status` and `submitted` above 95**, and the second one finds no difference |
+| 3. **Only after CERN has agreed** | 25 and 2 for an hour, then 50 and 4 | a full day; the backlog of the last day is gone after 8 to 11 hours |
+| 4. **Only after CERN has agreed** | up to 120 and 8 | only when more jobs come. First shorten the retention or enlarge `landing`: at 40 jobs a second with all details, 14 days do not fit (`docs/capacity/`) |
 
-In stage 2 the limit is just what today's 12 new jobs a second need: the backlog stays, and `JobDetailsLate`
-may fire. It restarts the collector with another image: `images.mlclient` plus our classes. Its log then says
+A job needs two requests, so 15 a second are enough for 7 new jobs a second; the median was 5.7 on 2026-12-23. When more
+come, traces go first and JDLs fall behind, the backlog stays, and `JobDetailsLate` fires. Stage 2 restarts the collector with another image: `images.mlclient` plus our classes. Its log then says
 `the collector's own three loops are switched off`. How: each loop has a thread of its own, and
 `CollectorWithoutLoops` gives that thread a task that never ends before it starts the collector.
 
@@ -178,6 +180,12 @@ kubectl -n datalake-orchestration port-forward svc/job-details-fetcher 9404 & cu
 | the grid certificate expires | no new connections, and it does not start again: `mlclient.md`, section 4 |
 | an answer nobody can read, or too large for the memory | it costs that job five questions, and no other job its details |
 | the memory is full for three answers in a row, or the image's classes are not the ones ours were built with | the program ends, and the kubelet starts it again: look for the reason in the log of the previous container |
+
+Open before going beyond stage 2:
+
+- CERN's agreement to the numbers of stages 3 and 4.
+- What the first days show of the questions only CERN's servers can answer (section 7).
+- Two primaries at once, see section 2: from documentation and settings, never tried.
 
 ## 7. Known limits
 

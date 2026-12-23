@@ -5,7 +5,7 @@ mlclient:
   detailLoops: false
 fetcher:
   enabled: true
-  maxRequestsPerSecond: 25
-  maxConnections: 2
+  maxRequestsPerSecond: 15
+  maxConnections: 1
 images:
   fetcher: "ghcr.io/agh-alice/datalake-v2-collector@sha256:0000000000000000000000000000000000000000000000000000000000000000"
