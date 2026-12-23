@@ -524,6 +524,18 @@ spec:
               value: when_required
             - name: AWS_RESPONSE_CHECKSUM_VALIDATION
               value: when_required
+            - name: LAKEKEEPER_URI
+              value: http://lakekeeper.datalake-storage.svc:8181
+            - name: LAKEKEEPER_WAREHOUSE
+              value: default
+            - name: S3_BUCKET
+              value: alice-datalake-v2-lake/warehouse
+            - name: S3_ENDPOINT
+              value: https://s3p.cloud.cyfronet.pl
+            - name: S3_REGION
+              value: us-east-1
+            - name: TRINO_URI
+              value: http://trino.datalake-compute.svc:8080
             - name: RETENTION_DAYS
               value: "14"
           envFrom:
@@ -547,6 +559,18 @@ spec:
               value: when_required
             - name: AWS_RESPONSE_CHECKSUM_VALIDATION
               value: when_required
+            - name: LAKEKEEPER_URI
+              value: http://lakekeeper.datalake-storage.svc:8181
+            - name: LAKEKEEPER_WAREHOUSE
+              value: default
+            - name: S3_BUCKET
+              value: alice-datalake-v2-lake/warehouse
+            - name: S3_ENDPOINT
+              value: https://s3p.cloud.cyfronet.pl
+            - name: S3_REGION
+              value: us-east-1
+            - name: TRINO_URI
+              value: http://trino.datalake-compute.svc:8080
             - name: RETENTION_DAYS
               value: "14"
           envFrom:
@@ -565,6 +589,19 @@ spec:
       - container:
           args:
             - check-freshness
+          env:
+            - name: LAKEKEEPER_URI
+              value: http://lakekeeper.datalake-storage.svc:8181
+            - name: LAKEKEEPER_WAREHOUSE
+              value: default
+            - name: S3_BUCKET
+              value: alice-datalake-v2-lake/warehouse
+            - name: S3_ENDPOINT
+              value: https://s3p.cloud.cyfronet.pl
+            - name: S3_REGION
+              value: us-east-1
+            - name: TRINO_URI
+              value: http://trino.datalake-compute.svc:8080
           envFrom:
             - secretRef:
                 name: ingest-env
@@ -582,6 +619,18 @@ spec:
           args:
             - apply-views
           env:
+            - name: LAKEKEEPER_URI
+              value: http://lakekeeper.datalake-storage.svc:8181
+            - name: LAKEKEEPER_WAREHOUSE
+              value: default
+            - name: S3_BUCKET
+              value: alice-datalake-v2-lake/warehouse
+            - name: S3_ENDPOINT
+              value: https://s3p.cloud.cyfronet.pl
+            - name: S3_REGION
+              value: us-east-1
+            - name: TRINO_URI
+              value: http://trino.datalake-compute.svc:8080
             - name: APPLY_VIEWS_ALLOW_UNSEEN
               value: "true"
           envFrom:
@@ -626,6 +675,18 @@ spec:
               value: when_required
             - name: AWS_RESPONSE_CHECKSUM_VALIDATION
               value: when_required
+            - name: LAKEKEEPER_URI
+              value: http://lakekeeper.datalake-storage.svc:8181
+            - name: LAKEKEEPER_WAREHOUSE
+              value: default
+            - name: S3_BUCKET
+              value: alice-datalake-v2-lake/warehouse
+            - name: S3_ENDPOINT
+              value: https://s3p.cloud.cyfronet.pl
+            - name: S3_REGION
+              value: us-east-1
+            - name: TRINO_URI
+              value: http://trino.datalake-compute.svc:8080
             - name: SITESONAR_LIMIT
               value: "7"
           envFrom:
@@ -678,6 +739,18 @@ spec:
               value: when_required
             - name: AWS_RESPONSE_CHECKSUM_VALIDATION
               value: when_required
+            - name: LAKEKEEPER_URI
+              value: http://lakekeeper.datalake-storage.svc:8181
+            - name: LAKEKEEPER_WAREHOUSE
+              value: default
+            - name: S3_BUCKET
+              value: alice-datalake-v2-lake/warehouse
+            - name: S3_ENDPOINT
+              value: https://s3p.cloud.cyfronet.pl
+            - name: S3_REGION
+              value: us-east-1
+            - name: TRINO_URI
+              value: http://trino.datalake-compute.svc:8080
           envFrom:
             - secretRef:
                 name: ingest-env
@@ -694,6 +767,19 @@ spec:
       - container:
           args:
             - run-trino-maintenance
+          env:
+            - name: LAKEKEEPER_URI
+              value: http://lakekeeper.datalake-storage.svc:8181
+            - name: LAKEKEEPER_WAREHOUSE
+              value: default
+            - name: S3_BUCKET
+              value: alice-datalake-v2-lake/warehouse
+            - name: S3_ENDPOINT
+              value: https://s3p.cloud.cyfronet.pl
+            - name: S3_REGION
+              value: us-east-1
+            - name: TRINO_URI
+              value: http://trino.datalake-compute.svc:8080
           envFrom:
             - secretRef:
                 name: ingest-env
@@ -728,13 +814,6 @@ spec:
     - remoteRef:
         conversionStrategy: Default
         decodingStrategy: None
-        key: ingest-env
-        metadataPolicy: None
-        property: S3_ENDPOINT
-      secretKey: S3_ENDPOINT
-    - remoteRef:
-        conversionStrategy: Default
-        decodingStrategy: None
         key: lake-s3
         metadataPolicy: None
         property: access-key-id
@@ -746,41 +825,6 @@ spec:
         metadataPolicy: None
         property: secret-access-key
       secretKey: S3_SECRET_KEY
-    - remoteRef:
-        conversionStrategy: Default
-        decodingStrategy: None
-        key: ingest-env
-        metadataPolicy: None
-        property: S3_BUCKET
-      secretKey: S3_BUCKET
-    - remoteRef:
-        conversionStrategy: Default
-        decodingStrategy: None
-        key: ingest-env
-        metadataPolicy: None
-        property: S3_REGION
-      secretKey: S3_REGION
-    - remoteRef:
-        conversionStrategy: Default
-        decodingStrategy: None
-        key: ingest-env
-        metadataPolicy: None
-        property: LAKEKEEPER_URI
-      secretKey: LAKEKEEPER_URI
-    - remoteRef:
-        conversionStrategy: Default
-        decodingStrategy: None
-        key: ingest-env
-        metadataPolicy: None
-        property: LAKEKEEPER_WAREHOUSE
-      secretKey: LAKEKEEPER_WAREHOUSE
-    - remoteRef:
-        conversionStrategy: Default
-        decodingStrategy: None
-        key: ingest-env
-        metadataPolicy: None
-        property: TRINO_URI
-      secretKey: TRINO_URI
   refreshInterval: 1h
   secretStoreRef:
     kind: ClusterSecretStore

@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "f05dc8aed41959c8f814ea950416fdd6fe7b096c",
+  "drySha": "39c51383fb88ae2ba79a164fb68b48c582b34020",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T02:47:54Z",
-  "subject": "Merge: catalog comes back from its backup as catalog-b (PR #28)",
-  "body": "feat: catalog comes back from its backup as catalog-b, with 10Gi\n"
+  "date": "2026-12-23T03:32:41Z",
+  "subject": "Merge: ingest settings from Git, and a check of the image pin (PR #29)",
+  "body": "feat: ingest settings from Git, and a check of the image pin\n"
 }
