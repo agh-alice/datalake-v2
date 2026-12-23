@@ -139,7 +139,10 @@ spec:
         - name: client
           image: {{ .Values.images.mlclient }}
           imagePullPolicy: IfNotPresent
-          # Verbatim from the live gen-1 Deployment.
+          # Verbatim from the live gen-1 Deployment, but for -XX:+DisableExplicitGC.
+          # The library that opens the database connections calls System.gc() whenever it
+          # has closed more than 20 idle ones, here every 5 to 8 seconds, and each call
+          # stopped the whole program for 3 seconds: 42% of the time on 2026-12-23.
           command:
             - /bin/sh
             - -c
@@ -155,6 +158,7 @@ spec:
                   -Xmx16G \
                   -Xms16G \
                   -XX:ActiveProcessorCount=32 \
+                  -XX:+DisableExplicitGC \
                   SimpleClient ;
           env:
             - name: PEM_PASSPHRASE
