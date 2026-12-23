@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "2f5a85478402ffe56dfaaefc597d0250f2dae89d",
+  "drySha": "f05dc8aed41959c8f814ea950416fdd6fe7b096c",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-22T20:50:27Z",
-  "subject": "Merge: one alert per failure (PR #26)",
-  "body": "fix: one alert per failure, and what else the last review found\n"
+  "date": "2026-12-23T02:47:54Z",
+  "subject": "Merge: catalog comes back from its backup as catalog-b (PR #28)",
+  "body": "feat: catalog comes back from its backup as catalog-b, with 10Gi\n"
 }

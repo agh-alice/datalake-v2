@@ -73,14 +73,14 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: catalog
+  name: catalog-b
   namespace: datalake-storage
 spec:
   ingress:
     - from:
         - podSelector:
             matchLabels:
-              cnpg.io/cluster: catalog
+              cnpg.io/cluster: catalog-b
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: cnpg-system
@@ -111,7 +111,7 @@ spec:
           protocol: TCP
   podSelector:
     matchLabels:
-      cnpg.io/cluster: catalog
+      cnpg.io/cluster: catalog-b
   policyTypes:
     - Ingress
 ---
@@ -197,8 +197,8 @@ apiVersion: v1
 data:
   LAKEKEEPER__AUTHZ_BACKEND: YWxsb3dhbGw=
   LAKEKEEPER__PG_DATABASE: bGFrZWtlZXBlcg==
-  LAKEKEEPER__PG_HOST_R: Y2F0YWxvZy1ydy5kYXRhbGFrZS1zdG9yYWdlLnN2Yw==
-  LAKEKEEPER__PG_HOST_W: Y2F0YWxvZy1ydy5kYXRhbGFrZS1zdG9yYWdlLnN2Yw==
+  LAKEKEEPER__PG_HOST_R: Y2F0YWxvZy1iLXJ3LmRhdGFsYWtlLXN0b3JhZ2Uuc3Zj
+  LAKEKEEPER__PG_HOST_W: Y2F0YWxvZy1iLXJ3LmRhdGFsYWtlLXN0b3JhZ2Uuc3Zj
   LAKEKEEPER__PG_PORT: NTQzMg==
   LAKEKEEPER__SECRET_BACKEND: UG9zdGdyZXM=
 kind: Secret
@@ -339,7 +339,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/secret-config-envs: 0fa4f9b376ce3819085f3e10af65b8cb6b278258a409662c524f4c775be8a3ab
+        checksum/secret-config-envs: 5115ccff8bffdaadc4391d0f242939ebd22ca09c4a962b579808b7d39f2c6c34
         cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
       labels:
         app.kubernetes.io/component: catalog
@@ -358,12 +358,12 @@ spec:
               valueFrom:
                 secretKeyRef:
                   key: username
-                  name: catalog-app
+                  name: catalog-b-app
             - name: LAKEKEEPER__PG_PASSWORD
               valueFrom:
                 secretKeyRef:
                   key: password
-                  name: catalog-app
+                  name: catalog-b-app
             - name: LAKEKEEPER__PG_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -422,12 +422,12 @@ spec:
               valueFrom:
                 secretKeyRef:
                   key: username
-                  name: catalog-app
+                  name: catalog-b-app
             - name: LAKEKEEPER__PG_PASSWORD
               valueFrom:
                 secretKeyRef:
                   key: password
-                  name: catalog-app
+                  name: catalog-b-app
             - name: LAKEKEEPER__PG_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -465,7 +465,7 @@ kind: Cluster
 metadata:
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
-  name: catalog
+  name: catalog-b
   namespace: datalake-storage
 spec:
   affinity:
@@ -474,7 +474,7 @@ spec:
         - podAffinityTerm:
             labelSelector:
               matchLabels:
-                cnpg.io/cluster: catalog
+                cnpg.io/cluster: catalog-b
                 cnpg.io/podRole: instance
             topologyKey: datalake.agh.edu.pl/hypervisor
           weight: 100
@@ -486,9 +486,19 @@ spec:
         operator: Equal
         value: database
   bootstrap:
-    initdb:
+    recovery:
       database: lakekeeper
       owner: lakekeeper
+      source: backup
+  externalClusters:
+    - name: backup
+      plugin:
+        enabled: true
+        isWALArchiver: false
+        name: barman-cloud.cloudnative-pg.io
+        parameters:
+          barmanObjectName: backup-catalog-b
+          serverName: catalog
   imageName: ghcr.io/cloudnative-pg/postgresql:16.6@sha256:53be6d727c7b3cf0df2b147f7ce7cdd31d37fd285314294871a4ccc3837b6872
   instances: 2
   plugins:
@@ -496,8 +506,8 @@ spec:
       isWALArchiver: true
       name: barman-cloud.cloudnative-pg.io
       parameters:
-        barmanObjectName: backup-catalog
-        serverName: catalog
+        barmanObjectName: backup-catalog-b
+        serverName: catalog-b
   postgresql:
     parameters:
       max_slot_wal_keep_size: 1GB
@@ -508,7 +518,7 @@ spec:
       cpu: 250m
       memory: 512Mi
   storage:
-    size: 5Gi
+    size: 10Gi
     storageClass: cinder-perf
 ---
 apiVersion: postgresql.cnpg.io/v1
@@ -765,7 +775,7 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-options: PruneLast=true
     argocd.argoproj.io/sync-wave: "-1"
-  name: backup-catalog
+  name: backup-catalog-b
   namespace: datalake-storage
 spec:
   configuration:
@@ -821,14 +831,14 @@ kind: PodMonitor
 metadata:
   labels:
     release: monitoring
-  name: catalog
+  name: catalog-b
   namespace: datalake-storage
 spec:
   podMetricsEndpoints:
     - port: metrics
   selector:
     matchLabels:
-      cnpg.io/cluster: catalog
+      cnpg.io/cluster: catalog-b
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -890,13 +900,13 @@ spec:
             severity: critical
         - alert: CNPGClusterUnhealthy
           annotations:
-            description: cnpg_pg_replication_streaming_replicas (max across catalog's pods, i.e. the primary's view) has been below 1 for 15m -- HA is degraded. E5 was the RAID0-over-4-volumes VM with zero redundancy that CNPG replaces.
+            description: cnpg_pg_replication_streaming_replicas (max across catalog-b's pods, i.e. the primary's view) has been below 1 for 15m -- HA is degraded. E5 was the RAID0-over-4-volumes VM with zero redundancy that CNPG replaces.
             incident: E5
-            summary: CNPG cluster catalog has fewer streaming replicas than expected
-          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/catalog"}) < 1 or absent(cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/catalog"})
+            summary: CNPG cluster catalog-b has fewer streaming replicas than expected
+          expr: max by (namespace, job) (cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/catalog-b"}) < 1 or absent(cnpg_pg_replication_streaming_replicas{namespace="datalake-storage", job="datalake-storage/catalog-b"})
           for: 15m
           labels:
-            cluster: catalog
+            cluster: catalog-b
             severity: critical
         - alert: WALArchivingFailing
           annotations:
@@ -951,50 +961,50 @@ spec:
           annotations:
             description: For 15 minutes either every attempt to archive a WAL file has failed or more than 16 files have been waiting. PostgreSQL keeps every file it could not archive; when the volume is full the database stops. The emergency stop is in section 8.4 of the runbook.
             runbook_url: docs/runbooks/bootstrap-cyfronet.md
-            summary: Database catalog cannot write its WAL to S3 and is filling its own disk
-          expr: max by (namespace, job) (cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage", job="datalake-storage/catalog"} - cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage", job="datalake-storage/catalog"}) > 0 or max by (namespace, job) (cnpg_collector_pg_wal_archive_status{namespace="datalake-storage", job="datalake-storage/catalog", value="ready"} and on (namespace, pod) cnpg_pg_replication_in_recovery{namespace="datalake-storage", job="datalake-storage/catalog"} == 0) > 16
+            summary: Database catalog-b cannot write its WAL to S3 and is filling its own disk
+          expr: max by (namespace, job) (cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage", job="datalake-storage/catalog-b"} - cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage", job="datalake-storage/catalog-b"}) > 0 or max by (namespace, job) (cnpg_collector_pg_wal_archive_status{namespace="datalake-storage", job="datalake-storage/catalog-b", value="ready"} and on (namespace, pod) cnpg_pg_replication_in_recovery{namespace="datalake-storage", job="datalake-storage/catalog-b"} == 0) > 16
           for: 15m
           labels:
-            cluster: catalog
+            cluster: catalog-b
             severity: critical
         - alert: DatabaseHasNoBackup
           annotations:
             description: 'Normal for as long as the first one takes. Until then nothing written now can be restored, although the WAL is archived. When it is over: hack/db-backups.sh verify.'
             runbook_url: docs/runbooks/bootstrap-cyfronet.md
-            summary: Database catalog has no base backup in catalog yet
-          expr: max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/catalog"}) == 0
+            summary: Database catalog-b has no base backup in catalog-b yet
+          expr: max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/catalog-b"}) == 0
           labels:
-            cluster: catalog
+            cluster: catalog-b
             severity: warning
         - alert: DatabaseBackupTooOld
           annotations:
             description: A base backup is due every day; the last ones failed. A restore still works, but takes longer with every day of WAL.
             runbook_url: docs/runbooks/bootstrap-cyfronet.md
-            summary: Database catalog has no backup younger than 36 hours
-          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/catalog"} > 0) > 129600
+            summary: Database catalog-b has no backup younger than 36 hours
+          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/catalog-b"} > 0) > 129600
           for: 1h
           labels:
-            cluster: catalog
+            cluster: catalog-b
             severity: warning
         - alert: DatabaseBackupNotMonitored
           annotations:
             description: A metric that the backup alerts are made of does not exist. Until it is back, look at the ContinuousArchiving condition of the Cluster.
             runbook_url: docs/runbooks/bootstrap-cyfronet.md
-            summary: Nobody would notice if the backups of catalog stopped
-          expr: max by (namespace, job) ( absent(cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage", job="datalake-storage/catalog"}) or absent(cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage", job="datalake-storage/catalog"}) or absent(cnpg_pg_replication_in_recovery{namespace="datalake-storage", job="datalake-storage/catalog"}) or absent(cnpg_collector_pg_wal_archive_status{namespace="datalake-storage", job="datalake-storage/catalog", value="ready"}) or absent(barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/catalog"}) or absent(barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage", job="datalake-storage/catalog"}))
+            summary: Nobody would notice if the backups of catalog-b stopped
+          expr: max by (namespace, job) ( absent(cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage", job="datalake-storage/catalog-b"}) or absent(cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage", job="datalake-storage/catalog-b"}) or absent(cnpg_pg_replication_in_recovery{namespace="datalake-storage", job="datalake-storage/catalog-b"}) or absent(cnpg_collector_pg_wal_archive_status{namespace="datalake-storage", job="datalake-storage/catalog-b", value="ready"}) or absent(barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="datalake-storage", job="datalake-storage/catalog-b"}) or absent(barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage", job="datalake-storage/catalog-b"}))
           for: 30m
           labels:
-            cluster: catalog
+            cluster: catalog-b
             severity: warning
         - alert: OldBackupsNotDeleted
           annotations:
             description: The oldest backup is two days older than the 30d that are kept. The bucket grows until S3 refuses writes. The reason is in the log of the plugin-barman-cloud container of the primary.
             runbook_url: docs/runbooks/bootstrap-cyfronet.md
-            summary: Old backups of catalog are not deleted
-          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage", job="datalake-storage/catalog"} > 0) > 2764800
+            summary: Old backups of catalog-b are not deleted
+          expr: time() - max by (namespace, job) (barman_cloud_cloudnative_pg_io_first_recoverability_point{namespace="datalake-storage", job="datalake-storage/catalog-b"} > 0) > 2764800
           for: 1h
           labels:
-            cluster: catalog
+            cluster: catalog-b
             severity: warning
 ---
 apiVersion: postgresql.cnpg.io/v1
@@ -1019,12 +1029,12 @@ kind: ScheduledBackup
 metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "1"
-  name: catalog
+  name: catalog-b
   namespace: datalake-storage
 spec:
   backupOwnerReference: self
   cluster:
-    name: catalog
+    name: catalog-b
   immediate: true
   method: plugin
   pluginConfiguration:
@@ -1107,7 +1117,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/secret-config-envs: 0fa4f9b376ce3819085f3e10af65b8cb6b278258a409662c524f4c775be8a3ab
+        checksum/secret-config-envs: 5115ccff8bffdaadc4391d0f242939ebd22ca09c4a962b579808b7d39f2c6c34
       labels:
         app.kubernetes.io/component: db-migration
         app.kubernetes.io/instance: datalake-storage
@@ -1126,12 +1136,12 @@ spec:
               valueFrom:
                 secretKeyRef:
                   key: username
-                  name: catalog-app
+                  name: catalog-b-app
             - name: LAKEKEEPER__PG_PASSWORD
               valueFrom:
                 secretKeyRef:
                   key: password
-                  name: catalog-app
+                  name: catalog-b-app
             - name: LAKEKEEPER__PG_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -1167,12 +1177,12 @@ spec:
               valueFrom:
                 secretKeyRef:
                   key: username
-                  name: catalog-app
+                  name: catalog-b-app
             - name: LAKEKEEPER__PG_PASSWORD
               valueFrom:
                 secretKeyRef:
                   key: password
-                  name: catalog-app
+                  name: catalog-b-app
             - name: LAKEKEEPER__PG_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
