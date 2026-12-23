@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "ac27883c75a8aa8662ffdb9f51cf99271bfe75b8",
+  "drySha": "c118827e77c6eff8a245b04d858e7de7356802a0",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T17:00:45Z",
-  "subject": "Merge: the job details fetcher runs without its pauses (PR #53)",
-  "body": "perf: the job details fetcher runs without its pauses\n"
+  "date": "2026-12-23T17:03:32Z",
+  "subject": "Merge: the nightly runs the image with Python 3.14 and the newest libraries (PR #52)",
+  "body": "chore: the nightly runs the image with Python 3.14 and the newest libraries\n"
 }
