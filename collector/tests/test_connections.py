@@ -48,16 +48,19 @@ class Door(rig.SlowRoad):
     """A way to the server. While it is `busy`, packets that ask for a connection get lost, and are sent again after a second."""
 
     def __init__(self, server):
-        self.busy = None
+        self.busy = False
         super().__init__(server, 0)
         self.door.listen(0)
 
     def close(self):
-        self.busy = socket.create_connection(("127.0.0.1", self.port))  # nobody lets it in, and the queue is full
+        self.busy = True
+        # _accept takes the first and waits; the second fills the queue
+        self.fillers = [socket.create_connection(("127.0.0.1", self.port)) for _ in range(2)]
 
     def open(self):
-        self.busy.close()
-        self.busy = None
+        for s in self.fillers:
+            s.close()
+        self.busy = False
 
     def _accept(self):
         while True:
@@ -67,7 +70,7 @@ class Door(rig.SlowRoad):
             client.setblocking(False)
             try:
                 if client.recv(1, socket.MSG_PEEK) == b"":
-                    continue  # the one that kept it busy
+                    continue  # one of those that kept it busy
             except BlockingIOError:
                 pass
             client.setblocking(True)
@@ -80,13 +83,15 @@ def test_the_limit_holds_when_a_connection_takes_long(image, key, run, tmp_path)
     door = Door(stub)
     run("oneAsksWhileTheOtherConnects", door.port)
     rig.wait_for(lambda: len(stub.requests()) >= 4, 20)
-    door.close()
+    begin = time.time()  # not before: the stub notes its first question late, because it has to load its classes
     door.close()
     (tmp_path / "go").touch()
     time.sleep(0.6)
     door.open()
     rig.wait_for((tmp_path / "done").exists, 20)
     time.sleep(1.5)
-    requests = [r.at for r in stub.requests()]
-    assert sum(r.kind == "connect" for r in stub.requests()) == 2
-    assert rig.busiest(requests) <= 5, "a quarter of 20 at first"
+    requests = [r for r in stub.requests() if r.at >= begin]
+    (connected,) = [r.at for r in requests if r.kind == "connect"]
+    assert connected - begin > 0.9, "it did not take long"
+    assert len(requests) > 5
+    assert rig.busiest([r.at for r in requests]) <= 5, "a quarter of 20 at first"
