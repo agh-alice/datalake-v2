@@ -71,3 +71,14 @@ jobs:
       # set, not purely the sourcing script's own directory, when multiple
       # files are checked in one invocation).
       - run: shellcheck -x -P hack -P hack/lib hack/*.sh hack/lib/*.sh
+  # Is the pinned ingest image built from the ingest code in main? Only after the
+  # merge, and only a warning: the digest of a new image cannot be known before.
+  ingest-pin:
+    if: github.event_name == 'push'  # pushes here are main's only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # it compares with the commit the image was built from
+      # The script has said why, as a ::warning::.
+      - run: hack/check-ingest-pin.sh || true

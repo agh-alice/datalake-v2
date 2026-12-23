@@ -1,0 +1,130 @@
+"""hack/check-ingest-pin.sh: is the pinned ingest image built from the code of HEAD?
+On a repository of the test's own, with a stand-in for curl as the registry.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import _render as r
+
+PINNED, PLATFORM, CONFIG = ("sha256:" + c * 64 for c in "abc")
+IMAGE_INPUTS = ("ingest/src/alice_ingest/pipeline.py", "ingest/Dockerfile", "ingest/pyproject.toml", "ingest/requirements.lock")
+
+CURL = r"""#!/bin/bash
+# Stand-in for curl: the registry, from files in $STUB. The URL is the last argument.
+url="${!#}"
+echo "$url" >> "$STUB/calls"
+[ -e "$STUB/down" ] && { echo "curl: (22) The requested URL returned error: 503" >&2; exit 22; }
+case "$url" in
+  https://ghcr.io/token?*) echo '{"token": "t"}' ;;
+  *) cat "$STUB/${url##*/}" ;;
+esac
+"""
+
+
+class Pin(unittest.TestCase):
+    def setUp(self):
+        self.tree = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tree)
+        self.write("hack/check-ingest-pin.sh", (r.REPO_ROOT / "hack" / "check-ingest-pin.sh").read_text())
+        self.write("envs/prod/orchestration/values.yaml", f'images:\n  ingest: "ghcr.io/org/ingest@{PINNED}"\n')
+        for path in IMAGE_INPUTS:
+            self.write(path, "as built\n")
+        self.write(".gitignore", "stub/\n")  # the stand-in is not part of the repository
+        self.git("init", "-q")
+        self.built = self.commit()
+        self.stub = self.tree / "stub"
+        self.write("stub/curl", CURL)
+        (self.stub / "curl").chmod(0o755)
+        # As the build pushes it: an index, with the provenance beside the image.
+        self.answer(PINNED, {"manifests": [
+            {"digest": PLATFORM, "platform": {"os": "linux", "architecture": "amd64"}},
+            {"digest": "sha256:" + "d" * 64, "platform": {"os": "unknown", "architecture": "unknown"}},
+        ]})
+        self.answer(PLATFORM, {"config": {"digest": CONFIG}})
+        self.labelled(self.built)
+
+    def write(self, path, text):
+        (self.tree / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.tree / path).write_text(text)
+
+    def git(self, *args):
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+        who = ("-c", "user.name=test", "-c", "user.email=test@example.org")
+        return subprocess.run(["git", *who, *args], cwd=self.tree, env=env, capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
+        return self.git("rev-parse", "HEAD")
+
+    def answer(self, digest, document):
+        self.write(f"stub/{digest}", json.dumps(document))
+
+    def labelled(self, revision):
+        labels = {"org.opencontainers.image.revision": revision} if revision else None
+        self.answer(CONFIG, {"config": {"Labels": labels}})
+
+    def check(self, **env):
+        base = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}  # set in CI
+        run = subprocess.run(
+            ["bash", "hack/check-ingest-pin.sh"], cwd=self.tree, capture_output=True, text=True,
+            env={**base, "PATH": f"{self.stub}:{os.environ['PATH']}", "STUB": str(self.stub), **env},
+        )
+        return run.returncode, run.stdout
+
+    def test_the_same_code(self):
+        # What is not in the image may differ: the tests, and the rest of the repository.
+        self.write("ingest/tests/test_new.py", "new\n")
+        self.write("envs/other.yaml", "new\n")
+        self.commit()
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"has the ingest code of HEAD (built from {self.built[:7]})", out)
+
+    def test_a_change_of_anything_in_the_image_is_said(self):
+        for path in IMAGE_INPUTS:
+            with self.subTest(path):
+                self.write(path, "changed\n")
+                self.commit()
+                code, out = self.check()
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"since then this changed: {path} --", out)
+                self.write(path, "as built\n")
+                self.commit()
+
+    def test_an_image_without_the_label_is_a_warning_only(self):
+        self.labelled(None)
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("not checked", out)
+
+    def test_what_cannot_be_told_is_not_called_current(self):
+        self.labelled("0" * 40)
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("this clone does not have", out)
+        (self.stub / "down").touch()
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("cannot read", out)
+
+    def test_on_github_it_is_a_warning_of_the_run(self):
+        self.labelled(None)
+        self.assertTrue(self.check(GITHUB_ACTIONS="true")[1].startswith("::warning::"))
+        self.assertTrue(self.check()[1].startswith("check-ingest-pin:"))
+
+    def test_the_build_sets_the_label_that_is_read(self):
+        workflow = (r.REPO_ROOT / ".github" / "workflows" / "ingest-image.yaml").read_text()
+        self.assertIn("labels: org.opencontainers.image.revision=${{ github.sha }}", workflow)
+
+
+if __name__ == "__main__":
+    unittest.main()
