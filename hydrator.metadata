@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "b64e418768d27620bd8168df491b671e4e2c8acd",
+  "drySha": "a4d35446a70aec5924a5ce6baea5c26b1a7f124f",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T05:53:59Z",
-  "subject": "Merge: the landing database on PostgreSQL 16.16 (PR #32)",
-  "body": "chore: the landing database on PostgreSQL 16.16\n"
+  "date": "2026-12-23T13:48:41Z",
+  "subject": "Merge: less change log on landing, 4 CPUs for the collector (PR #36)",
+  "body": "perf: less change log on landing, 4 CPUs for the collector\n"
 }

@@ -334,7 +334,7 @@ spec:
               cpu: "14"
               memory: 26Gi
             requests:
-              cpu: "10"
+              cpu: "4"
               memory: 20Gi
           volumeMounts:
             - mountPath: /root/certs
