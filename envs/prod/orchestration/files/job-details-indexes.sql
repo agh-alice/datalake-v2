@@ -3,9 +3,11 @@
 -- every look reads the whole table. CONCURRENTLY: the collector goes on writing.
 --
 -- None of them mentions last_update, on purpose: the collector changes it ~530 times a second, and an
--- index on it would make each change several times as expensive (no HOT updates). Everything the fetcher
--- changes is in one of them, so its updates are never HOT, and the probe that watches the collector can
--- tell the two apart (templates/mlclient.yaml). collector/tests check both.
+-- index on it would make each change several times as expensive (no HOT updates). collector/tests check it.
+
+-- CloudNativePG reads its metrics as a member of pg_monitor, which may not read tables. One of them counts
+-- the jobs the collector has heard of (landing-metrics.yaml in the storage chart).
+GRANT SELECT ON job_info TO pg_monitor;
 
 -- An index whose creation was interrupted stays behind, broken.
 SELECT format('DROP INDEX CONCURRENTLY %I', c.relname)

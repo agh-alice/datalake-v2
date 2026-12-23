@@ -40,10 +40,6 @@ def test_rows_are_what_the_collector_writes(image, key, server, landing, tmp_pat
     asked_so_far = len(stub.requests())
     time.sleep(3)  # 15 minutes in fast motion
     fetcher.kill()
-    # The probe that watches the collector goes by its HOT updates (mlclient.yaml): the fetcher must not make any.
-    landing.execute("SELECT pg_stat_force_next_flush()")
-    ((updates, hot),) = landing.rows("SELECT n_tup_upd, n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'job_info'")
-    assert updates > 3 * 1980 and hot == 0
     ours = rig.rows(landing)
     collectors = rig.collectors_own_rows(image, key, server, jobs, tmp_path)
 

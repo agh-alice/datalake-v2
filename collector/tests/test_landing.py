@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import rig
 
 LOOKS = (rig.REPO / "collector/src/Fetcher.java").read_text()
@@ -41,3 +43,29 @@ def test_index_script_can_run_again_and_replaces_a_broken_index(server, landing)
     rig.psql(landing, rig.INDEXES)
     ((new_oid, valid),) = landing.rows(with_oid)
     assert valid and new_oid != oid
+
+
+def test_the_collectors_sign_of_life(server, landing):
+    """The probe in mlclient.yaml and the metric for LandingWritesStalled. HOT updates were neither: while anybody holds a
+    snapshot, as the nightly does, there are hardly any (98% before, 4% after a minute, on the real table)."""
+    probe = re.search(r'"(select exists \(select from job_info .*?)"', (rig.REPO / "envs/prod/orchestration/templates/mlclient.yaml").read_text())[1]
+    count = re.search(r"query: (SELECT count.*)", (rig.REPO / "envs/prod/storage/templates/landing-metrics.yaml").read_text())[1]
+    admin = server.connect(landing.name, "postgres")
+    exporter = admin.cursor()
+    exporter.execute("CREATE ROLE exporter IN ROLE pg_monitor; SET ROLE exporter")
+
+    def signs():
+        exporter.execute(count)
+        return landing.rows(probe)[0][0], exporter.fetchone()[0]
+
+    landing.execute("INSERT INTO job_info (job_id, site, last_update) SELECT generate_series(1, 1000), 'x', now() - interval '2 min'")
+    nightly = server.connect(landing.name, "postgres")
+    nightly.autocommit = False
+    nightly.cursor().execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM job_info")
+    landing.execute("UPDATE job_info SET jdl_set = true, trace_set = true, status = 'DONE'")  # the fetcher
+    assert signs() == (False, 0)
+    # the collector, with the oldest job number there is
+    landing.execute("INSERT INTO job_info (job_id, site) VALUES (1, 'x') ON CONFLICT (job_id) DO UPDATE SET last_update = now()")
+    assert signs() == (True, 1)
+    nightly.close()
+    admin.close()

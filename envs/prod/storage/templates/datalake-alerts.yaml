@@ -137,9 +137,10 @@ spec:
         {{- $sel := printf "{namespace=\"datalake-storage\", job=\"datalake-storage/%s\", datname=\"mon_data\"}" .Values.landingDb.name }}
         - alert: LandingWritesStalled
           {{- if .Values.fetcher.enabled }}
-          # The job details fetcher writes, too, but only the collector makes HOT updates of job_info.
-          {{- $hot := printf "cnpg_landing_tables_n_tup_hot_upd{namespace=\"datalake-storage\", job=\"datalake-storage/%s\", relname=\"job_info\"}" .Values.landingDb.name }}
-          expr: sum by (namespace, job) (rate({{ $hot }}[10m])) < 50 or absent({{ $hot }})
+          # The job details fetcher writes, too, so this counts what only the collector does. Of 750,000 jobs it heard
+          # of 42,000 within a minute (2026-12-23). The threshold is the same: 50 a second.
+          {{- $heard := printf "cnpg_landing_collector_jobs_heard_of{namespace=\"datalake-storage\", job=\"datalake-storage/%s\"}" .Values.landingDb.name }}
+          expr: max by (namespace, job) ({{ $heard }}) < 3000 or absent({{ $heard }})
           {{- else }}
           expr: sum by (namespace, job) (rate(cnpg_pg_stat_database_tup_inserted{{ $sel }}[10m]) + rate(cnpg_pg_stat_database_tup_updated{{ $sel }}[10m])) < 50 or absent(cnpg_pg_stat_database_tup_updated{{ $sel }})
           {{- end }}

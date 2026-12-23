@@ -18,7 +18,7 @@ data:
       primary: true
       target_databases: [mon_data]
       query: |
-        SELECT current_database() AS datname, relname, n_tup_ins, n_tup_upd, {{ if .Values.fetcher.enabled }}n_tup_hot_upd, {{ end }}n_tup_del,
+        SELECT current_database() AS datname, relname, n_tup_ins, n_tup_upd, n_tup_del,
                n_live_tup, n_dead_tup, pg_total_relation_size(relid) AS total_bytes
         FROM pg_stat_user_tables WHERE schemaname = 'public'
       metrics:
@@ -26,10 +26,18 @@ data:
         - relname: {usage: LABEL, description: Table}
         - n_tup_ins: {usage: COUNTER, description: Rows inserted}
         - n_tup_upd: {usage: COUNTER, description: Rows updated}
-        {{- if .Values.fetcher.enabled }}
-        - n_tup_hot_upd: {usage: COUNTER, description: "Rows updated without touching an index: in job_info only by the collector"}
-        {{- end }}
         - n_tup_del: {usage: COUNTER, description: Rows deleted}
         - n_live_tup: {usage: GAUGE, description: Estimated live rows}
         - n_dead_tup: {usage: GAUGE, description: Estimated dead rows}
         - total_bytes: {usage: GAUGE, description: Size with indexes and TOAST}
+    {{- if .Values.fetcher.enabled }}
+    # The job details fetcher writes to job_info, too, but last_update only the collector. Reads the whole
+    # table, in 0.1 s (750,000 rows, 2026-12-23). files/job-details-indexes.sql in the orchestration chart
+    # allows it to.
+    landing_collector:
+      primary: true
+      target_databases: [mon_data]
+      query: SELECT count(*) AS jobs_heard_of FROM job_info WHERE last_update > now() - interval '1 minute'
+      metrics:
+        - jobs_heard_of: {usage: GAUGE, description: Jobs the collector has had a report of in the last minute}
+    {{- end }}

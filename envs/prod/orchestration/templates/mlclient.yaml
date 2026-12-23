@@ -65,18 +65,21 @@ metadata:
 data:
   watch.sh: |
     # See the container `watch` in the Deployment mlclient.
-    {{- if not .Values.mlclient.detailLoops }}
-    # Only the collector adds rows and makes HOT updates (~500 a second). Those of the job
-    # details fetcher are never HOT: files/job-details-indexes.sql. New rows alone would be too
-    # few: 0.5 a second in quiet minutes (2026-12-23).
-    {{- end }}
     export PGCONNECT_TIMEOUT=5 PGOPTIONS='-c statement_timeout=5s'
     trap 'exit 0' TERM
+    {{- if .Values.mlclient.detailLoops }}
     last=
     while true; do
-      now=$(psql -XAtc "select n_tup_ins + {{ if .Values.mlclient.detailLoops }}n_tup_upd{{ else }}n_tup_hot_upd{{ end }} from pg_stat_user_tables where relname = 'job_info'" 2>/dev/null)
+      now=$(psql -XAtc "select n_tup_ins + n_tup_upd from pg_stat_user_tables where relname = 'job_info'" 2>/dev/null)
       if [ -z "$now" ] || [ "$now" != "$last" ]; then touch /watch/rows-arriving; fi
       last=$now
+    {{- else }}
+    # The job details fetcher writes to job_info, too, but last_update only the collector. No index, and none
+    # needed: a job that has just reported is found after some 10 ms; only when there is none, all of
+    # the table is read, in 0.2 to 0.4 s (750,000 rows, 2026-12-23).
+    while true; do
+      if [ "$(psql -XAtc "select exists (select from job_info where last_update > now() - interval '10 s')" 2>/dev/null)" != f ]; then touch /watch/rows-arriving; fi
+    {{- end }}
       sleep 10 & wait $!
     done
 ---
