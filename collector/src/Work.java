@@ -297,7 +297,7 @@ final class Work {
      * happens when CERN answers everything but questions about the status, any useful answer counts here.
      *
      * @param question the jobs that were asked about together
-     * @param oneOfThem whether one of them may be the reason
+     * @param oneOfThem whether one of them may be the reason; false: CERN has answered, but without any of them
      * @return the number of jobs given up
      */
     synchronized int inVain(Collection<Job> question, boolean oneOfThem) {
@@ -315,7 +315,7 @@ final class Work {
             if (failedTogether > IN_PARTS) job.part = BATCH; // cutting up has not helped, so no small questions either
             boolean onlyStatus = job.next == Kind.STATUS && job.wantsTrace;
             long now = onlyStatus ? ofAnyKind : useful.getOrDefault(job.next, 0L);
-            boolean counts = now > job.usefulThen;
+            boolean counts = now > job.usefulThen || onlyStatus && !oneOfThem; // the latter: CERN did answer
             if (counts) job.tries++;
             job.usefulThen = now;
             job.due = System.nanoTime() + Time.nanos(counts ? Math.min(3600, 10 * Math.pow(8, job.tries - 1)) : 80);

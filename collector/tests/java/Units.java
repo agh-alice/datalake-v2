@@ -459,6 +459,9 @@ final class Units {
             work.inVain(List.of(job), true);
         }
         check(job.next == Kind.TRACE, "goes on to its trace after five tries");
+        Work.Job other = both.get(1);
+        for (int i = 0; i < 5; i++) work.inVain(List.of(other), false); // CERN answers, but does not list it, and there is nothing else to do
+        check(other.next == Kind.TRACE, "that counts without any other answer");
     }
 
     /** What the metrics say: whose turn has come, who is not due, and how long the first question has been overdue. */
