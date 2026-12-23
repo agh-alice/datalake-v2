@@ -272,7 +272,7 @@ backups:
     directory: catalog-b-2
     closed:
       - {directory: catalog, until: "2026-12-23T02:25Z", why: "rehearsal: a lost catalog, brought back with a larger volume"}
-      - {directory: catalog-b, until: "2026-12-23 17:24 UTC", why: "ends before Lakekeeper 0.15 changes the schema: the way back to 0.12.2"}
+      - {directory: catalog-b, until: "2026-12-23T17:24Z", why: "ends before Lakekeeper 0.15 changes the schema: the way back to 0.12.2"}
     restoreFrom: catalog
     schedule: "0 15 0 * * *"
     # Small, and the only record of which files make up the lake's tables. Dropped
