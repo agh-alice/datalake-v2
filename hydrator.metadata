@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "2b1c871d706e1452419d38f8d6974795f6fe1a3d",
+  "drySha": "2d189c96c191e4408ae2a4fc2905f67b49515366",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T15:38:55Z",
-  "subject": "Merge: the job details fetcher at 120 requests a second (PR #41)",
-  "body": "feat: the job details fetcher at 120 requests a second over 8 connections\n"
+  "date": "2026-12-23T16:08:06Z",
+  "subject": "Merge: the catalog database stops after 15 seconds (PR #42)",
+  "body": "fix: the catalog database stops after 15 seconds, not three minutes\n"
 }
