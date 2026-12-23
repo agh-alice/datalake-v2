@@ -120,4 +120,4 @@ namespaces.
 
 The owner decides when V2's data counts. Before that: remove the two commands above that
 destroy it (`RETENTION_DAYS=1`, the reset) from this page, have an alert reach a person,
-restore the control plane once from its snapshot, and give every consumer a key of their own.
+and give every consumer a key of their own.

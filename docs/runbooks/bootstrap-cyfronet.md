@@ -531,10 +531,14 @@ allow us. If the AppProject lists allowed kinds, it must also allow `ObjectStore
 - Rollback: delete the Secret, revert.
 
 **9a. The sidecars** — us, pull request: `backups.enabled: true`, and the pin in
-`hack/tests/test_backups.py`. **This restarts every instance of both databases, one
-after the other, with a switchover each**, and the collector writes to one of them:
-choose a quiet hour. Nothing is archived yet, and `WALArchivingOff` says so from now on.
-If the key is missing, Argo CD stops before it touches the databases.
+`hack/tests/test_backups.py`. **This restarts every instance of both databases, the
+primary last**, and the collector writes to one of them: choose a quiet hour. There is
+no switchover: the primary is stopped and recreated on its volume, and its database is
+away meanwhile (`primaryUpdateMethod` is left at its default, `restart`). On 2026-12-22
+the operator logged `Restarting primary instance without a switchover first` for both;
+`catalog` was healthy again after 3 min 17 s, `landing` after 76 s. Nothing is archived
+yet, and `WALArchivingOff` says so from now on. If the key is missing, Argo CD stops
+before it touches the databases.
 
 - Check: `hack/db-backups.sh status` says `OFF` for both, and every instance has the
   sidecar:
@@ -544,8 +548,8 @@ If the key is missing, Argo CD stops before it touches the databases.
   ```
 - Check that **the collector** came back: `last_update` in `mlclient.md` §6 is seconds
   old. Its driver does not reconnect by itself; it is restarted after a minute without
-  new rows. `catalog` still waits up to three minutes for its clients at a switchover.
-- Argo CD gives a sync up while a database is in a switchover. It tries again, and 9b is
+  new rows. `catalog` waits up to three minutes for its clients before it stops.
+- Argo CD gives a sync up while a database is restarting. It tries again, and 9b is
   a new commit in any case: that is why these are two merges.
 - Rollback: `backups.enabled: false`. That restarts every instance once more.
 
