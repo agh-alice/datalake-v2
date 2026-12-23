@@ -30,15 +30,14 @@ metadata:
     {{- end }}
 spec:
   instances: {{ .Values.lakekeeperDb.instances }}
-  # Digest-pinned per no-mutable-tags convention (Plan-1 final-review N2).
-  # Verified via `docker buildx imagetools inspect
-  # ghcr.io/cloudnative-pg/postgresql:16.6` (Digest: field -- the index-
-  # manifest digest, same multi-arch-index pinning shape as
-  # envs/prod/orchestration/values.yaml's ingest image), cross-checked
-  # against the GHCR registry API directly (`GET /v2/cloudnative-pg/
-  # postgresql/manifests/16.6` with an anonymous pull token ->
-  # `docker-content-digest` response header) -- both agree.
-  imageName: ghcr.io/cloudnative-pg/postgresql:16.6@sha256:53be6d727c7b3cf0df2b147f7ce7cdd31d37fd285314294871a4ccc3837b6872
+  # Digest-pinned per no-mutable-tags convention (Plan-1 final-review N2): the
+  # digest of the multi-arch index, as ghcr.io reports it (2026-12-23).
+  # `standard`: the backups go through the plugin's sidecar, so the image needs no
+  # Barman (`system`, which has it, is deprecated); and it has the en_US.utf8 locale
+  # that the data directories name in postgresql.conf, which `minimal` lacks.
+  # A new Debian release brings a new ICU. This database has unique indexes on an
+  # ICU collation (Lakekeeper's `case_insensitive`): REINDEX them after such a change.
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.16-202612210809-standard-trixie@sha256:d113a4d06ea216c8a52a971f538f73008a94c5ddcc717617c5496b3ea6501264
   storage:
     size: {{ .Values.lakekeeperDb.storageSize }}
     storageClass: {{ .Values.lakekeeperDb.storageClass }}
