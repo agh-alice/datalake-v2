@@ -30,7 +30,7 @@ hack/capacity.py --add-table samples=50,120       # new records: 50 a second, 12
 | full, after the nightly ingest stops | 53 days | 19 days | **3 days** |
 | full, after S3 refuses the backups | **2.2 days** | **0.7 days** | **0.2 days** |
 | `landing`, connections (limit 100) | 73 | **116** | **159** |
-| collectors, as many details as today | 1 | 2 | **3, two fit** |
+| collectors, as many details as today | 1 | 2 | 3 |
 | collectors, details of every job | 2 | **5** | **7** |
 | S3, files in the backup bucket (50,000 recommended) | 31,000 | **74,000** | **123,000** |
 | S3, database backups | 0.3 TB | 0.6 TB | 1.0 TB |
@@ -40,6 +40,10 @@ hack/capacity.py --add-table samples=50,120       # new records: 50 a second, 12
 new jobs, so it works through a queue that grows; at V1's rate that would have been so,
 too, and V1 has details for about four jobs in ten.
 
+Four collectors fit on the two worker nodes. Memory decides: each requests 20 GiB, two to a
+node; by their 4 CPUs there would be room for six. That is room on the nodes only:
+`landing`'s connections (up to 43 a collector) run out first.
+
 Without ingest and retention, `landing` only grows: 1.1 GB a day, full after about 70 days.
 
 ## What gives way first, and the way out
@@ -48,7 +52,7 @@ Without ingest and retention, `landing` only grows: 1.1 GB a day, full after abo
 |---|---|---|
 | `landing` disk | 100Gi per instance, and the volume class cannot grow | `ingest.retentionDays` from 14 to 7 halves it at once; a new cluster with larger volumes (needs OpenStack quota: three times the size) |
 | `landing` connections | a collector opens up to 43 | `landingDb.maxConnections` with the memory limit |
-| collectors | one JAliEn connection each: 6 job descriptions a second | ask CERN; split the sites; request less CPU than 10 (1 to 5 are used); another worker |
+| collectors | one JAliEn connection each: 6 job descriptions a second | ask CERN; split the sites; another worker, or less than 20 GiB requested each (memory runs out first) |
 | files in the backup bucket | the change log is cut into 16 MB files, and deleted ones stay a week | shorter `backups.landing.retention`; a higher limit from Cyfronet |
 | an outage of S3 | PostgreSQL keeps every change it cannot archive | `WALArchivingFailing` fires after 15 minutes; `hack/db-backups.sh stop` (`docs/runbooks/bootstrap-cyfronet.md`, 8.4) |
 | nightly run | 6 hours at most | not modelled yet |
@@ -62,6 +66,7 @@ assumed. The limits come from the charts, so changing a chart changes the answer
   collector's own tables. 24 GB stay reserved for the change log.
 - **Change log:** every job event writes about 600 bytes, although it takes no space in
   the tables. It is 20 to 30 times the new data and decides the size of the backups.
+  Measured before `wal_compression` and the 30 minute checkpoints of 2026-12-23.
 - **Backups:** the retention window plus one week, in which the bucket keeps deleted files.
 - **Lake:** a seventh of the size in PostgreSQL, times 3 for snapshots and small files.
 

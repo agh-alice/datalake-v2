@@ -122,7 +122,7 @@ def report(f: dict, model: dict, limit: dict) -> list[tuple[str, str, str, str]]
                  "raise maxConnections together with the memory limit (hack/tests/test_postgres_sizing.py)"))
     fit = model["limits"]["collectors_that_fit"]
     rows.append((state(f["collectors"] / fit, 1.0), "collectors, as many details as today", f"{f['collectors']:.0f}, {fit} fit; {f['jalien']:.0f} requests/s to CERN",
-                 "ask CERN first; then split the sites, lower the CPU request to what is used, or add a worker"))
+                 "ask CERN first; then split the sites, or add a worker (memory runs out first: 20 GiB requested each)"))
     rows.append((state(f["collectors_for_all"] / fit, 1.0), "collectors, details of every job", f"{f['collectors_for_all']:.0f}, {fit} fit",
                  "the same, and maxConnections: each one opens up to 43"))
     rows.append((state(f["backup_objects"] / model["limits"]["s3_objects_per_bucket"]), "S3, files in the backup bucket",

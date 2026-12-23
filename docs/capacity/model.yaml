@@ -13,7 +13,8 @@ tables:
 # Job events: nearly all are updates of a row that exists. They cost no space in
 # the tables, but every one is written to the change log (WAL).
 events_per_s: {now: 680, v1: 550}
-wal_bytes_per_event: 600       # 265 to 415 KB/s measured in one evening; this is the upper end. Repeat after a full day
+wal_bytes_per_event: 600       # 265 to 415 KB/s measured in one evening; this is the upper end. Measured before
+                               # wal_compression and the 30 minute checkpoints (2026-12-23): measure again
 wal_bytes_per_new_byte: 1.5    # ASSUMED: a new row is logged with its index entries
 
 # The collector's own MonALISA tables: rotated every few hours, so a constant size.
@@ -21,7 +22,7 @@ monalisa_gb: {now: 1.5, v1: 1.5}  # `v1` assumed equal; not measured there
 
 lake_bytes_per_db_byte: 0.135  # 166,019 real jobs: 260 MB in PostgreSQL, 35 MB as Parquet
 lake_overhead: 3               # ASSUMED: old snapshots, small files, metadata
-gzip_ratio: 0.33               # six WAL files; ASSUMED to hold for base backups too
+gzip_ratio: 0.33               # six WAL files, before wal_compression; ASSUMED to hold for base backups too
 table_bloat: 1.3               # ASSUMED: space of deleted rows not reused yet
 
 collector:                     # one MLClient
@@ -33,4 +34,6 @@ collector:                     # one MLClient
 limits:                        # not in our charts
   s3_gb: 2000
   s3_objects_per_bucket: 50000 # recommended by Cyfronet's guide; can be raised on request
-  collectors_that_fit: 2       # 10 CPUs requested each, two worker nodes with 16
+  collectors_that_fit: 4       # requested each: 4 CPUs, 20 GiB. Two worker nodes with 16 CPUs, 54.8 GiB; beside
+                               # them up to 0.5 CPU, 2.4 GiB a node and the nightly (1 CPU, 2 GiB).
+                               # By CPU 3 fit a node, by memory 2: memory decides
