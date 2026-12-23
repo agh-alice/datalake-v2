@@ -110,7 +110,7 @@ because it deletes for good.
 
 ## Snapshot retention vs migration (Plan 4)
 
-The weekly `ingest-maintenance` CronWorkflow (`0 4 * * 0`,
+The weekly `ingest-maintenance` CronWorkflow (`0 12 * * 0`,
 `ingest/src/alice_ingest/maintenance.py`) expires Iceberg snapshots older
 than **7 days** on both its pyiceberg pass (`MAINTENANCE_OLDER_THAN_DAYS`,
 default `7`) and its Trino physical pass (`TRINO_MAINTENANCE_RETENTION_

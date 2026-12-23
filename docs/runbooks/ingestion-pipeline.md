@@ -24,7 +24,7 @@ flowchart LR
     subgraph argo-workflows [datalake-orchestration namespace]
         CW1[CronWorkflow\ningest-nightly\n02:00 daily]
         CW2[CronWorkflow\ningest-sitesonar\n03:00 daily]
-        CW3[CronWorkflow\ningest-maintenance\n04:00 Sunday]
+        CW3[CronWorkflow\ningest-maintenance\n12:00 Sunday]
         RN["run-nightly\n(job_info, trace, mon_jdls)"]
         RS[run-sitesonar]
         RR[run-retention]
@@ -222,7 +222,8 @@ Commands:
 The scheduled `CronWorkflow`s (`envs/prod/orchestration/templates/ingest-cronworkflows.yaml`)
 run `run-nightly`/`run-sitesonar`/`run-maintenance` on
 `.Values.ingest.schedules.{nightly,sitesonar,maintenance}` (kind/default:
-`02:00`, `03:00`, Sunday `04:00`). `ingest-nightly` is a 4-step DAG:
+`02:00`, `03:00`, Sunday `12:00`: maintenance gives way to a running nightly, silently, and
+waits another week). `ingest-nightly` is a 4-step DAG:
 `run-nightly` -> `run-retention` -> `check-freshness` -> `apply-views`, each gated on the
 previous step's success (hard dependencies, not a race).
 `ingest-maintenance` is a 2-step DAG: `run-maintenance` (pyiceberg) ->
@@ -493,13 +494,18 @@ about 20 small reads and HEAD requests, and five calls to Lakekeeper.
 
 - With the night's rows, in a straight line: everything in the table above.
 - With the 14 days in PostgreSQL: two or three passes over each table to find the
-  changed rows, 5 to 15 s per 10 million rows.
+  changed rows, 5 to 15 s per 10 million rows. And the first slice of JDLs: it has no
+  lower bound and walks through all JDLs and jobs, 2 to 5 minutes with 3.8 million JDLs
+  and 48 million jobs in PostgreSQL (2026-12-23).
 - With the size of the lake: next to nothing for rows that are new. A slice that
   replaces rows opens the list of all files, 2.5 ms per file of the table: one
   second more per JDL slice after two years at today's rate.
-- Memory: with the slice, not the night, and with the fullest partition of JDLs: at
-  most 2.9 GB for the nightly and 1.8 GB for retention, if every job had a JDL of
-  3.75 KB. It doubles if JDLs become twice as long.
+- Memory: with the slice, and with the fullest partition of JDLs. Partitions that Trino
+  has compacted need more than the 2.9 GB measured on the ingest's own files. Measured
+  2026-12-23 with 500,000 JDLs of 3.9 KB in each: 3.7 GiB for a slice that replaces rows in
+  one of them, 5.9 for one spread over seven, 5.0 in a whole nightly, 2.1 for retention.
+  The last slice has no upper bound: everything that arrives during the night is in it.
+  It doubles if JDLs become twice as long.
 
 **Objects in the bucket** (Cyfronet recommends at most 50,000). After the weekly
 maintenance there is one file per partition:
