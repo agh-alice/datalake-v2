@@ -5,8 +5,9 @@
 #   hack/try-ingest.sh run-nightly              any command of alice-ingest, with its options
 #   hack/try-ingest.sh -e RETENTION_DAYS=1 run-retention
 #
-# How: a pod with the pinned ingest image, the settings and keys of the nightly
-# (Secret ingest-env), and ingest/src of this checkout laid over the image's copy.
+# How: a pod with the pinned ingest image, the nightly's settings as this checkout
+# has them (values.yaml, `ingest.settings`), its keys (Secret ingest-env), and
+# ingest/src of this checkout laid over the image's copy.
 # The libraries are the image's: after a change of ingest/requirements.lock, build
 # an image instead (CI does on a merge; its digest goes into images.ingest).
 #
@@ -41,6 +42,10 @@ unseen="$(yq -r .ingest.allowUnseenFields envs/prod/orchestration/values.yaml)"
 [ "$unseen" = true ] || unseen=""
 memory="$(yq -r .ingest.resources.nightly.limits.memory envs/prod/orchestration/values.yaml)"
 disk="$(yq -r '.ingest.resources.nightly.limits["ephemeral-storage"]' envs/prod/orchestration/values.yaml)"
+settings=""
+for key in $(yq -r '.ingest.settings | keys | .[]' envs/prod/orchestration/values.yaml); do
+  settings+="        - {name: $key, value: \"$(yq -r ".ingest.settings.$key" envs/prod/orchestration/values.yaml)\"}"$'\n'
+done
 # A ConfigMap takes the files of one directory and says nothing about the rest.
 [ -z "$(find ingest/src/alice_ingest -mindepth 1 -type d ! -name __pycache__)" ] ||
   { echo "FAIL: ingest/src/alice_ingest has subdirectories now, which this script would leave out" >&2; exit 1; }
@@ -75,7 +80,7 @@ spec:
       command: $1
       envFrom: [{secretRef: {name: ingest-env}}]
       env:
-        - {name: PYTHONPATH, value: /checkout}
+$settings        - {name: PYTHONPATH, value: /checkout}
         # As in templates/ingest-cronworkflows.yaml.
         - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
         - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
