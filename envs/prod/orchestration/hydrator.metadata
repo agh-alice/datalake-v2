@@ -1,6 +1,6 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "a94766ec2e044a47269f88041e02a489663cc130",
+  "drySha": "88a560c33a5dbe9d8ad79d519cb7f676ec13c570",
   "commands": [
     "helm template . --name-template datalake-orchestration --namespace datalake-orchestration --values ./envs/prod/orchestration/values.yaml --include-crds"
   ]

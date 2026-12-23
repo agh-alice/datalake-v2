@@ -786,7 +786,7 @@ spec:
           resources:
             limits:
               ephemeral-storage: 20Gi
-              memory: 8Gi
+              memory: 12Gi
             requests:
               cpu: 1
               ephemeral-storage: 1Gi
@@ -955,7 +955,7 @@ metadata:
 spec:
   concurrencyPolicy: Forbid
   schedules:
-    - 0 4 * * 0
+    - 0 12 * * 0
   workflowSpec:
     activeDeadlineSeconds: 3600
     entrypoint: main

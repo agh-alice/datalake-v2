@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "a94766ec2e044a47269f88041e02a489663cc130",
+  "drySha": "88a560c33a5dbe9d8ad79d519cb7f676ec13c570",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T21:13:13Z",
-  "subject": "Merge: the rest of the final review for the job details fetcher (PR #58)",
-  "body": "fix: the rest of the fetcher's review: tries, the brake, what waits, the runbook\n"
+  "date": "2026-12-23T21:17:55Z",
+  "subject": "Merge: the scaling guide, from a load test at five times V1 and beyond (PR #55)",
+  "body": "docs: the scaling guide, from a load test at five times V1 and beyond\n"
 }
