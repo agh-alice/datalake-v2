@@ -36,12 +36,12 @@ def env_of(container):
 
 
 class Off(unittest.TestCase):
-    def test_production_has_it_off_with_limits_of_zero(self):
-        # Whoever switches it on changes this test in the same commit.
+    def test_production_is_at_stage_2(self):
+        # Whoever goes to another stage changes this test in the same commit.
         values = r.values_of("orchestration", ["values.yaml"])
         self.assertEqual({k: values["fetcher"][k] for k in ("enabled", "maxRequestsPerSecond", "maxConnections")},
-                         {"enabled": False, "maxRequestsPerSecond": 0, "maxConnections": 0})
-        self.assertIs(values["mlclient"]["detailLoops"], True)
+                         {"enabled": True, "maxRequestsPerSecond": 15, "maxConnections": 1})
+        self.assertIs(values["mlclient"]["detailLoops"], False)
 
     def test_off_nothing_of_it_is_rendered(self):
         for env, files in r.ENVIRONMENTS.items():
