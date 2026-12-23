@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 
 /** Tests of single classes. test_units.py runs each method by its name, in a program of its own. */
 final class Units {
@@ -161,6 +162,11 @@ final class Units {
         return rows;
     }
 
+    private static void found(Work work, Work.Missing missing, long began, List<long[]> rows) {
+        for (long[] row : rows) work.found(missing, began, row[0], (int) row[1]);
+        work.foundAll(missing, began);
+    }
+
     private static List<Long> drain(Work work) throws Exception {
         List<Long> order = new ArrayList<>();
         for (List<Work.Job> q; (q = work.next()) != null;) for (Work.Job j : q) order.add(j.id);
@@ -177,12 +183,12 @@ final class Units {
         Work.Missing jdl = new Work.Missing(Kind.JDL, false, 0);
         Work.Missing trace = new Work.Missing(Kind.STATUS, true, 900 * 60);
         Work work = new Work(jdl, trace);
-        work.found(jdl, System.nanoTime(), rows(10, 30, 20));
+        found(work, jdl, System.nanoTime(), rows(10, 30, 20));
         work.lineUp();
-        work.found(jdl, System.nanoTime(), rows(10, 30, 20, 5, 25)); // 5 and 25 are new
+        found(work, jdl, System.nanoTime(), rows(10, 30, 20, 5, 25)); // 5 and 25 are new
         List<long[]> ended = rows(4, 7);
         ended.add(new long[] {40, 80_000});
-        work.found(trace, System.nanoTime(), ended);
+        found(work, trace, System.nanoTime(), ended);
         work.lineUp();
         List<Work.Job> statuses = work.next();
         check(statuses.size() == 3, "the statuses are asked for together", statuses.size());
@@ -193,20 +199,94 @@ final class Units {
         check(drain(work).isEmpty(), "what is being asked is not asked again");
     }
 
+    static void ofManyTheFirstStandInLineAndInOrder(Path dir) throws Exception {
+        Work.Missing jdl = new Work.Missing(Kind.JDL, false, 0);
+        Work.Missing trace = new Work.Missing(Kind.STATUS, true, 900 * 60);
+        Work work = new Work(jdl, trace);
+        List<long[]> jobs = new ArrayList<>();
+        for (long i = 0; i < 100_000; i++) jobs.add(new long[] {3_500_000_000L + i * 7919 % 100_003, i % 3 == 0 ? 400 : 80_000});
+        found(work, trace, System.nanoTime(), jobs); // a third fresh, the others backlog
+        found(work, jdl, System.nanoTime(), jobs.subList(0, 90_000)); // all backlog
+        found(work, jdl, System.nanoTime(), jobs); // and 10,000 new ones
+        List<Long> ended = new ArrayList<>();
+        work.lineUp();
+        for (int i = 0; i < 4; i++) {
+            Thread.sleep(300); // it asks about the status now and then
+            for (Work.Job job : work.next()) {
+                ended.add(job.id);
+                work.status(job, true, true);
+            }
+        }
+        List<Long> fresh = new ArrayList<>();
+        for (long[] job : jobs) if (job[1] == 400) fresh.add(job[0]);
+        fresh.sort(Collections.reverseOrder());
+        check(ended.equals(fresh.subList(0, 2000)), "the newest of those that have just ended, first");
+        List<Long> added = new ArrayList<>();
+        for (long[] job : jobs.subList(90_000, 100_000)) added.add(job[0]);
+        added.sort(Collections.reverseOrder());
+        List<Long> old = new ArrayList<>();
+        for (long[] job : jobs.subList(0, 90_000)) old.add(job[0]);
+        old.sort(Collections.reverseOrder());
+        List<Long> expected = new ArrayList<>(ended);
+        expected.addAll(added);
+        expected.addAll(old);
+        work.lineUp();
+        List<Long> order = new ArrayList<>();
+        for (List<Work.Job> q; order.size() < 20_000 && (q = work.next()) != null;) if (q.size() == 1) order.add(q.get(0).id);
+        check(order.equals(expected.subList(0, 20_000)), "traces, new ones, the rest; each the newest first");
+    }
+
+    /** New lines are made without a pause, while eight threads take jobs from the old ones and finish them. */
+    static void whileALineIsMadeNothingIsLostOrAskedTwice(Path dir) throws Exception {
+        int n = 100_000;
+        Work.Missing jdl = new Work.Missing(Kind.JDL, false, 0);
+        Work work = new Work(jdl);
+        List<long[]> jobs = new ArrayList<>();
+        for (long i = 0; i < n; i++) jobs.add(new long[] {i, 0});
+        AtomicIntegerArray asked = new AtomicIntegerArray(n);
+        AtomicInteger written = new AtomicInteger();
+        for (int i = 0; i < 8; i++) {
+            Thread t = new Thread(() -> {
+                try {
+                    for (;;) {
+                        List<Work.Job> q = work.next();
+                        if (q == null) continue;
+                        int times = asked.incrementAndGet((int) q.get(0).id);
+                        if (times % 2 == 1 && q.get(0).id % 5 == 0) { // every fifth is not written the first time
+                            work.dropped(q);
+                        } else {
+                            work.written(q.get(0));
+                            written.incrementAndGet();
+                        }
+                    }
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            t.setDaemon(true);
+            t.start();
+        }
+        found(work, jdl, System.nanoTime(), jobs);
+        for (long end = System.nanoTime() + 40_000_000_000L; written.get() < n && System.nanoTime() < end;) work.lineUp();
+        Thread.sleep(200);
+        check(written.get() == n, "lost, or written twice", written.get());
+        for (int i = 0; i < n; i++) check(asked.get(i) == (i % 5 == 0 ? 2 : 1), "job, asked how often", i, asked.get(i));
+    }
+
     static void theDatabaseDecidesWhatIsMissing(Path dir) throws Exception {
         Work.Missing jdl = new Work.Missing(Kind.JDL, false, 0);
         Work work = new Work(jdl);
         long before = System.nanoTime();
-        work.found(jdl, before, rows(1));
+        found(work, jdl, before, rows(1));
         work.lineUp();
         work.written(one(work));
-        work.found(jdl, before, rows(1)); // a look that began before the row was written
+        found(work, jdl, before, rows(1)); // a look that began before the row was written
         work.lineUp();
         check(work.next() == null, "asked twice");
-        work.found(jdl, System.nanoTime(), rows(1)); // still missing afterwards: lost in a failover
+        found(work, jdl, System.nanoTime(), rows(1)); // still missing afterwards: lost in a failover
         work.lineUp();
         check(one(work).id == 1, "not asked again");
-        work.found(jdl, System.nanoTime(), rows());
+        found(work, jdl, System.nanoTime(), rows());
         work.lineUp();
         check(work.summary().isEmpty() && work.next() == null, "forgotten once it is not missing any more");
     }
@@ -214,12 +294,12 @@ final class Units {
     static void whatIsNotWrittenIsAskedAgain(Path dir) throws Exception {
         Work.Missing jdl = new Work.Missing(Kind.JDL, false, 0);
         Work work = new Work(jdl);
-        work.found(jdl, System.nanoTime(), rows(1, 2));
+        found(work, jdl, System.nanoTime(), rows(1, 2));
         work.lineUp();
         List<Work.Job> asked = List.of(one(work), one(work));
         work.written(asked.get(0)); // then the lease ends
         check(work.dropped(asked) == 1, "only the other one");
-        work.found(jdl, System.nanoTime(), rows(1));
+        found(work, jdl, System.nanoTime(), rows(1));
         work.lineUp();
         check(one(work).id == asked.get(1).id && work.next() == null, "the other one, once");
     }
@@ -227,7 +307,7 @@ final class Units {
     static void anOutageDoesNotUseUpTries(Path dir) throws Exception {
         Work.Missing jdl = new Work.Missing(Kind.JDL, false, 0);
         Work work = new Work(jdl);
-        work.found(jdl, System.nanoTime(), rows(1));
+        found(work, jdl, System.nanoTime(), rows(1));
         for (int i = 0; i < 9; i++) { // nobody gets an answer
             work.lineUp();
             Work.Job job = one(work);
@@ -235,7 +315,7 @@ final class Units {
             job.due = System.nanoTime();
         }
         for (int i = 1; i <= Work.TRIES; i++) { // now others do
-            work.found(jdl, System.nanoTime(), rows(1, 2));
+            found(work, jdl, System.nanoTime(), rows(1, 2));
             work.lineUp();
             Work.Job other = one(work);
             Work.Job job = one(work);
@@ -244,7 +324,7 @@ final class Units {
             check(work.inVain(List.of(job)) == (i == Work.TRIES ? 1 : 0), "given up at the fifth try, not at", i);
             job.due = System.nanoTime();
         }
-        work.found(jdl, System.nanoTime(), rows(1));
+        found(work, jdl, System.nanoTime(), rows(1));
         work.lineUp();
         check(work.next() == null, "asked again after giving up");
     }
@@ -255,7 +335,7 @@ final class Units {
         Work work = new Work(trace);
         List<long[]> jobs = new ArrayList<>();
         for (long i = 1; i <= 20_000; i++) jobs.add(new long[] {i, 40_000});
-        work.found(trace, System.nanoTime(), jobs);
+        found(work, trace, System.nanoTime(), jobs);
         work.lineUp();
         int questions = 0;
         for (long end = System.nanoTime() + 1_000_000_000L; System.nanoTime() < end;) { // a minute in fast motion
@@ -272,7 +352,7 @@ final class Units {
             Work work = new Work(trace);
             List<long[]> jobs = new ArrayList<>();
             for (long i = 1; i <= n; i++) jobs.add(new long[] {i, 400});
-            work.found(trace, System.nanoTime(), jobs);
+            found(work, trace, System.nanoTime(), jobs);
             int questions = 0;
             int answered = 0;
             for (long end = System.nanoTime() + 500_000_000L; System.nanoTime() < end;) { // 30 seconds in fast motion
@@ -297,7 +377,7 @@ final class Units {
         Work work = new Work(trace);
         List<long[]> jobs = new ArrayList<>();
         for (long i = 1; i <= 20_000; i++) jobs.add(new long[] {i, 400});
-        work.found(trace, System.nanoTime(), jobs);
+        found(work, trace, System.nanoTime(), jobs);
         int questions = 0;
         for (long end = System.nanoTime() + 5_000_000_000L; System.nanoTime() < end;) { // five minutes in fast motion
             work.lineUp();
