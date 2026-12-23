@@ -324,7 +324,7 @@ spec:
                 secretKeyRef:
                   key: password
                   name: landing-mon-user
-          image: ghcr.io/agh-alice/datalake-v2-collector@sha256:64a19e17cced8fb17afcc9901935b15839d5f37f71182daeb24fd84a9442d8e0
+          image: ghcr.io/agh-alice/datalake-v2-collector@sha256:f98eed682b2457155892ad5bc1565eadaa16fce19106b117cc9a5aa07d4bcdda
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
@@ -555,7 +555,7 @@ spec:
                   name: landing-mon-user
             - name: POSTGRES_DB
               value: mon_data
-          image: ghcr.io/agh-alice/datalake-v2-collector@sha256:64a19e17cced8fb17afcc9901935b15839d5f37f71182daeb24fd84a9442d8e0
+          image: ghcr.io/agh-alice/datalake-v2-collector@sha256:f98eed682b2457155892ad5bc1565eadaa16fce19106b117cc9a5aa07d4bcdda
           imagePullPolicy: IfNotPresent
           livenessProbe:
             exec:
