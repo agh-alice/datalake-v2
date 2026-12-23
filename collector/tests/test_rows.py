@@ -39,6 +39,7 @@ def test_rows_are_what_the_collector_writes(image, key, server, landing, tmp_pat
     check_metrics(fetcher.page("metrics"))
     asked_so_far = len(stub.requests())
     time.sleep(3)  # 15 minutes in fast motion
+    assert [p.name for p in (fetcher.state / "traces").iterdir()] == ["compact.sh"], "neither files nor empty directories"
     fetcher.kill()
     ours = rig.rows(landing)
     collectors = rig.collectors_own_rows(image, key, server, jobs, tmp_path)
