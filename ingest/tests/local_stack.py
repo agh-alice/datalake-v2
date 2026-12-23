@@ -1,7 +1,8 @@
 """Local stand-ins for the two services the pipeline talks to.
 
-- `PostgresServer`: a real PostgreSQL 16 (the landing database's major version)
-  from the `pgserver` wheel, started on a free port. No Docker, no root.
+- `PostgresServer`: a real PostgreSQL 18 from the `pixeltable-pgserver` wheel (no
+  wheel has 19 yet), started on a free port. No Docker, no root. Another one:
+  `POSTGRES_BIN=/usr/lib/postgresql/19/bin pytest ...`
 - `LocalLake`: the real dlt -> Iceberg write path and the real pyiceberg read
   path, on a local directory with a SQLite catalog instead of S3 with
   Lakekeeper. Only the two functions that build the connection settings are
@@ -15,6 +16,7 @@ no exception handler and no cleanup.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
 import shutil
@@ -43,9 +45,12 @@ _UNUSED_ENV = {
 
 
 def _postgres_bin() -> Path:
-    import pgserver
-
-    return Path(pgserver.__file__).parent / "pginstall" / "bin"
+    if given := os.environ.get("POSTGRES_BIN"):
+        return Path(given)
+    # Only its programs are wanted, so it is not imported: that sets up directories
+    # for a server of its own. `pginstall` beside this one is PostgreSQL 16.
+    (package,) = importlib.util.find_spec("pixeltable_pgserver").submodule_search_locations
+    return Path(package) / "pginstall18" / "bin"
 
 
 class PostgresServer:

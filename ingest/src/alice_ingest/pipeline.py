@@ -654,7 +654,7 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None, t
     (`mon_jdls_parsed__jdl__packages`, one row per list item) instead of
     landing them as a VALUE column on `mon_jdls_parsed` -- the ML
     consumer's data contract expects Packages as a column. Verified
-    empirically against the pinned dlt 1.28.2 (ingest/tests/test_pipeline.py,
+    empirically against dlt 1.28.2 and 1.34.0 (ingest/tests/test_pipeline.py,
     TestMaxTableNestingSuppressesChildTables): this is a settable PROPERTY
     on `DltResource` (`dlt/extract/resource.py`), NOT an `apply_hints()`
     kwarg -- `apply_hints()` takes no `max_table_nesting` parameter at all

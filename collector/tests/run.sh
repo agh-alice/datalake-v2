@@ -6,7 +6,7 @@
 #   collector/tests/run.sh IMAGE [pytest arguments]
 #
 # IMAGE is a local image built from collector/Dockerfile, or a directory with an
-# unpacked one. Needs the packages of ingest/requirements-dev.lock (PostgreSQL 16 comes
+# unpacked one. Needs the packages of ingest/requirements-dev.lock (PostgreSQL comes
 # with them) and openssl.
 set -euo pipefail
 image=${1:?usage: collector/tests/run.sh IMAGE [pytest arguments]}

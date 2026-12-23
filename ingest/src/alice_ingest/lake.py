@@ -249,18 +249,30 @@ def _write_files(table, part, rows, commit: uuid.UUID, numbers) -> list:
 
 
 def _snapshot(transaction, io, replaces: bool):
-    """pyiceberg's own snapshot producers, except that it has none that both
-    replaces files and joins the lists of files (manifests): without that, every
-    commit adds two or three for the next one to open, for ever."""
+    """pyiceberg's own snapshot producers, with two differences:
+
+    - It has none that both replaces files and joins the lists of files (manifests):
+      without that, every commit adds two or three for the next one to open, for ever.
+    - A commit that comes second fails. Since 0.12 pyiceberg would make it again on top
+      of the other one, without looking for conflicts, because these are appends to it.
+      But which files go, and that a job is new, was read from the table as it was
+      before: two runs with the same new job would both insert it."""
+    from pyiceberg.exceptions import CommitFailedException
     from pyiceberg.table.snapshots import Operation
     from pyiceberg.table.update.snapshot import _MergeAppendFiles, _OverwriteFiles
 
-    if not replaces:
-        return transaction.update_snapshot().merge_append()
+    class Once:
+        def _refresh_for_retry(self):
+            raise CommitFailedException("somebody else has changed the table since it was read")
 
-    class ReplaceFiles(_OverwriteFiles, _MergeAppendFiles):
+    class AppendFiles(Once, _MergeAppendFiles):
+        pass
+
+    class ReplaceFiles(Once, _OverwriteFiles, _MergeAppendFiles):
         def _existing_manifests(self):
             # A list that says only which files an earlier commit removed.
             return [m for m in super()._existing_manifests() if m.has_added_files() or m.has_existing_files()]
 
+    if not replaces:
+        return AppendFiles(operation=Operation.APPEND, transaction=transaction, io=io)
     return ReplaceFiles(operation=Operation.OVERWRITE, transaction=transaction, io=io)
