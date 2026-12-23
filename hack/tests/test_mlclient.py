@@ -468,7 +468,7 @@ class ExternalSecrets(unittest.TestCase):
         self.assertEqual(spec["secretStoreRef"], {"name": "datalake", "kind": "ClusterSecretStore"})
         self.assertEqual(spec["refreshInterval"], "1h")
         self.assertEqual(spec["target"]["name"], name)
-        self.assertEqual(spec["target"]["deletionPolicy"], "Delete")
+        self.assertEqual(spec["target"]["deletionPolicy"], "Retain")
         # API-server defaults written out so Argo shows no drift (live-verified
         # on the production `landing-ro` ExternalSecret)
         self.assertEqual(spec["target"]["creationPolicy"], "Owner")

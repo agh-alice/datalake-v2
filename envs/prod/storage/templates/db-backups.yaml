@@ -56,8 +56,8 @@ spec:
   target:
     name: db-backup-s3
     creationPolicy: Owner
-    # Not Delete, unlike everywhere else: if the remote Secret is removed by
-    # mistake the archiving has to go on, or the primary's volume fills up.
+    # If the remote Secret is removed by mistake the archiving has to go on, or
+    # the primary's volume fills up.
     deletionPolicy: Retain
   data:
     {{- range $name := list "access-key-id" "secret-access-key" }}
