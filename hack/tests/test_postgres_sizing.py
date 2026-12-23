@@ -190,6 +190,9 @@ class LandingMatchesJulyDesign(unittest.TestCase):
         self.assertTrue(16 * 1024**2 <= r.pg_bytes(p["work_mem"]) <= 64 * 1024**2, p["work_mem"])
         self.assertTrue(2 * 1024**3 <= r.pg_bytes(p["max_wal_size"]) <= 4 * 1024**3, p["max_wal_size"])
         self.assertEqual(p["checkpoint_completion_target"], "0.9")
+        # Against the change log's full page images (2026-12-23).
+        self.assertEqual(p["wal_compression"], "lz4")
+        self.assertEqual(p["checkpoint_timeout"], "30min")
         self.assertGreater(int(p["autovacuum_max_workers"]), 3, "autovacuum_max_workers must exceed PostgreSQL's default of 3")
         self.assertLess(float(p["autovacuum_vacuum_scale_factor"]), 0.2, "autovacuum_vacuum_scale_factor must be below the 0.2 default")
         # July said 60; raised 2026-12-22 after measuring the collector at 43.

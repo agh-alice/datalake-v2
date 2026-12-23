@@ -264,13 +264,15 @@ verify() {
   echo "base backup complete: $(last_backup "$store" "$used")"
   # 3. A WAL file finished after it, and the way from the one to the other without a
   #    gap: looked up in the bucket, because nobody else would notice.
-  #    The first base backups after the switch usually fail this: they begin at the
-  #    last checkpoint, which is up to ten minutes old, before the archive's first
-  #    file (seen on both databases, 2026-12-22). So ask for newer ones.
+  #    The first base backups after the switch usually fail this: they are made on a
+  #    replica and begin at its last checkpoint, which can be from before the
+  #    archive's first file (seen on both databases, 2026-12-22). So ask for newer
+  #    ones, each after a checkpoint: landing's own are 30 minutes apart.
   for ((round = 1; ; round++)); do
     wal="$(finish_wal_file "$cluster")"
     if ( bucket_pod chain "$used" "$wal" ); then break; fi
     [ "$round" -lt 4 ] || return 1
+    sql "$cluster" checkpoint >/dev/null
     asked="$(ask_for_base_backup "$cluster" "$used")"
     echo "asked for a newer base backup ($round of 3): $asked"
     for ((i = 0; ; i++)); do

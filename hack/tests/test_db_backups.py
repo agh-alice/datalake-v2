@@ -243,6 +243,8 @@ class Order(unittest.TestCase):
         run = self.run_it("verify", "catalog")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("asked for a newer base backup (1 of 3)", run.stdout)
+        # Without a new checkpoint the newer one would begin where the old one did.
+        self.assertLess(self.at("-XAtqc checkpoint"), self.at("create -o name -f -"))
         self.assertIn("catalog can be restored from catalog", run.stdout)
         self.assertEqual((self.stub / "stdin").read_text().count("kind: Backup"), 1)
 
