@@ -9,7 +9,7 @@ from decimal import Decimal
 
 import local_stack
 import pytest
-import sqlalchemy as sa
+from dlt.sources.sql_database.helpers import engine_from_credentials
 from hostile import hostile_jdls
 from pyiceberg.expressions import EqualTo
 
@@ -449,7 +449,7 @@ class TestSlices:
     def test_dlt_may_ask_twice_for_the_same_slice(self, landing, lake):
         for job_id in range(1, 6):
             add_job(landing, job_id)
-        engine = sa.create_engine(landing.url)
+        engine = engine_from_credentials(landing.url)  # as dlt makes it: with psycopg2
         through, state = pipeline._Pass(), {}
         with engine.connect() as conn:
             first = through.begin("job_info", conn, state, landing.env)

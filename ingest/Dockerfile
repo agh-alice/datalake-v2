@@ -1,7 +1,7 @@
-# Digest-pinned per the repo's no-mutable-tags convention (see chart/values.yaml).
-# Verified via: docker pull python:3.12-slim && docker inspect \
-#   --format '{{index .RepoDigests 0}}' python:3.12-slim   (Plan 2 Task 2)
-FROM python:3.12-slim@sha256:423ed6ab25b1921a477529254bfeeabf5855151dc2c3141699a1bfc852199fbf
+# Digest-pinned per the repo's no-mutable-tags convention (see chart/values.yaml): the
+# multi-arch index of `python:3.14-slim` as Docker Hub reports it (2026-12-23). The same
+# minor version as in hack/lock-ingest.sh and the workflows.
+FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

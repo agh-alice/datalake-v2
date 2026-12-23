@@ -5,16 +5,15 @@
 # Run it after changing dependencies in ingest/pyproject.toml, or with a newer
 # date to take updates:  RESOLVE_AS_OF=2027-01-15 hack/lock-ingest.sh
 #
-# The default date is the build day of the only image that has ever run the
-# pipeline end to end, so the lock starts from the versions that the "verified
-# live" notes in ingest/src are about (pyiceberg 0.11.1, for one).
+# The default date is the day the versions were last taken and tried: the tests, and
+# the whole pipeline on copies of both databases (2026-12-23).
 set -euo pipefail
 cd "$(dirname "$0")/../ingest"
 command -v uv >/dev/null || { echo "uv not found (https://docs.astral.sh/uv/)"; exit 1; }
-AS_OF="${RESOLVE_AS_OF:-2026-07-14}T00:00:00Z"
+AS_OF="${RESOLVE_AS_OF:-2026-12-23}T00:00:00Z"
 lock() {
   uv pip compile pyproject.toml "$@" --quiet --upgrade --generate-hashes \
-    --exclude-newer "$AS_OF" --python-version 3.12 --python-platform x86_64-manylinux_2_28 \
+    --exclude-newer "$AS_OF" --python-version 3.14 --python-platform x86_64-manylinux_2_28 \
     --custom-compile-command "hack/lock-ingest.sh"
 }
 lock -o requirements.lock

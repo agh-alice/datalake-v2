@@ -2,13 +2,13 @@
 name = "alice-ingest"
 version = "0.1.0"
 description = "ALICE datalake v2 ingestion pipeline: landing PostgreSQL -> Apache Iceberg (Lakekeeper REST) via dlt"
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.14,<3.15"
 dependencies = [
-  "dlt[pyiceberg,sql_database,s3,parquet]==1.28.2",
-  # Below 2.1 on purpose: 2.1 changed the default driver of a plain
-  # `postgresql://` URL (what PG_URL is) from psycopg2 to psycopg 3, which is
-  # not installed here -- an image built with it cannot connect at all.
-  "sqlalchemy>=2.0.18,<2.1",
+  "dlt[pyiceberg,sql_database,s3,parquet]==1.34.0",
+  # 2.1 takes psycopg 3, which is not installed here, for a plain `postgresql://`
+  # URL (what PG_URL is). dlt has mapped it back to psycopg2 since 1.34.0, for the
+  # engines that dlt makes; nothing here may make one of its own from PG_URL.
+  "sqlalchemy>=2.1,<2.2",
   "psycopg2-binary",
   "connectorx",
   "pendulum",
@@ -16,15 +16,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# pgserver: PostgreSQL binaries in a wheel, for the tests that run the real
+# pixeltable-pgserver: PostgreSQL binaries in a wheel, for the tests that run the real
 # pipeline against a real server (tests/conftest.py). No Docker, no root.
-dev = ["pytest", "pgserver"]
+dev = ["pytest", "pixeltable-pgserver"]
 
 [project.scripts]
 alice-ingest = "alice_ingest.pipeline:main"
 
 [build-system]
-requires = ["setuptools==83.0.0"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
