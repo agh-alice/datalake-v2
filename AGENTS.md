@@ -48,6 +48,8 @@ Not beside the scheduled nightly: both take the same lock.
 **To deploy it:** merge the change, wait for the workflow "ingest-image" on `main`, copy the
 digest from its log into `images.ingest`, and merge that. Every change under `ingest/` needs
 this, not only new packages; until then the nightly runs the old code.
+`hack/check-ingest-pin.sh` says whether the pinned image is behind `ingest/`, and `lint` on
+`main` shows that as a warning.
 
 **Starting over:** after a reset the next run loads what is still in `landing`, the last 14
 days. From 2027-01-05 on, older jobs would be gone from V2 for good. Tables that were only

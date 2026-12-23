@@ -1,11 +1,9 @@
 # shellcheck shell=bash
-# Shared source of truth for the Lakekeeper `default` warehouse's S3
-# location (review fix, Task 3: hack/lakekeeper-warehouse.sh's
-# storage-profile bucket/key-prefix and hack/kind-up.sh's ingest-env
-# S3_BUCKET value were two independent hardcoded literals that had to be
-# kept in sync by hand -- a future change to one without the other would
-# reproduce the InvalidLocation bug documented in hack/kind-up.sh's Step 2
-# comment). Sourced (not executed) by both scripts:
+# The Lakekeeper `default` warehouse's S3 location on kind, for
+# hack/lakekeeper-warehouse.sh's storage profile. The ingest's `S3_BUCKET` there
+# (envs/prod/orchestration/values-kind-s3.yaml) has to be the two joined by `/`:
+# the bucket alone gives an InvalidLocation error. hack/tests/test_ingest_gate.py
+# compares them. Sourced (not executed):
 #   . "$(dirname "$0")/lib/warehouse-config.sh"
 #
 # This file has no shebang (never executed directly, only sourced) -- the
@@ -15,7 +13,7 @@
 # otherwise) without making this file spuriously executable/shebang-bearing.
 #
 # shellcheck disable=SC2034 # consumed by the sourcing scripts
-# (hack/kind-up.sh, hack/lakekeeper-warehouse.sh), not read within this file
+# (hack/lakekeeper-warehouse.sh), not read within this file
 # itself -- shellcheck's per-file unused-variable check cannot see across
 # the `. hack/lib/warehouse-config.sh` source boundary when this file is
 # linted on its own (as `hack/lib/*.sh` in the CI job does); the `-x -P hack

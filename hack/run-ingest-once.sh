@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=lib/ingest-env.sh
+. hack/lib/ingest-env.sh
 # One-shot ingestion Workflow (Plan 2 Task 3): submits a Workflow running
 # `alice-ingest run-nightly` (image ENTRYPOINT + this args list) under the
-# pipeline-runner ServiceAccount, envFrom Secret ingest-env, and
-# hard-gates on it reaching Succeeded. Image comes from envs/prod/
+# pipeline-runner ServiceAccount, with the nightly's env and Secret ingest-env,
+# and hard-gates on it reaching Succeeded. Image comes from envs/prod/
 # orchestration/values.yaml `images.ingest` via yq -- same digest-pinned
 # image the CronWorkflow uses (Plan 5 Task 1 retargeted the orchestration
 # tier's chart from the deleted `chart/` path to `envs/prod/orchestration`;
@@ -28,8 +30,7 @@ cd "$(dirname "$0")/.."
 # script now runs `apply-views` as a SECOND Workflow, after `run-nightly`
 # succeeds (views select from the `alice.*` tables run-nightly populates --
 # running apply-views first would create views over tables that don't exist
-# yet). `apply-views` needs `TRINO_URI` from the `ingest-env` Secret
-# (hack/kind-up.sh) -- already present, no new env-var wiring required.
+# yet). `apply-views` needs `TRINO_URI`, which is in the env both get.
 # Idempotent: `views.py`'s DDL is `CREATE OR REPLACE VIEW`, safe to rerun
 # any number of times (matches this script's own existing idempotency for
 # run-nightly's merge/upsert tables).
@@ -48,6 +49,7 @@ cd "$(dirname "$0")/.."
 # poll/logs/gate block a second time.
 IMAGE=$(yq -r '.images.ingest' envs/prod/orchestration/values.yaml)
 NAMESPACE=datalake-orchestration
+INGEST_ENV=$(ingest_env)
 
 run_workflow() {
   local generate_name=$1
@@ -68,6 +70,7 @@ spec:
         image: $IMAGE
         envFrom:
           - secretRef: {name: ingest-env}
+        env: $INGEST_ENV
         args: $args_yaml
 EOF
 )
