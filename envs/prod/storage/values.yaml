@@ -177,7 +177,7 @@ landingDb:
     shared_buffers: "2GB"
     effective_cache_size: "5GB"
     # 16MB, the brief's floor, since the connection limit went from 60 to 100:
-    # PostgreSQL 16 lets one hash join or aggregate take twice this, and a query
+    # PostgreSQL lets one hash join or aggregate take twice this, and a query
     # can have several. The collector's upserts need almost none.
     work_mem: "16MB"
     max_wal_size: "4GB"
@@ -260,8 +260,9 @@ backups:
   #   waitingWal  WALArchivingFailing also fires when more 16 MB files than this
   #               wait for 15 minutes. About 5% of catalog's volume, 1% of landing's.
   landing:
-    directory: landing
-    closed: []  # - {directory: landing, until: "2027-01-03T02:10Z", why: "S3 refused writes"}
+    directory: landing-19
+    closed:
+      - {directory: landing, until: "the merge that added this line", why: "PostgreSQL 16: only an image of 16 can start from it"}
     restoreFrom: ""
     schedule: "0 30 0 * * *"
     # Everything in it can be fetched from JAliEn again and is moved to the lake
