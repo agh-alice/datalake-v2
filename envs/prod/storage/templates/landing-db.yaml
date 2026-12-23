@@ -49,7 +49,7 @@ spec:
   instances: {{ .Values.landingDb.instances }}
   # Digest-pinned per no-mutable-tags convention (Plan-1 final-review N2). Which
   # image, and why that kind: templates/lakekeeper-db.yaml.
-  imageName: ghcr.io/cloudnative-pg/postgresql:16.6@sha256:53be6d727c7b3cf0df2b147f7ce7cdd31d37fd285314294871a4ccc3837b6872
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.16-202612210809-standard-bookworm@sha256:a79bae73fb315a9b55e42852344eb3d90b994a852fdecff6188a9c950c030daa
   storage:
     size: {{ .Values.landingDb.storageSize }}
     storageClass: {{ .Values.landingDb.storageClass }}
