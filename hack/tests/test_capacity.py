@@ -16,7 +16,7 @@ LIMIT = capacity.limits()
 
 
 def forecast(ingest=True, **options):
-    args = argparse.Namespace(**{"v1x": None, "add_field": [], "add_table": [], **options})
+    args = argparse.Namespace(**{"v1x": None, "today": None, "add_field": [], "add_table": [], "all_details": False, **options})
     return capacity.forecast(MODEL, LIMIT, capacity.load(MODEL, args), ingest)
 
 
@@ -25,7 +25,7 @@ class Capacity(unittest.TestCase):
         """One table of 1 MB a second, no events."""
         model = {**MODEL, "tables": {"mon_jdls": {"now": 1000, "v1": 1, "bytes": 1000}}, "events_per_s": {"now": 0, "v1": 0},
                  "monalisa_gb": {"now": 0, "v1": 0}}
-        limit = {"disk": 1000, "wal": 136, "max_wal": 4, "connections": 100, "retention_days": 5, "backup_days": 7}
+        limit = {"disk": 1000, "wal": 136, "max_wal": 4, "connections": 100, "retention_days": 5, "backup_days": 7, "nightly_hours": 6}
         f = capacity.forecast(model, limit, {"tables": {"mon_jdls": [1000, 1000.0], "job_info": [0, 0.0]}, "events": 0, "monalisa": 0}, True)
         self.assertAlmostEqual(f["per_day"], 86.4)
         self.assertAlmostEqual(f["days_without_ingest"], 10)
@@ -48,18 +48,12 @@ class Capacity(unittest.TestCase):
         self.assertGreater(table["wal"], base["wal"])
 
     def test_the_document_shows_what_the_model_says(self):
-        """The table in the README, so that new measurements cannot leave it behind."""
+        """So that new measurements cannot leave the README behind: `hack/capacity.py table`."""
         text = (ROOT / "docs/capacity/README.md").read_text()
-        row = lambda start: [c.strip(" *") for c in next(x for x in text.splitlines() if x.startswith(start)).split("|")[2:5]]  # noqa: E731
-        f = [forecast(), forecast(v1x=3), forecast(v1x=5)]
-        self.assertEqual(row("| `landing`, disk for"), [f"{x['tables']:.0f} of {x['room']:.0f} GB" for x in f])
-        self.assertEqual(row("| full, after the nightly"), [f"{x['days_after_ingest_fails']:.0f} days" for x in f])
-        self.assertEqual(row("| full, after S3 refuses"), [f"{x['days_after_s3_refuses_backups']:.1f} days" for x in f])
-        self.assertEqual([c.split(",")[0] for c in row("| collectors, as many")], [f"{x['collectors']:.0f}" for x in f])
-        self.assertEqual(row("| collectors, details of every"), [f"{x['collectors_for_all']:.0f}" for x in f])
-        self.assertEqual(row("| `landing`, connections"), [f"{x['connections']:.0f}" for x in f])
-        self.assertEqual(row("| S3, files in the backup"), [f"{round(x['backup_objects'], -3):,.0f}" for x in f])
-        self.assertIn(f"full after about {round(forecast(ingest=False)['days_without_ingest'], -1):.0f} days", text)
+        for row in capacity.forecast_table():
+            self.assertIn(row, text)
+        without = [round(forecast(ingest=False, all_details=details)["days_without_ingest"]) for details in (False, True)]
+        self.assertIn(f"full after about {without[0]} days with the collector's own loops, {without[1]} with all details", text)
 
 
 if __name__ == "__main__":

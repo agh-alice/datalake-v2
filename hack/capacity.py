@@ -2,12 +2,15 @@
 """What fills up first, and when? (docs/capacity/README.md)
 
     hack/capacity.py                                  today's load
-    hack/capacity.py --v1x 5                          five times V1, the planning target
+    hack/capacity.py --today 5                        five times what V2 collects today
+    hack/capacity.py --v1x 5                          five times what V1 collected
+    hack/capacity.py --v1x 5 --all-details            ... with the job details fetcher on: details for every job
     hack/capacity.py --add-field mon_jdls=400         400 more bytes in every job description
     hack/capacity.py --add-table cpu_samples=50,120   a new table: 50 rows a second of 120 bytes
     hack/capacity.py --add-table x=50,120,300         ... of which rows are updated 300 times a second
     hack/capacity.py --no-ingest                      nothing is moved to the lake or deleted
     hack/capacity.py measure                          today's real numbers, for model.yaml
+    hack/capacity.py table                            the forecast table of docs/capacity/README.md
 
 The options can be combined and repeated. Bytes are what a row takes in PostgreSQL,
 its index entries included; a new field takes roughly the length of its text.
@@ -46,14 +49,18 @@ def limits() -> dict:
         "connections": int(landing["maxConnections"]),
         "retention_days": int(orchestration["ingest"]["retentionDays"]),
         "backup_days": int(backups["landing"]["retention"].rstrip("d")),
+        "nightly_hours": orchestration["ingest"]["activeDeadlineSeconds"]["nightly"] / 3600,
     }
 
 
 def load(model: dict, args) -> dict:
     """Rates and bytes of one scenario."""
-    column, times = ("v1", args.v1x) if args.v1x else ("now", 1.0)
+    column, times = ("v1", args.v1x) if args.v1x else ("now", args.today or 1.0)
     tables = {n: [t[column] * times, float(t["bytes"])] for n, t in model["tables"].items()}
     events = model["events_per_s"][column] * times
+    if args.all_details:
+        for name in ("mon_jdls", "trace"):
+            tables[name][0] = tables["job_info"][0]
     for name, extra in args.add_field:
         if name not in tables:
             sys.exit(f"--add-field: no table {name}; there are {', '.join(tables)}")
@@ -61,7 +68,7 @@ def load(model: dict, args) -> dict:
     for name, rows, size, updates in args.add_table:
         tables[name] = [rows, size]
         events += updates
-    return {"tables": tables, "events": events, "monalisa": model["monalisa_gb"][column] * times}
+    return {"tables": tables, "events": events, "monalisa": model["monalisa_gb"][column] * times, "fetcher": args.all_details}
 
 
 def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
@@ -79,6 +86,11 @@ def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
     # mon_jdls is what the collector manages today, not what there is.
     needed = lambda rate: max(1, -(-rate // model["collector"]["details_per_s"]))  # noqa: E731
     collectors = needed(scenario["tables"]["mon_jdls"][0])
+    fetcher, peak = scenario.get("fetcher", False), model["peak_over_average"]
+    if fetcher:  # the collectors only record events then
+        collectors = max(1, -(-scenario["events"] * peak // model["collector"]["events_per_s"]))
+    jalien = (scenario["tables"]["job_info"][0] * model["fetcher"]["requests_per_job"] if fetcher
+              else collectors * model["collector"]["jalien_requests_per_s"])
     return {
         "per_day": per_day,
         "wal": wal,
@@ -88,13 +100,20 @@ def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
         "days_after_ingest_fails": max(0.0, (room - kept) / per_day),
         "backups": backups,
         "backup_objects": (wal * GB / 2**24) * days,
+        "files_per_day": wal * GB / 2**24,
+        "archiver": wal * GB / DAY / 1e6 / model["archiver_mb_per_s"],
+        "cpus": scenario["events"] * peak * model["database_cpu_ms_per_event"] / 1000,
+        "nightly_hours": (scenario["tables"]["mon_jdls"][0] * model["nightly_s_per_1000_jdls"]
+                          + scenario["tables"]["job_info"][0] * model["retention_s_per_1000_jobs"]) * DAY / 1000 / 3600,
         "lake_per_year": lake * 365,
         "years_of_s3": max(0.0, (model["limits"]["s3_gb"] - backups) / (lake * 365)),
         "days_after_s3_refuses_backups": max(0.0, limit["disk"] - limit["max_wal"] - size) / wal,
         "collectors": collectors,
         "collectors_for_all": needed(scenario["tables"]["job_info"][0]),
-        "connections": collectors * model["collector"]["connections"] + 30,  # Trino 20, ingest and system 10
-        "jalien": collectors * model["collector"]["jalien_requests_per_s"],
+        "connections": collectors * model["collector"]["connections"] + 30 + fetcher * model["fetcher"]["connections"],  # Trino 20, ingest and system 10
+        "jalien": jalien,
+        "jalien_peak": jalien * (peak if fetcher else 1),
+        "fetcher": fetcher,
         "ingest": ingest,
     }
 
@@ -120,14 +139,26 @@ def report(f: dict, model: dict, limit: dict) -> list[tuple[str, str, str, str]]
     peak = f["connections"] / limit["connections"]
     rows.append((state(peak, 0.8), "landing database, connections", f"{f['connections']:.0f} of {limit['connections']}",
                  "raise maxConnections together with the memory limit (hack/tests/test_postgres_sizing.py)"))
+    rows.append((state(f["cpus"] / model["limits"]["database_cpus"], 0.6), "landing database, CPUs in peaks", f"{f['cpus']:.1f} of {model['limits']['database_cpus']}",
+                 "several rows in one statement, or larger database nodes"))
+    rows.append((state(f["nightly_hours"] / limit["nightly_hours"], 0.5), "nightly, loading and retention",
+                 f"{f['nightly_hours']:.1f} of {limit['nightly_hours']:.0f} hours", "parse in several processes"))
     fit = model["limits"]["collectors_that_fit"]
-    rows.append((state(f["collectors"] / fit, 1.0), "collectors, as many details as today", f"{f['collectors']:.0f}, {fit} fit; {f['jalien']:.0f} requests/s to CERN",
-                 "ask CERN first; then split the sites, or add a worker (memory runs out first: 20 GiB requested each)"))
-    rows.append((state(f["collectors_for_all"] / fit, 1.0), "collectors, details of every job", f"{f['collectors_for_all']:.0f}, {fit} fit",
-                 "the same, and maxConnections: each one opens up to 43"))
-    rows.append((state(f["backup_objects"] / model["limits"]["s3_objects_per_bucket"]), "S3, files in the backup bucket",
-                 f"{f['backup_objects']:,.0f} of {model['limits']['s3_objects_per_bucket']:,} recommended",
-                 "shorter backup retention, or ask Cyfronet for a higher limit"))
+    if f["fetcher"]:
+        most = model["fetcher"]["max_requests_per_s"]
+        rows.append((state(f["collectors"] / fit, 1.0), "collectors, recording the events", f"{f['collectors']:.0f}, {fit} fit",
+                     "split the sites, or add a worker node (memory runs out first: 20 GiB requested each)"))
+        rows.append((state(f["jalien"] / most, 0.8), "questions to CERN", f"{f['jalien']:.0f} of {most} a second, {f['jalien_peak']:.0f} in peaks",
+                     "raise the ceiling in the program and in values.schema.json, in steps, and tell CERN"))
+    else:
+        rows.append((state(f["collectors"] / fit, 1.0), "collectors, as many details as today", f"{f['collectors']:.0f}, {fit} fit; {f['jalien']:.0f} requests/s to CERN",
+                     "switch the job details fetcher on (--all-details; docs/runbooks/job-details-fetcher.md)"))
+        rows.append((state(f["collectors_for_all"] / fit, 1.0), "collectors, details of every job", f"{f['collectors_for_all']:.0f}, {fit} fit",
+                     "the same"))
+    rows.append((state(f["archiver"]), "S3, archiving the change log", f"{100 * f['archiver']:.0f}% of what one instance can archive", "wal.maxParallel in the ObjectStore"))
+    deleting = f["files_per_day"] / model["s3_deletes_per_s"] / 3600
+    rows.append((state(deleting / 24), "S3, files in the backup bucket", f"{f['backup_objects']:,.0f}; listing them takes {f['backup_objects'] * model['s3_list_ms_per_file'] / 1000:.0f} s, deleting a day's {deleting:.1f} hours",
+                 "larger change-log files (walSegmentSize, new cluster only)"))
     rows.append((state(f["backups"] / model["limits"]["s3_gb"]), "S3, database backups", f"{f['backups']:.0f} GB, constant",
                  "shorter backup retention for landing"))
     years = f["years_of_s3"]
@@ -150,7 +181,30 @@ def show(args) -> None:
         print(f"  {state:<6}{what:<39}{figures}")
         if state != "ok":
             print(f"        -> {todo}")
-    print("\nNot modelled yet: the ingest's and Trino's memory, how long the nightly takes, the catalog database.")
+    print("\nNot modelled: the ingest's and Trino's memory (the ingest's follows the width of a lake partition and what arrives during the night), the catalog database.")
+
+
+def forecast_table() -> list[str]:
+    """The rows of the README's forecast: today, 3x and 5x V1, 5x today, with details for every job."""
+    model, limit = yaml.safe_load((ROOT / "docs/capacity/model.yaml").read_text()), limits()
+    base = {"v1x": None, "today": None, "add_field": [], "add_table": [], "all_details": True}
+    columns = [forecast(model, limit, load(model, argparse.Namespace(**base | extra)), True)
+               for extra in ({}, {"v1x": 3}, {"v1x": 5}, {"today": 5})]
+    rows = {
+        f"`landing`, disk for {limit['retention_days']} days of rows": lambda f: f"{f['tables']:.0f} of {f['room']:.0f} GB",
+        "full, after the nightly ingest stops": lambda f: f"{f['days_after_ingest_fails']:.0f} days",
+        "full, after S3 refuses the backups": lambda f: f"{f['days_after_s3_refuses_backups']:.1f} days",
+        f"`landing`, connections in peaks, of {limit['connections']}": lambda f: f"{f['connections']:.0f}",
+        f"`landing`, processors in peaks, of {model['limits']['database_cpus']}": lambda f: f"{f['cpus']:.1f}",
+        "change log a day": lambda f: f"{f['wal']:.0f} GB",
+        "collectors": lambda f: f"{f['collectors']:.0f}",
+        f"questions to CERN a second (peaks), of {model['fetcher']['max_requests_per_s']}": lambda f: f"{f['jalien']:.0f} ({f['jalien_peak']:.0f})",
+        f"nightly with retention, of {limit['nightly_hours']:.0f} hours": lambda f: f"{f['nightly_hours']:.1f}",
+        "S3, files in the backup bucket": lambda f: f"{round(f['backup_objects'], -3):,.0f}",
+        f"S3, database backups, of {model['limits']['s3_gb'] / 1000:.0f} TB for everything": lambda f: f"{f['backups'] / 1000:.1f} TB",
+        "S3, the lake, per year": lambda f: f"{f['lake_per_year'] / 1000:.1f} TB",
+    }
+    return [f"| {name} | " + " | ".join(show(f) for f in columns) + " |" for name, show in rows.items()]
 
 
 PROM = "/api/v1/namespaces/monitoring/services/monitoring-kube-prometheus-prometheus:9090/proxy/api/v1/query?query="
@@ -192,13 +246,18 @@ def table(text: str) -> tuple[str, float, float, float]:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", nargs="?", choices=["measure"])
+    p.add_argument("command", nargs="?", choices=["measure", "table"])
+    p.add_argument("--today", type=float, metavar="N", help="N times today's load")
     p.add_argument("--v1x", type=float, metavar="N", help="N times V1 instead of today's load")
+    p.add_argument("--all-details", action="store_true", help="a job description and a trace for every new job")
     p.add_argument("--add-field", type=field, action="append", default=[], metavar="TABLE=BYTES")
     p.add_argument("--add-table", type=table, action="append", default=[], metavar="NAME=ROWS/S,BYTES[,UPDATES/S]")
     p.add_argument("--no-ingest", action="store_true")
     args = p.parse_args(argv)
-    measure() if args.command else show(args)
+    if args.command == "table":
+        print("\n".join(forecast_table()))
+    else:
+        measure() if args.command else show(args)
 
 
 if __name__ == "__main__":

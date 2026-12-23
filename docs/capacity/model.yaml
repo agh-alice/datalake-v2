@@ -6,23 +6,24 @@ measured: "2026-12-22, three to four hours after the collector's start; V1 from 
 # New rows per second and what one row costs in PostgreSQL (indexes included).
 # Rates: `now` = V2, `v1` = the old system. The planning target is 5x v1.
 tables:
-  job_info: {now: 11.1, v1: 8.1, bytes: 108}
+  job_info: {now: 10.7, v1: 8.1, bytes: 108}  # `now`: average of the first 21 hours, to 2026-12-23 10:22
   mon_jdls: {now: 5.2, v1: 3.1, bytes: 1987}  # the job description: 80% of all bytes
   trace: {now: 4.7, v1: 3.0, bytes: 249}
 
 # Job events: nearly all are updates of a row that exists. They cost no space in
 # the tables, but every one is written to the change log (WAL).
-events_per_s: {now: 680, v1: 550}
-wal_bytes_per_event: 600       # 265 to 415 KB/s measured in one evening; this is the upper end. Measured before
-                               # wal_compression and the 30 minute checkpoints (2026-12-23): measure again
+events_per_s: {now: 750, v1: 550}
+peak_over_average: 1.4         # 14 to 15 new jobs a second in busy hours, 10.7 on average. Sizes go by the average; processors, connections and questions by the peak
+wal_bytes_per_event: 500       # 623 over the first 21 hours (35.3 GB, 56.6 million events, everything included), times 0.8 for `wal_compression: lz4` and
+                               # 30-minute checkpoints: A/B of 2026-12-23 at 2,850 events/s, 1,388 against 1,117 KB/s
 wal_bytes_per_new_byte: 1.5    # ASSUMED: a new row is logged with its index entries
 
 # The collector's own MonALISA tables: rotated every few hours, so a constant size.
 monalisa_gb: {now: 1.5, v1: 1.5}  # `v1` assumed equal; not measured there
 
-lake_bytes_per_db_byte: 0.135  # 166,019 real jobs: 260 MB in PostgreSQL, 35 MB as Parquet
+lake_bytes_per_db_byte: 0.045  # 2026-12-23, the real lake: a job takes 11 + 52 + 42 bytes there (job_info, JDL, trace), 2,344 in PostgreSQL
 lake_overhead: 3               # ASSUMED: old snapshots, small files, metadata
-gzip_ratio: 0.33               # six WAL files, before wal_compression; ASSUMED to hold for base backups too
+gzip_ratio: 0.37               # 124 files of the test with lz4 inside: 6.1 of 16.8 MB (without lz4 0.34); ASSUMED to hold for base backups too
 table_bloat: 1.3               # ASSUMED: space of deleted rows not reused yet
 
 collector:                     # one MLClient
@@ -30,10 +31,24 @@ collector:                     # one MLClient
   details_per_s: 6             # JDLs a second; one connection to JAliEn is the limit. Fewer than there are
                                # new jobs: a queue, hours long and growing (evening of 2026-12-22)
   jalien_requests_per_s: 18
+  events_per_s: 2300           # 2,300 to 3,000 was its best on 2026-12-23, before its freezes were removed; not tried since
+
+fetcher:                       # docs/runbooks/job-details-fetcher.md; takes the place of the collector's own loops
+  connections: 3               # to the database
+  requests_per_job: 2.08       # 3,777 requests, 2026-12-23
+  max_requests_per_s: 114      # 114.3 measured at a limit of 120, the most the program allows, over 8 connections, 48 ms per answer (2026-12-23, from 17:02)
+
+# Load test of 2026-12-23 with made-up data (docs/capacity/README.md, "Limits").
+database_cpu_ms_per_event: 0.97  # first 21 hours: 0.72 CPUs at 738 events/s, everything included. Load test: 0.96 at 570/s, 0.89 at 2,870/s
+nightly_s_per_1000_jdls: 1.64  # 82 s per slice of 50,000 while the database is under load, 66 s without: one process parses them all
+retention_s_per_1000_jobs: 1.41 # 94,000 jobs in 133 s, beside the nightly and 5x load: compares every row with the lake
+archiver_mb_per_s: 26                  # 1.57 files of 16 MB a second, four at a time
+s3_deletes_per_s: 10                   # barman's retention; Cyfronet's S3 takes 95 ms for each file, bulk request or not
+s3_list_ms_per_file: 0.42              # 124,000 files in 52 s; writing and reading single files did not get slower
 
 limits:                        # not in our charts
   s3_gb: 2000
-  s3_objects_per_bucket: 50000 # recommended by Cyfronet's guide; can be raised on request
+  database_cpus: 8             # of a db node; the catalog's database and landing's replicas share them
   collectors_that_fit: 4       # requested each: 4 CPUs, 20 GiB. Two worker nodes with 16 CPUs, 54.8 GiB; beside
                                # them up to 0.5 CPU, 2.4 GiB a node and the nightly (1 CPU, 2 GiB).
                                # By CPU 3 fit a node, by memory 2: memory decides
