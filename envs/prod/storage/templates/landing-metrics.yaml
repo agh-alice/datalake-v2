@@ -30,3 +30,14 @@ data:
         - n_live_tup: {usage: GAUGE, description: Estimated live rows}
         - n_dead_tup: {usage: GAUGE, description: Estimated dead rows}
         - total_bytes: {usage: GAUGE, description: Size with indexes and TOAST}
+    {{- if .Values.fetcher.enabled }}
+    # The job details fetcher writes to job_info, too, but last_update only the collector. Reads the whole
+    # table, in 0.1 s (750,000 rows, 2026-12-23). files/job-details-indexes.sql in the orchestration chart
+    # allows it to.
+    landing_collector:
+      primary: true
+      target_databases: [mon_data]
+      query: SELECT count(*) AS jobs_heard_of FROM job_info WHERE last_update > now() - interval '1 minute'
+      metrics:
+        - jobs_heard_of: {usage: GAUGE, description: Jobs the collector has had a report of in the last minute}
+    {{- end }}

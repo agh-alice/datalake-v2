@@ -52,7 +52,7 @@ echo "== hack/ unit + render tests =="
 python3 -m unittest discover -s hack/tests
 
 echo "== seam gate: every namespaced object, every deployed render state (Global Constraints) =="
-# values-lake.yaml, values-backups.yaml and values-mlclient.yaml are distinct
+# values-lake.yaml, values-backups.yaml, values-mlclient.yaml and values-fetcher.yaml are distinct
 # RENDER STATES, not charts: gates that production still has off, switched on by
 # an overlay. Production will run those states, so they pass this gate first.
 #
@@ -69,6 +69,9 @@ hack/check-seam.sh envs/prod/storage envs/prod/compute envs/prod/orchestration \
   envs/prod/storage:values-backups.yaml \
   envs/prod/storage:values-mlclient.yaml \
   envs/prod/orchestration:values-mlclient.yaml \
+  envs/prod/storage:values-fetcher.yaml \
+  envs/prod/orchestration:values-fetcher-looks.yaml \
+  envs/prod/orchestration:values-fetcher.yaml \
   envs/prod/storage:values-kind.yaml \
   envs/prod/compute:values-kind.yaml \
   envs/prod/orchestration:values-kind.yaml \
@@ -117,7 +120,7 @@ for tier in "${TIERS[@]}"; do
     echo "== helm template + kubeconform ($tier, mlclient overlay -- the opt-in collector state) =="
     helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-mlclient.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
   fi
-  for overlay in lake backups; do
+  for overlay in lake backups fetcher-looks fetcher; do
     [ -f "$chart_dir/values-$overlay.yaml" ] || continue
     echo "== helm template + kubeconform ($tier, $overlay overlay -- a gate still off in production) =="
     helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-$overlay.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -

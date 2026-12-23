@@ -1,0 +1,77 @@
+# promtool unit tests for the job details fetcher's alerts (run by hack/tests/test_alert_rules.py
+# against the render of prod+fetcher).
+rule_files: [rules.yaml]
+evaluation_interval: 1m
+tests:
+  - name: a-good-day-is-quiet
+    interval: 1m
+    input_series:
+      - {series: 'job_details_oldest_unasked_seconds{namespace="datalake-orchestration",job="job-details-fetcher",kind="jdl",backlog="false"}', values: '6x120'}
+      - {series: 'job_details_oldest_unasked_seconds{namespace="datalake-orchestration",job="job-details-fetcher",kind="trace",backlog="false"}', values: '330x120'}
+      # an old backlog is worked off for hours: no reason for an alert
+      - {series: 'job_details_oldest_unasked_seconds{namespace="datalake-orchestration",job="job-details-fetcher",kind="jdl",backlog="true"}', values: '80000x120'}
+      - {series: 'job_details_limit_requests_per_second{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '50x120'}
+      # slowed down for ten minutes
+      - {series: 'job_details_allowed_requests_per_second{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '50x30 12.5x10 50x80'}
+      - {series: 'job_details_jobs_given_up{namespace="datalake-orchestration",job="job-details-fetcher",kind="trace"}', values: '150x120'}
+      - {series: 'job_details_requests_total{namespace="datalake-orchestration",job="job-details-fetcher",kind="trace",result="ok"}', values: '0+700x120'}
+    alert_rule_test:
+      - {eval_time: 100m, alertname: JobDetailsLate, exp_alerts: []}
+      - {eval_time: 38m, alertname: JobDetailsSlowedDown, exp_alerts: []}
+      - {eval_time: 100m, alertname: JobDetailsSlowedDown, exp_alerts: []}
+      - {eval_time: 100m, alertname: JobDetailsGivenUp, exp_alerts: []}
+  - name: a-few-jobs-that-are-not-listed-are-nothing
+    interval: 1m
+    input_series:
+      - {series: 'job_details_status_jobs_total{namespace="datalake-orchestration",job="job-details-fetcher",listed="true"}', values: '0+700x120'}
+      - {series: 'job_details_status_jobs_total{namespace="datalake-orchestration",job="job-details-fetcher",listed="false"}', values: '0+20x120'}
+    alert_rule_test:
+      - {eval_time: 100m, alertname: JobDetailsWithoutStatus, exp_alerts: []}
+  - name: cern-lists-none-of-our-jobs
+    interval: 1m
+    input_series:
+      - {series: 'job_details_status_jobs_total{namespace="datalake-orchestration",job="job-details-fetcher",listed="true"}', values: '0x120'}
+      - {series: 'job_details_status_jobs_total{namespace="datalake-orchestration",job="job-details-fetcher",listed="false"}', values: '0+700x120'}
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: JobDetailsWithoutStatus
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: datalake-orchestration, job: job-details-fetcher}
+  - name: with-a-limit-of-zero-it-is-quiet
+    interval: 1m
+    input_series:
+      - {series: 'job_details_limit_requests_per_second{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '0x120'}
+      - {series: 'job_details_allowed_requests_per_second{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '0x120'}
+    alert_rule_test:
+      - {eval_time: 100m, alertname: JobDetailsSlowedDown, exp_alerts: []}
+  - name: too-many-jobs-for-the-limit
+    interval: 1m
+    input_series:
+      - {series: 'job_details_oldest_unasked_seconds{namespace="datalake-orchestration",job="job-details-fetcher",kind="jdl",backlog="false"}', values: '0+60x120'}
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: JobDetailsLate
+        exp_alerts:
+          - exp_labels: {severity: warning, kind: jdl}
+  - name: slowed-down-or-stopped-for-long
+    interval: 1m
+    input_series:
+      - {series: 'job_details_limit_requests_per_second{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '50x120'}
+      - {series: 'job_details_allowed_requests_per_second{namespace="datalake-orchestration",job="job-details-fetcher"}', values: '50x10 0x110'}
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: JobDetailsSlowedDown
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: datalake-orchestration, job: job-details-fetcher}
+  - name: answers-without-what-was-asked-for
+    interval: 1m
+    input_series:
+      - {series: 'job_details_jobs_given_up{namespace="datalake-orchestration",job="job-details-fetcher",kind="trace"}', values: '0+60x120'}
+      - {series: 'job_details_jobs_given_up{namespace="datalake-orchestration",job="job-details-fetcher",kind="jdl"}', values: '0x120'}
+      - {series: 'job_details_requests_total{namespace="datalake-orchestration",job="job-details-fetcher",kind="trace",result="ok"}', values: '0+600x120'}
+      - {series: 'job_details_requests_total{namespace="datalake-orchestration",job="job-details-fetcher",kind="jdl",result="ok"}', values: '0+600x120'}
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: JobDetailsGivenUp
+        exp_alerts:
+          - exp_labels: {severity: warning, kind: trace}

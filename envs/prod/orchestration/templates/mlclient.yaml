@@ -67,11 +67,19 @@ data:
     # See the container `watch` in the Deployment mlclient.
     export PGCONNECT_TIMEOUT=5 PGOPTIONS='-c statement_timeout=5s'
     trap 'exit 0' TERM
+    {{- if .Values.mlclient.detailLoops }}
     last=
     while true; do
       now=$(psql -XAtc "select n_tup_ins + n_tup_upd from pg_stat_user_tables where relname = 'job_info'" 2>/dev/null)
       if [ -z "$now" ] || [ "$now" != "$last" ]; then touch /watch/rows-arriving; fi
       last=$now
+    {{- else }}
+    # The job details fetcher writes to job_info, too, but last_update only the collector. No index, and none
+    # needed: a job that has just reported is found after some 10 ms; only when there is none, all of
+    # the table is read, in 0.2 to 0.4 s (750,000 rows, 2026-12-23).
+    while true; do
+      if [ "$(psql -XAtc "select exists (select from job_info where last_update > now() - interval '10 s')" 2>/dev/null)" != f ]; then touch /watch/rows-arriving; fi
+    {{- end }}
       sleep 10 & wait $!
     done
 ---
@@ -137,7 +145,13 @@ spec:
             capabilities: {drop: [ALL]}
       containers:
         - name: client
+          {{- if .Values.mlclient.detailLoops }}
           image: {{ .Values.images.mlclient }}
+          {{- else }}
+          # The same image plus our classes, one of which starts the collector with its
+          # three detail loops switched off: templates/job-details-fetcher.yaml.
+          image: {{ required "mlclient.detailLoops is off: images.fetcher has to be the digest from the workflow collector-image" .Values.images.fetcher }}
+          {{- end }}
           imagePullPolicy: IfNotPresent
           # Verbatim from the live gen-1 Deployment, but for -XX:+DisableExplicitGC.
           # The library that opens the database connections calls System.gc() whenever it
@@ -149,7 +163,7 @@ spec:
             - |
               sleep 10; set -e ; mkdir -p /root/.globus ;  cp /root/certs/..data/userkey.pem /root/.globus/ ; cp -r /root/certs/..data/usercert.pem /root/.globus/ ; chmod -R 777 /root/.globus ; envsubst < conf/App.properties.template > conf/App.properties ; echo "$PEM_PASSPHRASE" | java \
                   -server -XX:CompileThreshold=500 \
-                  -classpath "bin:lib/*" \
+                  -classpath "{{ if not .Values.mlclient.detailLoops }}fetcher:{{ end }}bin:lib/*" \
                   -Djava.security.policy=conf/policy.all \
                   -Dlia.Monitor.ConfigURL=file:conf/App.properties \
                   -Djava.util.logging.config.class=lia.Monitor.monitor.LoggerConfigClass \
@@ -159,7 +173,7 @@ spec:
                   -Xms16G \
                   -XX:ActiveProcessorCount=32 \
                   -XX:+DisableExplicitGC \
-                  SimpleClient ;
+                  {{ if .Values.mlclient.detailLoops }}SimpleClient{{ else }}CollectorWithoutLoops{{ end }} ;
           env:
             - name: PEM_PASSPHRASE
               valueFrom:

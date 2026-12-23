@@ -63,6 +63,20 @@ ENVIRONMENTS: dict[str, dict[str, list[str]]] = {
         "compute": ["values.yaml"],
         "orchestration": ["values.yaml", "values-mlclient.yaml"],
     },
+    # The job details fetcher looking at the database only, beside the collector's own
+    # loops (docs/runbooks/job-details-fetcher.md, stage 1). Off in production.
+    "prod+fetcher-looks": {
+        "storage": ["values.yaml", "values-fetcher.yaml"],
+        "compute": ["values.yaml"],
+        "orchestration": ["values.yaml", "values-fetcher-looks.yaml"],
+    },
+    # The job details fetcher asking CERN, and the collector's own loops off
+    # (docs/runbooks/job-details-fetcher.md, stage 2). Off in production.
+    "prod+fetcher": {
+        "storage": ["values.yaml", "values-fetcher.yaml"],
+        "compute": ["values.yaml"],
+        "orchestration": ["values.yaml", "values-fetcher.yaml"],
+    },
     "kind": {
         "storage": ["values.yaml", "values-kind.yaml"],
         "compute": ["values.yaml", "values-kind.yaml", "values-kind-s3.yaml"],

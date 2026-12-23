@@ -1,5 +1,5 @@
-{{- /* Nothing here serves other pods, except the certificate watch to
-Prometheus and, on kind only, the echo receiver to Alertmanager. Reasons and
+{{- /* Nothing here serves other pods, except the certificate watch and the job
+details fetcher to Prometheus and, on kind only, the echo receiver to Alertmanager. Reasons and
 conventions: the storage chart's network-policies.yaml. */}}
 {{- if .Values.networkPolicies.enabled }}
 {{- if .Values.mlclient.enabled }}
@@ -18,6 +18,23 @@ spec:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
           podSelector: {matchLabels: {app.kubernetes.io/name: prometheus}}
       ports: [{port: 9793, protocol: TCP}]
+{{- end }}
+{{- if .Values.fetcher.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: job-details-fetcher
+  namespace: datalake-orchestration
+spec:
+  podSelector:
+    matchLabels: {app: job-details-fetcher}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: prometheus}}
+      ports: [{port: 9404, protocol: TCP}]
 {{- end }}
 {{- if .Values.echoReceiver.enabled }}
 ---

@@ -103,12 +103,30 @@ class AlertRuleUnitTests(unittest.TestCase):
 
     def test_landing_writes_alert(self) -> None:
         """A collector that hangs while its pod stays Running is noticed."""
-        groups = production_rule_groups("storage")
+        groups = production_rule_groups("storage", sets=("fetcher.enabled=false",))  # with it: the test below
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": groups}, sort_keys=False))
             shutil.copy(TESTS_DIR / "landing-writes.test.yaml", Path(tmp, "landing-writes.test.yaml"))
             test = subprocess.run([self.promtool, "test", "rules", "landing-writes.test.yaml"], cwd=tmp, capture_output=True, text=True)
             self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
+
+    def test_landing_writes_alert_beside_the_job_details_fetcher(self) -> None:
+        """The fetcher writes as many rows as the alert's threshold: a hanging collector has to show all the same."""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": production_rule_groups("storage", "prod+fetcher")}, sort_keys=False))
+            shutil.copy(TESTS_DIR / "landing-writes-fetcher.test.yaml", Path(tmp, "test.yaml"))
+            result = subprocess.run([self.promtool, "test", "rules", "test.yaml"], cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_job_details_alerts(self) -> None:
+        """The job details fetcher's own, in the state where it is switched on; with annotations, whose templates count, too."""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": production_rule_groups("orchestration", "prod+fetcher")}, sort_keys=False))
+            Path(tmp, "full.yaml").write_text(yaml.safe_dump({"groups": production_rule_groups("orchestration", "prod+fetcher", keep_annotations=True)}, sort_keys=False))
+            shutil.copy(TESTS_DIR / "job-details.test.yaml", Path(tmp, "job-details.test.yaml"))
+            for command in (["check", "rules", "full.yaml"], ["test", "rules", "job-details.test.yaml"]):
+                result = subprocess.run([self.promtool, *command], cwd=tmp, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

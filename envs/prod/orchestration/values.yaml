@@ -57,6 +57,9 @@ landingDbCluster: landing
 # grid certificate there). With it false nothing below renders.
 mlclient:
   enabled: true
+  # The collector's own three loops that fetch JDL, status and trace, one question at
+  # a time. Off only together with `fetcher.enabled`, which then does their work.
+  detailLoops: true
   # Every site, as the live gen-1 collector subscribes (its Helm chart in Git
   # still lists six CERN farms; that is not what runs). Handed over as -Dsites.
   sites: "*"
@@ -108,6 +111,31 @@ mlclient:
       requests: {cpu: 10m, memory: 32Mi}
       limits: {memory: 64Mi}
 
+# The job details fetcher: asks CERN for JDL, status and trace over several
+# connections, in place of the collector's own loops (mlclient.detailLoops).
+# Template: job-details-fetcher.yaml. Stages, checks, the brake and the way back:
+# docs/runbooks/job-details-fetcher.md. Start with 15 requests a second over one
+# connection, what the collector's loops ask, and go up only stage by stage: what the
+# one before has shown decides. `enabled` has a twin in envs/prod/storage/values.yaml,
+# which lets the pod reach the database: switch both in the same change.
+fetcher:
+  enabled: false
+  # For all connections together; opening one counts as a request. 0 in either: it
+  # looks at the database and asks CERN nothing. Numbers, no more than 120 and 8, the
+  # most CERN has been told about: values.schema.json and the program refuse the rest.
+  maxRequestsPerSecond: 0
+  maxConnections: 0
+  # Only if CERN wants us to stop altogether: allows the collector's loops to be off
+  # while the limits are 0. Job details are lost after a day of that.
+  nobodyAsks: false
+  server: alice-jcentral.cern.ch:8098
+  # Measured with collector/tests, 2026-12-23: 0.2 CPUs and 0.7 GB at 80 requests a
+  # second, 1.8 GB with a day's backlog at that load (3.4 million jobs). The limit is
+  # the heap (-Xmx2g in the template), the traces kept in memory, and some room.
+  resources:
+    requests: {cpu: 250m, memory: 1Gi}
+    limits: {memory: 3Gi}
+
 # echo-receiver: kind-only Slack-webhook stand-in the `slack-datalake`
 # Alertmanager receiver posts to (the platform's Alertmanager, per Plan 5
 # context -- Alertmanager itself is now platform-owned) -- proves the
@@ -155,6 +183,10 @@ images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
   ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:967ecb774fff3269e4b8c1c1ae71664a577c94b74e539224184b11f824296829"
   mlclient: "groundnuty/mlclient@sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d"
+  # fetcher: `mlclient` above plus our classes (collector/), built by the workflow
+  # collector-image on every change of them on `main`, which prints the digest. Used
+  # by nothing while `fetcher.enabled` is false and `mlclient.detailLoops` true.
+  fetcher: ""
   # psql: the landing cluster's own PostgreSQL image (client and server cannot
   # drift; hack/tests/test_mlclient.py asserts it equals the storage chart's).
   psql: "ghcr.io/cloudnative-pg/postgresql:16.16-202612210809-standard-trixie@sha256:d113a4d06ea216c8a52a971f538f73008a94c5ddcc717617c5496b3ea6501264"

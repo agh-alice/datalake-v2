@@ -1,0 +1,11 @@
+# The job details fetcher as in stage 1 of docs/runbooks/job-details-fetcher.md: it looks at the
+# database and asks nothing, and the collector's own loops stay on. Not deployed by anything: the
+# environment `prod+fetcher-looks` of hack/tests/_render.py. The digest is made up.
+mlclient:
+  detailLoops: true
+fetcher:
+  enabled: true
+  maxRequestsPerSecond: 0
+  maxConnections: 0
+images:
+  fetcher: "ghcr.io/agh-alice/datalake-v2-collector@sha256:0000000000000000000000000000000000000000000000000000000000000000"
