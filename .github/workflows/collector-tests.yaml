@@ -21,15 +21,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
         with:
           context: collector
           push: false
           load: true
           tags: collector:pr
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -37,9 +37,9 @@ jobs:
       - run: python -m pip install --quiet --require-hashes -r ingest/requirements-dev.lock
       # As in lint.yaml: Prometheus's own check of the metrics.
       - run: |
-          curl -sfL -o prom.tgz https://github.com/prometheus/prometheus/releases/download/v3.13.2/prometheus-3.13.2.linux-amd64.tar.gz
-          echo "0e8c4d46101bd025ea8265e377d2caabc57f488fc1be1c367f37db69ea41be6f  prom.tgz" | sha256sum -c -
-          tar -xzf prom.tgz --strip-components=1 prometheus-3.13.2.linux-amd64/promtool && sudo mv promtool /usr/local/bin/ && rm prom.tgz
+          curl -sfL -o prom.tgz https://github.com/prometheus/prometheus/releases/download/v3.17.0/prometheus-3.17.0.linux-amd64.tar.gz
+          echo "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427  prom.tgz" | sha256sum -c -
+          tar -xzf prom.tgz --strip-components=1 prometheus-3.17.0.linux-amd64/promtool && sudo mv promtool /usr/local/bin/ && rm prom.tgz
       # As it will run: another user, nothing writable but its state directory, and here
       # no network either. Without a database it must say so, and ask nothing.
       - name: the image starts as the chart starts it

@@ -20,13 +20,12 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
         with:
-          # Pinned, not "latest" -- matches the helm this gate was verified
-          # against locally (`helm version --short` -> v4.2.3+g43e8b7f).
-          # Verified-on-date: 2026-08-06.
-          version: v4.2.3
+          # Pinned, not "latest": the newest release, and this gate has passed with it
+          # locally (2026-12-23).
+          version: v4.3.3
       - run: |
           # Pinned release tag, not the floating /latest/ redirect --
           # "latest" silently changes what CI validates against on its own
@@ -37,20 +36,19 @@ jobs:
       # hack/tests' render-level tests (PostgreSQL sizing, cluster names, the
       # ingest gate) parse `helm template` output with PyYAML. Installed
       # explicitly: the runner's system Python may not carry it.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: python -m pip install --quiet 'pyyaml>=6'
       # promtool for hack/tests/test_alert_rules.py (unit tests of the alert
-      # expressions). Same version as production's Prometheus
-      # (quay.io/prometheus/prometheus:v3.13.2-distroless, read off the live
-      # pod 2026-12-22) and checked against the release's published SHA-256,
+      # expressions). The version of the platform's Prometheus once its monitoring
+      # stack is 96.9.4, and checked against the release's published SHA-256,
       # not trusted on download. REQUIRE_PROMTOOL=1 turns the test's local
       # skip-when-absent into a failure here, so CI can never pass by skipping.
       - run: |
-          curl -sfL -o prom.tgz https://github.com/prometheus/prometheus/releases/download/v3.13.2/prometheus-3.13.2.linux-amd64.tar.gz
-          echo "0e8c4d46101bd025ea8265e377d2caabc57f488fc1be1c367f37db69ea41be6f  prom.tgz" | sha256sum -c -
-          tar -xzf prom.tgz --strip-components=1 prometheus-3.13.2.linux-amd64/promtool && sudo mv promtool /usr/local/bin/ && rm prom.tgz
+          curl -sfL -o prom.tgz https://github.com/prometheus/prometheus/releases/download/v3.17.0/prometheus-3.17.0.linux-amd64.tar.gz
+          echo "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427  prom.tgz" | sha256sum -c -
+          tar -xzf prom.tgz --strip-components=1 prometheus-3.17.0.linux-amd64/promtool && sudo mv promtool /usr/local/bin/ && rm prom.tgz
           promtool --version
       - run: make lint
         env:
@@ -58,7 +56,7 @@ jobs:
   shellcheck:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # ubuntu-latest ships shellcheck preinstalled; no separate setup step.
       # `-x` follows `# shellcheck source=...` directives across files (e.g.
       # hack/kind-up.sh sourcing hack/lib/warehouse-config.sh); `-P hack -P
@@ -77,7 +75,7 @@ jobs:
     if: github.event_name == 'push'  # pushes here are main's only
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # it compares with the commit the image was built from
       # The script has said why, as a ::warning::.
