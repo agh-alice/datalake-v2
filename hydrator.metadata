@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "76cf9f75722617d2cc55d7cbce55626ed34ff4e3",
+  "drySha": "1dd8379a2126eb600ba8303f4efbbfc08921ebba",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T19:56:04Z",
-  "subject": "Merge: jobs that lack their trace come before those that are only checked (PR #56)",
-  "body": "fix: jobs without a trace first, and a probe that does not grow with the table\n"
+  "date": "2026-12-23T20:34:26Z",
+  "subject": "Merge: the job details fetcher checks failed jobs last and rarely (PR #57)",
+  "body": "fix: the job details fetcher checks failed jobs last and rarely\n"
 }
