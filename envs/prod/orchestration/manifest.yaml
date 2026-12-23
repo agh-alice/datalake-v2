@@ -696,7 +696,7 @@ spec:
                 - deployment/mlclient
                 - -n
                 - datalake-orchestration
-              image: registry.k8s.io/kubectl@sha256:b0d792e0d8dfb9bb1b922b78b23137e2a34bb6f9667640353a9d2aadd1fd7761
+              image: registry.k8s.io/kubectl@sha256:ffa73f706fa1bd37dee6b5300670334b0275a8754ac263f7623b1ff51e219c21
               imagePullPolicy: IfNotPresent
               name: kubectl
               resources:

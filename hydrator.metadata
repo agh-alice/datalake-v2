@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "2d189c96c191e4408ae2a4fc2905f67b49515366",
+  "drySha": "4861fc39703cb29dc1bcdfd28327c2321e7eef6f",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T16:08:06Z",
-  "subject": "Merge: the catalog database stops after 15 seconds (PR #42)",
-  "body": "fix: the catalog database stops after 15 seconds, not three minutes\n"
+  "date": "2026-12-23T16:28:37Z",
+  "subject": "Merge: newest versions of the CI's tools and of kubectl (PR #51)",
+  "body": "chore: newest versions of the CI's tools and of kubectl\n"
 }
