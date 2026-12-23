@@ -280,6 +280,11 @@ mlclient:
   enabled: true
   secret: landing-mon-user
 
+# The job details fetcher's twin switch: true lets its pod connect to the landing
+# database. The program itself is in envs/prod/orchestration (`fetcher` there).
+fetcher:
+  enabled: false
+
 # Lakekeeper's Postgres secret-store encryption key lives in Secret
 # datalake-storage/lakekeeper-pg-encryption -- created by hack/kind-up.sh on
 # kind (random per cluster) and, on the prod tenant cluster, by the

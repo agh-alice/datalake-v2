@@ -110,6 +110,16 @@ class AlertRuleUnitTests(unittest.TestCase):
             test = subprocess.run([self.promtool, "test", "rules", "landing-writes.test.yaml"], cwd=tmp, capture_output=True, text=True)
             self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
 
+    def test_job_details_alerts(self) -> None:
+        """The job details fetcher's own, in the state where it is switched on; with annotations, whose templates count, too."""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": production_rule_groups("orchestration", "prod+fetcher")}, sort_keys=False))
+            Path(tmp, "full.yaml").write_text(yaml.safe_dump({"groups": production_rule_groups("orchestration", "prod+fetcher", keep_annotations=True)}, sort_keys=False))
+            shutil.copy(TESTS_DIR / "job-details.test.yaml", Path(tmp, "job-details.test.yaml"))
+            for command in (["check", "rules", "full.yaml"], ["test", "rules", "job-details.test.yaml"]):
+                result = subprocess.run([self.promtool, *command], cwd=tmp, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

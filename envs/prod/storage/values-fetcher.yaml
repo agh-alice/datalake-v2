@@ -1,0 +1,3 @@
+# The storage half of `prod+fetcher`: see the file of the same name in envs/prod/orchestration.
+fetcher:
+  enabled: true

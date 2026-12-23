@@ -1,0 +1,225 @@
+{{- /*
+The job details fetcher (values.yaml `fetcher`, source in collector/, runbook
+docs/runbooks/job-details-fetcher.md): asks CERN's JAliEn for the JDL, status and
+trace of the jobs the collector has recorded, over several connections, and writes
+the rows the collector's own loops would write.
+
+Off by default, and with limits of 0 it only looks at the database. The guards below
+make a render fail, in CI, rather than let two programs ask CERN for the same jobs,
+nobody ask at all, or anybody ask more than CERN has been told.
+
+One pod, always: the limit is per program. Recreate ends the old one first, and a lock
+in the database makes any second one wait, whatever Kubernetes does.
+*/}}
+{{- $f := .Values.fetcher }}
+{{- $asks := and $f.enabled (gt (float64 $f.maxRequestsPerSecond) 0.0) (gt (int $f.maxConnections) 0) }}
+{{- if and $asks .Values.mlclient.detailLoops }}
+{{- fail "the fetcher has limits above 0 and the collector's own loops are on (mlclient.detailLoops): both would ask CERN for the same jobs" }}
+{{- end }}
+{{- if and (not .Values.mlclient.detailLoops) (not $f.enabled) }}
+{{- fail "mlclient.detailLoops is off and fetcher.enabled too: nobody would fetch job details, and after a day they are lost" }}
+{{- end }}
+{{- if or (gt (float64 $f.maxRequestsPerSecond) 120.0) (gt (int $f.maxConnections) 8) }}
+{{- fail "CERN has been told of at most 120 requests a second over 8 connections: ask first, then change this line" }}
+{{- end }}
+{{- if $f.enabled }}
+{{- if not .Values.mlclient.enabled }}
+{{- fail "fetcher.enabled needs mlclient.enabled: the collector records the jobs, and its Secrets hold the grid key and the database password" }}
+{{- end }}
+{{- $name := "job-details-fetcher" }}
+{{- $sel := printf "{namespace=\"datalake-orchestration\", job=\"%s\"}" $name }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: datalake-orchestration
+  labels: {app: {{ $name }}}
+data:
+  indexes.sql: |
+    {{- .Files.Get "files/job-details-indexes.sql" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: datalake-orchestration
+  labels: {app: {{ $name }}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: {{ $name }}}
+  template:
+    metadata:
+      labels: {app: {{ $name }}}
+    spec:
+      automountServiceAccountToken: false
+      # It writes a row and its flag together, so it can be stopped at any moment.
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: indexes
+          image: {{ .Values.images.psql }}
+          imagePullPolicy: IfNotPresent
+          command: [psql, --no-psqlrc, --set=ON_ERROR_STOP=1, --file=/sql/indexes.sql]
+          env:
+            - {name: PGHOST, value: {{ printf "%s-rw.datalake-storage.svc" .Values.landingDbCluster | quote }}}
+            - {name: PGPORT, value: {{ .Values.mlclient.postgres.port | quote }}}
+            - {name: PGUSER, value: {{ .Values.mlclient.postgres.user | quote }}}
+            - {name: PGDATABASE, value: {{ .Values.mlclient.postgres.database | quote }}}
+            - name: PGPASSWORD
+              valueFrom: {secretKeyRef: {name: landing-mon-user, key: password}}
+          volumeMounts:
+            - {name: sql, mountPath: /sql, readOnly: true}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      containers:
+        - name: fetcher
+          image: {{ required "images.fetcher has to be the digest from the workflow collector-image" .Values.images.fetcher }}
+          imagePullPolicy: IfNotPresent
+          # The library insists on a key file only its user can read, and takes the
+          # passphrase from standard input. The jars in alphabetical order, as the
+          # collector gets them: some classes are in several of them.
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e; umask 077
+              cp /grid/usercert.pem /grid/userkey.pem "$STATE_DIR/"
+              printf '%s\n' "$PEM_PASSPHRASE" | java -Xmx2g \
+                -Dfile.encoding=UTF-8 \
+                -Djava.io.tmpdir="$STATE_DIR" \
+                -Duser.home="$STATE_DIR" \
+                -Djava.net.preferIPv4Stack=true \
+                -Dhostname=job-details-fetcher.local \
+                -classpath "fetcher:bin$(printf ':%s' lib/*.jar)" \
+                Fetcher
+          env:
+            - {name: MAX_REQUESTS_PER_SECOND, value: {{ $f.maxRequestsPerSecond | quote }}}
+            - {name: MAX_CONNECTIONS, value: {{ $f.maxConnections | quote }}}
+            - {name: JALIEN_SERVER, value: {{ $f.server | quote }}}
+            - {name: METRICS_PORT, value: "9404"}
+            # Traces on their way to the parser; and the brake: a file named `stop`.
+            - {name: STATE_DIR, value: /run/fetcher}
+            - {name: X509_USER_CERT, value: /run/fetcher/usercert.pem}
+            - {name: X509_USER_KEY, value: /run/fetcher/userkey.pem}
+            - name: PEM_PASSPHRASE
+              valueFrom: {secretKeyRef: {name: mlclient-grid, key: pem-passphrase}}
+            - {name: POSTGRES_HOST, value: {{ printf "%s-rw.datalake-storage.svc" .Values.landingDbCluster | quote }}}
+            - {name: POSTGRES_PORT, value: {{ .Values.mlclient.postgres.port | quote }}}
+            - {name: POSTGRES_USER, value: {{ .Values.mlclient.postgres.user | quote }}}
+            - {name: POSTGRES_DB, value: {{ .Values.mlclient.postgres.database | quote }}}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: landing-mon-user, key: password}}
+          ports:
+            - {name: metrics, containerPort: 9404}
+          # Alive means: it has tried to look at the database within five minutes. A
+          # database that is away, or a CERN that does not answer, is no reason to restart.
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: state, mountPath: /run/fetcher}
+            - {name: grid, mountPath: /grid, readOnly: true}
+          resources:
+            {{- toYaml $f.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      volumes:
+        - name: state
+          emptyDir: {medium: Memory, sizeLimit: 600Mi}
+        - name: sql
+          configMap: {name: {{ $name }}}
+        - name: grid
+          secret:
+            secretName: mlclient-grid
+            defaultMode: 0440
+            items:
+              - {key: usercert.pem, path: usercert.pem}
+              - {key: userkey.pem, path: userkey.pem}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: datalake-orchestration
+  labels: {app: {{ $name }}}
+spec:
+  selector: {app: {{ $name }}}
+  ports:
+    - {name: metrics, port: 9404, targetPort: metrics}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $name }}
+  namespace: datalake-orchestration
+  labels: {release: monitoring}
+spec:
+  selector:
+    matchLabels: {app: {{ $name }}}
+  endpoints:
+    - {port: metrics, interval: 30s}
+---
+# Whether details arrive at all is watched from the database, whoever fetches them:
+# LandingFetchesStalled in the storage chart. These are for what that cannot see.
+# Unit tests: hack/tests/alert-rules/job-details.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $name }}
+  namespace: datalake-orchestration
+  labels: {release: monitoring}
+spec:
+  groups:
+    - name: job-details-fetcher
+      rules:
+        - alert: JobDetailsLate
+          expr: max by (kind) (job_details_oldest_unasked_seconds{{ $sel | replace "}" ", backlog=\"false\"}" }}) > 1200
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: CERN has not been asked for the {{`{{ $labels.kind }}`}} of new jobs for 20 minutes
+            description: >-
+              More jobs arrive than the fetcher may ask about. Compare
+              job_details_allowed_requests_per_second, the limit in force, with twice
+              the number of new jobs a second. If the brake has lowered it,
+              JobDetailsSlowedDown says so. After a day the details are lost.
+            runbook: docs/runbooks/job-details-fetcher.md
+        - alert: JobDetailsSlowedDown
+          expr: job_details_allowed_requests_per_second{{ $sel }} < 0.5 * job_details_limit_requests_per_second{{ $sel }}
+          for: 30m
+          labels: {severity: warning}
+          annotations:
+            summary: The job details fetcher has run at less than half its speed for half an hour
+            description: >-
+              CERN answers slowly or with errors, or somebody has stopped it (a file
+              `stop`), or it has no database. Its log says which. Do not raise the
+              limit; if CERN is the reason, ask there.
+            runbook: docs/runbooks/job-details-fetcher.md
+        - alert: JobDetailsGivenUp
+          expr: sum by (kind) (job_details_jobs_given_up{{ $sel }}) > 100 + 0.05 * sum by (kind) (increase(job_details_requests_total{{ $sel | replace "}" ", result=\"ok\"}" }}[1d]))
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: More than 5% of the jobs get no {{`{{ $labels.kind }}`}}
+            description: >-
+              CERN answers, but five times without what was asked for. Perhaps the
+              form of the answers has changed, or details appear later than an hour
+              after a job has ended. A restart of the fetcher tries them all again.
+            runbook: docs/runbooks/job-details-fetcher.md
+{{- end }}

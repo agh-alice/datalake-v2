@@ -23,6 +23,9 @@ only the job details (JDLs, traces) stop. After changing a source secret
 (certificate or password), wait for both ExternalSecrets to refresh (1h), then
 restart the collector: it reads them only at start.
 
+The collector's three loops that fetch job details can be switched off (`mlclient.detailLoops`) once
+another program does that work: `job-details-fetcher.md`.
+
 ## 1. What is in Git
 
 | Object | Where | Notes |

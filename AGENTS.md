@@ -103,7 +103,8 @@ namespaces.
 - **Details lag behind, and more every hour.** The collector fetches 5 to 6 job descriptions a
   second, and more jobs than that appear. Jobs got theirs after five hours on the first
   evening and after nine hours the following night. What that does to the training
-  data has not been looked at. More collectors: `docs/capacity/`, and ask CERN first.
+  data has not been looked at. A program that asks over several connections is ready and
+  switched off until CERN agrees: `docs/runbooks/job-details-fetcher.md`.
 - A job that is DONE, removed by retention and then resubmitted keeps DONE.
 - Memory at larger volumes: a review expects `lake.replace_rows` and `lake.Reader` to need
   5 to 6 GB for a full `mon_jdls_parsed` partition that Trino has written as one row group.

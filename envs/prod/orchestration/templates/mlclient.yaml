@@ -140,7 +140,7 @@ spec:
           {{- if .Values.mlclient.detailLoops }}
           image: {{ .Values.images.mlclient }}
           {{- else }}
-          # The same image with one class more, which starts the collector with its
+          # The same image plus our classes, one of which starts the collector with its
           # three detail loops switched off: templates/job-details-fetcher.yaml.
           image: {{ required "mlclient.detailLoops is off: images.fetcher has to be the digest from the workflow collector-image" .Values.images.fetcher }}
           {{- end }}
