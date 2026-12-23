@@ -51,8 +51,11 @@ final class Landing implements Closeable {
         this.login.setProperty("tcpKeepAlive", "true");
         // after a failover the old primary may still answer, as a replica
         this.login.setProperty("targetServerType", "primary");
-        // If this program's node vanishes, the server notices within a minute and gives the lock to its replacement.
-        this.login.setProperty("options", "-c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3 -c statement_timeout=60s");
+        // If this program's node vanishes, the server notices within a minute and gives the lock to its replacement. That is
+        // tcp_user_timeout: where it is set, as in our database (3 minutes), Linux does not count the keepalives.
+        // statement_timeout is for one portion of a look, not for all of it.
+        this.login.setProperty("options", "-c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3 -c tcp_user_timeout=60000 "
+                + "-c statement_timeout=60s");
     }
 
     private Connection open() throws SQLException {

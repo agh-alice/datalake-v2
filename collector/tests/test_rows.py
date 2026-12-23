@@ -39,6 +39,7 @@ def test_rows_are_what_the_collector_writes(image, key, server, landing, tmp_pat
     check_metrics(fetcher.page("metrics"))
     asked_so_far = len(stub.requests())
     time.sleep(3)  # 15 minutes in fast motion
+    assert [p.name for p in (fetcher.state / "traces").iterdir()] == ["compact.sh"], "neither files nor empty directories"
     fetcher.kill()
     ours = rig.rows(landing)
     collectors = rig.collectors_own_rows(image, key, server, jobs, tmp_path)
@@ -65,8 +66,8 @@ def test_rows_are_what_the_collector_writes(image, key, server, landing, tmp_pat
     troubles = {j.id: j.trouble for j in jobs}
     for trouble, kind in {"no jdl": "GetJDL", "bad jdl": "GetJDL", "hangup": "GetJDL", "no end": "GetTraceLog", "garbage": "GetPS"}.items():
         times = [asks[kind, i] for i, t in troubles.items() if t == trouble]
-        # a status that cannot be read is asked for again after the trace
-        assert times and all(5 <= n <= (15 if trouble == "garbage" else 5) for n in times), (trouble, times)
+        # a status that cannot be read: up to four questions with others, then five alone; and the same once more after the trace
+        assert times and all(5 <= n <= (18 if trouble == "garbage" else 5) for n in times), (trouble, times)
     assert not {k: n for k, n in asks.items() if n > 5 and k[0] != "GetPS"}
     # what goes on is the hourly check whether a failed job was started again
     later = stub.requests()[asked_so_far:]

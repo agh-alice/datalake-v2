@@ -193,12 +193,15 @@ spec:
           for: 15m
           labels: {severity: warning}
           annotations:
-            summary: CERN has not been asked for the {{`{{ $labels.kind }}`}} of new jobs for 20 minutes
+            summary: Jobs wait for more than 20 minutes for the first question about their {{`{{ $labels.kind }}`}}
             description: >-
-              More jobs arrive than the fetcher may ask about. Compare
-              job_details_allowed_requests_per_second, the limit in force, with twice
-              the number of new jobs a second. If the brake has lowered it,
-              JobDetailsSlowedDown says so. After a day the details are lost.
+              For its JDL a job waits since it appeared; for its status since its last report
+              (it is asked about after five minutes); for its trace since CERN has said that it
+              has ended. Jobs that are silent and still run do not count. So more jobs arrive or
+              end than the fetcher may ask about: compare
+              job_details_allowed_requests_per_second, the limit in force, with twice the number
+              of new jobs a second. If the brake has lowered it, JobDetailsSlowedDown says so.
+              After a day the details are lost.
             runbook: docs/runbooks/job-details-fetcher.md
         - alert: JobDetailsSlowedDown
           expr: job_details_allowed_requests_per_second{{ $sel }} < 0.5 * job_details_limit_requests_per_second{{ $sel }}
@@ -240,6 +243,19 @@ spec:
               looks well. The fetcher's log says why. Perhaps CERN has changed the form of the
               answer (GetPS), so that our library of 2022 cannot read it any more: then go back
               to the collector's own loops, which ask in another way.
+            runbook: docs/runbooks/job-details-fetcher.md
+        # When the database is away, this fires beside the alerts of the database.
+        - alert: JobDetailsLooksFail
+          expr: >-
+            sum by (namespace) (increase(job_details_looks_failed_total{{ $sel }}[30m])) > 5
+            or max by (namespace) (time() - job_details_last_look_timestamp_seconds{{ $sel }}) > 900
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: The job details fetcher cannot see which jobs lack something
+            description: >-
+              Its looks at the database fail, or it has not passed its jobs for 15 minutes. It goes on
+              with the jobs it knows, and new ones get no details. Its log names the query and the reason.
             runbook: docs/runbooks/job-details-fetcher.md
         - alert: JobDetailsGivenUp
           expr: sum by (kind) (job_details_jobs_given_up{{ $sel }}) > 100 + 0.05 * sum by (kind) (increase(job_details_requests_total{{ $sel | replace "}" ", result=\"ok\"}" }}[1d]))

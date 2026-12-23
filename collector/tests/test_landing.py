@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+import psycopg2
 import rig
 
 LOOKS = (rig.REPO / "collector/src/Fetcher.java").read_text()
@@ -76,3 +77,19 @@ def test_the_collectors_sign_of_life(server, landing):
     assert signs() == (False, 0), "the oldest job of 400,000 does not count"
     nightly.close()
     admin.close()
+
+
+def test_a_vanished_fetcher_loses_its_lock_after_a_minute(server, landing):
+    """Linux goes by tcp_user_timeout where it is set, as in our database, and not by the number of keepalives."""
+    source = (rig.REPO / "collector/src/Landing.java").read_text()
+    options = "".join(re.findall(r'"([^"]*)"', re.search(r'"options", (.*?)\);', source, re.S)[1]))
+    conn = psycopg2.connect(host="127.0.0.1", port=server.port, dbname=landing.name, user="mon_user", options=options)
+    cur = conn.cursor()
+    values = {}
+    for name in ("idle", "interval", "count"):
+        cur.execute(f"SHOW tcp_keepalives_{name}")
+        values[name] = int(cur.fetchone()[0])
+    cur.execute("SELECT setting::int FROM pg_settings WHERE name = 'tcp_user_timeout'")
+    ((after,),) = cur.fetchall()
+    conn.close()
+    assert after == 1000 * (values["idle"] + values["interval"] * values["count"]) == 60_000

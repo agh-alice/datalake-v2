@@ -46,6 +46,7 @@ import javax.net.ssl.TrustManagerFactory;
  * input: "delay MS", "errors SHARE", "breaks SHARE", "refuse yes|no", "hang yes|no", "drip yes|no" (a byte now and then),
  * "nobody yes|no" (questions about the status are answered with an empty list), "nolist yes|no" (with none at all),
  * "undated yes|no" (submit times of 0 and -1), "huge JOB" (its trace has 40 MB; 0: all have),
+ * "stranger JOB" (every list of jobs has this one, too, which nobody has asked about),
  * "everybody yes|no" (a job it does not know gets the answers of the first one in the list), "drop".
  */
 final class StubJalien {
@@ -76,6 +77,7 @@ final class StubJalien {
     private static volatile boolean undated;
     private static volatile long huge = -1;
     private static volatile boolean everybody;
+    private static volatile long stranger;
     private static Known first;
     private static PrintWriter log;
 
@@ -155,6 +157,7 @@ final class StubJalien {
                 if (c[0].equals("nolist")) nolist = c[1].equals("yes");
                 if (c[0].equals("undated")) undated = c[1].equals("yes");
                 if (c[0].equals("huge")) huge = Long.parseLong(c[1]);
+                if (c[0].equals("stranger")) stranger = Long.parseLong(c[1]);
                 if (c[0].equals("everybody")) everybody = c[1].equals("yes");
                 if (c[0].equals("drop")) for (Socket s : OPEN) s.close();
             }
@@ -232,6 +235,7 @@ final class StubJalien {
                 if (nobody || k == null || k.trouble.equals("unknown")) continue;
                 jobs.add(k.trouble.equals("garbage") ? new Foreign() : job(id, k));
             }
+            if (stranger != 0) jobs.add(job(stranger, first));
             set(o, "jobs", nolist ? null : jobs);
             return true;
         }
