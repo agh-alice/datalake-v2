@@ -323,8 +323,8 @@ from the tenant cluster's own object state and from GitHub.
   PVC to a different class later). We chose to size the full working set up
   front on `cinder-perf` rather than trade away IOPS for future
   expandability: landing DB 3×100Gi (300Gi, the July brief's figure; was
-  40Gi per instance), catalog DB 2×5Gi (10Gi) — the datalake-storage
-  storage quota must cover 310Gi, which this repo cannot verify — see
+  40Gi per instance), catalog DB 2×10Gi (20Gi; 2×5Gi until 2026-12-23) — the datalake-storage
+  storage quota must cover 320Gi, which this repo cannot verify — see
   `envs/prod/storage/values.yaml`'s comments for the reasoning. Revisit the
   sizing if the platform ever flips `allowVolumeExpansion` on `cinder-perf`.
 
@@ -593,7 +593,7 @@ metadata: {name: catalog-restore, namespace: datalake-storage}
 spec:
   instances: 1
   imageName: <the image of the `catalog` Cluster>
-  storage: {size: 5Gi, storageClass: cinder-perf}
+  storage: {size: 10Gi, storageClass: cinder-perf}
   affinity:   # as on `catalog`
     nodeSelector: {pool: db}
     tolerations: [{key: dedicated, operator: Equal, value: database, effect: NoSchedule}]
@@ -617,8 +617,8 @@ spec:
 
 `WALArchivingFailing` (critical) means a database is filling its own volume.
 PostgreSQL keeps every WAL file it could not archive, and while anything is written
-there is a new one of 16 MB at least every 5 minutes. `catalog` has 5Gi: that is
-**about a day**, less under load.
+there is a new one of 16 MB at least every 5 minutes. Measured on 2026-12-22: `catalog`'s
+10Gi last **about three days**, `landing`'s 100Gi **about two**.
 
 **First look**: `hack/db-backups.sh status` (files waiting, disk), and the reason in
 `kubectl -n datalake-storage logs <primary> -c plugin-barman-cloud --tail=50`: an expired
@@ -713,6 +713,11 @@ name. The old Cluster stays (`Prune=false`), cut off by its missing network poli
    takes the newest base backup of the directory. If that one is `NOT USABLE`, or there
    is none yet, take the directory before it (`--source` in point 4).
 3. If the old primary still runs, `hack/db-backups.sh verify catalog` saves its last WAL.
+   Then the space: the new Cluster needs all its volumes **beside** the old ones, 20 GB for
+   `catalog`, 300 GB for `landing`. On 2026-12-23 the project had 86 GB free of 2,000
+   (`openstack limits show --absolute`), so for `landing` either the old Cluster has to go
+   first, or the new one starts with a smaller `landingDb.storageSize`: 25Gi hold what it has
+   today many times over.
 4. `hack/recover_database.py catalog`, look at the diff, `make lint`, pull request, merge.
    For `landing` also `PG_URL` in the remote Secret `ingest-env`, once the ingest is on.
 5. Check: the new Cluster is healthy; `hack/db-backups.sh verify catalog`;

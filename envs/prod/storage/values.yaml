@@ -67,7 +67,7 @@ lakekeeperDb:
   # passwordSecret) cannot be derived from this value -- the Lakekeeper
   # subchart does not tpl them -- so hack/tests/test_cluster_names.py
   # fails if they stop pointing at this cluster.
-  name: catalog
+  name: catalog-b
   instances: 2
   # Keep the two instances on different PHYSICAL hosts, not just different
   # nodes: db-0 and db-1 share one hypervisor, and on 2026-12-22 both instances
@@ -75,7 +75,9 @@ lakekeeperDb:
   # not required: with one host down the instance should still be able to run.
   spreadAcross: datalake.agh.edu.pl/hypervisor
   maxSlotWalKeepSize: "1GB"
-  storageSize: 5Gi
+  # Room for about three days of WAL when S3 refuses it, longer than landing has. Not
+  # more: the volume quota is nearly used up (1,914 of 2,000 GB, 2026-12-23).
+  storageSize: 10Gi
   # Plan 5 Task 3 Step 1: durable Cinder class, confirmed live (2026-08-06,
   # `kubectl get storageclass`) -- cinder-perf (n.performance, 5014 IOPS /
   # 3.009 ms fsync) is the cluster default AND the fastest class, but
@@ -206,7 +208,7 @@ landingDb:
 # Cluster that names a missing one.
 # `enabled` restarts every instance once (a sidecar comes or goes). Archiving has a
 # hazard of its own: PostgreSQL keeps every WAL file it could not archive, so an S3
-# that refuses writes fills the primary's volume, and `catalog` has only 5Gi. The way
+# that refuses writes fills the primary's volume, `landing`'s in about two days. The way
 # out of that is hack/db-backups.sh stop, NOT `enabled: false`. Everything else, too:
 # docs/runbooks/bootstrap-cyfronet.md, section 8.
 #
@@ -246,9 +248,10 @@ backups:
     retention: 7d
     waitingWal: 64
   catalog:
-    directory: catalog
-    closed: []
-    restoreFrom: ""
+    directory: catalog-b
+    closed:
+      - {directory: catalog, until: "2026-12-23T02:25Z", why: "rehearsal: a lost catalog, brought back with a larger volume"}
+    restoreFrom: catalog
     schedule: "0 15 0 * * *"
     # Small, and the only record of which files make up the lake's tables. Dropped
     # tables keep their files as long (global.lake.softDeleteDays, compute chart).
@@ -374,13 +377,13 @@ lakekeeper:
     enabled: false
   externalDatabase:
     type: postgres
-    host_read: catalog-rw.datalake-storage.svc
-    host_write: catalog-rw.datalake-storage.svc
+    host_read: catalog-b-rw.datalake-storage.svc
+    host_write: catalog-b-rw.datalake-storage.svc
     port: 5432
     database: lakekeeper
-    userSecret: catalog-app
+    userSecret: catalog-b-app
     userSecretKey: username
-    passwordSecret: catalog-app
+    passwordSecret: catalog-b-app
     passwordSecretKey: password
 
   # secretBackend.type defaults to "Postgres" (Lakekeeper's internal secret
