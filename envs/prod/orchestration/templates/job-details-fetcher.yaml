@@ -93,6 +93,8 @@ spec:
             - -c
             - |
               set -e; umask 077
+              # What a crash has left would still be there, and could fill it for good. A stop stays a stop.
+              find "$STATE_DIR" -mindepth 1 ! -name stop -delete
               cp /grid/usercert.pem /grid/userkey.pem "$STATE_DIR/"
               printf '%s\n' "$PEM_PASSPHRASE" | java -Xmx2g \
                 -Dfile.encoding=UTF-8 \

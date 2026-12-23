@@ -6,8 +6,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 /**
  * Turns CERN's answers into the rows the collector would have written, to the last character: the
@@ -32,23 +30,18 @@ final class Rows {
             + "?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::text[], ?::bigint[]) v (" + TRACE_COLUMNS + ") "
             + "JOIN flagged USING (job_id) ON CONFLICT (job_id) DO NOTHING";
     /**
-     * Leaves rows alone that say so already: the nightly reads every row that was written. A submit time of 0 replaces
-     * none: whether GetPS fills it in as the collector's GetJob does, only CERN's servers can show.
+     * Leaves rows alone that say so already: the nightly reads every row that was written. No submit time (null here, 0 or
+     * less from CERN) replaces none: whether GetPS fills it in as the collector's GetJob does, only CERN's servers can show.
      */
-    static final String STATUSES = "UPDATE job_info j SET status = v.status, job_submit_timestamp = coalesce(nullif(v.received, 0), j.job_submit_timestamp, 0) "
+    static final String STATUSES = "UPDATE job_info j SET status = v.status, job_submit_timestamp = coalesce(v.received, j.job_submit_timestamp, 0) "
             + "FROM unnest(?::bigint[], ?::text[], ?::bigint[]) v (job_id, status, received) WHERE j.job_id = v.job_id AND j.status IS DISTINCT FROM 'DONE' "
-            + "AND (j.status, j.job_submit_timestamp) IS DISTINCT FROM (v.status, coalesce(nullif(v.received, 0), j.job_submit_timestamp, 0))";
+            + "AND (j.status, j.job_submit_timestamp) IS DISTINCT FROM (v.status, coalesce(v.received, j.job_submit_timestamp, 0))";
 
     private final Path traces;
 
-    /** @param traces a directory of our own, in memory; whatever a crash has left there is removed */
+    /** @param traces a directory of our own, in memory; the pod's command empties it before every start */
     Rows(Path traces) throws IOException {
         this.traces = traces;
-        if (Files.exists(traces)) {
-            try (Stream<Path> old = Files.walk(traces)) {
-                for (Path p : old.filter(Files::isRegularFile).collect(Collectors.toList())) Files.delete(p);
-            }
-        }
         // The image's Trace fetches the text itself: from a file, else from a web server at CERN, else with a
         // request of its own that no brake knows about. It is given a file. With compact.sh beside it, the
         // directory counts as the real one, and the web server is never tried.
@@ -99,7 +92,7 @@ final class Rows {
                 Files.delete(file);
             }
         } catch (IOException e) {
-            // Our own trouble, not CERN's nor the job's. The next start clears the directory.
+            // Our own trouble, not CERN's nor the job's. The next start begins with an empty directory.
             Log.line("cannot use %s, ending: %s", traces, e);
             Runtime.getRuntime().halt(1);
             return null;

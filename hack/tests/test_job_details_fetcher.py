@@ -5,9 +5,12 @@ collector/tests."""
 from __future__ import annotations
 
 import copy
+import os
 import re
+import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 import yaml
 
@@ -124,6 +127,15 @@ class On(unittest.TestCase):
         state = r.k8s_bytes(next(v for v in spec["volumes"] if v["name"] == "state")["emptyDir"]["sizeLimit"])
         self.assertGreater(limit, heap + state, "the traces in memory count, too")
 
+    def test_every_start_finds_an_empty_directory_but_for_the_stop(self):
+        (line,) = re.findall(r"^\s*(find .*)$", pod(self.docs)["containers"][0]["command"][2], re.M)
+        with tempfile.TemporaryDirectory() as state:
+            for path in ("traces/350000/3500000001.log", "userkey.pem", "tmp1234", "stop"):
+                Path(state, path).parent.mkdir(parents=True, exist_ok=True)
+                Path(state, path).touch()
+            subprocess.run(["sh", "-c", line], env={**os.environ, "STATE_DIR": state}, check=True)
+            self.assertEqual(os.listdir(state), ["stop"])
+
     def test_index_script_does_not_block_the_collector(self):
         sql = named(self.docs, "ConfigMap")["data"]["indexes.sql"]
         statements = [line for line in sql.splitlines() if line.startswith("CREATE INDEX")]
@@ -158,7 +170,8 @@ class Collector(unittest.TestCase):
 
     def test_its_probe_is_not_fooled_by_the_fetchers_writes(self):
         script = {env: named(r.render_env(env, "orchestration"), "ConfigMap", "mlclient-watch")["data"]["watch.sh"] for env in (AS_BEFORE, LOOKS, ON)}
-        self.assertIn('"select n_tup_ins + n_tup_hot_upd from', script[ON])
+        self.assertIn("last_update > now() - interval '10 s'", script[ON])  # the fetcher never writes it: collector/tests
+        self.assertNotIn("n_tup", script[ON])
         self.assertIn('"select n_tup_ins + n_tup_upd from', script[AS_BEFORE])  # its own loops write there, too
         self.assertEqual(script[AS_BEFORE], script[LOOKS])
 
