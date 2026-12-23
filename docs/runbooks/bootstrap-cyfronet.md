@@ -411,7 +411,7 @@ collector's older JDBC driver out for 12 minutes. What each check really uses:
 | Can the backups have a bucket that the lake's key cannot touch? By their guide every key of a PLGrid group can do everything in all of the group's buckets. | Use it. | A second bucket in the same group protects against mistakes, not against a leaked key. A separate PLGrid grant would. |
 | Which bucket names, endpoint and region? | Bucket and key prefix are fixed for good when the warehouse is created. | Do not start. |
 | Limits on objects? Their guide recommends at most 50 thousand per bucket and few objects under 1 MB. | | WAL archiving alone writes up to 288 small files a day per database (one every 5 minutes): about 9,000 for `catalog` in its 30 days. |
-| When does the grant end, and who renews it? Writes stop at the end of a grant (at most 365 days). | Put the date in a calendar. | See 8.4: a database whose WAL cannot be archived fills its disk. |
+| When does the grant end, and who renews it? Writes stop at the end of a grant (at most 365 days). | **2026-12-22 to 2027-05-27**; the owner extends it. 30 days after the end Cyfronet deletes everything. `PLGridGrantEnds` (platform repository, `addons/cluster-manifests/grant-end-alert.yaml`) says so every Monday from 2027-04-26 on: change the dates there after an extension. | See 8.4: a database whose WAL cannot be archived fills its disk. |
 
 ### 8.2 The lake
 
@@ -683,7 +683,6 @@ The old key stays valid until everything is proven to use the new one.
    `kubectl -n kube-system edit secret etcd-s3-config` (`etcd-s3-access-key`,
    `etcd-s3-secret-key`, base64), then on the server
    `sudo k3s etcd-snapshot save --etcd-s3 --etcd-s3-config-secret etcd-s3-config`.
-   Better: ask for one key per bucket while at it.
 7. Owner: revoke the old key. Then step 5 again.
 
 `lake-s3-ro`: `put`, `sync`, `verify --trino`, revoke, `verify --trino`.
