@@ -1,6 +1,6 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "a7c41bd58b65ce62fdc37e17521b45c02d7e009f",
+  "drySha": "b64e418768d27620bd8168df491b671e4e2c8acd",
   "commands": [
     "helm template . --name-template datalake-storage --namespace datalake-storage --values ./envs/prod/storage/values.yaml --include-crds"
   ]
