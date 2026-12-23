@@ -194,8 +194,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/part-of: lakekeeper
-    app.kubernetes.io/version: 0.12.2
-    helm.sh/chart: lakekeeper-0.11.0
+    app.kubernetes.io/version: 0.15.1
+    helm.sh/chart: lakekeeper-0.16.0
   name: lakekeeper
   namespace: datalake-storage
 ---
@@ -215,8 +215,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/part-of: lakekeeper
-    app.kubernetes.io/version: 0.12.2
-    helm.sh/chart: lakekeeper-0.11.0
+    app.kubernetes.io/version: 0.15.1
+    helm.sh/chart: lakekeeper-0.16.0
   name: lakekeeper-config-envs
   namespace: datalake-storage
 ---
@@ -264,8 +264,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/part-of: lakekeeper
-    app.kubernetes.io/version: 0.12.2
-    helm.sh/chart: lakekeeper-0.11.0
+    app.kubernetes.io/version: 0.15.1
+    helm.sh/chart: lakekeeper-0.16.0
   name: lakekeeper
   namespace: datalake-storage
 rules:
@@ -287,8 +287,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/part-of: lakekeeper
-    app.kubernetes.io/version: 0.12.2
-    helm.sh/chart: lakekeeper-0.11.0
+    app.kubernetes.io/version: 0.15.1
+    helm.sh/chart: lakekeeper-0.16.0
   name: lakekeeper-rolebinding
   namespace: datalake-storage
 roleRef:
@@ -309,8 +309,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/part-of: lakekeeper
-    app.kubernetes.io/version: 0.12.2
-    helm.sh/chart: lakekeeper-0.11.0
+    app.kubernetes.io/version: 0.15.1
+    helm.sh/chart: lakekeeper-0.16.0
   name: lakekeeper
   namespace: datalake-storage
 spec:
@@ -335,8 +335,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/part-of: lakekeeper
-    app.kubernetes.io/version: 0.12.2
-    helm.sh/chart: lakekeeper-0.11.0
+    app.kubernetes.io/version: 0.15.1
+    helm.sh/chart: lakekeeper-0.16.0
   name: lakekeeper
   namespace: datalake-storage
 spec:
@@ -347,14 +347,11 @@ spec:
       app.kubernetes.io/instance: datalake-storage
       app.kubernetes.io/name: lakekeeper
   strategy:
-    rollingUpdate:
-      maxSurge: 25%
-      maxUnavailable: 0
-    type: RollingUpdate
+    type: Recreate
   template:
     metadata:
       annotations:
-        checksum/secret-config-envs: 5115ccff8bffdaadc4391d0f242939ebd22ca09c4a962b579808b7d39f2c6c34
+        checksum/secret-config-envs: bf3f03ea8fb64203f16bcb0832ecbaa7e95889e152ff1bccf9225526313d60c3
         cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
       labels:
         app.kubernetes.io/component: catalog
@@ -362,8 +359,8 @@ spec:
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/name: lakekeeper
         app.kubernetes.io/part-of: lakekeeper
-        app.kubernetes.io/version: 0.12.2
-        helm.sh/chart: lakekeeper-0.11.0
+        app.kubernetes.io/version: 0.15.1
+        helm.sh/chart: lakekeeper-0.16.0
     spec:
       containers:
         - args:
@@ -389,7 +386,7 @@ spec:
           envFrom:
             - secretRef:
                 name: lakekeeper-config-envs
-          image: quay.io/lakekeeper/catalog:v0.12.2
+          image: quay.io/lakekeeper/catalog:v0.15.3@sha256:44c71546537d905e6b0a4c4e0b754998e0f8c65b6eab0b7b3c40849082dfb628
           imagePullPolicy: IfNotPresent
           livenessProbe:
             failureThreshold: 5
@@ -453,7 +450,7 @@ spec:
           envFrom:
             - secretRef:
                 name: lakekeeper-config-envs
-          image: quay.io/lakekeeper/catalog:v0.12.2
+          image: quay.io/lakekeeper/catalog:v0.15.3@sha256:44c71546537d905e6b0a4c4e0b754998e0f8c65b6eab0b7b3c40849082dfb628
           imagePullPolicy: IfNotPresent
           name: check-db
           resources:
@@ -469,6 +466,7 @@ spec:
         pool: db
       restartPolicy: Always
       serviceAccountName: lakekeeper
+      terminationGracePeriodSeconds: 60
       tolerations:
         - effect: NoSchedule
           key: dedicated
@@ -1074,9 +1072,9 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/part-of: lakekeeper
-    app.kubernetes.io/version: 0.12.2
+    app.kubernetes.io/version: 0.15.1
     component: catalog
-    helm.sh/chart: lakekeeper-0.11.0
+    helm.sh/chart: lakekeeper-0.16.0
   name: lakekeeper-test-bootstrap
   namespace: datalake-storage
 spec:
@@ -1132,23 +1130,23 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/part-of: lakekeeper
-    app.kubernetes.io/version: 0.12.2
-    helm.sh/chart: lakekeeper-0.11.0
+    app.kubernetes.io/version: 0.15.1
+    helm.sh/chart: lakekeeper-0.16.0
   name: lakekeeper-db-migration-1
   namespace: datalake-storage
 spec:
   template:
     metadata:
       annotations:
-        checksum/secret-config-envs: 5115ccff8bffdaadc4391d0f242939ebd22ca09c4a962b579808b7d39f2c6c34
+        checksum/secret-config-envs: bf3f03ea8fb64203f16bcb0832ecbaa7e95889e152ff1bccf9225526313d60c3
       labels:
         app.kubernetes.io/component: db-migration
         app.kubernetes.io/instance: datalake-storage
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/name: lakekeeper
         app.kubernetes.io/part-of: lakekeeper
-        app.kubernetes.io/version: 0.12.2
-        helm.sh/chart: lakekeeper-0.11.0
+        app.kubernetes.io/version: 0.15.1
+        helm.sh/chart: lakekeeper-0.16.0
       name: lakekeeper-migration
     spec:
       containers:
@@ -1175,7 +1173,7 @@ spec:
           envFrom:
             - secretRef:
                 name: lakekeeper-config-envs
-          image: quay.io/lakekeeper/catalog:v0.12.2
+          image: quay.io/lakekeeper/catalog:v0.15.3@sha256:44c71546537d905e6b0a4c4e0b754998e0f8c65b6eab0b7b3c40849082dfb628
           imagePullPolicy: IfNotPresent
           name: migration
           resources:
@@ -1216,7 +1214,7 @@ spec:
           envFrom:
             - secretRef:
                 name: lakekeeper-config-envs
-          image: quay.io/lakekeeper/catalog:v0.12.2
+          image: quay.io/lakekeeper/catalog:v0.15.3@sha256:44c71546537d905e6b0a4c4e0b754998e0f8c65b6eab0b7b3c40849082dfb628
           imagePullPolicy: IfNotPresent
           name: check-db
           resources:

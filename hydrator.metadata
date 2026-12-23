@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "c6cb0f42cff011649ed78a06a1f6b176c8c4e6a6",
+  "drySha": "3cdadb537c1b33ff470e0d60ba490061b26ac6f5",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T17:23:39Z",
-  "subject": "Merge: the catalog's backups go to a new directory before Lakekeeper 0.15 (PR #45)",
-  "body": "chore: the catalog's backups go to a new directory before Lakekeeper 0.15\n"
+  "date": "2026-12-23T17:27:27Z",
+  "subject": "Merge: Lakekeeper 0.15.3 (PR #46)",
+  "body": "chore: Lakekeeper 0.15.3\n"
 }
