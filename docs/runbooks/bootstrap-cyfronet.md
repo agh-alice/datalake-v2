@@ -871,7 +871,43 @@ goes on counting). Lakekeeper followed by itself, and the old Cluster stayed cut
 **Not tried:** a new machine in place of the control plane's, and the other nodes coming
 back to it; `hack/recover_database.py` for `landing`; the emergency stop on the real
 cluster; Barman's deletion of expired backups (first due after 7 days:
-`OldBackupsNotDeleted` watches it); and an upgrade of Lakekeeper.
+`OldBackupsNotDeleted` watches it).
+
+### 8.9 A new version of Lakekeeper
+
+Its first start changes the database, and there is no way back by reverting: the old
+version's migration job refuses the new schema (`migration ... was previously applied but
+is missing`). The way back is the database as it was before, and
+`hack/recover_database.py` restores a directory to its **end**. So the directory has to end
+before the new version starts:
+
+1. **A merge of its own**: a new `directory` for `catalog`, the old one under `closed`. It
+   restarts nothing. Then `hack/db-backups.sh verify catalog` until it says `can be restored
+   from`, and `hack/db-backups.sh chain <the old directory>`: its newest base backup must be
+   usable.
+2. **The new version**, while no nightly runs (`kubectl -n datalake-orchestration get
+   workflows`). No catalog for about a minute: the old Lakekeeper stops at once
+   (`strategy: Recreate`), the migration took two seconds on a copy of 12 MB.
+3. Check: `/management/v1/info` names the new version, `hack/lake-warehouse.sh verify --trino`.
+
+**The way back**, as one pull request:
+
+```bash
+git revert <the commit of the new version>      # not the one of the new directory
+hack/recover_database.py catalog --source <the old directory> --why "back to the old Lakekeeper"
+```
+
+It makes a new Cluster with two new volumes of 10 GB, as in 8.6, and a minute and a half
+later the old Lakekeeper has its old database. Commits to the lake from after the change are
+gone from the catalog, but dlt's own record of what it has loaded is not in the catalog and
+does not go back. So if a nightly has run in between:
+`hack/try-ingest.sh -e INGEST_REREAD_SINCE=<a day before the change> run-nightly`.
+
+**0.12.2 to 0.15.3**, tried on a copy on 2026-12-23: all rows of all tables unchanged, the
+same answers for every table and view (0.15 no longer sends empty `storage-credentials`, nor
+storage settings with a view). It has to come **before** PostgreSQL 17 or newer: `pg_upgrade`
+cannot recreate a trigger of 0.12.2 (`BEFORE trigger's WHEN condition cannot reference NEW
+generated columns`), which 0.13 replaced.
 
 ## Trino sizing note (resolved, kept for history)
 

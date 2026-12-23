@@ -358,6 +358,15 @@ lakekeeper:
   # Task 2) -- one setting places both the long-running catalog Deployment
   # and its one-shot migration Job.
   catalog:
+    # 0.15.3, the index digest as quay.io's API and its registry give it (2026-12-23).
+    # Drop the tag when the chart itself has a newer one.
+    image:
+      tag: "v0.15.3@sha256:44c71546537d905e6b0a4c4e0b754998e0f8c65b6eab0b7b3c40849082dfb628"
+    # With an update the old Lakekeeper goes at once. By default it would serve on until
+    # the new one is ready, on a database that the new one has already changed: reading
+    # works then (tried 0.12.2 on the schema of 0.15.3), writing nobody has tried.
+    strategy:
+      type: Recreate
     nodeSelector:
       pool: db
     tolerations:
