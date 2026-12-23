@@ -223,6 +223,24 @@ spec:
               it is nearly all of them, GetPS does not work for us: go back to the
               collector's own loops, which ask in another way.
             runbook: docs/runbooks/job-details-fetcher.md
+        # After five failures a job goes on without its status, and questions about it are too few for the brake.
+        - alert: JobDetailsStatusFails
+          {{- $asked := $sel | replace "}" ", kind=\"status\"}" }}
+          {{- $failed := $sel | replace "}" ", kind=\"status\", result=\"failed\"}" }}
+          expr: >-
+            sum by (namespace) (increase(job_details_requests_total{{ $failed }}[1h])) > 20
+            and sum by (namespace) (increase(job_details_requests_total{{ $failed }}[1h]))
+            > 0.5 * sum by (namespace) (increase(job_details_requests_total{{ $asked }}[1h]))
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: Most questions about the status of jobs fail
+            description: >-
+              Jobs get their JDL and trace, but no status and no submit time, and everything else
+              looks well. The fetcher's log says why. Perhaps CERN has changed the form of the
+              answer (GetPS), so that our library of 2022 cannot read it any more: then go back
+              to the collector's own loops, which ask in another way.
+            runbook: docs/runbooks/job-details-fetcher.md
         - alert: JobDetailsGivenUp
           expr: sum by (kind) (job_details_jobs_given_up{{ $sel }}) > 100 + 0.05 * sum by (kind) (increase(job_details_requests_total{{ $sel | replace "}" ", result=\"ok\"}" }}[1d]))
           for: 15m

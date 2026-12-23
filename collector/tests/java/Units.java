@@ -236,6 +236,61 @@ final class Units {
         check(order.equals(expected.subList(0, 20_000)), "traces, new ones, the rest; each the newest first");
     }
 
+    /** Jobs with a trace that have failed, newer and older ones than those that lack theirs. */
+    static void whoLacksATraceIsAskedAboutFirst(Path dir) throws Exception {
+        Work.Missing trace = new Work.Missing(Kind.STATUS, true, 900);
+        Work.Missing checks = new Work.Missing(Kind.STATUS, false, 900);
+        Work work = new Work(trace, checks);
+        List<long[]> failed = new ArrayList<>();
+        for (long i = 0; i < 40_000; i++) failed.add(new long[] {2 * i, 80_000});
+        List<long[]> lacking = new ArrayList<>();
+        for (long i = 10_000; i < 11_200; i++) lacking.add(new long[] {2 * i + 1, i % 2 == 0 ? 400 : 80_000});
+        found(work, checks, System.nanoTime(), failed);
+        found(work, trace, System.nanoTime(), lacking);
+        work.lineUp();
+        long begin = System.nanoTime();
+        int[] odd = new int[5];
+        for (int i = 0; i < 5; i++) {
+            List<Work.Job> q;
+            while ((q = work.next()) == null) check(System.nanoTime() - begin < 2_000_000_000L, "no question");
+            check(q.size() == 500, "a full question", q.size());
+            for (Work.Job job : q) odd[i] += (int) (job.id % 2);
+        }
+        check(Arrays.equals(odd, new int[] {500, 500, 200, 0, 0}), "first those that lack a trace", odd[0], odd[1], odd[2], odd[3], odd[4]);
+    }
+
+    /** An hour after its last report, then ever more seldom; and from the beginning if it has reported again. */
+    static void whoOnlyFailedIsCheckedRarely(Path dir) throws Exception {
+        Work.Missing checks = new Work.Missing(Kind.STATUS, false, 900);
+        Work work = new Work(checks);
+        long hour = Time.nanos(3600);
+        int fast = 3600 / 60; // an hour in fast motion, in the database's seconds
+        found(work, checks, System.nanoTime(), List.of(new long[] {1, fast + 1}, new long[] {2, fast / 2}));
+        Work.Job job = null;
+        for (int i = 0; i < 3; i++) {
+            Thread.sleep(300); // it asks about the status now and then
+            work.lineUp();
+            job = one(work);
+            check(job.id == 1, "only the one that has been silent for an hour");
+            long now = System.nanoTime();
+            work.status(job, true, false); // still failed
+            double hours = (job.due - now) / (double) hour;
+            check(Math.abs(hours - (2 << i)) < 0.1, "2, 4, 8 hours", hours);
+            found(work, checks, System.nanoTime(), List.of(new long[] {1, fast + 1}, new long[] {2, fast / 2}));
+            work.lineUp();
+            check(work.next() == null, "not yet");
+            job.due = System.nanoTime();
+        }
+        work.lineUp();
+        job.due = System.nanoTime() + 100 * hour;
+        found(work, checks, System.nanoTime(), List.of(new long[] {1, fast - 6})); // it has reported again, and is silent again
+        work.lineUp();
+        check(work.next() == null, "the hour begins again");
+        Thread.sleep(6500);
+        work.lineUp();
+        check(one(work).id == 1, "an hour after the new report");
+    }
+
     /** New lines are made without a pause, while eight threads take jobs from the old ones and finish them. */
     static void whileALineIsMadeNothingIsLostOrAskedTwice(Path dir) throws Exception {
         int n = 100_000;

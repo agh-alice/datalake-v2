@@ -62,7 +62,14 @@ final class Work {
         }
     }
 
-    /** The jobs one query finds, and what has become of them. */
+    /**
+     * The jobs one query finds, and what has become of them.
+     *
+     * Those with their trace (wantsTrace is false, but they are asked about) lack nothing. They have failed, and are only
+     * checked, because JAliEn lets anybody start any job again, whatever its state (TaskQueueUtils.resubmitJob). That is rare,
+     * and shows: the job reports again. So they are asked about an hour after their last report, then after 2, 4, 8 hours
+     * more; and from the beginning when they have reported again. 1% did, of 50,000 on 2026-12-23.
+     */
     static final class Missing {
         private final Kind first;
         private final boolean wantsTrace;
@@ -75,6 +82,10 @@ final class Work {
             this.first = first;
             this.wantsTrace = wantsTrace;
             this.freshFor = Time.nanos(freshFor);
+        }
+
+        boolean onlyChecks() {
+            return first == Kind.STATUS && !wantsTrace;
         }
     }
 
@@ -113,7 +124,8 @@ final class Work {
     private final List<Missing> all;
     private final Map<Kind, Long> useful = new EnumMap<>(Kind.class);
     private Deque<Job> line = new ArrayDeque<>();
-    private Deque<Job> statusLine = new ArrayDeque<>();
+    private Deque<Job> statusLine = new ArrayDeque<>(); // jobs that lack a trace
+    private Deque<Job> checkLine = new ArrayDeque<>(); // jobs that lack nothing
     private long lastStatuses = System.nanoTime() - Time.nanos(15);
     private int failedTogether; // status questions in a row
 
@@ -124,9 +136,12 @@ final class Work {
     /** A look at the database, begun at `began`, names this job, which has been waiting for so many seconds. */
     void found(Missing missing, long began, long id, int seconds) {
         Job job = missing.jobs.get(id);
-        if (job == null || job.over && lost(job, began)) {
-            long waited = Math.min(seconds, 86_400) * 1_000_000_000L;
-            job = new Job(id, missing, missing.freshFor > 0 ? waited > missing.freshFor : !missing.known, began - waited, began);
+        long waited = Math.min(seconds, 86_400) * 1_000_000_000L;
+        long since = began - waited;
+        // Looks find a job only when it has been silent for five minutes: a later report is at least that much later.
+        boolean again = missing.onlyChecks() && job != null && since - job.since > Time.nanos(150);
+        if (job == null || again || job.over && lost(job, began)) {
+            job = new Job(id, missing, missing.freshFor > 0 ? waited > missing.freshFor : !missing.known, since, missing.onlyChecks() ? since + Time.nanos(3600) : began);
             missing.jobs.put(id, job);
         }
         job.seen = began;
@@ -151,19 +166,22 @@ final class Work {
         long now = System.nanoTime();
         Best due = new Best();
         Best statuses = new Best();
+        Best checks = new Best();
         for (Missing missing : all) {
             for (Job job : missing.jobs.values()) {
                 if (!job.isDue(now)) continue;
                 Kind next = job.next;
-                if (next == Kind.STATUS) statuses.offer(job, next, job.part);
+                if (next == Kind.STATUS) (job.wantsTrace ? statuses : checks).offer(job, next, job.part);
                 else due.offer(job, next, 0);
             }
         }
         Deque<Job> newLine = due.inOrder();
         Deque<Job> newStatusLine = statuses.inOrder();
+        Deque<Job> newCheckLine = checks.inOrder();
         synchronized (this) {
             line = newLine;
             statusLine = newStatusLine;
+            checkLine = newCheckLine;
             notifyAll();
         }
     }
@@ -178,17 +196,22 @@ final class Work {
     synchronized void stop() {
         line.clear();
         statusLine.clear();
+        checkLine.clear();
     }
 
     /** The next question: one job, or up to 500 whose status is asked for together. Null if there is none at the moment. */
     synchronized List<Job> next() throws InterruptedException {
         long now = System.nanoTime();
         List<Job> question = new ArrayList<>();
-        int part = ready(statusLine, true, now) ? statusLine.peek().part : 0;
-        // 500 jobs are work for CERN's database: a few times a minute, also when many are waiting.
-        boolean tooSoon = now - lastStatuses < Time.nanos(statusLine.size() >= BATCH ? 5 : 15);
-        if (part > 0 && (part < BATCH || !tooSoon)) {
-            while (question.size() < part && ready(statusLine, true, now) && statusLine.peek().part == part) question.add(statusLine.poll());
+        int part = ready(statusLine, true, now) ? statusLine.peek().part : ready(checkLine, true, now) ? checkLine.peek().part : 0;
+        // 500 jobs are work for CERN's database, 0.15 to 0.24 s (2026-12-23). While jobs that lack something fill a question, it
+        // gets one every 2 seconds, a tenth of its time: 250 jobs a second, four times as many as can get their two other
+        // questions meanwhile, at 120 requests a second.
+        double pause = statusLine.size() >= BATCH ? 2 : statusLine.size() + checkLine.size() >= BATCH ? 5 : 15;
+        if (part > 0 && (part < BATCH || now - lastStatuses >= Time.nanos(pause))) {
+            for (Deque<Job> from : List.of(statusLine, checkLine)) { // those that lack nothing only fill it up
+                while (question.size() < part && ready(from, true, now) && from.peek().part == part) question.add(from.poll());
+            }
             if (part == BATCH) lastStatuses = now;
         } else if (ready(line, false, now)) {
             question.add(line.poll());
@@ -220,8 +243,8 @@ final class Work {
     }
 
     /**
-     * Its status is written. If it has ended, the trace is next. If not, or if it failed and may be started
-     * again, its status is asked for again after 1, 2, 4 minutes and so on, then every hour.
+     * Its status is written. If it has ended, the trace is next. If not, its status is asked for again after 1, 2, 4 minutes
+     * and so on, then every hour; if it is only checked, see Missing.
      */
     synchronized void status(Job job, boolean ended, boolean done) {
         if (ended && job.wantsTrace) {
@@ -233,7 +256,9 @@ final class Work {
             job.tries = 0;
             job.vain = 0;
             job.part = BATCH;
-            job.due = System.nanoTime() + Time.nanos(60 * Math.min(60, Math.pow(2, job.goesOn++)));
+            double minutes = job.wantsTrace ? Math.min(60, Math.pow(2, job.goesOn)) : 120 * Math.pow(2, job.goesOn);
+            job.goesOn++;
+            job.due = System.nanoTime() + Time.nanos(60 * minutes);
         }
         useful.merge(Kind.STATUS, 1L, Long::sum);
         failedTogether = 0;
