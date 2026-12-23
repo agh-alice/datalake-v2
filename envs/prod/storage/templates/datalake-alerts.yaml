@@ -137,8 +137,8 @@ spec:
         {{- $sel := printf "{namespace=\"datalake-storage\", job=\"datalake-storage/%s\", datname=\"mon_data\"}" .Values.landingDb.name }}
         - alert: LandingWritesStalled
           {{- if .Values.fetcher.enabled }}
-          # The job details fetcher writes, too, so this counts what only the collector does. Of 750,000 jobs it heard
-          # of 42,000 within a minute (2026-12-23). The threshold is the same: 50 a second.
+          # The job details fetcher writes, too, so this counts what only the collector does. It heard of 32,600 of the
+          # newest 100,000 jobs within a minute (2026-12-23). The threshold is the same: 50 a second.
           {{- $heard := printf "cnpg_landing_collector_jobs_heard_of{namespace=\"datalake-storage\", job=\"datalake-storage/%s\"}" .Values.landingDb.name }}
           expr: max by (namespace, job) ({{ $heard }}) < 3000 or absent({{ $heard }})
           {{- else }}
