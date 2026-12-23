@@ -290,6 +290,7 @@ spec:
                   -Xmx16G \
                   -Xms16G \
                   -XX:ActiveProcessorCount=32 \
+                  -XX:+DisableExplicitGC \
                   SimpleClient ;
           env:
             - name: PEM_PASSPHRASE
