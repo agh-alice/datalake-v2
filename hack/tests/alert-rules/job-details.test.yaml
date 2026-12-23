@@ -37,6 +37,18 @@ tests:
         alertname: JobDetailsWithoutStatus
         exp_alerts:
           - exp_labels: {severity: warning, namespace: datalake-orchestration, job: job-details-fetcher}
+  - name: no-question-about-the-status-is-answered
+    interval: 1m
+    input_series:
+      - {series: 'job_details_requests_total{namespace="datalake-orchestration",job="job-details-fetcher",kind="status",result="ok"}', values: '0+20x30 600x90'}
+      - {series: 'job_details_requests_total{namespace="datalake-orchestration",job="job-details-fetcher",kind="status",result="failed"}', values: '0+1x30 30+12x90'}
+      - {series: 'job_details_requests_total{namespace="datalake-orchestration",job="job-details-fetcher",kind="trace",result="ok"}', values: '0+3000x120'}
+    alert_rule_test:
+      - {eval_time: 30m, alertname: JobDetailsStatusFails, exp_alerts: []}
+      - eval_time: 100m
+        alertname: JobDetailsStatusFails
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: datalake-orchestration}
   - name: with-a-limit-of-zero-it-is-quiet
     interval: 1m
     input_series:
