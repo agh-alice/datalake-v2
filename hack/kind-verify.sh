@@ -3,6 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=lib/cluster-names.sh
 . hack/lib/cluster-names.sh
+# shellcheck source=lib/ingest-env.sh
+. hack/lib/ingest-env.sh
 
 # Modes (same switches as hack/kind-up.sh, which must have been run in the
 # same mode):
@@ -520,11 +522,11 @@ if [ -z "$NO_S3" ]; then
 # gate does not run them itself, it only asserts their result persisted.
 #
 # Runs the ingest image's own `python -c` (brief Step 4) as a throwaway pod,
-# envFrom Secret ingest-env so it authenticates to Lakekeeper/MinIO exactly
-# like the real ingestion Workflow (same flat-key iceberg_catalog_config
-# dict trap applies here -- see ingest/src/alice_ingest/pipeline.py's
-# configure_dlt() docstring and research/2026-07-12_dlt-iceberg-lakekeeper-
-# api-verification.md).
+# with the nightly's env and Secret ingest-env so it authenticates to
+# Lakekeeper/MinIO exactly like the real ingestion Workflow (same flat-key
+# iceberg_catalog_config dict trap applies here -- see
+# ingest/src/alice_ingest/pipeline.py's configure_dlt() docstring and
+# research/2026-07-12_dlt-iceberg-lakekeeper-api-verification.md).
 #
 # Verified empirically against this cluster in Task 3, not from memory/docs:
 #   `catalog.load_table(...).scan().count()` IS a valid direct call on the
@@ -549,6 +551,7 @@ if [ -z "$NO_S3" ]; then
 # Plan 5 Task 1/4: image source moved from the deleted `chart/values.yaml`
 # to `envs/prod/orchestration/values.yaml`.
 INGEST_IMAGE=$(yq -r '.images.ingest' envs/prod/orchestration/values.yaml)
+INGEST_ENV=$(ingest_env)
 kubectl -n datalake-orchestration delete pod iceberg-contents-probe --ignore-not-found >/dev/null 2>&1
 cat <<PODYAML | kubectl -n datalake-orchestration apply -f -
 apiVersion: v1
@@ -563,6 +566,7 @@ spec:
       image: $INGEST_IMAGE
       envFrom:
         - secretRef: {name: ingest-env}
+      env: $INGEST_ENV
       command:
         - python
         - -c
