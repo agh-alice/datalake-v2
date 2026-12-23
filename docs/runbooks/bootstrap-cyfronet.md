@@ -741,6 +741,29 @@ name. The old Cluster stays (`Prune=false`), cut off by its missing network poli
    `restoreFrom` in `envs/prod/storage/values.yaml` may stay; it only counts when a
    Cluster is created.
 
+**The catalog's indexes and the image.** Seven of them are sorted by the image's ICU
+library. After a change of the image's Debian release, and after a restore of `catalog` to a
+moment before one (the last: 2026-12-23, 05:33 UTC), they have to be rebuilt **before
+Lakekeeper uses them**, or it may miss names and create them twice. Argo CD undoes a scale
+to 0, so the database keeps it out; the superuser still gets in:
+
+```bash
+P=$(kubectl -n datalake-storage get cluster.postgresql.cnpg.io catalog-b -o jsonpath='{.status.currentPrimary}')
+db() { kubectl -n datalake-storage exec "$P" -c postgres -- psql -U postgres -d lakekeeper -v ON_ERROR_STOP=1 "$@"; }
+db -c 'ALTER DATABASE lakekeeper CONNECTION LIMIT 0' \
+   -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'lakekeeper'"
+# ... the new image, or the restore; ask for $P again afterwards ...
+db -c 'REINDEX DATABASE lakekeeper' -c 'ALTER COLLATION public.case_insensitive REFRESH VERSION'
+db -c 'ALTER DATABASE lakekeeper CONNECTION LIMIT -1'
+kubectl -n datalake-storage rollout restart deployment/lakekeeper
+hack/lake-warehouse.sh verify --trino
+```
+
+If the REINDEX fails, leave the limit at 0: a unique index then has two equal names.
+**Load a new image on all nodes before the merge**: on that day 230 MB took up to eleven
+minutes, and the primary would have waited for it while stopped. With the image there it was
+away for 17 seconds.
+
 The passwords need no attention. The restored database has the old ones, but
 CloudNativePG sets the owner's to that of the new Secret as soon as the primary runs,
 because the recovery names `database` and `owner` (`instance_controller.go`,
