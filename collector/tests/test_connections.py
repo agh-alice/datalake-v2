@@ -36,12 +36,12 @@ def test_nothing_leaves_after_the_lease(image, key, run, tmp_path):
 def test_a_question_that_has_just_begun_is_not_cut_off(image, key, run, tmp_path):
     stub = rig.Stub(image, key, [], tmp_path)
     stub.tell("delay 400")
-    assert run("aQuestionThatHasJustBegunIsNotCutOff", stub.port, 100).wait(30) == 0
+    assert run("aQuestionThatHasJustBegunIsNotCutOff", stub.port, 40).wait(50) == 0
 
 
 def test_the_end_of_the_lease_is_not_held_against_cern(image, key, run, tmp_path):
     stub = rig.Stub(image, key, [], tmp_path)
-    assert run("theEndOfTheLeaseIsNotHeldAgainstCern", stub.port).wait(30) == 0
+    assert run("theEndOfTheLeaseIsNotHeldAgainstCern", stub.port, 0.1).wait(30) == 0
 
 
 class Door(rig.SlowRoad):

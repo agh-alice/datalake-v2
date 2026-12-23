@@ -84,6 +84,7 @@ final class Jalien implements Closeable {
     private Counted read;
     private long lastUsed;
     private boolean hasAnswered;
+    private long lease;
 
     Jalien(String server, Brake brake, Metrics metrics) {
         int colon = server.lastIndexOf(':');
@@ -195,6 +196,11 @@ final class Jalien implements Closeable {
         }
     }
 
+    /** The lease during which the last question left. */
+    long lease() {
+        return lease;
+    }
+
     private Object ask(Kind kind, Request request) throws IOException, InterruptedException {
         long[] sent = new long[1];
         brake.send(() -> {
@@ -204,7 +210,8 @@ final class Jalien implements Closeable {
             }
             out.writeUnshared(request); // into the buffer
             // The last thing before the bytes go out: this program may have stood still at any point up to here.
-            if (!brake.leased()) throw new Closed();
+            lease = brake.whichLease();
+            if (lease == 0) throw new Closed();
             out.flush();
             sent[0] = System.nanoTime();
             within(TO_ANSWER);

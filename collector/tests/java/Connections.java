@@ -99,7 +99,7 @@ final class Connections {
         answer.get(5, TimeUnit.SECONDS);
     }
 
-    /** With -Dfetcher.faster=100: a connection is closed after 6 seconds without a question, an answer has 0.6 seconds. */
+    /** With -Dfetcher.faster=40: a connection is closed after 15 seconds without a question, an answer has 1.5 seconds. */
     static void aQuestionThatHasJustBegunIsNotCutOff() throws Exception {
         CountDownLatch hangsUp = new CountDownLatch(1);
         PrintStream log = System.out;
@@ -116,7 +116,7 @@ final class Connections {
         Files.createFile(dir.resolve("stop"));
         CompletableFuture<GetJDL> answer = ask(cern, Connections::jdl);
         watch();
-        check(hangsUp.await(10, TimeUnit.SECONDS), "nobody hangs up on an idle connection");
+        check(hangsUp.await(25, TimeUnit.SECONDS), "nobody hangs up on an idle connection");
         Files.delete(dir.resolve("stop"));
         answer.get(5, TimeUnit.SECONDS); // the stub takes 400 ms
     }
@@ -129,7 +129,10 @@ final class Connections {
         }
     }
 
-    /** Hanging up at the end of the lease is our doing. It says nothing against CERN, so the next connection need not wait. */
+    /**
+     * Hanging up at the end of the lease is our doing. It says nothing against CERN, so the next connection need not wait.
+     * With -Dfetcher.faster=0.1: after a failure it would, for 10 seconds.
+     */
     static void theEndOfTheLeaseIsNotHeldAgainstCern() throws Exception {
         watch();
         CompletableFuture<GetJDL> answer = ask(connection(), user -> {
@@ -140,10 +143,7 @@ final class Connections {
         while (!ended) Thread.sleep(1);
         Thread.sleep(500);
         lease();
-        long begin = System.nanoTime();
         answer.get(5, TimeUnit.SECONDS);
-        long ms = (System.nanoTime() - begin) / 1_000_000;
-        check(ms < 900, "waited as after a failure, for " + ms + " ms"); // two turns and the answer; a failure costs a second more
     }
 
     private static volatile boolean ended;

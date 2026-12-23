@@ -48,16 +48,18 @@ all connections together. Opening a connection counts as a request. 0 in either:
 - **Two fetchers never ask at the same time**, also when the database fails over or vanishes. The one at work
   has a lock in the database, asks every 2 seconds whether it still has it, and 15 seconds after the last yes
   it stops and hangs up, by its own clock. What it has not written by then it drops. Whoever gets the lock waits
-  45 seconds first. So nothing is asked for 45 seconds after every start and every failover. (A program that is
+  20 seconds first. So nothing is asked for 20 seconds after every start and every failover. (A program that is
   frozen cannot hang up: its connections stay open, silent, until it wakes up.)
-- Why 45: when the primary of `landing` is cut off, there can be two primaries for a while, each with a lock of its
-  own. CloudNativePG 1.30 (`docs/src/failover.md`, `instance_manager.md`) lets a replica take over once it has seen the
-  primary's Lease unchanged for 15 seconds. It shuts down a primary that reaches neither the Kubernetes API nor any other
-  instance, by its liveness probe: every 10 seconds, three failures, then `smartShutdownTimeout: 15`, so after up to about
-  50 seconds. On the live cluster, 2026-12-23: `.spec.probes.liveness.isolationCheck.enabled` is `true` and the Lease
-  `landing` has `leaseDurationSeconds: 15`. The second fetcher begins at about second 60. This is
-  from the documentation and the settings; nobody has cut off a primary to see it. **Whoever changes one of these values
-  has to look at `BEFORE_THE_FIRST` in `Fetcher.java`.**
+- What the lease does not cover is two primaries at once, each with a lock to give. When the primary of `landing` is cut
+  off, CloudNativePG 1.30 lets a replica take over once it has seen the primary's Lease unchanged for 15 seconds
+  (`docs/src/failover.md`). It shuts down a primary that reaches neither the Kubernetes API nor any other instance
+  (`docs/src/instance_manager.md`), by the liveness probe: every 10 seconds, three failures, then
+  `smartShutdownTimeout: 15`. So for up to about 35 seconds there can be two. A second fetcher does not exist
+  then: there is one replica with `Recreate`, and Kubernetes replaces the pod of a node it cannot reach after 300 seconds. On
+  the live cluster, 2026-12-23: `.spec.probes.liveness.isolationCheck.enabled` is `true`, the Lease `landing` has
+  `leaseDurationSeconds: 15`, the pods of this namespace tolerate `unreachable` for 300 seconds. This is from documentation and
+  settings; nobody has cut off a primary to see it. **So never run two replicas, and after losing a node do not
+  delete the fetcher's pod by force in the first minute.**
 - More than 120 requests a second or 8 connections, the most CERN has been told of, are refused twice: by
   `values.schema.json` and by the program. Limits above 0 while the collector's own loops are on do not render.
 
@@ -170,7 +172,7 @@ kubectl -n datalake-orchestration port-forward svc/job-details-fetcher 9404 & cu
 | connections break, answers fail or are slow | slower at once, then back by itself; the jobs concerned are asked about again |
 | CERN is away | one attempt every 5 minutes at most; afterwards the newest jobs first |
 | the program or its node dies | the next one starts with what the database says is missing |
-| the database fails over | no requests until 45 seconds after it is back; answers not yet written are dropped and asked for again, like what the new primary has lost |
+| the database fails over | no requests until 20 seconds after it is back; answers not yet written are dropped and asked for again, like what the new primary has lost |
 | one of its threads hangs | after ten minutes the kubelet restarts it (`/healthz`). Not because CERN or the database is away |
 | one of its looks at the database fails | the others go on; the log and `looks_failed_total` say so |
 | the grid certificate expires | no new connections, and it does not start again: `mlclient.md`, section 4 |

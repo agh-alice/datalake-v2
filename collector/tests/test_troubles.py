@@ -64,7 +64,7 @@ def test_a_server_that_takes_questions_and_never_answers(image, key, landing, so
     stub = rig.Stub(image, key, some_jobs, tmp_path)
     stub.tell("hang yes")
     fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, faster)
-    rig.wait_for(lambda: "hanging up" in fetcher.log.read_text(), 30)
+    rig.wait_for(lambda: "hung up" in fetcher.log.read_text(), 30)
     time.sleep(8)
     asked = [r for r in stub.requests() if r.kind != "connect"]
     assert len(asked) <= 4 * 12, "each connection asks once per answer time at most"

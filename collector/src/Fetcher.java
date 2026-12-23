@@ -39,12 +39,11 @@ final class Fetcher {
      * How long, in seconds, a confirmation that no other fetcher is at work counts. The one that has it stops by its own
      * clock after that, whatever has become of the database, and the next one waits longer than that before it begins.
      *
-     * Three times as long, because of the one case in which two of them can have the lock: two primaries. When a primary is
-     * cut off, CloudNativePG lets a replica take over after 15 seconds, and shuts the old one down after up to 50
-     * (docs/runbooks/job-details-fetcher.md, section 2). So the next fetcher begins at about second 60.
+     * With two primaries, each would have a lock to give. Why there is no second fetcher in that minute:
+     * docs/runbooks/job-details-fetcher.md, section 2.
      */
     private static final double LEASE = 15;
-    private static final double BEFORE_THE_FIRST = 45;
+    private static final double BEFORE_THE_FIRST = LEASE + 5;
     /** So many answers in a row without enough memory for them: then it is not one huge trace. */
     private static final int OUT_OF_MEMORY = 3;
 
@@ -103,7 +102,7 @@ final class Fetcher {
     private Fetcher() throws IOException {
         login.setProperty("user", need("POSTGRES_USER"));
         login.setProperty("password", need("POSTGRES_PASSWORD"));
-        writer = new Writer(new Landing(url, login, 30), work, brake); // what it writes at the end of a lease is over before the next one begins
+        writer = new Writer(new Landing(url, login, 10), work, brake); // as in hold(): a database this slow ends the lease, too
     }
 
     private String need(String name) {
@@ -262,15 +261,13 @@ final class Fetcher {
 
     private void details(List<Work.Job> one, Kind kind, Jalien cern) throws Rows.Nothing, IOException, ServerException, InterruptedException {
         long job = one.get(0).id;
-        long lease = brake.whichLease();
         Object[] row = kind == Kind.JDL
                 ? rows.jdl(job, cern.ask(kind, user -> new GetJDL(user, job, true)).getJDL())
                 : rows.trace(job, cern.ask(kind, user -> new GetTraceLog(user, job)).getTraceLog());
-        writer.write(new Writer.Answer(lease, kind, one, row, null));
+        writer.write(new Writer.Answer(cern.lease(), kind, one, row, null));
     }
 
     private void statuses(List<Work.Job> jobs, Jalien cern) throws Rows.Nothing, IOException, ServerException, InterruptedException {
-        long lease = brake.whichLease();
         List<Long> ids = jobs.stream().map(j -> j.id).collect(Collectors.toList());
         List<Job> answer = cern.ask(Kind.STATUS, user -> new GetPS(user, null, null, null, null, null, ids, null, ids.size())).returnPS();
         if (answer == null) answer = List.of(); // no list at all is as good as an empty one
@@ -280,6 +277,6 @@ final class Fetcher {
         metrics.listed(listed.get(true).size(), listed.get(false).size());
         if (listed.get(true).isEmpty() && jobs.size() > 1) throw new Rows.Nothing("CERN lists none of these jobs");
         work.notListed(listed.get(false));
-        if (!listed.get(true).isEmpty()) writer.write(new Writer.Answer(lease, Kind.STATUS, listed.get(true), null, known));
+        if (!listed.get(true).isEmpty()) writer.write(new Writer.Answer(cern.lease(), Kind.STATUS, listed.get(true), null, known));
     }
 }
