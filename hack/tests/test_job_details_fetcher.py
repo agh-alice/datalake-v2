@@ -37,7 +37,7 @@ def env_of(container):
 
 class Off(unittest.TestCase):
     def test_production_has_it_off_with_limits_of_zero(self):
-        # Whoever switches it on changes this test in the same commit. More than 15 and 1 only after CERN has agreed.
+        # Whoever switches it on changes this test in the same commit.
         values = r.values_of("orchestration", ["values.yaml"])
         self.assertEqual({k: values["fetcher"][k] for k in ("enabled", "maxRequestsPerSecond", "maxConnections")},
                          {"enabled": False, "maxRequestsPerSecond": 0, "maxConnections": 0})

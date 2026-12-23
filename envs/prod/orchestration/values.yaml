@@ -114,10 +114,10 @@ mlclient:
 # The job details fetcher: asks CERN for JDL, status and trace over several
 # connections, in place of the collector's own loops (mlclient.detailLoops).
 # Template: job-details-fetcher.yaml. Stages, checks, the brake and the way back:
-# docs/runbooks/job-details-fetcher.md. NO MORE THAN 15 REQUESTS A SECOND OVER ONE
-# CONNECTION, what the collector's loops ask, BEFORE CERN HAS AGREED. `enabled` has a
-# twin in envs/prod/storage/values.yaml, which lets the pod reach the database:
-# switch both in the same change.
+# docs/runbooks/job-details-fetcher.md. Start with 15 requests a second over one
+# connection, what the collector's loops ask, and go up only stage by stage: what the
+# one before has shown decides. `enabled` has a twin in envs/prod/storage/values.yaml,
+# which lets the pod reach the database: switch both in the same change.
 fetcher:
   enabled: false
   # For all connections together; opening one counts as a request. 0 in either: it

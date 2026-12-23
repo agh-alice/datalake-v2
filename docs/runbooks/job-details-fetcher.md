@@ -1,8 +1,8 @@
 # Runbook: the job details fetcher
 
-**Up to 15 requests a second over one connection it may run in place of the collector's own three loops:** that is what
-these ask CERN today (15.5 a second, measured on 2026-12-23), and the owner has decided it. **More only after CERN has
-agreed.** What is switched on is in `envs/prod/orchestration/values.yaml`, `fetcher` and `mlclient.detailLoops`.
+**It takes the place of the collector's own three loops, first with what these ask CERN today** (15.5 requests a second over
+one connection, measured on 2026-12-23), **then in steps, each decided by what the one before has shown** (section 4; the
+owner's decision). What is switched on is in `envs/prod/orchestration/values.yaml`, `fetcher` and `mlclient.detailLoops`.
 
 The collector (`mlclient.md`) records that a job exists. Its details come from CERN's JAliEn: the
 JDL (job description), the status, and the trace (the job's log). The collector's own three loops ask
@@ -97,11 +97,17 @@ Every stage is a commit. Go on only when its checks hold.
 |---|---|---|
 | 1. Look only. Asks CERN nothing | `images.fetcher` = the digest from the workflow `collector-image`; `fetcher.enabled: true` in **both** charts (storage lets it into the database); limits 0; the collector's loops stay on. Before that, check that the image can be pulled without a login, as below | its log says `at most 0 requests a second`; `job_details_jobs_waiting` agrees with the database; `LandingWritesStalled` is quiet |
 | 2. In place of the collector's loops, with no more than they ask | `mlclient.detailLoops: false`, 15 requests a second, 1 connection | one hour: answers as fast as on the first day (median about 45 ms), under 1% failed; **of the first query in section 5, `status` and `submitted` above 95**, and the second one finds no difference |
-| 3. **Only after CERN has agreed** | 25 and 2 for an hour, then 50 and 4 | a full day; the backlog of the last day is gone after 8 to 11 hours |
-| 4. **Only after CERN has agreed** | up to 120 and 8 | only when more jobs come. First shorten the retention or enlarge `landing`: at 40 jobs a second with all details, 14 days do not fit (`docs/capacity/`) |
+| 3 | 25 and 2 | a day: the same, and `job_details_allowed_requests_per_second` stayed at the limit |
+| 4 | 50 and 4 | a day: the same; the backlog of the last day is gone after 8 to 11 hours; of the first query in section 5 all four shares above 95 |
+| 5 | 120 and 8, the most the program allows | when more jobs come. First shorten the retention or enlarge `landing`: at 40 jobs a second with all details, 14 days do not fit (`docs/capacity/`) |
+
+**If answers get slower or fail with a higher limit, go back one stage**, also when the brake has already slowed down by
+itself: then CERN has shown what it can take.
 
 A job needs two requests, so 15 a second are enough for 7 new jobs a second; the median was 5.7 on 2026-12-23. When more
-come, traces go first and JDLs fall behind, the backlog stays, and `JobDetailsLate` fires. Stage 2 restarts the collector with another image: `images.mlclient` plus our classes. Its log then says
+come, traces go first and JDLs fall behind, the backlog stays, and `JobDetailsLate` fires.
+
+Stage 2 restarts the collector with another image: `images.mlclient` plus our classes. Its log then says
 `the collector's own three loops are switched off`. How: each loop has a thread of its own, and
 `CollectorWithoutLoops` gives that thread a task that never ends before it starts the collector.
 
@@ -183,7 +189,6 @@ kubectl -n datalake-orchestration port-forward svc/job-details-fetcher 9404 & cu
 
 Open before going beyond stage 2:
 
-- CERN's agreement to the numbers of stages 3 and 4.
 - What the first days show of the questions only CERN's servers can answer (section 7).
 - Two primaries at once, see section 2: from documentation and settings, never tried.
 
