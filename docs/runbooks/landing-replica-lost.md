@@ -32,8 +32,9 @@ Only if it does not, it has to be built anew. Two things to know:
 
 To re-clone, delete the replica's volume claim and pod together; the operator
 then builds a new instance from the primary. **Check twice that it is not the
-primary.** The new copy needs its full volume size free in the Cinder quota,
-because the old volume is kept (`Retain`) until someone deletes it.
+primary.** The new copy needs its full volume size free in the Cinder quota (100 GB for
+`landing`; 86 were free on 2026-12-23), because the old volume is kept (`Retain`) until
+someone deletes it: delete that one first if there is no room.
 
 ```bash
 kubectl -n datalake-storage get pods -l cnpg.io/cluster=landing -L cnpg.io/instanceRole
