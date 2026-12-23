@@ -723,7 +723,19 @@ name. The old Cluster stays (`Prune=false`), cut off by its missing network poli
    `hack/lake-warehouse.sh verify --trino`; for `landing`, the collector (step 9a).
 6. The old Cluster and its volumes: section 3, point 3, with the owner's consent, and
    soon if its primary still runs: it cannot archive any more, so its disk fills up.
-   `restoreFrom` can stay or be emptied; it only counts when a Cluster is created.
+   Git no longer names it, so it is deleted by hand and stays deleted. Its volumes
+   would outlive it (`Retain`): switch them to `Delete` **first**, then delete the
+   Cluster. The old `catalog` was removed this way and left no volume behind.
+   ```bash
+   OLD=<the old Cluster>   # never the name in values.yaml: that is the live database
+   for v in $(kubectl -n datalake-storage get pvc -l cnpg.io/cluster=$OLD \
+       -o jsonpath='{.items[*].spec.volumeName}'); do
+     kubectl patch pv "$v" -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'
+   done
+   kubectl -n datalake-storage delete cluster.postgresql.cnpg.io "$OLD"
+   ```
+   `restoreFrom` in `envs/prod/storage/values.yaml` may stay; it only counts when a
+   Cluster is created.
 
 The passwords need no attention. The restored database has the old ones, but
 CloudNativePG sets the owner's to that of the new Secret as soon as the primary runs,
@@ -816,11 +828,19 @@ use path-style; Lakekeeper and Trino are told to.
   and brought back, rows deleted and repaired, the lake wiped and loaded again.
 - An alert fired for the first real failure, nine minutes after it.
 - Two control-plane snapshots were downloaded from S3 and unpacked with `etcdutl`.
+- The control plane was rebuilt from such a snapshot, with the same k3s in a sealed
+  container: 17 seconds for the restore, 18 for the start, every Secret readable
+  (platform repository, `docs/CONTROL-PLANE-RESTORE.md`).
 
-**Not tried:** rebuilding the control plane from such a snapshot, a recovery with
-`hack/recover_database.py` on the real cluster, the emergency stop there, Barman's
-deletion of expired backups (first due after 7 days: `OldBackupsNotDeleted` watches it),
-and an upgrade of Lakekeeper.
+**The recovery of 8.6**, on 2026-12-23 at 02:51 UTC: `catalog` with
+`hack/recover_database.py` as written. 96 seconds from the new Cluster object to two
+healthy instances, 300 of 300 rows, 40 of 41 tables identical (`endpoint_statistics`
+goes on counting). Lakekeeper followed by itself, and the old Cluster stayed cut off.
+
+**Not tried:** a new machine in place of the control plane's, and the other nodes coming
+back to it; `hack/recover_database.py` for `landing`; the emergency stop on the real
+cluster; Barman's deletion of expired backups (first due after 7 days:
+`OldBackupsNotDeleted` watches it); and an upgrade of Lakekeeper.
 
 ## Trino sizing note (resolved, kept for history)
 
