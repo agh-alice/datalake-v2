@@ -82,14 +82,19 @@ final class Rows {
         Path file = traces.resolve(job / 10000 + "/" + job + ".log");
         Trace t;
         try {
-            Files.createDirectories(file.getParent());
-            Files.write(file, text.getBytes(StandardCharsets.UTF_8));
+            synchronized (this) { // or another thread takes the empty directory away in between
+                Files.createDirectories(file.getParent());
+                Files.write(file, text.getBytes(StandardCharsets.UTF_8));
+            }
             try {
                 t = new Trace(job);
             } catch (RuntimeException e) {
                 throw new Nothing("unreadable trace: " + e);
             } finally {
-                Files.delete(file);
+                synchronized (this) {
+                    Files.delete(file);
+                    file.getParent().toFile().delete(); // only when it is empty
+                }
             }
         } catch (IOException e) {
             // Our own trouble, not CERN's nor the job's. The next start begins with an empty directory.

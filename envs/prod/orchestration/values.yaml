@@ -132,8 +132,8 @@ fetcher:
   nobodyAsks: false
   server: alice-jcentral.cern.ch:8098
   # Measured with collector/tests, 2026-12-23: 0.2 CPUs and 0.7 GB at 80 requests a
-  # second, 1.8 GB with a day's backlog at that load (3.4 million jobs). The limit is
-  # the heap (-Xmx2g in the template), the traces kept in memory, and some room.
+  # second, 1.5 GB with 5 million jobs waiting, a day at five times today's load. The
+  # limit is the heap (-Xmx2g in the template), the traces kept in memory, and some room.
   resources:
     requests: {cpu: 250m, memory: 1Gi}
     limits: {memory: 3Gi}
@@ -184,12 +184,12 @@ echoReceiver:
 # /bin/kubectl, no shell. Consumed by templates/mlclient-restarter.yaml.
 images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
-  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:967ecb774fff3269e4b8c1c1ae71664a577c94b74e539224184b11f824296829"
+  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:5235a3f61daf72a39dacf40333f43e301903f735ad3a669fc37d36d8738a13fd"
   mlclient: "groundnuty/mlclient@sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d"
   # fetcher: `mlclient` above plus our classes (collector/), built by the workflow
   # collector-image on every change of them on `main`, which prints the digest. Used
   # by nothing while `fetcher.enabled` is false and `mlclient.detailLoops` true.
-  fetcher: "ghcr.io/agh-alice/datalake-v2-collector@sha256:7c9303aebdc8df9d54989420025811dfe051bcb03b5d007da8c6b92c5a44e93b"
+  fetcher: "ghcr.io/agh-alice/datalake-v2-collector@sha256:f98eed682b2457155892ad5bc1565eadaa16fce19106b117cc9a5aa07d4bcdda"
   # psql: the landing cluster's own PostgreSQL image (client and server cannot
   # drift; hack/tests/test_mlclient.py asserts it equals the storage chart's).
   psql: "ghcr.io/cloudnative-pg/postgresql:19.0-202612210809-standard-trixie@sha256:3cf030e4f55fe5cc8f1ca8b8cd8ae0de8f6a3e532500a6d6e4c13131e99f559c"
@@ -256,13 +256,14 @@ ingest:
   schedules:
     nightly: "0 2 * * *"
     sitesonar: "0 3 * * *"
-    # Plan 2 Task 5: weekly Iceberg snapshot expiry (ingest/src/alice_ingest/
-    # maintenance.py). Sunday 04:00 -- outside nightly's 02:00 and
-    # sitesonar's 03:00 windows so it never contends with either for the
-    # landing-DB/Lakekeeper connection, and weekly (not nightly) because
-    # snapshot accumulation across one day of nightly + sitesonar merges is
-    # not large enough to need daily expiry (design D12).
-    maintenance: "0 4 * * 0"
+    # Plan 2 Task 5: weekly Iceberg snapshot expiry and Trino's compaction
+    # (ingest/src/alice_ingest/maintenance.py). Sunday 12:00, after the latest
+    # moment a nightly can end (02:00 plus activeDeadlineSeconds.nightly):
+    # while one runs, maintenance only says "deferred", succeeds, and comes back
+    # a week later, and no alert notices. At five times V1's load a nightly takes
+    # about three hours, so 04:00 would have meant never (2026-12-23). Weekly,
+    # not nightly, because snapshots do not pile up fast (design D12).
+    maintenance: "0 12 * * 0"
   # Final-review N5: every CronWorkflow's workflowSpec gets an
   # `activeDeadlineSeconds` ceiling -- a stuck pod (network partition on a
   # PG/Lakekeeper/S3 call, a hung site-sonar HTTP fetch, etc.) previously
@@ -285,11 +286,12 @@ ingest:
   # less free disk than one step may use.
   nodeSelector: {pool: workers}
   # CPU + memory requests/limits per DAG step (templates/ingest-cronworkflows.yaml).
-  # Measured 2026-12-22 with rows of production's size (docs/runbooks/
+  # Measured 2026-12-22 and 23 with rows of production's size (docs/runbooks/
   # ingestion-pipeline.md, section 8):
-  #   nightly    about 13 minutes; peak 1.2 GB, and 2.9 GB when it has to replace
-  #              rows in the fullest possible partition (every job with a JDL)
-  #   retention  about 10 minutes; peak 1.8 GB on that same partition
+  #   nightly    about 13 minutes; peak 1 GiB. When it has to replace rows in a full
+  #              partition that Trino has compacted: 3.7 GiB for one, 5.9 for seven
+  #              in one slice, 5.0 in a whole nightly
+  #   retention  about 10 minutes; peak 2.1 GiB on such partitions
   # One CPU each: the long parts, parsing and comparing JDLs, use one. There is no
   # CPU limit, so the rest (Parquet) takes what the node has. Both peaks follow the
   # fullest partition of mon_jdls_parsed (lake.py, PARTITION_WIDTH), not the
@@ -297,15 +299,17 @@ ingest:
   # and concurrencyPolicy: Forbid. The other steps are lighter. The worst case at
   # one moment (nightly + sitesonar + trino-maintenance) is well under the
   # orchestration tier's 8 CPU / 16Gi agreed quota.
-  # The limits are far above both peaks on purpose: a review of the code expects
-  # 5 to 6 GB for a full partition that Trino has compacted into one row group,
-  # which was not measured. A run that is killed for memory fails again every night.
+  # The nightly's limit is twice its worst measured case on purpose: at today's rate
+  # a partition of JDLs is full after 13 hours, so compacted ones exist from the
+  # first weekly maintenance on; real JDLs have more fields than the test's; and a
+  # run that is killed for memory is killed again every night, and retention never
+  # runs. Lower it again once PARTITION_WIDTH is smaller (docs/capacity/README.md).
   # Disk: a run writes what it loads to its node first. Without a limit it could
   # fill the node and take the collector down with it. A nightly uses about 0.2 GB.
   resources:
     nightly:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
-      limits: {memory: 8Gi, ephemeral-storage: 20Gi}
+      limits: {memory: 12Gi, ephemeral-storage: 20Gi}
     retention:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
       limits: {memory: 8Gi, ephemeral-storage: 5Gi}

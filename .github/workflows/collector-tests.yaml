@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: acceptance test, tests: "acceptance or off_switch"}
-          - {name: everything else, tests: "not acceptance and not off_switch"}
+          - {name: acceptance test, tests: "acceptance or off_switch or backlog"}
+          - {name: everything else, tests: "not acceptance and not off_switch and not backlog"}
     name: job details fetcher, ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -31,7 +31,7 @@ jobs:
           tags: collector:pr
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache: pip
           cache-dependency-path: ingest/requirements-dev.lock
       - run: python -m pip install --quiet --require-hashes -r ingest/requirements-dev.lock

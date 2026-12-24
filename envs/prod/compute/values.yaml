@@ -76,25 +76,12 @@ trino:
   fullnameOverride: trino
 
   # Digest-pinned per the E2 founding lesson (design doc E2: a mutable-tag
-  # image + broken git-sync caused gen-1's silent deployment drift) --
-  # overrides image.tag (chart 1.42.2's default `image.tag: ""` resolves to
-  # Chart.AppVersion, i.e. "480", but the digest pin below is what's
-  # actually used). Resolved two ways, both agreeing (2026-08-06):
-  # `docker buildx imagetools inspect trinodb/trino:480` (`Digest:` field,
-  # multi-arch manifest-list digest) and the Docker Hub registry v2 API
-  # directly (anonymous pull token, `GET /v2/trinodb/trino/manifests/480`
-  # with an `application/vnd.docker.distribution.manifest.list.v2+json`
-  # Accept header -> `docker-content-digest` response header).
-  #
-  # NOT the 476 pin the retired Application carried: that was forced by the
-  # kind test host's CPU lacking AVX2 -- appVersions 477-480 switched the
-  # image's runtime base from `redhat/ubi9-micro` to `redhat/ubi10-micro`,
-  # which raised the minimum microarchitecture to x86-64-v3. This repo's
-  # prod compute nodes are x86-64-v3 (ccs1.large, per Plan 5's Context
-  # line), so 480 is the right pin here; the corresponding nodeSelector is
-  # Task 3's job (Global Constraints: placement), not repeated here.
+  # image + broken git-sync caused gen-1's silent deployment drift): the digest is
+  # used, not the chart's appVersion. trinodb/trino:484, the multi-arch index, from
+  # Docker Hub's tag API and from the registry itself, both agreeing (2026-12-23).
+  # Kind keeps 476, because its CPU lacks AVX2 (values-kind.yaml).
   image:
-    digest: "sha256:1565e8cac299a32dd9177a4da2d748da4ceb9f1560a9c409d1d18fd72ea5253e"
+    digest: "sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1"
 
   # Coordinator-only topology, ported from the retired Application.
   # `server.workers: 0` is not merely "zero replicas" -- re-verified
@@ -188,26 +175,9 @@ trino:
     - secretRef:
         name: landing-ro{{ if .Values.global.lake.enabled }}-and-lake{{ if .Values.global.lake.readOnlyKey }}-ro{{ end }}{{ end }}
 
-  # Catalog property names re-verified against the PINNED chart/Trino
-  # version's OWN docs (480, not /current/ and not memory) -- the
-  # version-exactness lesson the retired Application's comment already
-  # flagged (476 needed `fs.native-s3.enabled`, not `fs.s3.enabled`,
-  # against 476's own versioned docs):
-  #   https://trino.io/docs/480/object-storage/metastores.html --
-  #     REST catalog property table confirms iceberg.rest-catalog.uri,
-  #     .warehouse, .security, .oauth2.token, .vended-credentials-enabled
-  #     unchanged from 476.
-  #   https://trino.io/docs/480/object-storage/file-system-s3.html --
-  #     fs.native-s3.enabled, s3.endpoint, s3.region, s3.path-style-access
-  #     ALL confirmed unchanged at 480 (the rename to fs.s3.enabled that
-  #     476's comment warned would eventually happen has NOT landed by
-  #     480 -- checked directly against 480's own docs, not assumed).
-  #   https://trino.io/docs/480/connector/postgresql.html --
-  #     connector.name=postgresql, connection-url, connection-user,
-  #     connection-password unchanged.
-  #   https://trino.io/docs/480/security/secrets.html --
-  #     `${ENV:VAR}` substitution in catalog properties files confirmed
-  #     unchanged, no extra config flag.
+  # Property names: from the documentation of the PINNED version, never of /current/
+  # (https://trino.io/docs/484/). `fs.native-s3.enabled` is `fs.s3.enabled` since then;
+  # 484 still takes the old name. `${ENV:VAR}` is Trino's own (security/secrets.html).
   catalogs:
     # `lake` (Iceberg, through Lakekeeper) is not listed here: it is added by
     # `global.lake.enabled` above. The definition, and why it is not in this
@@ -229,7 +199,7 @@ trino:
     # spec.managed.roles); its credentials are the `landing-ro` Secret
     # (templates/external-secrets.yaml, same remote key the storage tier
     # reads for CNPG). `${ENV:...}` is Trino's own secrets-substitution
-    # syntax (re-verified above against 480's docs), resolved from the
+    # syntax (see above), resolved from the
     # envFrom-injected LANDING_RO_USER/LANDING_RO_PASSWORD env vars at
     # property-load time -- no plaintext password in this file.
     landing: |

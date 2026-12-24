@@ -6,7 +6,8 @@ pyiceberg maintenance API -- verified LIVE, not assumed
 Checked directly against the pinned dependency (dlt[pyiceberg]==1.28.2 ->
 pyiceberg==0.11.1) in a throwaway venv (2026-07-12, `python3.12 -m venv` +
 `pip install -e ".[dev]"` from this package, then `inspect.getsource()` on
-the live classes):
+the live classes). The same on pyiceberg 0.12.0 (2026-12-23): `expire_snapshots`
+is still all there is:
 
   - `Table.maintenance` IS a real property on pyiceberg 0.11.1's `Table`
     (`pyiceberg.table.maintenance.MaintenanceTable`), and its ONLY method is

@@ -137,8 +137,8 @@ spec:
         {{- $sel := printf "{namespace=\"datalake-storage\", job=\"datalake-storage/%s\", datname=\"mon_data\"}" .Values.landingDb.name }}
         - alert: LandingWritesStalled
           {{- if .Values.fetcher.enabled }}
-          # The job details fetcher writes, too, so this counts what only the collector does. Of 750,000 jobs it heard
-          # of 42,000 within a minute (2026-12-23). The threshold is the same: 50 a second.
+          # The job details fetcher writes, too, so this counts what only the collector does. It heard of 32,600 of the
+          # newest 100,000 jobs within a minute (2026-12-23). The threshold is the same: 50 a second.
           {{- $heard := printf "cnpg_landing_collector_jobs_heard_of{namespace=\"datalake-storage\", job=\"datalake-storage/%s\"}" .Values.landingDb.name }}
           expr: max by (namespace, job) ({{ $heard }}) < 3000 or absent({{ $heard }})
           {{- else }}
@@ -167,14 +167,26 @@ spec:
             severity: critical
             cluster: {{ .Values.landingDb.name }}
           annotations:
+            {{- if .Values.fetcher.enabled }}
+            summary: The job details fetcher is not fetching job details any more
+            {{- else }}
             summary: The MLClient collector is not fetching job details any more
+            {{- end }}
             description: >-
               Fewer than one new row in 5 seconds in {{ "{{ $labels.relname }}" }} (JDLs or
-              traces) for 30 minutes, or the metric is gone. The collector asks
+              traces) for 30 minutes, or the metric is gone.
+              {{- if .Values.fetcher.enabled }} The fetcher asks for a job's
+              details only for a day after its last report, so what is missed
+              longer than that stays missing in V2. Usual causes: somebody has
+              stopped it, the grid certificate, or JAliEn
+              (docs/runbooks/job-details-fetcher.md, sections 3, 5 and 6). Or hardly
+              any new jobs arrive.
+              {{- else }} The collector asks
               for a job's details only for a day after its last event, so what
               is missed longer than that stays missing in V2. Usual causes: the
               grid certificate, or JAliEn (docs/runbooks/mlclient.md, sections
               4 to 6).
+              {{- end }}
         {{- end }}
         {{- if gt (int .Values.landingDb.instances) 1 }}
         - alert: CNPGClusterUnhealthy

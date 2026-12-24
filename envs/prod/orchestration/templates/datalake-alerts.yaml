@@ -237,7 +237,7 @@ spec:
         # Plan 4 Task T2S1 (P2-final follow-up) + the P3-final ride-along
         # (deferral-aware constraint): trigger-staleness for
         # `ingest-maintenance` (weekly, values.yaml's
-        # `ingest.schedules.maintenance`, Sunday 04:00 default) -- 7d
+        # `ingest.schedules.maintenance`, Sunday 12:00 default) -- 7d
         # cadence + a day of buffer.
         #
         # Deferral blind spot, documented honestly rather than papered over:

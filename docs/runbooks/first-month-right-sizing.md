@@ -190,17 +190,15 @@ Container memory against the coordinator's limit is already in section 1
 working set near the limit means off-heap pressure, not heap.
 
 Live heap occupancy and GC cost, from inside the coordinator (the image ships
-a JDK; there is no `curl`, `ps` or `jmap` on the PATH, so call the JDK tools
-by path). Sample it while the nightly workload is running, not at idle:
+a JDK, in `$JAVA_HOME`; checked in the image of Trino 484, which has no `ps` and
+no `grep`). Sample it while the nightly workload is running, not at idle:
 
 ```bash
 kubectl -n datalake-compute exec deploy/trino-coordinator -- sh -c \
-  'J=$(echo /usr/lib/jvm/temurin/jdk-*/bin); $J/jcmd 1 GC.heap_info; $J/jstat -gcutil 1 1000 5'
+  '$JAVA_HOME/bin/jcmd 1 GC.heap_info; $JAVA_HOME/bin/jstat -gcutil 1 1000 5'
 ```
 
-The JDK path (`/usr/lib/jvm/temurin/jdk-*`) was checked on kind's Trino 476
-image only; production runs Trino 480, so if the glob matches nothing, look
-under `/usr/lib/jvm` for the JDK that image ships. Read `used` against
+Read `used` against
 `total reserved` from `GC.heap_info` and the `O` (old
 generation, percent) and `FGC`/`FGCT` (full GC count/time) columns from
 `jstat`. Old generation persistently above 70 percent after GC, or full GCs

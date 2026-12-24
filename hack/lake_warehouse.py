@@ -353,7 +353,7 @@ class Warehouse:
                 "s3.access-key-id": self.s.keys.access_key_id,
                 "s3.secret-access-key": self.s.keys.secret_access_key,
                 # Nothing about path-style: with an endpoint of one's own it is what
-                # pyiceberg 0.11.1 does. Do not add `s3.force-virtual-addressing:
+                # pyiceberg does (0.11.1 and 0.12.0). Do not add `s3.force-virtual-addressing:
                 # "false"`, any value of it switches path-style OFF.
             },
         )

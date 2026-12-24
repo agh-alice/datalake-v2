@@ -45,7 +45,9 @@ import javax.net.ssl.TrustManagerFactory;
  * Arguments: key store, its password, the jobs (see world.py), a log of everything that arrives. Commands on standard
  * input: "delay MS", "errors SHARE", "breaks SHARE", "refuse yes|no", "hang yes|no", "drip yes|no" (a byte now and then),
  * "nobody yes|no" (questions about the status are answered with an empty list), "nolist yes|no" (with none at all),
- * "undated yes|no" (submit times of 0 and -1), "huge JOB" (its trace has 40 MB; 0: all have), "drop".
+ * "undated yes|no" (submit times of 0 and -1), "huge JOB" (its trace has 40 MB; 0: all have),
+ * "stranger JOB" (every list of jobs has this one, too, which nobody has asked about),
+ * "everybody yes|no" (a job it does not know gets the answers of the first one in the list), "drop".
  */
 final class StubJalien {
     /** A class the client does not have. */
@@ -74,6 +76,9 @@ final class StubJalien {
     private static volatile boolean nolist;
     private static volatile boolean undated;
     private static volatile long huge = -1;
+    private static volatile boolean everybody;
+    private static volatile long stranger;
+    private static Known first;
     private static PrintWriter log;
 
     public static void main(String[] args) throws Exception {
@@ -92,6 +97,7 @@ final class StubJalien {
             job.trace = text(f[4]);
             job.trouble = f[5];
             JOBS.put(Long.parseLong(f[0]), job);
+            if (first == null) first = job;
         }
         log = new PrintWriter(new FileWriter(args[3]), true);
         KeyStore keys = KeyStore.getInstance("PKCS12");
@@ -151,6 +157,8 @@ final class StubJalien {
                 if (c[0].equals("nolist")) nolist = c[1].equals("yes");
                 if (c[0].equals("undated")) undated = c[1].equals("yes");
                 if (c[0].equals("huge")) huge = Long.parseLong(c[1]);
+                if (c[0].equals("stranger")) stranger = Long.parseLong(c[1]);
+                if (c[0].equals("everybody")) everybody = c[1].equals("yes");
                 if (c[0].equals("drop")) for (Socket s : OPEN) s.close();
             }
         } catch (Exception e) {
@@ -223,10 +231,11 @@ final class StubJalien {
         if (o instanceof GetPS) {
             List<Object> jobs = new ArrayList<>();
             for (Long id : ids((GetPS) o)) {
-                Known k = JOBS.get(id);
+                Known k = known(id);
                 if (nobody || k == null || k.trouble.equals("unknown")) continue;
                 jobs.add(k.trouble.equals("garbage") ? new Foreign() : job(id, k));
             }
+            if (stranger != 0) jobs.add(job(stranger, first));
             set(o, "jobs", nolist ? null : jobs);
             return true;
         }
@@ -236,13 +245,18 @@ final class StubJalien {
         } catch (RuntimeException e) {
             return true; // something else the library asks at its start
         }
-        Known k = JOBS.get(id);
+        Known k = known(id);
         if (k == null) return true;
         if (k.trouble.equals("hangup")) return false;
         if (o instanceof GetJDL) set(o, "jdl", k.jdl);
         if (o instanceof GetTraceLog) set(o, "trace", huge == 0 || huge == id ? k.trace + "\n".repeat(40_000_000) : k.trace);
         if (o instanceof GetJob && !k.trouble.equals("unknown")) set(o, "job", job(id, k));
         return true;
+    }
+
+    private static Known known(long id) {
+        Known k = JOBS.get(id);
+        return k == null && everybody ? first : k;
     }
 
     private static Job job(long id, Known k) throws Exception {

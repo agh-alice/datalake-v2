@@ -86,13 +86,15 @@ final class Metrics {
         family(s, "status_jobs_total", "counter", "Jobs asked about for their status, and whether the answer names them");
         sample(s, "status_jobs_total", "{listed=\"true\"}", listed);
         sample(s, "status_jobs_total", "{listed=\"false\"}", notListed);
-        family(s, "jobs_waiting", "gauge", "Jobs that lack something, by what is asked for next");
-        waiting(s, "jobs_waiting", 0);
+        family(s, "jobs_waiting", "gauge", "Jobs that lack something and whose turn has come, by what is asked for next");
+        waiting(s, "jobs_waiting", Work.WAITING, 0);
+        family(s, "jobs_later", "gauge", "Jobs that lack something and are not due yet: they still run, or the last answer was of no use");
+        waiting(s, "jobs_later", Work.LATER, 0);
         family(s, "oldest_unasked_seconds", "gauge", "The longest any job has waited for its first question");
-        waiting(s, "oldest_unasked_seconds", 1);
+        waiting(s, "oldest_unasked_seconds", Work.WAITING, 1);
         family(s, "jobs_given_up", "gauge", "Jobs of the last day that are not asked about any more");
         for (Kind kind : new Kind[] {Kind.TRACE, Kind.JDL}) {
-            sample(s, "jobs_given_up", "{kind=\"" + kind.label + "\"}", jobs(kind, false, true)[0] + jobs(kind, true, true)[0]);
+            sample(s, "jobs_given_up", "{kind=\"" + kind.label + "\"}", jobs(kind, false, Work.GIVEN_UP)[0] + jobs(kind, true, Work.GIVEN_UP)[0]);
         }
         one(s, "limit_requests_per_second", "gauge", "The limit", brake.limit());
         one(s, "allowed_requests_per_second", "gauge", "What the brake allows now", brake.inForce());
@@ -103,13 +105,13 @@ final class Metrics {
         return s.toString();
     }
 
-    private long[] jobs(Kind kind, boolean backlog, boolean givenUp) {
-        return jobs.getOrDefault(List.of(kind, backlog, givenUp), new long[2]);
+    private long[] jobs(Kind kind, boolean backlog, String state) {
+        return jobs.getOrDefault(List.of(kind, backlog, state), new long[2]);
     }
 
-    private void waiting(StringBuilder s, String name, int what) {
+    private void waiting(StringBuilder s, String name, String state, int what) {
         for (Kind kind : QUESTIONS) {
-            for (boolean backlog : new boolean[] {false, true}) sample(s, name, "{kind=\"" + kind.label + "\",backlog=\"" + backlog + "\"}", jobs(kind, backlog, false)[what]);
+            for (boolean backlog : new boolean[] {false, true}) sample(s, name, "{kind=\"" + kind.label + "\",backlog=\"" + backlog + "\"}", jobs(kind, backlog, state)[what]);
         }
     }
 

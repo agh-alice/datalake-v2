@@ -26,11 +26,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache: pip
           cache-dependency-path: ingest/requirements-dev.lock
       # The image's versions (requirements.lock) plus the test tools, by hash.
-      # PostgreSQL comes with them (the pgserver wheel); a test that cannot
+      # PostgreSQL comes with them (the pixeltable-pgserver wheel); a test that cannot
       # start it fails, it does not skip.
       - run: |
           python -m pip install --quiet --require-hashes -r ingest/requirements-dev.lock
@@ -53,7 +53,7 @@ jobs:
           tags: alice-ingest:pr
       - run: docker run --rm alice-ingest:pr --help
       # The failure this lock exists for: SQLAlchemy could not load a driver
-      # for the plain postgresql:// URL that PG_URL is.
+      # for the plain postgresql:// URL that PG_URL is. Every engine is made by dlt.
       - run: |
           docker run --rm --entrypoint python alice-ingest:pr -c \
-            "import sqlalchemy; print(sqlalchemy.create_engine('postgresql://u:p@h/d').dialect.driver)"
+            "from dlt.sources.sql_database.helpers import engine_from_credentials as engine; print(engine('postgresql://u:p@h/d').dialect.driver)"
