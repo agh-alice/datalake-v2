@@ -910,6 +910,55 @@ one by one), and the same answers for every table and view (0.15 no longer sends
 cannot recreate a trigger of 0.12.2 (`BEFORE trigger's WHEN condition cannot reference NEW
 generated columns`), which 0.13 replaced.
 
+### 8.10 A new major version of PostgreSQL
+
+CloudNativePG does it in place when the image changes: it stops all instances, runs
+`pg_upgrade --link` on the primary's volume, starts it, **throws the replicas and their
+volumes away** and clones new ones. Only between images of the same Debian release. The
+result is another database system: a new identifier, timeline 1, no way to restore across
+the change. So the backup directory changes in the same merge.
+
+**Before the merge**, for `DB=catalog` (`landing`) and `C=catalog-b` (`landing`):
+
+1. A base backup (`Backup`, method `plugin`) and `hack/db-backups.sh verify $DB`,
+   **directly before the merge**: PostgreSQL's last WAL file, written while it stops,
+   already goes to the new directory (seen twice), so the old one ends one file earlier.
+2. The new image on every node with `pool=db`: the database is away while it is pulled.
+3. The replicas' volumes. `cinder-perf` keeps volumes, so without this the old ones stay
+   beside the new ones: 10 GB for `catalog`, 200 GB for `landing`, which the quota does not
+   have. **Never the primary's.**
+   ```bash
+   P=$(kubectl -n datalake-storage get cluster.postgresql.cnpg.io $C -o jsonpath='{.status.currentPrimary}')
+   for claim in $(kubectl -n datalake-storage get pvc -l cnpg.io/cluster=$C -o name | cut -d/ -f2 | grep -vx "$P"); do
+     kubectl patch pv "$(kubectl -n datalake-storage get pvc $claim -o jsonpath='{.spec.volumeName}')" \
+       -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'
+   done
+   ```
+4. No nightly running, and no volume of the project between two states
+   (`openstack volume list`): the primary's volume may move to another node twice.
+
+**After it:**
+
+1. `kubectl -n datalake-storage exec $P -c postgres -- psql -Atc 'select version()'`.
+2. The clones wait for a checkpoint, on `landing` up to an hour:
+   `kubectl -n datalake-storage exec $P -c postgres -- psql -c checkpoint`.
+3. `hack/db-backups.sh verify $DB`. If there is no ScheduledBackup of the new name, Argo CD
+   gave up the sync during the restart: sync `datalake-storage` once more on the hub (8.6).
+   Until `verify` is content there is no backup.
+4. `catalog` only: its extensions, `psql -d lakekeeper -f
+   /var/lib/postgresql/data/pgdata/update_extensions.sql` in the primary's pod.
+
+**If `pg_upgrade` fails**, the Cluster stays without an instance until somebody acts. The
+old data are untouched, and with the old image back in Git the operator starts the old
+version again (seen to begin; a volume that could not be attached kept it from finishing).
+**Once it has succeeded there is no revert**; the way back is
+`hack/recover_database.py $DB --source <the old directory>` together with the old image.
+
+**16 to 19**, tried on copies on 2026-12-23: `catalog` through this chart, about 100 seconds
+without a database once it had stopped; every table equal; the new directory restored into
+another Cluster, equal. `landing` with `pg_upgrade` by hand (2.6 GB, 8 seconds), its three
+tables equal row by row, then the ingest, Trino and the collector's driver on it.
+
 ## Trino sizing note (resolved, kept for history)
 
 The kind harness pins Trino chart 1.40.0/appVersion 476 because the kind
