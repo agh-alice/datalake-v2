@@ -80,6 +80,17 @@ way are loaded by the next one. A pod of your own reaches the databases, Lakekee
 Trino only with the label `datalake.agh.edu.pl/lake-client: "true"`, in one of our three
 namespaces.
 
+## Community practice first
+
+Before you design or build anything of our own (a script, a mechanism, a convention), find out how the community
+solves it: the project's own documentation and decision records, then established tools, then comparable projects.
+
+- In this order: a feature of what already runs here; an established tool; the usual pattern; something of our own.
+- Something of our own needs a reason that was measured or can be cited. Write it, with the link, into the pull request.
+- If two ways are equally good, the ordinary one wins.
+- "Not possible here" in a document is a claim with a date: check it again before you build on it.
+- What works stays until the established way has been tried here and is better.
+
 ## Rules that are easy to break
 
 - **Retention deletes only what the lake holds with the same content.** Whatever makes the
