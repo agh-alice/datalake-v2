@@ -7,13 +7,17 @@ deployed and has run end to end on the real system; this page says how to use it
 CERN (MonALISA, JAliEn) -> MLClient -> landing (PostgreSQL) -> ingest -> lake (Iceberg on S3) -> Trino -> consumers
 ```
 
-## State, 2026-12-22
+## State, 2026-12-24
 
 - **V2 is in development. Its data may be wiped at any time**: generation 1 is the
   production system and collects the same jobs. Break, reset and repeat freely here, and
   never touch generation 1.
-- Everything runs, the nightly included (02:00 UTC), except Site Sonar (below). The first full load took two
-  minutes; every job in it was compared with the database.
+- Everything runs, the nightly included (02:00 UTC), except Site Sonar (below). After a nightly all jobs in the
+  database are compared with the lake: 1,549,275 on 2026-12-24, none missing, none double.
+- **Short interruptions are normal until the new control plane is in place**: machines are replaced one at a time, for
+  minutes each. The nightly goes on where it stopped; after a database failover the next one reads everything again
+  (39 minutes instead of about 10).
+- PostgreSQL 19 runs the catalogue; `landing` follows on 2026-12-25.
 - Merging to `main` deploys the charts to the real cluster within minutes. **Code in
   `ingest/src` runs only when `images.ingest` has a new digest** (below). This repository
   is public: no addresses, keys or job data in it.
@@ -111,11 +115,9 @@ solves it: the project's own documentation and decision records, then establishe
   2021 (1,903 files, about 300 GB unpacked) has to be loaded in portions, if it is needed.
 - `ingest.allowUnseenFields` is on while rare JDL fields have not appeared yet. Off again
   when the nightly's log names none (`bootstrap-cyfronet.md`, 8.7).
-- **Details lag behind, and more every hour.** The collector fetches 5 to 6 job descriptions a
-  second, and more jobs than that appear. Jobs got theirs after five hours on the first
-  evening and after nine hours the following night. What that does to the training
-  data has not been looked at. A program that asks over several connections is ready and
-  switched off until CERN agrees: `docs/runbooks/job-details-fetcher.md`.
+- **Job details no longer lag** (until 2026-12-23 they did, by hours). A program of our own asks CERN for them:
+  `docs/runbooks/job-details-fetcher.md`. Of the 749,092 jobs whose last event was 2 to 26 hours old on 2026-12-24,
+  100.00% had their description and 99.90% their trace. Rows loaded before that may still lack details.
 - A job that is DONE, removed by retention and then resubmitted keeps DONE.
 - **Memory after a compaction, the first thing to change.** Replacing rows in a full
   `mon_jdls_parsed` partition that Trino has compacted took a nightly to 5.0 GiB, and one slice
@@ -131,7 +133,10 @@ solves it: the project's own documentation and decision records, then establishe
 
 ## When development ends
 
-The owner decides when V2's data counts. Before that: remove the two commands above that
-destroy it (`RETENTION_DAYS=1`, the reset) from this page, have an alert reach a person,
-rebuild the control plane once on a new machine (so far only in a container), and give every
-consumer a key of their own.
+The owner decides when V2's data counts. Before that:
+
+- remove the two commands above that destroy it (`RETENTION_DAYS=1`, the reset) from this page;
+- have an alert reach a person;
+- have a copy of the lake that the cluster's own S3 key cannot delete;
+- have the databases go on by themselves when S3 refuses their backups;
+- give consumers a way to read that holds **no key of our S3 group**: every such key can do everything in every bucket.
