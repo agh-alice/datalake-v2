@@ -59,6 +59,19 @@ class IngestGate(unittest.TestCase):
         # Workflows / Alertmanager pipeline is still verified without S3.
         self.assertIn("hello", names(docs, "CronWorkflow"))
 
+    def test_maintenance_never_meets_a_scheduled_nightly(self):
+        """While a nightly runs, maintenance does nothing, exits 0 and waits another
+        week; no alert says so (maintenance.py). So it starts after the latest moment
+        a nightly can end."""
+        workflows = {d["metadata"]["name"]: d["spec"] for d in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow")}
+        start = {}
+        for name in ("ingest-nightly", "ingest-maintenance"):
+            (schedule,) = workflows[name]["schedules"]
+            minute, hour = schedule.split()[:2]
+            start[name] = int(hour) * 3600 + int(minute) * 60
+        latest_end = start["ingest-nightly"] + workflows["ingest-nightly"]["workflowSpec"]["activeDeadlineSeconds"]
+        self.assertLessEqual(latest_end, start["ingest-maintenance"])
+
     def test_no_step_can_fill_its_node(self):
         """A run writes what it loads to the node's disk first, and the collector
         may live on the same node."""

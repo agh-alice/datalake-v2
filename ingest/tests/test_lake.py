@@ -149,12 +149,22 @@ def test_somebody_else_commits_in_between(lake, table):
     """OPTIMIZE by Trino, for one. Files that are no longer the table's must not
     be replaced: that would bring rows back, or lose them."""
     lake_tables.replace_rows(table, rows({1: "a", 2: "a"}))
-    late = lake.catalog().load_table("alice.t")
+    late = [lake.catalog().load_table("alice.t") for _ in range(2)]
     lake_tables.replace_rows(table, rows({2: "b"}))
-    for new in ({1: "c"}, {3: "c"}):
+    for behind, new in zip(late, ({1: "c"}, {3: "c"})):
         with pytest.raises(CommitFailedException):
-            lake_tables.replace_rows(late, rows(new))
+            lake_tables.replace_rows(behind, rows(new))
     assert content(lake) == {1: "a", 2: "b"}
+
+
+def test_two_runs_with_the_same_new_job(lake, table):
+    """After a failover the lock no longer keeps them apart. The table has no unique
+    key, so the second insert must fail, not be made again on top of the first."""
+    late = lake.catalog().load_table("alice.t")
+    lake_tables.replace_rows(table, rows({1: "a", 2: "a"}))
+    with pytest.raises(CommitFailedException):
+        lake_tables.replace_rows(late, rows({2: "b", 3: "b"}))
+    assert content(lake) == {1: "a", 2: "a"}
 
 
 def test_columns_the_batch_does_not_have_and_files_do_not_have(lake, table):

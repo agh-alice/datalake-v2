@@ -106,9 +106,10 @@ namespaces.
   data has not been looked at. A program that asks over several connections is ready and
   switched off until CERN agrees: `docs/runbooks/job-details-fetcher.md`.
 - A job that is DONE, removed by retention and then resubmitted keeps DONE.
-- Memory at larger volumes: a review expects `lake.replace_rows` and `lake.Reader` to need
-  5 to 6 GB for a full `mon_jdls_parsed` partition that Trino has written as one row group.
-  Not measured. The limit is 8Gi; today's runs stay far below.
+- **Memory after a compaction, the first thing to change.** Replacing rows in a full
+  `mon_jdls_parsed` partition that Trino has compacted took a nightly to 5.0 GiB, and one slice
+  spread over seven of them to 5.9 (measured 2026-12-23). The limit is 12Gi. Narrower partitions
+  and two more changes in the slices: `docs/capacity/README.md`, "Three changes in the ingest".
 - The lock that keeps two runs apart lives in PostgreSQL. If the database fails over during
   a nightly, the new primary does not know it: do not start another run by hand then.
 - A nightly and Trino's compaction that commit to the same table at the same moment: one of

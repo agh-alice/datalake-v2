@@ -134,9 +134,20 @@ def test_a_list_of_jobs_with_none_of_ours_or_no_list(image, key, landing, some_j
     rig.wait_for(lambda: landing.rows("SELECT count(*) FROM trace")[0][0] == 60, 120)
     metrics = fetcher.metrics()
     fetcher.kill()
+    assert sum(r.kind == "GetPS" for r in stub.requests()) <= 8, "five tries, and not in parts: no single job can be the reason"
     assert "CERN lists none of these jobs" in fetcher.log.read_text()
     assert metrics['job_details_requests_total{kind="status",result="in_vain"}'] > 0
     assert metrics['job_details_status_jobs_total{listed="true"}'] == 0 and metrics['job_details_status_jobs_total{listed="false"}'] >= 60
+
+
+def test_a_job_nobody_has_asked_about_is_not_written(image, key, landing, some_jobs, tmp_path):
+    landing.execute("INSERT INTO job_info (job_id, site, last_update) VALUES (1, 'Made-Up', now() - interval '3 days')")
+    stub = rig.Stub(image, key, some_jobs, tmp_path)
+    stub.tell("stranger 1")
+    fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
+    rig.wait_for(lambda: complete(landing) == 60, 60)
+    fetcher.kill()
+    assert landing.rows("SELECT status FROM job_info WHERE job_id = 1") == [(None,)]
 
 
 def test_a_submit_time_of_0_or_less_replaces_none(image, key, landing, some_jobs, tmp_path):
@@ -196,7 +207,8 @@ def test_a_look_that_always_fails_does_not_stop_the_others(image, key, landing, 
     stub = rig.Stub(image, key, some_jobs, tmp_path)
     fetcher = rig.Fetcher(image, key, stub.port, landing, tmp_path, "fetcher", 100, 4, 60)
     rig.wait_for(lambda: complete(landing) == 61, 60)
-    assert fetcher.metrics()["job_details_looks_failed_total"] > 0
+    # It is to be read every half hour, but one that fails is tried again soon, so that the alert has something to count.
+    rig.wait_for(lambda: fetcher.metrics()["job_details_looks_failed_total"] >= 6, 10)
     fetcher.kill()
 
 
@@ -270,6 +282,5 @@ def test_the_guard_would_have_noticed(image, landing, some_jobs, tmp_path):
     ordinary = rig.Key(tmp_path / "ordinary", "/DC=example/CN=Nobody")
     guard = tmp_path / "guard.log"
     fetcher = rig.Fetcher(image, ordinary, 1, landing, tmp_path, "fetcher", 100, 1, 10, ["-Djava.security.manager=Guard", f"-Dguard.log={guard}"])
-    rig.wait_for(guard.exists, 30)
-    assert "cern.ch" in guard.read_text()
+    rig.wait_for(lambda: guard.exists() and "cern.ch" in guard.read_text(), 30)  # it is there before anything is in it
     fetcher.kill()

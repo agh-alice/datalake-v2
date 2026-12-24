@@ -964,6 +964,6 @@ tables equal row by row, then the ingest, Trino and the collector's driver on it
 The kind harness pins Trino chart 1.40.0/appVersion 476 because the kind
 host's virtualized CPU lacks AVX2/BMI2 (x86-64-v3). Real compute-tier nodes
 (`ccs1.large`) are confirmed x86-64-v3, so `envs/prod/compute` pins the
-newest chart (1.42.2/appVersion 480) directly — this was resolved during
-Plan 5 Task 2, not deferred. No further re-evaluation needed unless the
+newest chart (since 2026-12-23 1.45.0/appVersion 484) directly — this was resolved
+during Plan 5 Task 2, not deferred. No further re-evaluation needed unless the
 platform changes the compute node flavor.

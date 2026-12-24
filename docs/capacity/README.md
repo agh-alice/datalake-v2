@@ -1,82 +1,177 @@
-# Capacity: what fills up first, and when
+# Scaling: what happens when more data comes
 
-For the day somebody says "we will also collect X from CERN". The calculator turns
-that into dates; this page says what it knows, what it guesses and what to do.
+For whoever plans to collect more, perhaps in half a year. **[M]** measured, **[C]** calculated from measurements, **[G]** guessed; dates are
+2026-12-23 unless given. Two yardsticks, side by side:
+
+| | new jobs a second | events a second |
+|---|---|---|
+| today, average (peaks) | 10.7 (15) [M] | 750 (1,050) [M] |
+| **5x V1**, five times generation 1 | 40.5 (57) | 2,750 (3,850) |
+| **5x today** | 53.5 (75) | 3,750 (5,250) |
+
+**In one paragraph.** Neither yardstick fits today without changes; most of them are settings. **The nightly's memory comes first, and not because of growth:** rewriting one JDL partition that Trino has
+compacted takes most of the old limit, and compacted partitions exist from the first Sunday on, at today's rate. Then, as the load grows: the disk of `landing` at about twice today's rate, once every job gets its
+details [C]; its 100 connections, when a second collector is needed (2.2 times today [C]); the time of a nightly after a failover (3.5 times today [C]); our own ceiling for questions to CERN (55 jobs a second: enough for 5x V1, just the
+average of 5x today, not its peaks [C]); the space for backups on S3 (5x today just fits [C]; step 2 helps there, too). The database itself took 5x V1 and the peaks of 5x today without
+falling behind; it kept up to 7,800 events a second [M].
 
 ```bash
-hack/capacity.py --no-ingest                      # while nothing is deleted yet
-hack/capacity.py                                  # today, with ingest and retention running
-hack/capacity.py --v1x 5                          # the planning target: five times V1
-hack/capacity.py --add-field mon_jdls=400         # one more field, 400 bytes, in every job description
-hack/capacity.py --add-table samples=50,120       # new records: 50 a second, 120 bytes each
+hack/capacity.py --all-details                        # today, with the job details fetcher on
+hack/capacity.py --v1x 5 --all-details                # five times V1
+hack/capacity.py --today 5 --all-details              # five times today
+hack/capacity.py --all-details --add-field mon_jdls=1000
+hack/capacity.py --all-details --add-table samples=500,150
 ```
 
-## Before new data is switched on
+## Forecast without any change, details for every job
 
-1. **Two numbers decide everything: records per second and bytes per record.** If nobody
-   knows them, collect for one hour into a test table and measure
-   (`select count(*), pg_total_relation_size('t') / count(*) from t`).
-2. Run the calculator with them. Anything `tight` or `FULL` needs its step done first.
-3. Look at `... if the nightly ingest stops`. Under 14 days, a holiday is enough to
-   lose data: change something, or make sure somebody reads the alerts.
-4. After a week, run `hack/capacity.py measure`, update `model.yaml` and its date, and
-   compare with what was predicted. That is how the guesses in it become facts.
+| | today | 3x V1 | 5x V1 | 5x today |
+|---|---|---|---|---|
+| `landing`, disk for 14 days of rows | 39 of 78 GB | 90 of 75 GB | 149 of 72 GB | 197 of 72 GB |
+| full, after the nightly ingest stops | 18 days | 0 days | 0 days | 0 days |
+| full, after S3 refuses the backups | 1.7 days | 0.1 days | 0.0 days | 0.0 days |
+| `landing`, connections in peaks, of 100 | 76 | 119 | 119 | 162 |
+| `landing`, processors in peaks, of 8 | 1.0 | 2.2 | 3.7 | 5.1 |
+| change log a day | 34 GB | 76 GB | 126 GB | 172 GB |
+| collectors | 1 | 2 | 2 | 3 |
+| questions to CERN a second (peaks), of 114 | 22 (31) | 51 (71) | 84 (118) | 111 (156) |
+| nightly with retention, of 6 hours (the first after a failover) | 0.8 (1.7) | 1.8 (3.8) | 3.0 (6.3) | 4.0 (8.4) |
+| a replica that is away is lost after | 15 hours | 7 hours | 4 hours | 3 hours |
+| S3, files in the backup bucket | 29,000 | 63,000 | 105,000 | 143,000 |
+| S3, database backups, of 2 TB for everything | 0.4 TB | 0.9 TB | 1.5 TB | 2.0 TB |
+| S3, the lake, per year | 0.1 TB | 0.2 TB | 0.4 TB | 0.5 TB |
 
-## What we expect (2026-12-22)
+All [C], from `docs/capacity/model.yaml`; `hack/capacity.py` with the options above adds what to do. Sizes and hours go by the average, processors and connections by the peak. Questions to CERN by both: in peaks jobs
+wait, but an average above nine tenths of the ceiling leaves no room to catch up.
 
-| | today | 3x V1 | 5x V1 |
+## What each kind of growth hits
+
+| More ... | Gives first, and when | Also grows | Has room |
 |---|---|---|---|
-| `landing`, disk for 14 days of rows | 20 of 78 GB | 37 of 75 GB | **61 of 72 GB** |
-| full, after the nightly ingest stops | 53 days | 19 days | **3 days** |
-| full, after S3 refuses the backups | **2.2 days** | **0.7 days** | **0.2 days** |
-| `landing`, connections (limit 100) | 73 | **116** | **159** |
-| collectors, as many details as today | 1 | 2 | 3 |
-| collectors, details of every job | 2 | **5** | **7** |
-| S3, files in the backup bucket (50,000 recommended) | 31,000 | **74,000** | **123,000** |
-| S3, database backups | 0.3 TB | 0.6 TB | 1.0 TB |
-| S3, the lake, per year | 0.16 TB | 0.3 TB | 0.5 TB |
+| **jobs a second** | `landing`'s disk: 14 days of complete jobs fit up to about 20 a second [C]. Then connections, at a second collector: more than 2,300 events a second in peaks [C]. Then the nightly after a failover, and questions to CERN: 55 jobs a second [C] | everything, in proportion | the database's processors, archiving, the lake |
+| **events per job** | the collector: one manages 2,300 to 3,000 a second [M, before its freezes were removed] | change log 480 bytes [C], CPU 1 ms per event [M] | disk and lake: an event overwrites a row |
+| **fields in the JDL, or longer ones** | the nightly's memory, then `landing`'s disk: JDLs are 85% of it [C] | backups, time of the nightly | whatever counts events; questions to CERN |
+| **a new kind of data** in its own table | rows a second x bytes decide: see the example below | change log, nightly, retention | |
+| **longer history** | S3's 2 TB. A job takes 105 bytes in the lake [M], a year at 5x today about 0.5 TB with old versions [C]. Beside the backups that is 1.5 years with step 2, no room at all without it | number of files | `landing`: it only holds `retentionDays` |
+| **people reading** | Trino's 8 processors. A question over 3.5 million JDLs took 3 s alone, 5 s with 4 people at once, 10 s with 8, 18 s with 16 [M] | | Trino's memory, 0.2 GB per question [M] |
 
-"Details" are the job descriptions and traces. One collector fetches fewer than there are
-new jobs, so it works through a queue that grows; at V1's rate that would have been so,
-too, and V1 has details for about four jobs in ten.
+Two traps with a new table. **Never index a column that every event changes:** PostgreSQL can then no longer overwrite in place. And the ingest does not
+pick a table up by itself: loading, retention and view need code.
 
-Four collectors fit on the two worker nodes. Memory decides: each requests 20 GiB, two to a
-node; by their 4 CPUs there would be room for six. That is room on the nodes only:
-`landing`'s connections (up to 43 a collector) run out first.
+## All limits
 
-Without ingest and retention, `landing` only grows: 1.1 GB a day, full after about 70 days.
+| Part | Limit | 5x V1 | 5x today | For the second yardstick | How known |
+|---|---|---|---|---|---|
+| Nightly, memory | 12 GiB, until 2026-12-23 8 | 1.0 GiB without compacted partitions, 3.7 for a slice in one, 5.0 in a whole nightly, **5.9 for a slice spread over seven** (6.6 with file cache). With partitions of 100,000 ids 2.2 | same | step 1 | [M] |
+| `landing`, disk | 72 GB for rows | 5 days, not 14 | 4 days, not 14 | step 2; larger volumes, step 7 | [C] |
+| ... when S3 refuses the change log | what is free then | **8 hours** with 5 days of rows | **5 hours** with 4 days | an alert that reaches a person; fewer days | [C] |
+| `landing`, connections | 100 | no, 119 | no, 162 | step 4; the fetcher needs 3 at any rate | [C] |
+| Nightly, time | 6 hours, loading and retention | 3.0 | 4.0 | step 5 | [M] loading 1.8 hours, retention 720 jobs a second; [C] sum |
+| ... the first one after a failover | the same | 6.3: killed before retention | 8.4 | step 5: `activeDeadlineSeconds.nightly` up to 36000 | [C]: it reads three days of JDLs again |
+| Questions to CERN | 114 a second = 55 jobs a second. **Our own ceiling, not CERN's:** the program allows 120 over 8 connections and keeps 5% below | average 84; peaks of 118 wait a little | average 111: no room to catch up; peaks 156: no | 170 over 10 connections, which makes 162 (step 6) | [M] 114.3 a second, 48 ms per answer, for 36 minutes; 2.08 questions a job from 3,777 questions; [C] rest |
+| Fetcher, memory | 2 GB heap, 3 GiB | a day without CERN: 7 million entries | 9.2 million | larger heap; 5 million entries took 1.5 GB [M] | [C]: a job without JDL and trace is two entries |
+| Collector | 2,300 to 3,000 events a second each | two in peaks | three in peaks | four fit on the two nodes, two on one. If a node fails, only two are left | [M] once, evening of 2026-12-22; [C] |
+| Worker nodes, memory | 55 GiB each | two collectors, a nightly and the fetcher on one: about 35 as used so far (a collector 11 at most [M]), 52 with what collectors request | same | a third collector goes to the other node; if one node fails, it stays away | [C] |
+| `landing`, transactions | at least 10,900 a second, of which 7,800 events, over 90 connections | yes, half | yes, two thirds | beyond that several events per statement: 100 rows per statement took 0.6 instead of 2.7 CPUs at 5x V1, and 88,000 events a second for three minutes [M] | [M], runs of 2 to 4 minutes at the ceiling |
+| `landing`, transaction ids | every table has to be frozen again after 200 million | every 14 hours | every 10 hours | nothing: one worker froze 9 to 16 MB a second beside 5x load, a day brings 11 GB, so a quarter of an hour in every ten. What stops it is a transaction or a temporary table left open: `docs/runbooks/xid-wraparound.md` | [M] 1.46 ids per event on the real database, and the freezing; [C] |
+| `landing`, delay of a write, median / 99% | | 1.8 / 18 ms | peaks 6 / 80 ms | | [M] at 2,850 and 5,700 events a second |
+| `landing`, processors | 8, shared with the catalog and replicas | 2.7; peaks 3.7 [C] | 3.6 [C]; peaks 4.5 | | [M] at the same two rates |
+| `landing`, memory | 8 GiB | 2 GiB of buffers and 0.3 GB for processes; the rest is file cache | same | 200 connections need 13 GiB (step 4) | [M] |
+| Replica | keeps up; when it is away, 20 GB of change log wait for it | behind by 1 MB, 0.3 s. **Lost after 4 hours away** | lost after 3 hours | then it catches up from S3 or is copied anew | [M]; [C] |
+| Archiving the change log | 20 to 26 MB a second, by content; 26 to 39 with `maxParallel: 8` | 1.5 | 2.0 | | [M]; needed: [C] |
+| Files in the bucket | none found up to 125,000 (forecast: 105,000 and 143,000): writing, reading and looking up one take as long as with none | yes | yes | | [M] |
+| Listing them, deleting | 0.42 ms and 0.1 s per file | a day's files: 13 minutes | 17 minutes | larger change-log files, in a new cluster only | [M] per file |
+| Restoring | 1.1 s to fetch a file of change log, 4 at a time | a day's log: 35 minutes, **without** the base backup and without replaying it | 47 minutes | not measured as a whole: try it before V2 counts | [M] per file, [C] |
+| Backups on S3 | 2 TB for everything | 1.5 TB; 1.0 with step 2 | 2.0 TB; 1.2 with step 2 | step 2 | [C] |
+| Trino's compaction | 10 GB; 350 partitions at once worked, 700 did not | a day: 2.5 minutes for all tables; JDLs alone 0.8 GB | about 3 minutes | step 1 | [M]; [C] |
 
-## What gives way first, and the way out
+"50,000 files per bucket" is a recommendation in Cyfronet's guide and no limit.
 
-| Limit | Why it is a limit | Way out, cheapest first |
+## What to do, in this order
+
+1. **Now, at today's rate: the nightly's memory.** Its limit is 12 GiB since 2026-12-23, against being killed. The cure is `PARTITION_WIDTH["mon_jdls_parsed"]` (next section). A nightly that is killed for memory is killed again every
+   night, and retention does not run either.
+2. **Before the load doubles: `ingest.retentionDays` from `"14"` to `"5"`.** Today 14 days fit (39 of 78 GB [C]), and while V2 is in development they are the second copy of what the lake has. 5x V1 needs 53 of 72 GB with 5 days [C]; 5x today needs `"4"`. The price: a nightly that fails may
+   stay unnoticed for 2.3 days (5x V1) or 1.4 days (5x today), and an S3 that refuses the change log for 8 or 5 hours [C]. **So an alert has to reach a person first**; today none does.
+3. **Done on `landing`, 2026-12-23.** Settings against dead sessions (`tcp_keepalives_*` 60/15/4, `tcp_user_timeout: "180000"`, `idle_in_transaction_session_timeout: 10min`; "Lessons").
+   `wal_compression: lz4` with `checkpoint_timeout: 30min`: 19% less change log than without both, at 5x V1 and in whole checkpoint intervals: 394 instead of 488 bytes an event, 13% fewer bytes on S3, no more CPU, no slower writes [M]. The rarer checkpoints do most of it:
+   alone they bring 16%, `lz4` alone 12% and nothing on S3. At 5x V1 `max_wal_size` starts a checkpoint after 25 minutes already, at 5x today after 18 [C]. Price: up to 2 GB to replay after a crash, and a new replica or a base backup first waits up to an hour for a checkpoint.
+4. **At twice today's rate: a second collector and `landingDb.maxConnections: "200"`.** Not `replicas: 2`: that would write everything twice. It takes a second Deployment, with the sites divided between them (`mlclient.sites` is `"*"`), its own restarter, network
+   policy and alerts. 200 connections need `landingDb.resources.limits.memory` of 13Gi (`hack/tests/test_postgres_sizing.py`), and every instance restarts.
+5. **Before 3 times today: more time for the nightly,** `activeDeadlineSeconds.nightly: 36000`. A failover makes the next one read three days of JDLs again, and if it is killed, retention never runs. Not more than 10 hours: weekly maintenance starts on Sunday at 12:00,
+   and gives way to a running nightly without a word. Also the other two changes in the ingest.
+6. **Before 50 jobs a second: 170 questions a second over 10 connections.** The ceilings are ours: `Brake.MOST_REQUESTS` and `Jalien.MOST_CONNECTIONS` in the program, and `values.schema.json`. What CERN's server can take we do not know; it answered 114 a second as fast as 15 (48 and 45 ms [M]). Go up in
+   steps as before and tell CERN. The owner decided on 2026-12-23 that trying does not wait for an answer.
+7. **Larger volumes for `landing`** if 4 or 5 days are too few. 14 days at 5x today need 250 GB per instance [C]. The volume class cannot grow, so it means a new cluster beside the old one: 750 GB more while both exist, and the project has
+   86 GB of its volume quota left (2026-12-23). Ask months ahead.
+8. **Beyond 7 times today:** parse JDLs in several processes, and events in batches (a change in the collector): 100 rows per statement took 0.6 instead of 2.7 CPUs at 5x V1, and 88,000 events a second for three minutes [M].
+
+### Three changes in the ingest, for whoever owns it
+
+| Change | Where | Why [M] | What to watch |
+|---|---|---|---|
+| Lower bound for the first slice | `pipeline.py`, `_Pass.begin`: also ask for the lowest wanted `job_id` (as `_last_of_each_slice` does for the upper bounds) and give it to `_slice` as `after = lowest - 1` | The first slice walks through all JDLs and jobs that `landing` holds: reading it took 161, 166 and 357 s in three nightlies, the others 55 to 65, with one day of JDLs in the table. It grows with the days kept. PostgreSQL changes its plan with its statistics; `cursor_tuple_fraction` did not help in a paired test | Ask after the position is noted, not before: then a row that comes in below the bound has a later transaction and is read the next night. Do not store the bound in `unfinished` |
+| No endless last slice | same place: `up_to` is `None` for the last one, so everything that arrived during the night comes at once | 223,000 JDLs in one slice took the process to 2.7 GiB; it grows with rate x length of the night | Cut again when the last slice has more than `SLICE_ROWS`. Rows left for the next night are fine as long as the noted position is the old one |
+| Narrower partitions, **first** | `lake.py`, `PARTITION_WIDTH["mon_jdls_parsed"]` from 500,000 to 100,000; the existing table by hand (`docs/runbooks/ingestion-pipeline.md`, section 8) | rewriting compacted partitions took the process to 5.9 GiB, with 100,000 ids to 2.1; retention 2.1 and 1.1. A slice spread over all of them took 131 instead of 78 s | 13,000 files a year at 5x V1 instead of 2,600 [C]. Trino opens 100 partitions per writer, and has several: writing and compacting 350 at once worked, 700 failed [M]. A week has 65 today, 245 at 5x V1, 324 at 5x today [C], so after a week without maintenance raise `iceberg.max-partitions-per-writer` first, in `envs/prod/compute/charts/lake-catalog/values.yaml` |
+
+Later, for speed: parsing in four processes that also build the columns took 19 instead of 80 s for 50,000 JDLs, with 2.2 GB [M]. The prototype leaves out dlt's own two columns.
+
+## How you notice
+
+| What | Signal that exists | Missing |
 |---|---|---|
-| `landing` disk | 100Gi per instance, and the volume class cannot grow | `ingest.retentionDays` from 14 to 7 halves it at once; a new cluster with larger volumes (needs OpenStack quota: three times the size) |
-| `landing` connections | a collector opens up to 43 | `landingDb.maxConnections` with the memory limit |
-| collectors | one JAliEn connection each: 6 job descriptions a second | ask CERN; split the sites; another worker, or less than 20 GiB requested each (memory runs out first) |
-| files in the backup bucket | the change log is cut into 16 MB files, and deleted ones stay a week | shorter `backups.landing.retention`; a higher limit from Cyfronet |
-| an outage of S3 | PostgreSQL keeps every change it cannot archive | `WALArchivingFailing` fires after 15 minutes; `hack/db-backups.sh stop` (`docs/runbooks/bootstrap-cyfronet.md`, 8.4) |
-| nightly run | 6 hours at most | not modelled yet |
+| `landing`'s disk | `DiskFullInThreeWeeks`; `cnpg_landing_tables_total_bytes` | |
+| connections | `cnpg_backends_total` | an alert at 80 |
+| dead or stuck session | `cnpg_backends_max_tx_duration_seconds` | an alert at 15 minutes |
+| updates in place | `cnpg_landing_tables_n_dead_tup` shows the damage | the share itself: `n_tup_hot_upd` is not exported |
+| change log | `cnpg_collector_wal_bytes`, `cnpg_collector_wal_fpi`; `WALArchivingFailing` | |
+| replica | `cnpg_pg_replication_lag`; `CNPGClusterUnhealthy`; `cnpg_pg_replication_slots_pg_wal_lsn_diff` against 20 GB | |
+| transaction ids | `LandingDBXidAgeHigh` at 1,000 million: 2 to 3 days after freezing has stopped, at 5x; 2 more to the standstill | |
+| backups | `DatabaseBackupTooOld`, `OldBackupsNotDeleted` | bytes and files in the buckets |
+| job details | `JobDetailsLate`; `job_details_jobs_waiting`, `job_details_oldest_unasked_seconds`, `job_details_allowed_requests_per_second` | |
+| collector | `LandingWritesStalled`; `cnpg_landing_collector_jobs_heard_of` | events it had to drop |
+| nightly | `WorkflowFailed`, `IcebergIngestStale`; `container_memory_working_set_bytes` | how long each step took against its 6 hours |
+| weekly maintenance | `IcebergMaintenanceStale`, if it is not started | that it gave way to a nightly: it says so in its log only, and succeeds |
+| Trino, Lakekeeper | none: neither is scraped | everything |
+
+## Two worked examples
+
+**"20 more fields of 50 bytes in every job description"**: 1,000 bytes a job, `--add-field mon_jdls=1000`. Today: `landing` holds 56 instead of 39 GB for 14 days, still fits, but a broken nightly
+fills it after 7 days instead of 18, and an S3 that refuses the change log after 1.2 days instead of 1.7. Backups take 0.5 instead of 0.4 TB, the lake 0.15 instead of 0.1 TB a year. The nightly needs a quarter more memory for the same partition, and somewhat
+more time [G]. At 5x today: 281 GB for 14 days; even 4 days need 80 of 72 GB. So: narrower partitions first, `retentionDays: "7"` today, larger volumes before 5x. All [C].
+
+**"A new table with 500 rows a second"** of 150 bytes, never changed: `--add-table samples=500,150`. That is 6.5 GB a day, three times everything `landing` takes today. 14 days need 157 of 78 GB: does not fit.
+5 days need 56 GB and fit. The change log grows from 34 to 65 GB a day, backups to 1.2 TB, 0.6 with 5 days of rows, the nightly from 0.8 to 1.2 hours. Written one row per statement it adds 500 of 10,900 possible transactions; better a few hundred rows
+per statement. It needs a loader in the nightly, a rule in retention and a partition by time in the lake. All [C].
+
+For anything new, collect for an hour into a test table and measure
+(`select count(*), pg_total_relation_size('t') / count(*) from t`). Rows a second and bytes per row decide everything.
+
+## Lessons of the outage of 2026-12-23
+
+Cyfronet shut down db-2 (from 10:44 UTC), workers-1 and db-1 (11:04 to 13:04), in the middle of the load test.
+
+- **`landing` went on writing on its one remaining instance**, and no archiving failed during those hours [M]. The test database lost both instances and stood still for two hours.
+- **A machine can come back with another kernel, and PostgreSQL then refuses to start** [M]. With 7.0.0-48 the containers got another AppArmor label, and their processes could not signal each other
+  ("could not signal for checkpoint: Permission denied"). k3s v1.36.8 solved it. After every kernel update restart one database node on purpose, and wait until its instance is ready
+  before the next one.
+- **The operator starts no second instance while a pod hangs in `Terminating` on a dead node** [M]. db-1 was back, but landing-2 stayed away as long as db-2 did not answer. If a machine is only being repaired: wait. If it is gone for good:
+  `docs/runbooks/landing-replica-lost.md`.
+- **A client that dies with its machine goes on doing harm.** The nightly's session stayed "idle in transaction", with a cursor open, until it was ended by hand after 5 minutes; the system's default is about 2 hours. Meanwhile no old row version could be reused: updates in place
+  fell to 5%, with 3,000 dead rows a second, and were back at 99.8% 20 seconds after its end. Repeated on purpose: from 99.5% to 4% and back [M]. With the settings of step 3 such sessions were gone after about 3 minutes [M]: `tcp_user_timeout` decides, not the keepalives' two.
+  A living client that keeps a cursor open and does nothing has 10 minutes. One that is only idle inside a transaction, without a cursor, did no harm [M].
+- **After a failover, the old timeline's change log stays on S3 for good.** Barman's retention deletes only files of the timeline of the next backup [M, on made-up backups]. With 7 days of backups that is up to 0.3 TB per failover at 5x V1 [C].
+  No alert says so. Do not delete such files by hand: one wrong file and no backup can be restored to a later moment. It needs a command in `hack/db-backups.sh` that takes only timelines older than the oldest backup's; until then leave them.
 
 ## How it is calculated
 
-`docs/capacity/model.yaml` holds the inputs; each says whether it was measured or
-assumed. The limits come from the charts, so changing a chart changes the answer.
+`model.yaml` holds the inputs with their origin; limits come from the charts. After a week of new load run `hack/capacity.py measure`, correct the file and its date, and compare.
 
-- **Disk:** new bytes a day x days kept x 1.3 for space not reused yet, plus the
-  collector's own tables. 24 GB stay reserved for the change log.
-- **Change log:** every job event writes about 600 bytes, although it takes no space in
-  the tables. It is 20 to 30 times the new data and decides the size of the backups.
-  Measured before `wal_compression` and the 30 minute checkpoints of 2026-12-23.
-- **Backups:** the retention window plus one week, in which the bucket keeps deleted files.
-- **Lake:** a seventh of the size in PostgreSQL, times 3 for snapshots and small files.
+- **Disk:** new bytes a day x days kept x 1.3 for space not reused yet, plus the collector's own tables. 26 GB (24 GiB) stay reserved for the change log.
+- **Change log:** 480 bytes per event, about 20 times the new data: the real database's 623 over its first 21 hours, less what new rows take, times what compression and rarer checkpoints left in the comparison. It decides the size of the backups: retention plus one week in which the bucket keeps deleted files.
+- **Lake:** 0.045 of the size in PostgreSQL [M], times 3 for old versions and small files [G].
+- Without ingest and retention `landing` only grows: full after about 71 days with the collector's own loops, 36 with all details.
 
-**Weakest guesses:** the factor 3 for the lake, the 1.3 for the tables, and that V1 loads
-the database per job as V2 does. **Not covered:** how long the nightly takes, its and Trino's
-memory, many students reading at once, the `catalog` database. The S3 itself was measured
-and is not the bottleneck: 150 to 290 MB/s per reading machine, 546 MB/s for three.
-
-## The alarm
-
-`DiskFullInThreeWeeks` extends the last two days of growth of both databases' volumes by
-three weeks, once a fifth of a volume is used. It does not know the plans, only the trend:
-the calculator is for before, the alarm for after.
+**Weakest:** the factors 1.3 and 3, the collector's 2,300 events a second, `gzip_ratio` for base backups, and 2.08 questions a job. The load test ran with made-up data on a table of 48 million jobs; per event it wrote a fifth less change log and used up to 10% less CPU than the real collector, so the
+forecast uses the real database's averages over its first 21 hours. The levels ran 3 to 13 minutes each, without a base backup and mostly without a vacuum of `job_info`; 88,000 events a second in batches lasted 3 minutes and could not have gone on: the archiver was at its limit and the disk filled by 1 GB a minute.
+A nightly was measured with the ingest image of that morning (Python 3.12), its memory again with the evening's (3.14). Raw data: `research/load-test-2026-12-23/` in the project's private repository.

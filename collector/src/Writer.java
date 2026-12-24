@@ -95,7 +95,7 @@ final class Writer {
                 db.writeStatuses(a.known.values());
             } catch (SQLException e) {
                 Log.line("the database refuses the status of one of %d jobs, asking again in parts: %s", a.jobs.size(), e.getMessage());
-                work.inVain(a.jobs);
+                work.inVain(a.jobs, true);
                 continue;
             }
             for (Work.Job job : a.jobs) {

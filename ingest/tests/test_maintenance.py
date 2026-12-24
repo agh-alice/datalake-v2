@@ -896,8 +896,9 @@ class TestRunFreshnessCheck:
 # ---------------------------------------------------------------------------
 # P3T3 review Important 1: nightly-vs-maintenance cross-workflow overlap
 # guard. Production schedules: nightly `0 2 * * *` (activeDeadlineSeconds
-# 21600 -- can run to 08:00), maintenance `0 4 * * 0` -- a real Sunday
-# overlap window. Iceberg OCC + the 7d expiry floor already prevent
+# 21600 -- can run to 08:00), maintenance `0 12 * * 0` (until 2026-12-23
+# 04:00, a real Sunday overlap window; hack/tests/test_ingest_gate.py keeps
+# the two apart). A nightly started by hand can still overlap. Iceberg OCC + the 7d expiry floor already prevent
 # CORRUPTION on a genuine concurrent-commit conflict between Trino's
 # OPTIMIZE and an in-flight nightly write; this guard exists purely to avoid
 # the AVAILABILITY cost (a conflict-and-retry, or an outright failed

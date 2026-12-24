@@ -213,8 +213,9 @@ create `mlclient-grid`, section 3, with the new `usercert.pem`, `userkey.pem` an
 passphrase); ESO refreshes hourly (force it with `kubectl -n datalake-orchestration
 annotate externalsecret mlclient-grid force-sync=$(date +%s) --overwrite`), the
 kubelet updates the volumes, and the exporter follows the file swap without a
-restart, so the alert clears by itself; then restart the collector (section 8)
-so it loads the new certificate, and tell whoever runs gen-1 (the same
+restart, so the alert clears by itself; then restart the collector (section 8) **and the job details
+fetcher** (`kubectl -n datalake-orchestration rollout restart deployment/job-details-fetcher`): both read the
+certificate only when they start, and nothing else restarts the fetcher. And tell whoever runs gen-1 (the same
 certificate lives there).
 
 ## 5. Switch it on

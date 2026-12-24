@@ -7,8 +7,10 @@ from __future__ import annotations
 import copy
 import os
 import re
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -172,8 +174,36 @@ class Collector(unittest.TestCase):
         script = {env: named(r.render_env(env, "orchestration"), "ConfigMap", "mlclient-watch")["data"]["watch.sh"] for env in (AS_BEFORE, LOOKS, ON)}
         self.assertIn("last_update > now() - interval '10 s'", script[ON])  # the fetcher never writes it: collector/tests
         self.assertNotIn("n_tup", script[ON])
+        self.assertIn("order by job_id desc limit 100000", script[ON])  # not all of a table that grows by a million a day
         self.assertIn('"select n_tup_ins + n_tup_upd from', script[AS_BEFORE])  # its own loops write there, too
         self.assertEqual(script[AS_BEFORE], script[LOOKS])
+
+    def test_its_probe_neither_trusts_nor_blames_a_database_that_does_not_answer(self):
+        """The script as rendered, with a psql, a touch and a sleep of our own."""
+        script = named(r.render_env(ON, "orchestration"), "ConfigMap", "mlclient-watch")["data"]["watch.sh"]
+
+        def rounds(answers, n):
+            """For each time it asked, whether it then renewed the sign of life."""
+            with tempfile.TemporaryDirectory() as tmp:
+                log = Path(tmp, "log")
+                log.touch()
+                fakes = {"psql": f'n=$(grep -c ask {log}); echo ask >> {log}; [ "$n" -lt {n} ] || exec sleep 60\n{answers}', "touch": f"echo touch >> {log}", "sleep": ""}
+                for name, body in fakes.items():
+                    Path(tmp, name).write_text(f"#!/bin/sh\n{body}\n".replace("sleep 60", "/bin/sleep 60"))
+                    Path(tmp, name).chmod(0o755)
+                process = subprocess.Popen(["sh", "-c", script], env={"PATH": f"{tmp}:{os.environ['PATH']}"}, start_new_session=True)
+                deadline = time.monotonic() + 60
+                while log.read_text().count("ask") <= n and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                return ["touch" in one for one in log.read_text().split("ask\n")[1 : n + 1]]
+
+        self.assertEqual(rounds("echo t", 5), [True] * 5)
+        self.assertEqual(rounds("echo f", 5), [False] * 5)
+        silent = rounds("exit 2", 160)  # what a timeout and a missing database look like
+        gaps = "".join("+" if touched else "-" for touched in silent)
+        self.assertRegex(gaps, r"^\+{60}-{14}\+{61}-{14}\+*$", "ten minutes of patience, then long enough for a restart, and again")
 
     def test_our_image_is_the_collectors_plus_our_classes(self):
         base = re.search(r"^FROM (\S+) AS base$", (r.REPO_ROOT / "collector/Dockerfile").read_text(), re.M).group(1)

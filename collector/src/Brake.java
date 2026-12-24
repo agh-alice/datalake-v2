@@ -41,8 +41,14 @@ final class Brake {
     private static final double LOWEST_SPEED = 1 / 64.0;
     private static final double TOO_SLOW = 3;
     private static final double TOO_MANY_FAILURES = 0.01;
-    /** What counts as usual creeps up this much per window, so that a CERN slower for good is accepted after an hour or two. */
+    /**
+     * What counts as usual creeps up this much per window, so that a CERN slower for good is accepted after an hour or two. It
+     * comes down faster, but not at once, nor below what is quick anyway, in seconds: a few answers from a cache do not make
+     * all the others slow.
+     */
     private static final double GETTING_USED_TO = 1.01;
+    private static final double AND_BACK = 0.9;
+    private static final double QUICK = 0.02;
     /** Fewer answers, or failures, in one window say nothing. */
     private static final int ENOUGH = 5;
 
@@ -140,7 +146,8 @@ final class Brake {
             if (all.size() < ENOUGH || e.getKey() == Kind.STATUS) continue;
             Collections.sort(all);
             double median = all.get(all.size() / 2);
-            double normal = Math.min(median, usual.getOrDefault(e.getKey(), median) * GETTING_USED_TO);
+            double last = usual.getOrDefault(e.getKey(), median);
+            double normal = Math.max(QUICK, Math.min(Math.max(median, last * AND_BACK), last * GETTING_USED_TO));
             usual.put(e.getKey(), normal);
             slow |= median > TOO_SLOW * normal;
         }
