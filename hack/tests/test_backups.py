@@ -215,7 +215,7 @@ class OneDirectoryIsOneChain(unittest.TestCase):
             alerts = {
                 a["alert"]: a
                 for rule in r.of_kind(docs, "PrometheusRule")
-                for group in rule["spec"]["groups"]
+                for group in rule["spec"].get("groups", [])
                 for a in group["rules"]
                 if a["labels"].get("cluster") == database(docs)["metadata"]["name"]
             }
@@ -349,7 +349,7 @@ class Alerts(unittest.TestCase):
             Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": groups}, sort_keys=False))
             full = production_rule_groups("storage", ON, keep_annotations=True)
             Path(tmp, "full.yaml").write_text(yaml.safe_dump({"groups": full}, sort_keys=False))
-            tests = ["database-backups.test.yaml", "database-backups-days.test.yaml"]
+            tests = ["database-backups.test.yaml", "database-backups-days.test.yaml", "volume-full.test.yaml", "bucket-sizes.test.yaml"]
             for name in tests:
                 shutil.copy(TESTS_DIR / name, tmp)
             for command in (["check", "rules", "full.yaml"], ["test", "rules", *tests]):

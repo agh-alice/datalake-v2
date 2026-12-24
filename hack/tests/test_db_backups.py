@@ -99,6 +99,33 @@ class Chain(unittest.TestCase):
         self.assertTrue(self.proves(files(5, 6) | files(8, 20), [backup("a", 5, 6), backup("b", 9, 10)], 20), "a newer one after the gap")
 
 
+class NotNeeded(unittest.TestCase):
+    """After a failover Barman leaves the old timeline's files there for good."""
+
+    @staticmethod
+    def backup(number, timeline=1, status="DONE"):
+        return {"status": status, "begin_wal": db.file_name(timeline, number)}
+
+    def test_everything_before_the_oldest_base_backup_on_every_timeline(self):
+        there = files(1, 20) | files(20, 60, timeline=2) | files(60, 90, timeline=3)
+        old = db.not_needed([self.backup(70, 3), self.backup(80, 3)], there)
+        self.assertEqual(set(old), files(1, 20) | files(20, 60, timeline=2) | files(60, 69, timeline=3))
+        # What is left still brings every backup to the end, without a gap.
+        for begin in (70, 80):
+            self.assertEqual(db.reach(db.file_name(3, begin), there - set(old)), db.Reach(db.file_name(3, 90), ""))
+
+    def test_a_backup_from_before_the_failover_keeps_both_timelines(self):
+        there = files(1, 20) | files(20, 60, timeline=2)
+        self.assertEqual(set(db.not_needed([self.backup(15), self.backup(50, 2)], there)), files(1, 14))
+
+    def test_a_failed_backup_keeps_nothing_and_without_a_good_one_all_stays(self):
+        there = files(1, 20)
+        self.assertEqual(set(db.not_needed([self.backup(2, status="FAILED"), self.backup(10)], there)), files(1, 9))
+        for backups in ([], [self.backup(10, status="FAILED")], [{"status": "STARTED", "begin_wal": None}]):
+            with self.assertRaisesRegex(db.Failure, "nothing may be deleted"):
+                db.not_needed(backups, there)
+
+
 KUBECTL = r"""#!/bin/bash
 # Stand-in for kubectl: writes down its arguments, answers from files in $STUB.
 echo "$*" >> "$STUB/calls"
@@ -109,10 +136,17 @@ case "$*" in
   *"get backup.postgresql.cnpg.io/x"*status.phase*) cat "$STUB/backup-phase" 2>/dev/null ;;
   *pod*status.phase*) echo Succeeded ;;
   *" -f -"*) cat >> "$STUB/stdin"; echo --- >> "$STUB/stdin"; [[ "$*" != *"-o name"* ]] || echo backup.postgresql.cnpg.io/x ;;
+  *fencedInstances}*) cat "$STUB/fenced" ;;
+  *"jsonpath={.status.phase}"*) cat "$STUB/phase" ;;
+  *podRole=instance*) echo "db-1 db-2" ;;
+  *pg_last_wal_receive_lsn*) echo 0/9A000060 ;;
+  *" unblock "*) exit "$(cat "$STUB/unblock")" ;;
   *currentPrimary*) echo db-1 ;;
   *parameters.barmanObjectName*) cat "$STUB/store" ;;
   *parameters.serverName*) cat "$STUB/directory" ;;
-  *"get prometheusrule"*good-until*) cat "$STUB/good-until" 2>/dev/null ;;
+  # The alert's object: what a stop has noted there, and the merge patch it sends.
+  *"get prometheusrule"*annotations.*) all="$*"; note="${all##*annotations.}"; cat "$STUB/note-${note%\}}" 2>/dev/null ;;
+  *"patch prometheusrule"*) while [ "$1" != -p ]; do shift; done; echo "$2" > "$STUB/rule" ;;
   *archiveAdditionalCommandArgs}*) cat "$STUB/args" 2>/dev/null ;;
   *"patch objectstore"*) [ -e "$STUB/undone" ] || echo '["--version"]' > "$STUB/args" ;;
   *lastSuccessfulBackupTime*) cat "$STUB/last" 2>/dev/null ;;
@@ -131,7 +165,7 @@ class Order(unittest.TestCase):
         self.tree = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tree)
         shutil.copytree(r.REPO_ROOT / "hack" / "lib", self.tree / "hack" / "lib")
-        for name in ("db-backups.sh", "db_backups.py", "s3_keys.py"):
+        for name in ("db-backups.sh", "db_backups.py", "s3_keys.py", "next_directory.py", "recover_database.py"):
             shutil.copy(r.REPO_ROOT / "hack" / name, self.tree / "hack" / name)
         self.values = self.tree / "envs/prod/storage/values.yaml"
         self.values.parent.mkdir(parents=True)
@@ -169,20 +203,66 @@ class Order(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         # First the alert, then no more base backups, then the stop itself: wherever it
         # is interrupted, nothing looks healthy that is not.
-        self.assertLess(self.at("apply -f -"), self.at("patch scheduledbackup"))
+        self.assertLess(self.at("patch prometheusrule"), self.at("patch scheduledbackup"))
         self.assertLess(self.at("patch scheduledbackup"), self.at("patch objectstore"))
-        rule = yaml.safe_load((self.stub / "stdin").read_text().split("\n---")[0])
-        self.assertEqual(rule["metadata"]["labels"], {"release": "monitoring"}, "Prometheus takes only these")
-        self.assertEqual(rule["spec"]["groups"][0]["rules"][0]["expr"], "vector(1)")
-        self.assertIn('- {directory: catalog, until: "2027-01-03T02:10Z", why: "S3 refused writes"}', run.stdout)
+        rule = self.rule()
+        (alert,) = rule["spec"]["groups"][0]["rules"]
+        self.assertEqual((alert["alert"], alert["expr"], alert["labels"]["severity"]), ("WALArchivingStopped", "vector(1)", "critical"))
+        self.assertIn("hack/db-backups.sh start catalog", alert["annotations"]["description"])
+        noted = rule["metadata"]["annotations"]
+        self.assertEqual((noted["directory"], noted["good-until"], noted["why"]), ("catalog", "2027-01-03T02:10Z", "S3 refused writes"))
         self.assertNotIn("skipEmptyWalArchiveCheck", (self.stub / "calls").read_text())
 
+    def rule(self):
+        return yaml.safe_load((self.stub / "rule").read_text())
+
+    def test_the_two_stops_say_the_same(self):
+        """By hand and by itself (files/wal_guard.py): one alert, one page, one way on."""
+        sys.path.insert(0, str(r.chart_dir("storage") / "files"))
+        import wal_guard
+        self.assertEqual(self.run_it("stop", "catalog", "x").returncode, 0)
+        by_hand = self.rule()
+        database = {"cluster": by_hand["spec"]["groups"][0]["rules"][0]["labels"]["cluster"], "database": "catalog"}
+        by_itself = wal_guard.alert(database, "catalog", 0, "x", 1)
+        self.assertEqual(set(by_hand["metadata"]["annotations"]), set(by_itself["metadata"]["annotations"]))
+        (one,), (other,) = by_hand["spec"]["groups"][0]["rules"], by_itself["spec"]["groups"][0]["rules"]
+        self.assertEqual(by_hand["spec"]["groups"][0]["name"], by_itself["spec"]["groups"][0]["name"])
+        self.assertEqual((one["alert"], one["annotations"]["runbook_url"]), (other["alert"], other["annotations"]["runbook_url"]))
+        self.assertEqual({**one["labels"], "stopped": ""}, {**other["labels"], "stopped": ""})
+
     def test_a_second_stop_keeps_the_first_time(self):
-        self.answer(good_until="catalog 2027-01-01T00:00Z")
-        self.assertIn('until: "2027-01-01T00:00Z"', self.run_it("stop", "catalog", "x").stdout)
+        self.answer(**{"note-directory": "catalog", "note-good-until": "2027-01-01T00:00Z"})
+        self.run_it("stop", "catalog", "x")
+        self.assertEqual(self.rule()["metadata"]["annotations"]["good-until"], "2027-01-01T00:00Z")
         # That was the end of another directory: this one never came as far as `verify`.
-        self.answer(good_until="catalog-1 2027-01-01T00:00Z")
-        self.assertIn('until: "2027-01-03T02:10Z"', self.run_it("stop", "catalog", "x").stdout)
+        self.answer(**{"note-directory": "catalog-1"})
+        self.run_it("stop", "catalog", "x")
+        self.assertEqual(self.rule()["metadata"]["annotations"]["good-until"], "2027-01-03T02:10Z")
+
+    def test_start_only_when_s3_takes_files_and_only_after_a_stop(self):
+        self.git("catalog")
+        before = self.values.read_text()
+        run = self.run_it("start", "catalog")
+        self.assertIn("is not stopped", run.stderr)
+        self.answer(args='["--version"]', **{"note-good-until": "2027-01-01T00:00Z", "note-why": "S3 refused writes"})
+        run = self.run_it("start", "catalog")
+        self.assertIn("S3 does not take files yet", run.stderr)
+        self.assertEqual((run.returncode, self.values.read_text()), (1, before))
+        self.answer(good_from="1")
+        run = self.run_it("start", "catalog", "catalog-b")
+        self.assertEqual(run.returncode, 1, "it was used before")
+        self.assertEqual(self.values.read_text(), before)
+
+    def test_start_writes_the_new_directory(self):
+        shutil.copy(r.chart_dir("storage") / "values.yaml", self.values)
+        used = yaml.safe_load(self.values.read_text())["backups"]["landing"]["directory"]
+        self.answer(store=f"backup-{used}", directory=used, args='["--version"]', good_from="1", **{"note-good-until": "2027-01-01T00:00Z", "note-why": "S3 refused writes"})
+        run = self.run_it("start", "landing", "landing-x")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("hack/db-backups.sh verify landing", run.stdout)
+        after = yaml.safe_load(self.values.read_text())["backups"]["landing"]
+        self.assertEqual((after["directory"], after["closed"][-1]), ("landing-x", {"directory": used, "until": "2027-01-01T00:00Z", "why": "S3 refused writes"}))
+        self.assertNotIn(" patch ", (self.stub / "calls").read_text(), "the running system is changed by the merge alone")
 
     def test_a_database_that_never_archived_needs_the_annotation(self):
         self.answer(never_archived="")
@@ -193,9 +273,9 @@ class Order(unittest.TestCase):
         # The disk is filling. A sync that gave up early has not made the ScheduledBackup.
         for broken, warning in (
             ("patch scheduledbackup", "is not suspended"),
-            ("apply -f -", "no alert says"),
-            ("to_char", 'until: "unknown"'),
-            ("patch scheduledbackup\napply -f -\nto_char\nget prometheusrule", "is not suspended"),
+            ("patch prometheusrule", "no alert says"),
+            ("to_char", "good until unknown"),
+            ("patch scheduledbackup\npatch prometheusrule\nto_char\nget prometheusrule", "is not suspended"),
         ):
             self.answer(fails=broken + "\n", args="")
             run = self.run_it("stop", "catalog", "x")
@@ -210,12 +290,45 @@ class Order(unittest.TestCase):
         run = self.run_it("stop", "catalog", "x")
         self.assertEqual(run.returncode, 1)
         self.assertIn("undone it", run.stderr)
-        self.assertIn("- {directory: catalog, until:", run.stdout, "what belongs into Git is said all the same")
 
     def test_nothing_to_stop(self):
         self.answer(store="backup-off-catalog", directory="none")
         self.assertIn("off already", self.run_it("stop", "catalog", "x").stdout)
         self.assertNotIn("patch", (self.stub / "calls").read_text())
+
+    def test_a_stop_while_postgresql_is_down_does_not_wait(self):
+        self.answer(fails="select\n")
+        run = self.run_it("stop", "catalog", "x")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("hack/db-backups.sh unblock catalog", run.stdout)
+        self.at("patch objectstore")
+
+    def test_unblock_only_a_database_that_stopped_for_lack_of_space(self):
+        for phase, fenced, message in (("Cluster in healthy state", "", "has not stopped on a full volume"),
+                                       ("Not enough disk space", '["db-7"]', "instances are fenced")):
+            self.answer(phase=phase, fenced=fenced)
+            run = self.run_it("unblock", "catalog")
+            self.assertEqual(run.returncode, 1)
+            self.assertIn(message, run.stderr)
+            self.assertNotIn("annotate", (self.stub / "calls").read_text())
+
+    def test_unblock_stays_fenced_when_s3_refuses(self):
+        self.answer(phase="Not enough disk space", fenced="", unblock="3")
+        run = self.run_it("unblock", "catalog")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn('hack/db-backups.sh stop catalog "why"', run.stderr)
+        self.at('fencedInstances=["db-1"]')
+        self.assertNotIn("fencedInstances- ", (self.stub / "calls").read_text())
+
+    def test_unblock_lifts_the_fence_and_says_what_is_next(self):
+        for args, following in (("", "verify catalog"), ('["--version"]', "start catalog")):
+            # Started again after an interruption: its own fence is no obstacle.
+            self.answer(phase="Cluster in healthy state", fenced='["db-1"]', unblock="0", args=args)
+            run = self.run_it("unblock", "catalog")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn(following, run.stdout)
+            mode = "discard" if args else "archive"
+            self.assertLess(self.at(f" unblock {mode} 0/9A000060"), self.at("fencedInstances- "))
 
     def test_verify_refuses_what_it_cannot_prove(self):
         self.assertIn("gives catalog no directory", self.run_it("verify", "catalog").stderr)
@@ -226,7 +339,7 @@ class Order(unittest.TestCase):
         self.answer(args='["--version"]')
         run = self.run_it("verify", "catalog")
         self.assertEqual(run.returncode, 1)
-        self.assertIn("was stopped by hand", run.stderr)
+        self.assertIn("must not be used again: hack/db-backups.sh start catalog", run.stderr)
 
     def test_verify_asks_for_a_base_backup_if_none_comes(self):
         self.git("catalog")
@@ -256,13 +369,98 @@ class Order(unittest.TestCase):
         self.assertNotIn("can be restored", run.stdout)
         self.assertEqual((self.stub / "stdin").read_text().count("kind: Backup"), 3)
 
-    def test_the_alert_by_hand_goes_only_after_the_proof(self):
+    def test_the_alert_goes_only_after_the_proof(self):
         self.git("catalog")
         self.answer(last="2027-01-03T03:00:00Z")
         # The pod that looks into the bucket fails here (no Job controller).
         run = self.run_it("verify", "catalog")
         self.assertEqual(run.returncode, 1)
-        self.assertNotIn("delete prometheusrule", (self.stub / "calls").read_text())
+        self.assertNotIn("patch prometheusrule", (self.stub / "calls").read_text())
+        self.answer(good_from="1")
+        run = self.run_it("verify", "catalog")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIsNone(self.rule()["spec"]["groups"])
+
+
+class InThePod(unittest.TestCase):
+    """The part of `unblock` that runs beside a stopped PostgreSQL, on a directory made up."""
+
+    OTHER = {
+        "pgrep": "exit 1",
+        "df": '[[ "$*" == *output=size* ]] && { echo Size; cat "$STUB/size"; } || echo "x 5G 1G 4G 20% /"',
+        "pg_controldata": 'echo "Latest checkpoint\'s REDO WAL file:    000000020000000000000008"',
+        # As the real one: everything with a smaller number, whatever the timeline.
+        "pg_archivecleanup": 'cd "$1"; for f in *; do [[ ${#f} -ne 24 || "${f:8}" > "${2:8}" || "${f:8}" == "${2:8}" ]] || rm "$f"; done',
+        "archive": '[ "$(basename "$1")" != "$(cat "$STUB/refuse" 2>/dev/null)" ] || exit 1; basename "$1" >> "$STUB/archived"',
+    }
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.wal = self.dir / "pg_wal"
+        (self.wal / "archive_status").mkdir(parents=True)
+        for name, body in self.OTHER.items():
+            (self.dir / name).write_text(f"#!/bin/bash\n{body}\n")
+            (self.dir / name).chmod(0o755)
+        (self.dir / "custom.conf").write_text(f"port = '5432'\narchive_command = '{self.dir}/archive %p'\n")
+        for n in range(1, 11):
+            (self.wal / db.file_name(2, n)).write_text("")
+            (self.wal / "archive_status" / f"{db.file_name(2, n)}.{'done' if n < 3 else 'ready'}").write_text("")
+        (self.dir / "size").write_text("6400")
+        text = (r.REPO_ROOT / "hack/db-backups.sh").read_text()
+        self.script = text.split("UNBLOCK='", 1)[1].split("\n'\n", 1)[0]
+
+    def run_it(self, *positions, mode="archive"):
+        environment = {**os.environ, "PATH": f"{self.dir}:{os.environ['PATH']}", "PGDATA": str(self.dir), "STUB": str(self.dir)}
+        return subprocess.run(["bash", "-c", self.script, "unblock", mode, *positions], capture_output=True, text=True, env=environment)
+
+    def left(self):
+        return {int(f.name[16:], 16) for f in self.wal.iterdir() if f.is_file()}
+
+    def waiting(self):
+        return sorted(f.name for f in (self.wal / "archive_status").glob("*.ready"))
+
+    def test_everything_is_handed_over_in_order_before_anything_goes(self):
+        run = self.run_it("0/A000028")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((self.dir / "archived").read_text().split(), [db.file_name(2, n) for n in range(3, 11)])
+        self.assertEqual((self.left(), self.waiting()), ({8, 9, 10}, []))
+
+    def test_with_many_files_it_stops_early_and_keeps_what_still_waits(self):
+        for n in range(11, 31):
+            (self.wal / db.file_name(2, n)).write_text("")
+            (self.wal / "archive_status" / f"{db.file_name(2, n)}.ready").write_text("")
+        (self.dir / "size").write_text("60")  # a tenth would be 6, the least is 8
+        (self.dir / "pg_controldata").write_text('#!/bin/bash\necho "Latest checkpoint\'s REDO WAL file:    00000002000000000000001C"\n')
+        run = self.run_it("0/1E000028")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((self.dir / "archived").read_text().split(), [db.file_name(2, n) for n in range(3, 11)])
+        # Every marker that waits still has its file.
+        self.assertEqual((self.left(), len(self.waiting())), (set(range(11, 31)), 20))
+
+    def test_after_a_stop_all_are_marked_without_asking_s3(self):
+        (self.dir / "refuse").write_text(db.file_name(2, 6))
+        self.assertEqual(self.run_it("0/A000028", mode="discard").returncode, 0)
+        self.assertFalse((self.dir / "archived").exists())
+        self.assertEqual((self.left(), self.waiting()), ({8, 9, 10}, []))
+
+    def test_what_a_replica_has_not_fetched_stays(self):
+        self.assertEqual(self.run_it("0/A000028", "0/5FFFFFF").returncode, 0)
+        self.assertEqual(self.left(), set(range(5, 11)))
+
+    def test_a_refusal_deletes_nothing_and_can_be_repeated(self):
+        (self.dir / "refuse").write_text(db.file_name(2, 6))
+        run = self.run_it("0/A000028")
+        self.assertEqual(run.returncode, 3)
+        self.assertEqual((self.left(), len(self.waiting())), (set(range(1, 11)), 5))
+        (self.dir / "refuse").unlink()
+        self.assertEqual(self.run_it("0/A000028").returncode, 0)
+        self.assertEqual((self.dir / "archived").read_text().split(), [db.file_name(2, n) for n in range(3, 11)], "none twice")
+
+    def test_never_beside_a_running_postgresql(self):
+        (self.dir / "pgrep").write_text("#!/bin/bash\nexit 0\n")
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertEqual(self.left(), set(range(1, 11)))
 
 
 if __name__ == "__main__":

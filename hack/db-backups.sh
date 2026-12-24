@@ -10,7 +10,18 @@
 #                                             proves that it can be restored from there.
 #                                             Until it says OK there is no backup.
 #   hack/db-backups.sh stop <database> <why>  THE EMERGENCY STOP: S3 refuses writes and
-#                                             the disk is filling. Restarts nothing.
+#                                             the disk is filling. Restarts nothing. The
+#                                             CronJob wal-guard does the same by itself.
+#   hack/db-backups.sh unblock <database>     the volume IS full and PostgreSQL has stopped:
+#                                             gets it going again without losing a row
+#                                             (docs/runbooks/volume-full.md)
+#   hack/db-backups.sh start <database> [<new directory>]
+#                                             after a stop, when S3 takes files again:
+#                                             writes the new directory into values.yaml.
+#                                             Merge that, then `verify`.
+#   hack/db-backups.sh old-wal <directory> [--delete]
+#                                             WAL that no base backup needs any more but
+#                                             Barman leaves there after a failover
 #   hack/db-backups.sh chain [<directory>]    what is in the bucket, and up to where each
 #                                             base backup can be restored
 #
@@ -30,22 +41,25 @@ VALUES=envs/prod/storage/values.yaml
 NS=datalake-storage
 STORE=objectstore.barmancloud.cnpg.io
 
-usage() { sed -n '5,18s/^# \{0,3\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '5,29s/^# \{0,3\}//p' "$0" >&2; exit 2; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 k() { kubectl -n "$NS" "$@"; }
 
-command="${1:-}" database="" cluster="" directory="" why="" print=""
+command="${1:-}" database="" cluster="" directory="" why="" print="" delete=""
 case "$command" in
   try) [ "$#" -le 2 ] || usage; [ "${2:-}" = "" ] || [ "$2" = --print ] || usage; print="${2:-}" ;;
   status) [ "$#" -eq 1 ] || usage ;;
   chain) [ "$#" -le 3 ] || usage; for a in "${@:2}"; do if [ "$a" = --print ]; then print=1; else directory="$a"; fi; done ;;
-  verify) [ "$#" -eq 2 ] || usage; database="$2" ;;
+  verify|unblock) [ "$#" -eq 2 ] || usage; database="$2" ;;
   stop) [ "$#" -eq 3 ] && [ -n "$3" ] || usage; database="$2" why="$3" ;;
+  start) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || usage; database="$2" directory="${3:-}" ;;
+  old-wal) [ "$#" -ge 2 ] && [ "$#" -le 3 ] || usage; [ "${3:-}" = "" ] || [ "$3" = --delete ] || usage; directory="$2" delete="${3:-}" ;;
   *) usage ;;
 esac
 case "$database" in ""|landing|catalog) ;; *) usage ;; esac
 
 cluster_of() { case "$1" in landing) yq -r .landingDb.name "$VALUES" ;; catalog) yq -r .lakekeeperDb.name "$VALUES" ;; esac; }
+case "$command" in verify|stop|start|unblock) [ -n "$database" ] || usage ;; esac
 [ -z "$database" ] || cluster="$(cluster_of "$database")"
 
 setting() { # setting <name> <allowed characters>
@@ -69,6 +83,8 @@ is_stopped() { # is_stopped <store>
   k get "$STORE" "$1" -o jsonpath='{.spec.configuration.wal.archiveAdditionalCommandArgs}' | grep -q -e --version
 }
 last_backup() { k get "$STORE" "$1" -o jsonpath="{.status.serverRecoveryWindow['$2'].lastSuccessfulBackupTime}" 2>/dev/null || true; }
+# What the stop has noted on the alert it switched on (templates/wal-guard.yaml).
+note() { k get prometheusrule "wal-archiving-stopped-$1" -o jsonpath="{.metadata.annotations.$2}" 2>/dev/null || true; }
 waiting_files() { sql "$1" "select count(*) from pg_ls_archive_statusdir() where name like '%.ready'"; }
 
 # Finish the current WAL file and wait until PostgreSQL has got rid of it; prints its
@@ -96,7 +112,7 @@ status() {
     if [[ "$store" == backup-off-* ]]; then
       echo "  OFF: its WAL is thrown away"
     elif is_stopped "$store"; then
-      echo "  STOPPED BY HAND: its WAL is thrown away although Git says directory $used. Next: put the stop into Git"
+      echo "  STOPPED $(note "$cluster" stopped-at): its WAL is thrown away, $used is good until $(note "$cluster" good-until). When S3 is back: hack/db-backups.sh start $db"
     else
       echo "  archives to directory $used; last base backup there: $(last_backup "$store" "$used" | grep . || echo "NONE YET")"
     fi
@@ -108,42 +124,41 @@ status() {
 # -- stop ---------------------------------------------------------------------
 
 stop() {
-  local store used at i left alert="wal-archiving-stopped-$cluster"
+  local store used at now i left alert="wal-archiving-stopped-$cluster"
   store="$(parameter "$cluster" barmanObjectName)" used="$(parameter "$cluster" serverName)"
   [ -n "$store" ] || fail "$cluster has no backups to stop"
   if [[ "$store" == backup-off-* ]]; then echo "$cluster is off already, in Git too"; return 0; fi
   # Up to when the directory is good: the last file that arrived, not now. The files
   # that are waiting will be thrown away too. Kept in the alert for a second run on the
   # same directory.
-  at="$(k get prometheusrule "$alert" -o jsonpath='{.metadata.annotations.directory} {.metadata.annotations.good-until}' 2>/dev/null || true)"
-  case "$at" in "$used "?*) at="${at#* }" ;; *) at="" ;; esac
+  at="" now="$(date -u +%Y-%m-%dT%H:%MZ)"
+  [ "$(note "$cluster" directory)" != "$used" ] || at="$(note "$cluster" good-until)"
   at="${at:-$(sql "$cluster" "select to_char(coalesce(last_archived_time, now()) at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI\"Z\"') from pg_stat_archiver" || true)}"
   # Nothing before the stop itself may keep it from happening: the disk is filling.
   at="${at:-unknown}"
 
   # 1. An alert for as long as this lasts, first of all: from here on the database
-  #    looks healthy to everybody else. `verify` removes it.
-  k apply -f - >/dev/null <<YAML || echo "WARNING: no alert says that the backups are off. Put the stop into Git at once" >&2
-apiVersion: monitoring.coreos.com/v1
-kind: PrometheusRule
+  #    looks healthy to everybody else. The object is there, empty, and Argo CD leaves
+  #    alone what is put in; `verify` empties it. The same as in files/wal_guard.py.
+  k patch prometheusrule "$alert" --type=merge -p "$(cat <<YAML
 metadata:
-  name: $alert
-  namespace: $NS
-  labels: {release: monitoring}
-  annotations: {directory: "$used", good-until: "$at"}
+  annotations: {directory: "$used", good-until: "$at", stopped-at: "$now", why: "${why//[\"\\]/ }"}
 spec:
   groups:
     - name: $alert
       rules:
-        - alert: WALArchivingOff
+        - alert: WALArchivingStopped
           expr: vector(1)
-          labels: {severity: warning, cluster: $cluster, namespace: $NS, stopped: by-hand}
+          labels: {severity: critical, cluster: $cluster, namespace: $NS, stopped: by-hand}
           annotations:
-            summary: Database $cluster is not being backed up, stopped by hand
+            summary: Archiving of $cluster was stopped at $now; there is no backup since
             description: >-
-              Its WAL is thrown away. Nothing written since $at can be restored. How to
-              go on: docs/runbooks/bootstrap-cyfronet.md, section 8.4.
+              Stopped by hand. Its WAL is thrown away and the database goes on. Nothing
+              written since $at can be restored. When S3 takes files again:
+              hack/db-backups.sh start $database. This alert ends when a new base backup is proven.
+            runbook_url: docs/runbooks/volume-full.md
 YAML
+)" >/dev/null || echo "WARNING: no alert says that the backups are off. Tell the others yourself" >&2
   # 2. No base backup from now on: one without its WAL is worthless but looks complete.
   k patch scheduledbackup.postgresql.cnpg.io "$used" --type=merge -p '{"spec":{"suspend":true}}' >/dev/null ||
     echo "WARNING: ScheduledBackup $used is not suspended (not there?). A base backup made from now on is worthless" >&2
@@ -156,22 +171,17 @@ YAML
   # 4. The stop. Part of no pod, so nothing restarts (templates/db-backups.yaml).
   k patch "$STORE" "$store" --type=merge \
     -p '{"spec":{"configuration":{"wal":{"archiveAdditionalCommandArgs":["--version"]}}}}' >/dev/null
+  if ! sql "$cluster" "select 1" >/dev/null 2>&1; then
+    is_stopped "$store" || fail "the stop is gone again, somebody or something has undone it"
+    echo "stopped, but PostgreSQL is not running. If its volume is full: hack/db-backups.sh unblock $database"
+    return 0
+  fi
   echo "stopped; $used is good until $at. Waiting for PostgreSQL to notice, which can take minutes"
   for ((i = 0; i < 120; i++)); do
     left="$(waiting_files "$cluster" || true)"
     [ "$left" != 0 ] || break
     sleep 5
   done
-  cat <<TEXT
-
-PUT IT INTO GIT NOW, in $VALUES, and merge:
-
-  $database:
-    directory: ""
-    closed:   # add to what is there
-      - {directory: $used, until: "$at", why: "$why"}
-
-TEXT
   is_stopped "$store" || fail "the stop is gone again, somebody or something has undone it. Look at the disk, and start this again"
   [ "$left" = 0 ] || fail "${left:-unknown how many} WAL files are still waiting after 10 minutes: kubectl -n $NS logs $(primary_of "$cluster") -c plugin-barman-cloud --tail=50"
   # Files that are done with go at the next checkpoint.
@@ -180,12 +190,124 @@ TEXT
   echo "no WAL file is waiting any more; disk: $status_disk"
   k get backup.postgresql.cnpg.io -o jsonpath='{range .items[?(@.spec.cluster.name=="'"$cluster"'")]}{.metadata.name} {.status.phase}{"\n"}{end}' |
     awk '$2 != "completed" && $2 != "failed" && NF {print "a base backup is running and will be worthless, whatever it says: " $1}'
+  echo "Nothing has to go into Git now. When S3 takes files again: hack/db-backups.sh start $database"
+}
+
+# -- unblock ------------------------------------------------------------------
+
+# In the pod of the fenced instance, PostgreSQL down. Make a tenth of the volume free, which
+# is enough to start; PostgreSQL then archives the rest itself (0.4 s a file, so 5,000
+# files would be 40 minutes of standstill). "archive": the oldest waiting files go through
+# the operator's own archiver to S3. "discard", after a stop: all are marked as archived,
+# as the archiver would now do without looking at them.
+# Then remove what is older than the last checkpoint, every replica AND the first file that
+# still waits. Never one that waits: the archiver fails on a marker without its file for
+# good (seen 2026-12-24). Safe to start again at any point.
+UNBLOCK='
+set -euo pipefail
+cd "$PGDATA"
+mode="$1"; shift
+if pgrep -x postgres >/dev/null; then echo "PostgreSQL is running here"; exit 1; fi
+archive="$(sed -n "s/^archive_command = .\(.*\) %p.$/\1/p" custom.conf)"
+[ -n "$archive" ] || { echo "no archive_command in custom.conf"; exit 1; }
+enough=$(($(df -B16M --output=size . | tail -1) / 10)); [ "$enough" -ge 8 ] || enough=8
+waiting() { find pg_wal/archive_status -name "*.ready" -printf "%f\n" | sort; }
+list="$(waiting)" n=0
+echo "$(wc -w <<<"$list") files are waiting"
+for marker in $list; do
+  file="${marker%.ready}"
+  if [ "$mode" = archive ]; then
+    [ "$n" -lt "$enough" ] || break
+    $archive "pg_wal/$file" >/dev/null 2>&1 || { echo "REFUSED: $file, after $n files"; exit 3; }
+  fi
+  mv "pg_wal/archive_status/$marker" "pg_wal/archive_status/$file.done"
+  n=$((n + 1)); [ $((n % 100)) -ne 0 ] || echo "$n done"
+done
+keep="$(pg_controldata -D . | sed -n "s/^Latest checkpoint.s REDO WAL file: *//p")"
+[[ "$keep" =~ ^[0-9A-F]{24}$ ]] || { echo "pg_controldata names no file: $keep"; exit 1; }
+for lsn in "$@"; do
+  file="$(printf "%s%08X%08X" "${keep:0:8}" "0x${lsn%/*}" "$((0x${lsn#*/} >> 24))")"
+  [[ "$file" > "$keep" ]] || keep="$file"
+done
+first="$(waiting | grep -m 1 -oE "^[0-9A-F]{24}" || true)"
+[ -z "$first" ] || [[ "$first" > "$keep" ]] || keep="$first"
+echo "$n files dealt with ($mode), $(waiting | wc -l) still wait; removing what is older than $keep"
+pg_archivecleanup pg_wal "$keep"
+df -h . | tail -1 | awk "{print \"disk: \" \$4 \" free, \" \$5 \" used\"}"
+'
+
+fence() { # fence <annotation>; without the operator's warning about synchronous replication, which is not about this
+  k annotate cluster.postgresql.cnpg.io "$cluster" "$1" --overwrite 2>&1 >/dev/null | grep -v '^Warning: This cluster has no synchronous' >&2 || true
+}
+
+unblock() {
+  local pod fenced phase store other lsn i mode=archive code=0 positions=()
+  pod="$(primary_of "$cluster")" store="$(parameter "$cluster" barmanObjectName)"
+  fenced="$(k get cluster.postgresql.cnpg.io "$cluster" -o jsonpath='{.metadata.annotations.cnpg\.io/fencedInstances}')"
+  phase="$(k get cluster.postgresql.cnpg.io "$cluster" -o jsonpath='{.status.phase}')"
+  case "$fenced" in
+    "[\"$pod\"]") echo "$pod is fenced already: going on" ;;
+    ""|"[]") [ "$phase" = "Not enough disk space" ] || fail "$cluster has not stopped on a full volume, it says: $phase" ;;
+    *) fail "instances are fenced that this does not know about: $fenced" ;;
+  esac
+  if is_stopped "$store"; then mode=discard; echo "archiving is stopped: the waiting files will be THROWN AWAY"
+  else echo "archiving is on: the waiting files go to S3, and nothing is lost"; fi
+  # How far the replicas are: what they have not fetched yet has to stay.
+  for other in $(k get pods -l "cnpg.io/cluster=$cluster,cnpg.io/podRole=instance" -o jsonpath='{.items[*].metadata.name}'); do
+    [ "$other" != "$pod" ] || continue
+    lsn="$(k exec "$other" -c postgres -- psql -XAtqc 'select pg_last_wal_receive_lsn()' 2>/dev/null || true)"
+    if [[ "$lsn" =~ ^[0-9A-F]+/[0-9A-F]+$ ]]; then positions+=("$lsn")
+    else echo "WARNING: $other does not answer; it may have to be made anew afterwards: docs/runbooks/landing-replica-lost.md"; fi
+  done
+  # A fenced instance keeps its pod and its volume, with PostgreSQL down.
+  fence "cnpg.io/fencedInstances=[\"$pod\"]"
+  echo "$pod is fenced; waiting for its container, which Kubernetes may restart only after 5 minutes"
+  for ((i = 0; ; i++)); do
+    # shellcheck disable=SC2016
+    if k exec "$pod" -c postgres -- bash -c '! pgrep -x postgres >/dev/null' 2>/dev/null; then break; fi
+    [ "$i" -lt 120 ] || fail "no shell in $pod after 10 minutes. It stays fenced; start this again"
+    sleep 5
+  done
+  k exec "$pod" -c postgres -- bash -c "$UNBLOCK" unblock "$mode" "${positions[@]}" || code=$?
+  [ "$code" -ne 3 ] || fail "S3 does not take the files. Nothing was deleted, and $pod stays fenced. Why:
+  kubectl -n $NS logs $pod -c plugin-barman-cloud --tail=20
+Repair S3, or give the backups up with
+  hack/db-backups.sh stop $database \"why\"
+and start this again"
+  [ "$code" -eq 0 ] || fail "nothing was finished (exit $code); $pod stays fenced. It is safe to start this again"
+  fence cnpg.io/fencedInstances-
+  for ((i = 0; i < 60; i++)); do
+    [ "$(k get cluster.postgresql.cnpg.io "$cluster" -o jsonpath='{.status.phase}')" != "Cluster in healthy state" ] || break
+    sleep 5
+  done
+  [ "$i" -lt 60 ] || fail "$cluster is not healthy after 5 minutes: kubectl -n $NS get cluster.postgresql.cnpg.io $cluster"
+  echo "$cluster is running again. Next:"
+  if is_stopped "$store"; then echo "  when S3 takes files again: hack/db-backups.sh start $database"
+  else echo "  hack/db-backups.sh status             until no WAL file is waiting any more (2 a second), then
+  hack/db-backups.sh verify $database   proves that the backups have no gap"; fi
+}
+
+# -- start --------------------------------------------------------------------
+
+start() {
+  local store used until reason new
+  store="$(parameter "$cluster" barmanObjectName)" used="$(parameter "$cluster" serverName)"
+  is_stopped "$store" || fail "$cluster is not stopped: it uses $store. To see what it does: hack/db-backups.sh status"
+  until="$(note "$cluster" good-until)" reason="$(note "$cluster" why)"
+  # Before anything is changed: does S3 really take files, with the key of the backups?
+  ( bucket_pod try ) || fail "S3 does not take files yet. The stop stays, and the database goes on"
+  new="$(python3 hack/next_directory.py "$database" "$used" "${until:-unknown}" "${reason:-S3 refused writes}" "$directory")"
+  cat <<TEXT
+$VALUES now closes $used and gives $database the directory $new. Next:
+  git diff; make lint; a pull request; merge
+  hack/db-backups.sh verify $database     waits for Argo CD, makes the base backup, proves the chain, ends the alert
+TEXT
 }
 
 # -- pods that look into the bucket -------------------------------------------
 
 endpoint="" region="" bucket=""
-bucket_pod() { # bucket_pod {try|chain} [<directory> [<WAL file it has to reach>]]
+bucket_pod() { # bucket_pod {try|chain|old-wal} [<directory> [<WAL file it has to reach>]]
   endpoint="$(setting endpoint 'a-z0-9:/.-')" region="$(setting region 'a-z0-9-')" bucket="$(setting bucket 'a-z0-9.-')"
   # shellcheck disable=SC2034 # read by hack/lib/s3-pod.sh
   S3_POD_TITLE=db-backups S3_POD_KEY=db-backup-s3
@@ -206,6 +328,7 @@ s3_pod_container() {
             - {name: BACKUP_KEYS_DIR, value: /keys}
             - {name: DIRECTORY, value: "$pod_directory"}
             - {name: REACHES, value: "$pod_reaches"}
+            - {name: DELETE, value: "$delete"}
             # The same three as in templates/db-backups.yaml.
             - {name: AWS_DEFAULT_REGION, value: "$region"}
             - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
@@ -242,7 +365,7 @@ verify() {
     [ "$i" -lt 119 ] || fail "not after 10 minutes. Is it merged, and is this checkout the current main? Otherwise: Sync of the Application datalake-storage on the hub"
     sleep 5
   done
-  ! is_stopped "$store" || fail "$used was stopped by hand. It has a gap now and must not be used again: put the stop into Git, then give a new directory"
+  ! is_stopped "$store" || fail "$used was stopped. It has a gap now and must not be used again: hack/db-backups.sh start $database gives a new directory"
   # 2. A base backup. The ScheduledBackup makes one at once.
   finish_wal_file "$cluster" >/dev/null
   echo "waiting for a base backup in $used (the size of the database decides how long; it is safe to start this again)"
@@ -284,8 +407,9 @@ verify() {
       sleep 10
     done
   done
-  # 4. What a stop by hand has left behind.
-  k delete prometheusrule "wal-archiving-stopped-$cluster" --ignore-not-found >/dev/null
+  # 4. What a stop has left behind.
+  k patch prometheusrule "wal-archiving-stopped-$cluster" --type=merge \
+    -p '{"metadata":{"annotations":{"directory":null,"good-until":null,"stopped-at":null,"why":null}},"spec":{"groups":null}}' >/dev/null
   k annotate cluster.postgresql.cnpg.io "$cluster" cnpg.io/skipEmptyWalArchiveCheck- >/dev/null
   echo "$database can be restored from $used, up to $wal and whatever follows"
 }
@@ -295,5 +419,8 @@ case "$command" in
   chain) bucket_pod chain "$directory" ;;
   status) status ;;
   stop) stop ;;
+  start) start ;;
+  unblock) unblock ;;
+  old-wal) bucket_pod old-wal "$directory" ;;
   verify) verify ;;
 esac

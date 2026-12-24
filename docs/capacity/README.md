@@ -29,7 +29,9 @@ hack/capacity.py --all-details --add-table samples=500,150
 |---|---|---|---|---|
 | `landing`, disk for 14 days of rows | 39 of 78 GB | 90 of 75 GB | 149 of 72 GB | 197 of 72 GB |
 | full, after the nightly ingest stops | 18 days | 0 days | 0 days | 0 days |
-| full, after S3 refuses the backups | 1.7 days | 0.1 days | 0.0 days | 0.0 days |
+| S3 refuses the backups: `wal-guard` gives them up after | 31 hours | 0 hours | 0 hours | 0 hours |
+| ... the 15 GB that are free then would last | 10 hours | 5 hours | 3 hours | 2 hours |
+| ... full without `wal-guard`, after | 1.7 days | 0.1 days | 0.0 days | 0.0 days |
 | `landing`, connections in peaks, of 100 | 76 | 119 | 119 | 162 |
 | `landing`, processors in peaks, of 8 | 1.0 | 2.2 | 3.7 | 5.1 |
 | change log a day | 34 GB | 76 GB | 126 GB | 172 GB |
@@ -64,7 +66,7 @@ pick a table up by itself: loading, retention and view need code.
 |---|---|---|---|---|---|
 | Nightly, memory | 12 GiB, until 2026-12-23 8 | 1.0 GiB without compacted partitions, 3.7 for a slice in one, 5.0 in a whole nightly, **5.9 for a slice spread over seven** (6.6 with file cache). With partitions of 100,000 ids 2.2 | same | step 1 | [M] |
 | `landing`, disk | 72 GB for rows | 5 days, not 14 | 4 days, not 14 | step 2; larger volumes, step 7 | [C] |
-| ... when S3 refuses the change log | what is free then | **8 hours** with 5 days of rows | **5 hours** with 4 days | an alert that reaches a person; fewer days | [C] |
+| ... when S3 refuses the change log | what is free then, less 15 GB: then `wal-guard` gives the backups up and the database goes on | **4.8 hours** with 5 days of rows | **3.1 hours** with 4 days | an alert that reaches a person; fewer days, larger volumes; `docs/runbooks/volume-full.md` | [C]; the stop itself [M] |
 | `landing`, connections | 100 | no, 119 | no, 162 | step 4; the fetcher needs 3 at any rate | [C] |
 | Nightly, time | 6 hours, loading and retention | 3.0 | 4.0 | step 5 | [M] loading 1.8 hours, retention 720 jobs a second; [C] sum |
 | ... the first one after a failover | the same | 6.3: killed before retention | 8.4 | step 5: `activeDeadlineSeconds.nightly` up to 36000 | [C]: it reads three days of JDLs again |
@@ -92,7 +94,7 @@ pick a table up by itself: loading, retention and view need code.
 1. **Now, at today's rate: the nightly's memory.** Its limit is 12 GiB since 2026-12-23, against being killed. The cure is `PARTITION_WIDTH["mon_jdls_parsed"]` (next section). A nightly that is killed for memory is killed again every
    night, and retention does not run either.
 2. **Before the load doubles: `ingest.retentionDays` from `"14"` to `"5"`.** Today 14 days fit (39 of 78 GB [C]), and while V2 is in development they are the second copy of what the lake has. 5x V1 needs 53 of 72 GB with 5 days [C]; 5x today needs `"4"`. The price: a nightly that fails may
-   stay unnoticed for 2.3 days (5x V1) or 1.4 days (5x today), and an S3 that refuses the change log for 8 or 5 hours [C]. **So an alert has to reach a person first**; today none does.
+   stay unnoticed for 2.3 days (5x V1) or 1.4 days (5x today), and an S3 that refuses the change log for 4.8 or 3.1 hours before the backups are given up [C]. **So an alert has to reach a person first**; today none does.
 3. **Done on `landing`, 2026-12-23.** Settings against dead sessions (`tcp_keepalives_*` 60/15/4, `tcp_user_timeout: "180000"`, `idle_in_transaction_session_timeout: 10min`; "Lessons").
    `wal_compression: lz4` with `checkpoint_timeout: 30min`: 19% less change log than without both, at 5x V1 and in whole checkpoint intervals: 394 instead of 488 bytes an event, 13% fewer bytes on S3, no more CPU, no slower writes [M]. The rarer checkpoints do most of it:
    alone they bring 16%, `lz4` alone 12% and nothing on S3. At 5x V1 `max_wal_size` starts a checkpoint after 25 minutes already, at 5x today after 18 [C]. Price: up to 2 GB to replay after a crash, and a new replica or a base backup first waits up to an hour for a checkpoint.
@@ -127,7 +129,8 @@ Later, for speed: parsing in four processes that also build the columns took 19 
 | change log | `cnpg_collector_wal_bytes`, `cnpg_collector_wal_fpi`; `WALArchivingFailing` | |
 | replica | `cnpg_pg_replication_lag`; `CNPGClusterUnhealthy`; `cnpg_pg_replication_slots_pg_wal_lsn_diff` against 20 GB | |
 | transaction ids | `LandingDBXidAgeHigh` at 1,000 million: 2 to 3 days after freezing has stopped, at 5x; 2 more to the standstill | |
-| backups | `DatabaseBackupTooOld`, `OldBackupsNotDeleted` | bytes and files in the buckets |
+| backups | `DatabaseBackupTooOld`, `OldBackupsNotDeleted`, `WALArchivingStopped`, `WALGuardNotWorking` | |
+| S3 | `S3NearlyFull` at 80% and 95% of the grant's 2 TB, `S3FullInThirtyDays`; `s3_bucket_bytes` and `s3_bucket_objects` per bucket, old versions included | |
 | job details | `JobDetailsLate`; `job_details_jobs_waiting`, `job_details_oldest_unasked_seconds`, `job_details_allowed_requests_per_second` | |
 | collector | `LandingWritesStalled`; `cnpg_landing_collector_jobs_heard_of` | events it had to drop |
 | nightly | `WorkflowFailed`, `IcebergIngestStale`; `container_memory_working_set_bytes` | how long each step took against its 6 hours |
@@ -137,7 +140,7 @@ Later, for speed: parsing in four processes that also build the columns took 19 
 ## Two worked examples
 
 **"20 more fields of 50 bytes in every job description"**: 1,000 bytes a job, `--add-field mon_jdls=1000`. Today: `landing` holds 56 instead of 39 GB for 14 days, still fits, but a broken nightly
-fills it after 7 days instead of 18, and an S3 that refuses the change log after 1.2 days instead of 1.7. Backups take 0.5 instead of 0.4 TB, the lake 0.15 instead of 0.1 TB a year. The nightly needs a quarter more memory for the same partition, and somewhat
+fills it after 7 days instead of 18, and `wal-guard` gives the backups up after 19 hours instead of 31. Backups take 0.5 instead of 0.4 TB, the lake 0.15 instead of 0.1 TB a year. The nightly needs a quarter more memory for the same partition, and somewhat
 more time [G]. At 5x today: 281 GB for 14 days; even 4 days need 80 of 72 GB. So: narrower partitions first, `retentionDays: "7"` today, larger volumes before 5x. All [C].
 
 **"A new table with 500 rows a second"** of 150 bytes, never changed: `--add-table samples=500,150`. That is 6.5 GB a day, three times everything `landing` takes today. 14 days need 157 of 78 GB: does not fit.
@@ -146,6 +149,15 @@ per statement. It needs a loader in the nightly, a rule in retention and a parti
 
 For anything new, collect for an hour into a test table and measure
 (`select count(*), pg_total_relation_size('t') / count(*) from t`). Rows a second and bytes per row decide everything.
+
+## S3
+
+One limit for all buckets of the grant: 2 TB (2,000 GiB) and 5 million files. On 2026-12-24 51 GB were used, 2.4%. What grows, and what can go when `S3NearlyFull` fires:
+
+- **Closed directories** of the databases (`closed` in `envs/prod/storage/values.yaml`): Barman deletes only in the directory that is in use. When their `retention` has passed nobody needs them.
+- **Change log of old timelines** after a failover: `hack/db-backups.sh old-wal <directory>`.
+- **Deleted files** stay as old versions for 7 days (backups) and count until then.
+- **Fewer days**: `backups.landing.retention`; every day less saves one day of change log and one base backup.
 
 ## Lessons of the outage of 2026-12-23
 
@@ -161,7 +173,8 @@ Cyfronet shut down db-2 (from 10:44 UTC), workers-1 and db-1 (11:04 to 13:04), i
   fell to 5%, with 3,000 dead rows a second, and were back at 99.8% 20 seconds after its end. Repeated on purpose: from 99.5% to 4% and back [M]. With the settings of step 3 such sessions were gone after about 3 minutes [M]: `tcp_user_timeout` decides, not the keepalives' two.
   A living client that keeps a cursor open and does nothing has 10 minutes. One that is only idle inside a transaction, without a cursor, did no harm [M].
 - **After a failover, the old timeline's change log stays on S3 for good.** Barman's retention deletes only files of the timeline of the next backup [M, on made-up backups]. With 7 days of backups that is up to 0.3 TB per failover at 5x V1 [C].
-  No alert says so. Do not delete such files by hand: one wrong file and no backup can be restored to a later moment. It needs a command in `hack/db-backups.sh` that takes only timelines older than the oldest backup's; until then leave them.
+  Seen with real backups on 2026-12-24, too; known and open in Barman ([#1245](https://github.com/EnterpriseDB/barman/issues/1245), [#1252](https://github.com/EnterpriseDB/barman/issues/1252)). `hack/db-backups.sh old-wal <directory>` lists what no base backup needs any more,
+  `--delete` removes it: files numbered below the first one of the oldest usable base backup, on every timeline. The bucket keeps them for another week. Once `retention` days after a failover are enough; not by hand.
 
 ## How it is calculated
 

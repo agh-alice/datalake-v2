@@ -619,57 +619,33 @@ spec:
 - Clean up: delete the Cluster and the NetworkPolicy. `cinder-perf` keeps volumes:
   the released PersistentVolume has to be deleted too, with the owner's consent.
 
-### 8.4 When S3 refuses writes: the emergency stop
+### 8.4 When S3 refuses writes
 
-`WALArchivingFailing` (critical) means a database is filling its own volume.
-PostgreSQL keeps every WAL file it could not archive, and while anything is written
-there is a new one of 16 MB at least every 5 minutes. Measured on 2026-12-22: `catalog`'s
-10Gi last **about three days**, `landing`'s 100Gi **about two**.
+`docs/runbooks/volume-full.md`: how much time there is, the stop that `wal-guard` makes by
+itself or you with `hack/db-backups.sh stop`, starting again, and a volume that is full
+already.
 
-**First look**: `hack/db-backups.sh status` (files waiting, disk), and the reason in
-`kubectl -n datalake-storage logs <primary> -c plugin-barman-cloud --tail=50`: an expired
-grant, a revoked key, a full bucket, or Cyfronet is down. If it can be repaired in time,
-do that: the waiting files are archived by themselves, and nothing is lost.
-
-**The stop**, without a restart:
+If the script cannot be used, this is the heart of the stop, for the store that
+`kubectl -n datalake-storage get cluster catalog-b -o jsonpath='{.spec.plugins[0].parameters}'`
+names (`barmanObjectName`; the schedule is called like `serverName`):
 
 ```bash
-hack/db-backups.sh stop catalog "S3 refused writes"
-```
-
-It switches an alert on, suspends the base backups, makes Barman do nothing and report
-success, and waits until no WAL file is left over. It prints the lines for **Git**:
-`directory: ""` and the old directory under `closed`, with the moment up to which it is
-good. Merge them the same day; until then Argo CD leaves the stop alone (tried with
-server-side apply on a real API server). `WALArchivingOff` fires until the archiving is
-proven again. A warning about the alert or the schedule does not mean that the stop has
-failed: that happens in any case.
-
-If the script cannot be used, this is the heart of it, for the store that
-`kubectl -n datalake-storage get cluster catalog -o jsonpath='{.spec.plugins[0].parameters}'`
-names:
-
-```bash
-kubectl -n datalake-storage patch scheduledbackup catalog --type=merge -p '{"spec":{"suspend":true}}'
-kubectl -n datalake-storage patch objectstore backup-catalog --type=merge \
+kubectl -n datalake-storage patch scheduledbackup <serverName> --type=merge -p '{"spec":{"suspend":true}}'
+kubectl -n datalake-storage patch objectstore <barmanObjectName> --type=merge \
   -p '{"spec":{"configuration":{"wal":{"archiveAdditionalCommandArgs":["--version"]}}}}'
 ```
 
-**On again**, when S3 is back: a new `directory` in Git (`catalog-2`), merge, and
-
-```bash
-hack/db-backups.sh verify catalog
-```
-
-What was written between the stop and the end of the first base backup in the new
-directory is in the database, but no moment of that time can be restored. The old
-directory can be until the moment noted beside it. Nothing deletes it: remove it from the
-bucket when its `retention` has passed, with the owner's consent.
+A closed directory can be restored until the moment noted beside it in `values.yaml`.
+Nothing deletes it: remove it from the bucket when its `retention` has passed, with the
+owner's consent.
 
 **What not to do.** `isWALArchiver: false` changes nothing: CloudNativePG goes on
 calling the plugin. `backups.enabled: false`, `enabled: false` on the plugin and the
 annotation `cnpg.io/skipWalArchiving` restart the database, on a disk that is nearly
 full.
+
+**To have no backups for longer**, on purpose: `directory: ""` in Git and the old directory
+under `closed`. `WALArchivingOff` fires for as long as it is so.
 
 ### 8.5 Changing a key
 
