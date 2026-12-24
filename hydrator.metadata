@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "4917c2efd475f6e09f832f75d22b7ebc0a7fc950",
+  "drySha": "63b9b1df754a903c03ddb45e5cd53128f52cacac",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-23T21:32:31Z",
-  "subject": "Merge: the job details fetcher with the rest of the final review (PR #59)",
-  "body": "fix: the job details fetcher with the rest of the final review\n"
+  "date": "2026-12-24T03:39:29Z",
+  "subject": "Merge: the catalog database on PostgreSQL 19 (PR #47)",
+  "body": "chore: the catalog database on PostgreSQL 19\n"
 }
