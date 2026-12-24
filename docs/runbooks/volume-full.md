@@ -2,8 +2,9 @@
 
 PostgreSQL keeps every file of change log (WAL) that it could not archive. When S3 refuses
 writes the volume fills, and at the end the database stops. **Do not delete anything under
-`pg_wal`, do not delete the Cluster, a pod or a volume claim.** No committed row is lost
-by a full volume.
+`pg_wal`, do not delete the Cluster, a pod or a volume claim.** What PostgreSQL has written
+to its WAL is still there. (On `landing` commits are asynchronous, `synchronous_commit: off`:
+as in every crash the last second of them can be missing.)
 
 `<db>` is `landing` or `catalog`. Everything needs the cluster's kubectl context and a
 checkout of the current `main`.
@@ -20,6 +21,7 @@ kubectl -n datalake-storage get cluster
 | Cluster: `Not enough disk space`. Alert `CNPGClusterUnhealthy`; `WALArchivingFailing` may have gone quiet, a stopped database reports nothing | 1 |
 | `WAL files waiting` grows, alert `WALArchivingFailing` | 2 |
 | `STOPPED`, alert `WALArchivingStopped` | 3 |
+| `STOPPED`, and files go on waiting | a new or restored Cluster that has never reached S3: `wal-guard` cannot stop that one. Now: `hack/db-backups.sh stop <db> "why"`, then 3 |
 
 ## 1. The volume is full and the database has stopped
 
@@ -27,7 +29,7 @@ kubectl -n datalake-storage get cluster
 hack/db-backups.sh try              # does S3 take files?
 ```
 
-**S3 takes files** (`OK`): nothing will be lost, neither rows nor backups.
+**S3 takes files** (`OK`): the backups stay whole, too.
 
 ```bash
 hack/db-backups.sh unblock <db>
@@ -35,7 +37,7 @@ hack/db-backups.sh status           # until no WAL file is waiting any more
 hack/db-backups.sh verify <db>
 ```
 
-**S3 refuses**, and you cannot repair it now: the rows are all kept, the backups end here.
+**S3 refuses**, and you cannot repair it now: the data is kept, the backups end here.
 
 ```bash
 hack/db-backups.sh stop <db> "why"  # warnings about SQL are normal, PostgreSQL is down

@@ -13,7 +13,7 @@
 #                                             the disk is filling. Restarts nothing. The
 #                                             CronJob wal-guard does the same by itself.
 #   hack/db-backups.sh unblock <database>     the volume IS full and PostgreSQL has stopped:
-#                                             gets it going again without losing a row
+#                                             gets it going again, nothing written is lost
 #                                             (docs/runbooks/volume-full.md)
 #   hack/db-backups.sh start <database> [<new directory>]
 #                                             after a stop, when S3 takes files again:
@@ -203,6 +203,7 @@ YAML
 # Then remove what is older than the last checkpoint, every replica AND the first file that
 # still waits. Never one that waits: the archiver fails on a marker without its file for
 # good (seen 2026-12-24). Safe to start again at any point.
+# shellcheck disable=SC2016 # expanded in the pod
 UNBLOCK='
 set -euo pipefail
 cd "$PGDATA"

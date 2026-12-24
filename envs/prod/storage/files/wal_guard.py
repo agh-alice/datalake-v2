@@ -12,6 +12,11 @@ person starts again in a new directory. It never starts anything again by itself
 Both conditions, because each alone would be wrong: rows that fill the volume are no
 reason to give up the backups, and files that wait do no harm while there is room.
 
+One case it cannot do: a NEW Cluster (created or restored) that has never archived a file
+asks S3 whether the directory is empty before anything else, and goes on failing there. To
+skip that takes an annotation on the Cluster, and this may not change Clusters. It says so
+at once then; `hack/db-backups.sh stop` by hand does it (tried on 2026-12-24).
+
 It asks the operator's own metrics, not PostgreSQL and not Prometheus, and may change
 three kinds of objects, by name. Whatever it cannot read is an error, never a zero.
 """
@@ -148,6 +153,9 @@ def after_the_stop(api, database: dict, state: dict, now: float) -> list[str]:
     if not rule["spec"].get("groups") or not api.get("scheduledbackups", database["directory"])["spec"].get("suspend"):
         return [f"the stop was not complete, done again: {p}" for p in stop(api, database, state, now) or ["now it is"]]
     at = (rule["metadata"].get("annotations") or {}).get("stopped-at")
+    if state["waiting"] > database["waitingWal"] and state["archived"] <= 0:
+        return [f"stopped, but this database has never archived a file and {state['waiting']} are still waiting. By hand, now: "
+                f'hack/db-backups.sh stop {database["database"]} "why"']
     if state["waiting"] > database["waitingWal"] and (not at or now - datetime.datetime.fromisoformat(at).timestamp() > DRAINED_AFTER):
         return [f"stopped, but {state['waiting']} files are still waiting: docs/runbooks/volume-full.md"]
     return []

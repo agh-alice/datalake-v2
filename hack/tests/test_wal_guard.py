@@ -30,7 +30,7 @@ DATABASE = {"database": "landing", "cluster": "landing", "directory": "landing",
             "metrics": "http://x", "volumeGi": 100, "stopBelowGB": 15, "waitingWal": 64}
 
 
-def metrics(waiting=0, rows=8.3e9, wal=3.1e9, recovery=0, leave_out="") -> str:
+def metrics(waiting=0, rows=8.3e9, wal=3.1e9, recovery=0, leave_out="", archived=NOW - 7200) -> str:
     # As the instance of a real primary prints them (CloudNativePG 1.31).
     lines = f"""# HELP cnpg_collector_pg_wal x
 cnpg_collector_pg_wal{{value="count"}} 187
@@ -41,7 +41,7 @@ cnpg_collector_pg_wal_archive_status{{value="ready"}} {waiting}
 cnpg_pg_database_size_bytes{{datname="mon_data"}} {rows}
 cnpg_pg_database_size_bytes{{datname="postgres"}} 8.1e+06
 cnpg_pg_replication_in_recovery {recovery}
-cnpg_pg_stat_archiver_last_archived_time {NOW - 7200}
+cnpg_pg_stat_archiver_last_archived_time {archived}
 """
     return "\n".join(line for line in lines.splitlines() if not leave_out or not line.startswith(leave_out))
 
@@ -149,6 +149,16 @@ class WhenToStop(unittest.TestCase):
         self.look(cluster, waiting=3000, rows=90e9)
         _, problems = self.look(cluster, NOW + 7200, waiting=3200, rows=90e9)
         self.assertIn("still waiting", problems[0])
+
+
+    def test_a_new_cluster_that_never_archived_needs_a_person_at_once(self):
+        cluster = Cluster()
+        self.look(cluster, waiting=3000, rows=90e9, archived=-1)
+        self.assertTrue(cluster.stopped())
+        _, problems = self.look(cluster, NOW + 300, waiting=3010, rows=90e9, archived=-1)
+        self.assertIn('hack/db-backups.sh stop landing "why"', problems[0])
+        # After a failover the counters begin anew, too; there the stop works and nothing waits.
+        self.assertEqual(self.look(cluster, NOW + 300, waiting=0, archived=-1)[1], [])
 
 
 class Chart(unittest.TestCase):
