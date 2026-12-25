@@ -216,3 +216,30 @@ spec:
   # platform Prometheus's only adoption gate (values.yaml's `monitoring`
   # section comment has the full citation). templates/monitoring.yaml
   # hand-authors this cluster's PodMonitor instead.
+---
+# The right to connect, for the role above. CloudNativePG 1.31 takes CONNECT away from PUBLIC on the databases it creates
+# (release notes 1.31.0), so a `landing` made anew would refuse Trino: `pg_read_all_data` reads tables, it does not
+# connect. A Database that exists already is not changed by that, and one recovered from a backup keeps the source's
+# privileges; this grant is made on either. CloudNativePG's own way for it: spec.permissions of a Database
+# (docs/src/declarative_database_management.md, release-1.31). It adopts the database that bootstrap made; with
+# `retain`, taking this object away drops nothing.
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: {{ .Values.landingDb.name }}-database
+  namespace: datalake-storage
+  annotations:
+    # After the Cluster: the role comes once it is ready, and the grant is retried until it exists. The last wave is
+    # images-in-advance's alone.
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  cluster:
+    name: {{ .Values.landingDb.name }}
+  name: mon_data
+  owner: {{ .Values.landingDb.owner }}
+  # The next two are the CRD defaults, written out as the roles' are (above), against OutOfSync.
+  ensure: present
+  databaseReclaimPolicy: retain
+  permissions:
+    connect:
+      - {name: {{ .Values.landingDb.readOnlyRole.name }}, type: grant}
