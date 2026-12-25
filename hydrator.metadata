@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "63b9b1df754a903c03ddb45e5cd53128f52cacac",
+  "drySha": "8e97faa38d9e1d70bc474bbb12f1abc5b383391a",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-24T03:39:29Z",
-  "subject": "Merge: the catalog database on PostgreSQL 19 (PR #47)",
-  "body": "chore: the catalog database on PostgreSQL 19\n"
+  "date": "2026-12-25T05:10:47Z",
+  "subject": "Merge: the landing database on PostgreSQL 19 (PR #48)",
+  "body": "chore: the landing database on PostgreSQL 19\n"
 }
