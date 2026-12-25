@@ -7,6 +7,7 @@
 #   hack/lake-warehouse.sh verify --trino    ... and read it through Trino's `lake` catalog
 #   hack/lake-warehouse.sh rotate-keys       give Lakekeeper the key that is in the store now
 #   hack/lake-warehouse.sh undrop            bring back dropped tables and views (kept 30 days)
+#   hack/lake-warehouse.sh tables            the ingest's tables in it: partitions, rows, files
 #   hack/lake-warehouse.sh compare <other>   does this warehouse have every job of the other one, once?
 #   add --print to see the manifests instead of applying them
 #
@@ -20,12 +21,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage() { echo "usage: $0 {ensure|verify [--trino]|rotate-keys|undrop|compare <other warehouse>} [--print]" >&2; exit 2; }
+usage() { echo "usage: $0 {ensure|verify [--trino]|rotate-keys|undrop|tables|compare <other warehouse>} [--print]" >&2; exit 2; }
 [ "$#" -ge 1 ] || usage
 command="$1"; shift
 other=""
 case "$command" in
-  ensure|verify|rotate-keys|undrop) ;;
+  ensure|verify|rotate-keys|undrop|tables) ;;
   compare) other="${1:-}"; [[ "$other" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || usage; shift; other=", \"$other\"" ;; # it goes into a manifest
   *) usage ;;
 esac

@@ -16,6 +16,8 @@ pod; the runbook is docs/runbooks/bootstrap-cyfronet.md. Commands:
                check whether Trino's key can write.
   undrop       bring back every table and view that was dropped and is still
                kept (LAKE_SOFT_DELETE_DAYS), with its contents.
+  tables       the tables of the ingest in this warehouse: partitions, rows, files.
+               Reads only, and does not need Trino to know the warehouse.
   compare <other warehouse>
                every table that the other warehouse has in the namespace `alice`:
                rows, jobs that are there twice, and a checksum of the job_ids both
@@ -463,7 +465,24 @@ class Warehouse:
         self.say(f"Trino's key {'can' if can_write else 'cannot'} write, as configured")
 
 
-    # -- compare -------------------------------------------------------------
+    # -- tables and compare ----------------------------------------------------
+
+    def tables(self) -> None:
+        self.wait()
+        self.existing()
+        namespace = f"{self.catalog_url()}/namespaces/alice"
+        status, listed = self.http("GET", f"{namespace}/tables")
+        if status not in (200, 404):
+            raise Failure(f"listing the tables answered {status}: {listed}")
+        names = sorted(one["name"] for one in listed["identifiers"]) if status == 200 else []
+        if not names:
+            self.say(f"warehouse {self.s.warehouse!r} has no table of the ingest yet")
+        for name in names:
+            status, loaded = self.http("GET", f"{namespace}/tables/{name}")
+            if status != 200:
+                raise Failure(f"loading {name} answered {status}: {loaded}")
+            self.say(f"{name}: {described(loaded['metadata'])}")
+
 
     def compare(self, other: str) -> None:
         self.wait()
@@ -487,6 +506,20 @@ class Warehouse:
             wrong += [f"{name}: {fault}" for fault in faults]
         if wrong:
             raise Failure("; ".join(wrong))
+
+
+def described(metadata: dict) -> str:
+    """A table in one line, from its Iceberg metadata; partitions as Trino's SHOW CREATE TABLE writes them."""
+    columns = {f["id"]: f["name"] for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"] for f in s["fields"]}
+    (spec,) = [s for s in metadata["partition-specs"] if s["spec-id"] == metadata["default-spec-id"]]
+    parts = []
+    for part in spec["fields"]:
+        name, _, width = part["transform"].rstrip("]").partition("[")
+        parts.append(f"{name}({columns[part['source-id']]}{', ' + width if width else ''})")
+    now = [s for s in metadata.get("snapshots") or [] if s["snapshot-id"] == metadata.get("current-snapshot-id")]
+    summary = now[0]["summary"] if now else {}
+    return (f"partitions {', '.join(parts) or 'none'}; {summary.get('total-records', '0')} rows in "
+            f"{summary.get('total-data-files', '0')} files; {metadata['location']}")
 
 
 def job_ids(catalog, table: str) -> list[int] | None:
@@ -515,12 +548,12 @@ class TrinoError(Exception):
 
 
 COMMANDS = {"ensure": Warehouse.ensure, "rotate-keys": Warehouse.rotate_keys, "undrop": Warehouse.undrop, "verify": Warehouse.verify,
-            "compare": Warehouse.compare}
+            "tables": Warehouse.tables, "compare": Warehouse.compare}
 
 
 def main(argv: list[str], env: Mapping[str, str]) -> int:
     if not argv or argv[0] not in COMMANDS or len(argv) != (2 if argv[0] == "compare" else 1):
-        print(f"usage: lake_warehouse.py {{{','.join(COMMANDS)} <other warehouse>}}", file=sys.stderr)
+        print(f"usage: lake_warehouse.py {{{','.join(COMMANDS)} <other warehouse>}}", file=sys.stderr)  # compare is the last
         return 2
     try:
         settings = Settings.from_env(env)

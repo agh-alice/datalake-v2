@@ -306,6 +306,37 @@ esac
 """
 
 
+# As pyiceberg wrote it for the ingest's table, cut down: an earlier schema and an earlier spec are still in it.
+METADATA = {
+    "location": "s3://lake/warehouse/alice/mon_jdls_parsed", "current-schema-id": 1, "default-spec-id": 1, "current-snapshot-id": 7,
+    "schemas": [{"schema-id": 0, "fields": [{"id": 1, "name": "old"}]}, {"schema-id": 1, "fields": [{"id": 1, "name": "job_id"}, {"id": 2, "name": "day"}]}],
+    "partition-specs": [{"spec-id": 0, "fields": []}, {"spec-id": 1, "fields": [{"source-id": 1, "transform": "truncate[200000]", "name": "p"}]}],
+    "snapshots": [{"snapshot-id": 6, "summary": {"total-records": "1"}}, {"snapshot-id": 7, "summary": {"total-records": "50000", "total-data-files": "3"}}],
+}
+
+
+class Tables(unittest.TestCase):
+    def test_a_table_in_one_line(self):
+        self.assertEqual(lw.described(METADATA), "partitions truncate(job_id, 200000); 50000 rows in 3 files; s3://lake/warehouse/alice/mon_jdls_parsed")
+        self.assertIn("identity(day)", lw.described({**METADATA, "partition-specs": [{"spec-id": 1, "fields": [{"source-id": 2, "transform": "identity"}]}]}))
+        empty = lw.described({**METADATA, "default-spec-id": 0, "current-snapshot-id": None, "snapshots": None})
+        self.assertIn("partitions none; 0 rows in 0 files", empty)
+
+    def tables(self, answers):
+        lines = []
+        warehouse = lw.Warehouse(SimpleNamespace(warehouse="lake-b"), lines.append, http=lambda method, url: answers[url])
+        with mock.patch.object(lw.Warehouse, "wait"), mock.patch.object(lw.Warehouse, "existing"), mock.patch.object(lw.Warehouse, "catalog_url", return_value="c"):
+            warehouse.tables()
+        return lines
+
+    def test_each_table_of_the_ingest_or_that_there_is_none(self):
+        listed = {"identifiers": [{"namespace": ["alice"], "name": "mon_jdls_parsed"}]}
+        self.assertEqual(len(self.tables({"c/namespaces/alice/tables": (200, listed), "c/namespaces/alice/tables/mon_jdls_parsed": (200, {"metadata": METADATA})})), 1)
+        self.assertIn("no table of the ingest yet", self.tables({"c/namespaces/alice/tables": (404, {})})[0])
+        with self.assertRaises(lw.Failure):
+            self.tables({"c/namespaces/alice/tables": (500, {})})
+
+
 class Compare(unittest.TestCase):
     """`compare` with two made-up catalogs; pyiceberg itself is not here."""
 
