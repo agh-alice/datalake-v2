@@ -5,6 +5,7 @@ for kubectl. The whole of it against real servers: see test_backups.py.
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -79,6 +81,60 @@ class FakeBucket(db.Bucket):
 
 def backup(name: str, begin: int, end: int, status: str = "DONE") -> dict:
     return {"backup_id": name, "begin_wal": db.file_name(1, begin), "end_wal": db.file_name(1, end), "status": status}
+
+
+class Versions:
+    """A vault and an ordinary bucket, as far as `originals` uses them. A name's versions are listed newest first."""
+
+    def __init__(self, vault: dict[str, list[bytes]]):
+        self.vault = vault  # name: what was written, oldest first
+        self.bucket: dict[str, bytes] = {}
+
+    def list_objects_v2(self, Bucket, Prefix, **more):
+        found = [{"Key": k, "Size": len(v)} for k, v in sorted(self.bucket.items()) if k.startswith(Prefix)]
+        return {"Contents": found, "KeyCount": len(found)}
+
+    def get_paginator(self, name):
+        def paginate(Bucket, Prefix):
+            if name == "list_objects_v2":
+                yield self.list_objects_v2(Bucket, Prefix)
+            else:
+                yield {"Versions": [{"Key": k, "VersionId": str(i), "Size": len(history[i])} for k, history in sorted(self.vault.items())
+                                    if k.startswith(Prefix) for i in reversed(range(len(history)))]}
+
+        return mock.Mock(paginate=paginate)
+
+    def copy(self, source, bucket, key, Config=None):
+        self.bucket[key] = self.vault[source["Key"]][int(source["VersionId"])]
+
+
+class Originals(unittest.TestCase):
+    def setUp(self):
+        self.s3 = Versions({"landing-x/base/b1/data.tar.gz": [b"base", b"ransom"], "landing-x/wals/1.gz": [b"wal one", b"ran"],
+                            "landing-xy/wals/9.gz": [b"another directory"]})
+
+    def originals(self):
+        with mock.patch("sys.stdout", io.StringIO()):
+            db.originals(self.s3, "vault", "landing-x", "ordinary", "recovered")
+
+    def test_every_name_comes_back_as_first_written(self):
+        self.originals()
+        self.assertEqual(self.s3.bucket, {"recovered/base/b1/data.tar.gz": b"base", "recovered/wals/1.gz": b"wal one"})
+
+    def test_a_run_that_was_cut_short_is_gone_on_with(self):
+        self.s3.bucket["recovered/wals/1.gz"] = b"wal one"
+        self.originals()
+        self.assertEqual(len(self.s3.bucket), 2)
+
+    def test_a_directory_with_other_things_in_it_is_left_alone(self):
+        self.s3.bucket["recovered/base/b0/data.tar.gz"] = b"somebody's"
+        with self.assertRaises(db.Failure):
+            self.originals()
+        self.assertEqual(list(self.s3.bucket), ["recovered/base/b0/data.tar.gz"])
+
+    def test_an_empty_directory_of_the_vault_is_a_failure(self):
+        with self.assertRaises(db.Failure):
+            db.originals(Versions({}), "vault", "landing-x", "ordinary", "recovered")
 
 
 class Chain(unittest.TestCase):

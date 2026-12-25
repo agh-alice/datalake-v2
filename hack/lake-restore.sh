@@ -4,6 +4,7 @@
 #   hack/lake-restore.sh list
 #   hack/lake-restore.sh table <moment> <namespace.table>
 #   hack/lake-restore.sh files <moment>
+#   hack/lake-restore.sh dump <moment>
 #   add --print to see the manifests instead of applying them
 #
 # Uses the current kubectl context. The lake is `global.lake` of envs/prod/compute/values.yaml, the vault `lakeCopy.vault`
@@ -11,13 +12,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage() { echo "usage: $0 {list | table <moment> <ns.table> | files <moment>} [--print]" >&2; exit 2; }
+usage() { echo "usage: $0 {list | table <moment> <ns.table> | files <moment> | dump <moment>} [--print]" >&2; exit 2; }
 print=""
 args=()
 for arg in "$@"; do case "$arg" in --print) print=1 ;; *) args+=("$arg") ;; esac; done
 [ "${#args[@]}" -ge 1 ] || usage
 for arg in "${args[@]}"; do [[ "$arg" =~ ^[A-Za-z0-9_.-]+$ ]] || usage; done
-case "${args[0]}:${#args[@]}" in list:1 | table:3 | files:2) ;; *) usage ;; esac
+case "${args[0]}:${#args[@]}" in list:1 | table:3 | files:2 | dump:2) ;; *) usage ;; esac
 
 setting() { # setting <name> <allowed characters>
   local value

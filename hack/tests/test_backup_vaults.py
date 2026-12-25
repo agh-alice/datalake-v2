@@ -70,10 +70,12 @@ class S3:
         return mock.Mock(paginate=paginate)
 
     def list_object_versions(self, Bucket, Prefix=""):
-        return {"Versions": [self.entry(k, v, VersionId=v["VersionId"], IsLatest=v is h[-1])
-                             for (b, k), h in self.versions.items() if b == Bucket and k.startswith(Prefix) for v in h if v["Body"] is not None]}
+        return {"Versions": [self.entry(k, v, VersionId=v["VersionId"], IsLatest=v is h[-1])  # newest first, as S3 lists them
+                             for (b, k), h in sorted(self.versions.items()) if b == Bucket and k.startswith(Prefix) for v in reversed(h) if v["Body"] is not None]}
 
-    def get_object(self, Bucket, Key):
+    def get_object(self, Bucket, Key, VersionId=None):
+        if VersionId:
+            return {"Body": io.BytesIO(next(v["Body"] for v in self.versions[(Bucket, Key)] if v["VersionId"] == VersionId))}
         if Key not in self.now(Bucket):
             raise NoSuchKey()
         return {"Body": io.BytesIO(self.now(Bucket)[Key]["Body"])}
@@ -306,6 +308,23 @@ class Restore(unittest.TestCase):
         self.assertEqual(set(s3.now("lake")), {"warehouse/u2/data/x", "warehouse/u2/metadata/1.metadata.json"})
         catalog.register.assert_called_once_with("alice", "trace", location)
 
+    def test_lists_hidden_or_written_over_with_our_key_do_not_stop_a_restore(self):
+        s3 = S3()
+        s3.add("vault", "warehouse/a", b"right")
+        listed = {"warehouse/a": [5, hashlib.md5(b"right").hexdigest()]}
+        s3.add("vault", "catalog/M.files.json.gz", gzip.compress(json.dumps(listed).encode()))
+        s3.add("vault", "catalog/M.dump", b"the dump")
+        for key in ("warehouse/a", "catalog/M.files.json.gz", "catalog/M.dump"):
+            s3.add("vault", key, b"ransom")
+            s3.delete_object("vault", key)
+        self.assertEqual(lake_restore.moments(s3, "vault"), ["M"])
+        self.assertEqual(lake_restore.read(s3, "vault", "M", "files.json.gz"), listed)
+        self.assertEqual(lake_restore.bring_back(s3, "vault", "lake", listed), 1)
+        self.assertEqual(lake_restore.bring_dump(s3, "vault", "lake", "M"), "recovered/catalog-M.dump")
+        self.assertEqual(s3.now("lake")["recovered/catalog-M.dump"]["Body"], b"the dump")
+        with self.assertRaises(lake_restore.Failure):
+            lake_restore.read(s3, "vault", "N", "files.json.gz")
+
 
 def docs(chart="storage", *sets):
     return r.render(chart, tuple(r.ENVIRONMENTS["prod"][chart]), sets)
@@ -400,6 +419,16 @@ class Tools(unittest.TestCase):
         self.assertEqual(self.buckets("chain", "catalog-w"), ["alice-platform-vault"])
         self.assertEqual(self.buckets("chain", "catalog-v"), ["alice-platform-vault"], "noted when it was closed")
 
+    def test_originals_go_from_the_vault_into_a_new_directory_of_the_ordinary_bucket(self):
+        self.move("catalog", "catalog-v", bucket="alice-platform-vault")
+        command = [str(self.tree / "hack/db-backups.sh"), "originals", "catalog-v"]
+        printed = subprocess.run([*command, "catalog-back", "--print"], capture_output=True, text=True, check=True).stdout
+        self.assertIn('{name: BACKUP_BUCKET, value: "alice-platform-vault"}', printed)
+        self.assertIn('{name: TARGET_BUCKET, value: "alice-datalake-v2-db-backups"}', printed)
+        for taken in ("catalog-v", "landing-19", recover_database.Text(self.values).get("backups", "landing", "directory")):
+            refused = subprocess.run([*command, taken, "--print"], capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0, taken)
+
     def test_try_asks_every_bucket_a_database_writes_to(self):
         self.assertEqual(self.buckets("try"), ["alice-datalake-v2-db-backups"])
         self.move("catalog", "catalog-v", bucket="alice-platform-vault")
@@ -415,7 +444,8 @@ class Pods(unittest.TestCase):
 
     def test_every_command_word_and_env_value_is_a_string(self):
         calls = {"lake-versioning.sh": (["status"], ["on"], ["suspend"]),
-                 "lake-restore.sh": (["list"], ["table", "20270103T090000Z", "alice.job_info"], ["files", "20270103T090000Z"])}
+                 "lake-restore.sh": (["list"], ["table", "20270103T090000Z", "alice.job_info"], ["files", "20270103T090000Z"],
+                                     ["dump", "20270103T090000Z"])}
         for script, arguments in calls.items():
             for args in arguments:
                 with self.subTest(script=script, args=args):

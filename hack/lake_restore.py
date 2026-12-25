@@ -6,7 +6,12 @@
   table <moment> <ns.table>     the files that table had then, back into the lake; if the catalog no longer has the
                                 table, it is registered again with its metadata file of that moment
   files <moment>                every file the lake had then, back into the lake (for the loss of everything; the
-                                catalog's dump of the same moment is restored separately)
+                                catalog's dump of the same moment comes with `dump`)
+  dump <moment>                 the catalog's dump of that moment, into the lake bucket under recovered/
+
+The lists and dumps are read as they were FIRST written (the oldest version of each name), so hiding them or writing over
+them with our key does not stop a restore. After an attack, take a moment from before it: somebody with the key can also
+add names that look like moments.
 
 A moment is taken from the file list that run wrote, not from the versions' times: extending a lock gives an object a new
 time on this gateway. Of each name the version with the size and ETag of that list is copied, hidden or not, so neither a
@@ -28,18 +33,29 @@ from s3_keys import Failure, Keys
 THREADS = 16
 
 
+def first_written(s3, vault: str, prefix: str) -> dict[str, str]:
+    """{name: the id of its OLDEST version} under `prefix`, hidden or not. S3 lists a name's versions newest first."""
+    oldest = {}
+    for page in s3.get_paginator("list_object_versions").paginate(Bucket=vault, Prefix=prefix):
+        for version in page.get("Versions", []):
+            oldest[version["Key"]] = version["VersionId"]
+    return oldest
+
+
 def moments(s3, vault: str) -> list[str]:
-    found = []
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=vault, Prefix="catalog/"):
-        found += [o["Key"].split("/")[1].split(".")[0] for o in page.get("Contents", []) if o["Key"].endswith(".files.json.gz")]
-    return sorted(found)
+    return sorted(key.split("/")[1].split(".")[0] for key in first_written(s3, vault, "catalog/") if key.endswith(".files.json.gz"))
+
+
+def original(s3, vault: str, moment: str, what: str) -> dict:
+    key = f"catalog/{moment}.{what}"
+    version = first_written(s3, vault, key).get(key)
+    if not version:
+        raise Failure(f"there is no moment {moment}: see `list`")
+    return {"Bucket": vault, "Key": key, "VersionId": version}
 
 
 def read(s3, vault: str, moment: str, what: str):
-    try:
-        raw = s3.get_object(Bucket=vault, Key=f"catalog/{moment}.{what}")["Body"].read()
-    except s3.exceptions.NoSuchKey:
-        raise Failure(f"there is no moment {moment}: see `list`") from None
+    raw = s3.get_object(**original(s3, vault, moment, what))["Body"].read()
     return json.loads(gzip.decompress(raw) if what.endswith(".gz") else raw)
 
 
@@ -67,6 +83,13 @@ def bring_back(s3, vault: str, lake: str, files: dict[str, list]) -> int:
     with concurrent.futures.ThreadPoolExecutor(THREADS) as pool:
         list(pool.map(one, wanted))  # the first failure is raised: a restore with a gap must not look done
     return len(wanted)
+
+
+def bring_dump(s3, vault: str, lake: str, moment: str) -> str:
+    """The catalog's dump of that moment into the lake bucket, where it can be fetched. Returns its name there."""
+    name = f"recovered/catalog-{moment}.dump"
+    s3.copy_object(Bucket=lake, Key=name, CopySource=original(s3, vault, moment, "dump"))
+    return name
 
 
 class Catalog:
@@ -123,8 +146,8 @@ def restore_table(s3, catalog, vault: str, lake: str, moment: str, name: str) ->
 
 
 def main(argv: list[str], env) -> int:
-    if not argv or argv[0] not in ("list", "table", "files") or len(argv) != {"list": 1, "table": 3, "files": 2}[argv[0]]:
-        print("usage: lake_restore.py {list | table <moment> <ns.table> | files <moment>}", file=sys.stderr)
+    if not argv or len(argv) != {"list": 1, "table": 3, "files": 2, "dump": 2}.get(argv[0]):
+        print("usage: lake_restore.py {list | table <moment> <ns.table> | files <moment> | dump <moment>}", file=sys.stderr)
         return 2
     try:
         keys = Keys.read(env["LAKE_KEYS_DIR"])
@@ -147,6 +170,8 @@ def main(argv: list[str], env) -> int:
             files = read(s3, vault, argv[1], "files.json.gz")
             print(f"the lake at {argv[1]}: {len(files)} files")
             print(f"{bring_back(s3, vault, lake, files)} of them copied back")
+        elif argv[0] == "dump":
+            print(f"s3://{lake}/{bring_dump(s3, vault, lake, argv[1])}")
         else:
             restore_table(s3, Catalog(env["LAKEKEEPER_URI"], env["LAKE_WAREHOUSE"]), vault, lake, argv[1], argv[2])
 

@@ -16,7 +16,7 @@ written there stays for the whole lock, mistakes included. Job descriptions hold
 can be removed on request before its lock ends.
 
 **What a lock does not stop.** With the key somebody can still hide or overwrite everything (the older versions stay for
-the lock's time), take the default retention away (an alert: `VaultWithoutDefaultLock`), and fill the grant with data
+the lock's time), take the default retention away (an alert: `VaultWithoutDefaultLock`), extend a lock (which breaks recovery by time: below), and fill the grant with data
 nobody can delete. The grant's end (2027-05-27, then 30 days) removes all of it, locked or not.
 
 ## How much is held that nobody can free
@@ -89,7 +89,9 @@ Merge the diff, then `hack/db-backups.sh verify catalog`. Proof: the newest base
 
 As step 3, with `make s3-vault VAULT=alice-datalake-v2-vault-landing APPLY=1` first and `landing` /
 `alice-datalake-v2-vault-landing`. Every base backup is 1.2 GB and the change log about 14 GB a day (2026-12-25), all of
-it held for 7 days. If another change needs a new directory anyway (page checksums), make both in one.
+it held for 7 days. This move stands on its own: switching page checksums on needs no new directory, so it may come before
+or after. After the checksums are on, a base backup is taken at once, and only a restore from that one or a later one has
+them; if the move comes after that, its first base backup in the vault is such a one.
 
 ## Restoring
 
@@ -103,36 +105,44 @@ rclone copy "s3,version_at='2027-01-03T12:00:00Z':alice-datalake-v2-lake/warehou
 
 ### From the lake's vault
 
-**Do not use `--s3-version-at` on `alice-datalake-v2-vault-lake`.** Every run extends the locks, which gives each object a
-new time on this S3, and a file hidden later then looks as if it had not been there: a restore would silently miss just
-the files it is for (seen: 179 of 283). The restore goes by the list of files each run wrote.
+**Do not go by time in a vault.** `rclone --s3-version-at` can be defeated with our key without deleting anything: a lock
+extended by one second (which anybody with the key may do, also under COMPLIANCE) gives the object a new time, and if it is
+then deleted or overwritten, a copy "as of before the attack" silently leaves it out (seen on 2026-12-25). The daily
+extension of the lake's vault does the same without any attacker. Both restores below go by the versions themselves.
 
 ```bash
 hack/lake-restore.sh list                               # the moments: one per run
 hack/lake-restore.sh table <moment> alice.<table>       # one table, while the rest of the catalog lives on
 hack/lake-restore.sh files <moment>                     # every file of that moment
+hack/lake-restore.sh dump <moment>                      # the catalog's dump of it, into the lake bucket
 ```
+
+They read each run's lists as first written, so hiding them or writing over them does not stop a restore. After an attack
+take a moment from before it: somebody with the key can also add names that look like moments. Suspend nothing first: the
+copy refuses by itself when the lake is damaged.
 
 `table` copies back the files the table had then and, when the catalog no longer has it, registers it again with its
 metadata file of that moment. When the catalog still has it at a LATER metadata file, it is left as it is: if the data
 itself is wrong (not only missing), drop it without purge and run the command again, so that the earlier one is
 registered. Rows loaded since that moment come again from `landing` (14 days): `docs/runbooks/backfill.md`.
 
-**Everything lost, the catalog too:** `files <moment>`, then the catalog from the dump of the same moment
-(`catalog/<moment>.dump`, `pg_restore --clean --if-exists` into the catalog's database with Lakekeeper stopped), with
-the same `lakekeeper-pg-encryption` as before (`secrets/escrow/` of the platform repository).
+**Everything lost, the catalog too:** `files <moment>`, then `dump <moment>`, fetch the dump
+(`rclone copyto s3:alice-datalake-v2-lake/recovered/catalog-<moment>.dump catalog.dump`), and `pg_restore --clean
+--if-exists` it into the catalog's database with Lakekeeper stopped, with the same `lakekeeper-pg-encryption` as before
+(`secrets/escrow/` of the platform repository).
 
-### A database from a vault, after somebody hid or overwrote things
+### A database from a vault, after somebody used our key on it
 
-Barman reads only what is current. Copy the vault as it was into the ordinary bucket, under a new directory, and recover
-from there (the databases' vaults are never extended, so `--s3-version-at` works in them):
+Barman reads only what is current. Take every file as it was first written into a new directory of the ordinary bucket,
+and recover from there:
 
 ```bash
-rclone copy "s3,version_at='<time before the damage>':<vault>/<directory>" s3:alice-datalake-v2-db-backups/<directory>-recovered
+hack/db-backups.sh originals <directory> <directory>-recovered   # run again if it stops before it says it has all
 ```
 
-Add `- {directory: <directory>-recovered, until: "<that time>", why: "copied out of the vault"}` to the database's `closed`,
-then `hack/recover_database.py <database> --source <directory>-recovered` (`bootstrap-cyfronet.md`, 8.6).
+Add `- {directory: <directory>-recovered, until: "<time before the damage>", why: "copied out of the vault"}` to the
+database's `closed`, then `hack/recover_database.py <database> --source <directory>-recovered`
+(`bootstrap-cyfronet.md`, 8.6).
 
 ## When the copy was refused
 

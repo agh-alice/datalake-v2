@@ -14,6 +14,12 @@ make the backups. Commands:
            deletion leaves those of older timelines after a failover (open bugs
            EnterpriseDB/barman#1245 and #1252, read 2026-12-24). Lists them; deletes them
            only with DELETE set. The bucket keeps deleted files for another week.
+  originals
+           every name under DIRECTORY as it was FIRST written, hidden or written over
+           since, into TARGET_BUCKET under INTO. For a vault after somebody used our key
+           on it. Not by time: a lock can be extended without deleting anything, which
+           gives the object a new time, and `rclone --s3-version-at` then leaves it out.
+           Barman writes each of its names once. Can be run again until it says all.
 
 Why `chain` exists: nothing else notices a missing WAL file. PostgreSQL counts what the
 emergency stop throws away as archived, Barman calls a base backup complete whose WAL
@@ -23,6 +29,7 @@ database there and reports success.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import os
@@ -84,6 +91,28 @@ def reach(begin: str, files: set[str]) -> Reach:
         number += 1
     later = [n for n in timelines if n > number]
     return Reach(last, file_name(timeline, number) if later or not last else "")
+
+
+def originals(client, vault: str, directory: str, bucket: str, into: str) -> None:
+    first: dict[str, dict] = {}
+    for page in client.get_paginator("list_object_versions").paginate(Bucket=vault, Prefix=f"{directory}/"):
+        for version in page.get("Versions", []):
+            first[into + version["Key"][len(directory):]] = version  # listed newest first: the last one stays
+    if not first:
+        raise Failure(f"s3://{vault}/{directory}/ has nothing")
+    there = {o["Key"]: o["Size"] for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=f"{into}/")
+             for o in page.get("Contents", [])}
+    if foreign := sorted(set(there) - set(first)):
+        raise Failure(f"s3://{bucket}/{into}/ holds {len(foreign)} other things, the first {foreign[0]}: nothing was copied")
+    wanted = [(name, v) for name, v in sorted(first.items()) if there.get(name) != v["Size"]]
+
+    def one(item) -> None:
+        name, version = item  # `copy` goes in parts when an object is large
+        client.copy({"Bucket": vault, "Key": version["Key"], "VersionId": version["VersionId"]}, bucket, name)
+
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:
+        list(pool.map(one, wanted))  # the first failure is raised: a gap must not look done
+    print(f"s3://{bucket}/{into}/ has all {len(first)} names of s3://{vault}/{directory}/ as they were first written ({len(wanted)} copied now)")
 
 
 class Bucket:
@@ -178,8 +207,8 @@ class Bucket:
 
 
 def main(argv: list[str], env) -> int:
-    if len(argv) != 1 or argv[0] not in ("try", "chain", "old-wal"):
-        print("usage: db_backups.py {try,chain,old-wal}", file=sys.stderr)
+    if len(argv) != 1 or argv[0] not in ("try", "chain", "old-wal", "originals"):
+        print("usage: db_backups.py {try,chain,old-wal,originals}", file=sys.stderr)
         return 2
     try:
         keys = Keys.read(env["BACKUP_KEYS_DIR"])
@@ -191,6 +220,13 @@ def main(argv: list[str], env) -> int:
 
     def program() -> None:
         logging.basicConfig(level=logging.WARNING, format="barman: %(message)s", force=True)
+        if argv[0] == "originals":  # plain S3: no Barman needed
+            import boto3
+            from botocore.config import Config
+
+            client = boto3.client("s3", endpoint_url=env["BACKUP_ENDPOINT"], config=Config(s3={"addressing_style": "path"}, max_pool_connections=64))
+            originals(client, env["BACKUP_BUCKET"], env["DIRECTORY"], env["TARGET_BUCKET"], env["INTO"])
+            return
         bucket = Bucket(env["BACKUP_ENDPOINT"], env["BACKUP_BUCKET"])
         if argv[0] == "try":
             bucket.try_out()
