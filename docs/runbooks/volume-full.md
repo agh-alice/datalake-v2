@@ -69,14 +69,14 @@ files go to S3 by themselves.
 
 How much time there is, with 14 days of rows in `landing` and nothing else wrong:
 
-| | today | 5x V1, 5 days of rows | 5x today, 4 days of rows |
+| | today | 5x V1, 4 days of rows | 5x today, 3 days of rows |
 |---|---|---|---|
-| `landing`: `wal-guard` gives the backups up after | 31 hours, 45 GB waiting | 4.8 hours, 25 GB | 3.1 hours, 22 GB |
-| free at that moment, and how long that would last | 15 GB, 10 hours | 15 GB, 2.8 hours | 15 GB, 2.1 hours |
+| `landing`: `wal-guard` gives the backups up after | 25 hours, 37 GB waiting | 2.7 hours, 15 GB | 1.8 hours, 13 GB |
+| free at that moment, and how long that would last | 15 GB, 10 hours | 15 GB, 2.8 hours | 15 GB, 2.0 hours |
 | `catalog`: `wal-guard` gives the backups up after | 39 hours or more, 8 GB waiting | the same, while it writes less than 16 MB in 5 minutes | the same |
 | free at that moment | 2 GB, 10 hours | | |
 
-(`hack/capacity.py`, 2026-12-24. At five times the load only a larger volume or fewer days
+(`hack/capacity.py`, 2026-12-25; with 2 days of `job_status_changes` at five times the load. There only a larger volume or fewer days
 of rows give more time; the mark itself is one hour or two.)
 
 **`wal-guard`** looks every five minutes. Below the mark (`backups.<db>.stopBelowGB`), and
