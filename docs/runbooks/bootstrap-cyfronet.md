@@ -964,7 +964,8 @@ collector.
 
 - the Cluster has not 3 of 3 ready instances, or a copy is not `streaming` (`pg_stat_replication`)
 - `hack/db-backups.sh verify landing` is not content, or WAL files are waiting (`hack/db-backups.sh status`)
-- a nightly, retention or maintenance is running
+- a nightly, retention or maintenance is running, or a base backup or `verify` of the night before
+- somebody still reads `landing` for an evaluation: on the 27th the collector's owner, from 01:00 UTC on
 - a node with `pool=db` is not Ready or is to be replaced, or a volume is between two states
 - a node with `pool=db` has less than 6 GiB of memory left to promise (`kubectl describe node`, Allocated resources)
 - the Application `datalake-storage` is not Synced and Healthy, or somebody is about to merge
@@ -974,10 +975,12 @@ collector.
 | 1 | Merge: more memory, `resourcesUpdateStrategy: inPlace`, `primaryUpdateStrategy: supervised`. Nothing restarts | in each instance `cat /sys/fs/cgroup/memory.max` says 21474836480; no pod is new | revert the memory only, not `supervised`: the copies are made anew, the primary keeps its memory and waits |
 | 2 | Merge: the parameters. The copies restart one after the other, about 40 s | phase "Waiting for user action", 3 ready; `show shared_buffers` is 8GB on the copies, 2GB on the primary | revert: the copies restart once more, the primary has never changed |
 | 3 | **The interruption,** below | every instance: `show data_checksums` is `on`, `show shared_buffers` 8GB; both copies `streaming`; the collector writes | the same commands with `--disable` instead of `--enable`: 5 s |
-| 4 | A base backup, below, about 6 minutes, then `hack/db-backups.sh verify landing`. Merge: `primaryUpdateStrategy: unsupervised` | the backup is `completed`; the Application is Synced and Healthy; nothing restarts | |
+| 4 | A base backup, below, about 6 minutes, then `hack/db-backups.sh verify landing`. Merge: `primaryUpdateStrategy: unsupervised`; `resourcesUpdateStrategy: inPlace` stays | the backup is `completed`; the Application is Synced and Healthy; nothing restarts | |
 
 - **From 2 to 3 the Application is Degraded,** and its sync may be reported as failed: that is how Argo
   CD reads "Waiting for user action". Do not leave it like that for long, and merge nothing else.
+- **Three numbers before the interruption, the same three after it:** rows of `job_info`, rows of `trace`
+  and the newest `last_update`. The first two may only have grown, the third goes on when the collector is back.
 - **No merge at all between fencing and lifting.** Argo CD leaves the annotation alone, also when it
   applies the Cluster anew (both tried), but nothing should move in that minute.
 - **The latest point to turn back without loss:** any. While all are fenced nothing is written. What
