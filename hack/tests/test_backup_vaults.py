@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -592,6 +593,21 @@ class Tools(unittest.TestCase):
         for taken in ("catalog-v", "landing-19", recover_database.Text(self.values).get("backups", "landing", "directory")):
             refused = subprocess.run([*command, taken, "--print"], capture_output=True, text=True)
             self.assertNotEqual(refused.returncode, 0, taken)
+
+    def test_a_taken_name_is_refused_however_slowly_yq_writes_and_when_it_fails(self):
+        real = shutil.which("yq")
+        stubs = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, stubs)
+        slow = f'#!/usr/bin/env bash\n{real} "$@" | while IFS= read -r line; do printf "%s\\n" "$line" || exit 1; sleep 0.05; done\n'
+        failing = f'#!/usr/bin/env bash\ncase "$*" in *closed*) echo "no" >&2; exit 1 ;; esac\nexec {real} "$@"\n'
+        taken = recover_database.Text(self.values).get("backups", "landing", "directory")
+        for how, script in (("slow", slow), ("failing", failing)):
+            with self.subTest(how=how):
+                (stubs / "yq").write_text(script)
+                (stubs / "yq").chmod(0o755)
+                run = subprocess.run([str(self.tree / "hack/db-backups.sh"), "originals", "some-vault-directory", taken, "--print"],
+                                     capture_output=True, text=True, env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"})
+                self.assertNotEqual(run.returncode, 0, run.stdout[:300])
 
     def test_try_asks_every_bucket_a_database_writes_to(self):
         self.assertEqual(self.buckets("try"), ["alice-datalake-v2-db-backups"])

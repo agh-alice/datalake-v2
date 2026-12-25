@@ -471,8 +471,10 @@ case "$command" in
   old-wal) bucket_pod old-wal "$directory" ;;
   originals)
     [[ "$into" =~ ^[a-z0-9-]+$ ]] || fail "no directory: $into"
-    ! yq -r '.backups.landing.directory, .backups.catalog.directory, ((.backups.landing.closed // [])[] | .directory), ((.backups.catalog.closed // [])[] | .directory)' "$VALUES" |
-      grep -qx -- "$into" || fail "$into is a directory a database has or had: take a new name"
+    # Read first, look second. Piped into `grep -q` under pipefail, yq can die of a broken pipe after grep has found the
+    # name, and the check then passes; a yq that fails must not pass it either.
+    taken="$(yq -r '.backups.landing.directory, .backups.catalog.directory, ((.backups.landing.closed // [])[] | .directory), ((.backups.catalog.closed // [])[] | .directory)' "$VALUES")" || fail "cannot read $VALUES"
+    ! grep -qx -- "$into" <<<"$taken" || fail "$into is a directory a database has or had: take a new name"
     bucket_pod originals "$directory" ;;
   verify) verify ;;
 esac
