@@ -164,6 +164,12 @@ REREAD_GRACE_DAYS = 2
 # 50,000 JDLs of 3.9 KB are 200 MB, 500,000 rows of the other two far less.
 SLICE_ROWS = {"job_info": 500_000, "trace": 500_000, "mon_jdls": 50_000}
 
+# (connect, read) in seconds for every request to the catalogue. pyiceberg 0.12.0 sends
+# them without any, and a catalogue that takes a request and says nothing held a step
+# until its deadline. Its own setting for this, `connection.timeout` (apache/
+# iceberg-python#3418), is in no release yet: once it is, use that instead.
+CATALOG_TIMEOUT = (10, 60)
+
 # How long dlt's record of each load is kept, for looking things up.
 LOAD_RECORDS_DAYS = 30
 
@@ -270,6 +276,32 @@ def _reread_since(env: Mapping[str, str]) -> datetime | None:
     return parsed
 
 
+def _time_out_catalog_requests() -> None:
+    """A transport adapter of requests on every session that pyiceberg's REST catalogue
+    makes, the one for its first request included. On the class, because dlt and
+    retention each make a catalogue of their own."""
+    from pyiceberg.catalog.rest import RestCatalog
+    from requests.adapters import HTTPAdapter
+
+    create = RestCatalog._create_session
+    if getattr(create, "times_out", False):
+        return
+
+    class Adapter(HTTPAdapter):
+        def send(self, request, **kwargs):
+            kwargs["timeout"] = kwargs.get("timeout") or CATALOG_TIMEOUT
+            return super().send(request, **kwargs)
+
+    def create_session(catalog):
+        session = create(catalog)
+        for scheme in ("http://", "https://"):
+            session.mount(scheme, Adapter())
+        return session
+
+    create_session.times_out = True
+    RestCatalog._create_session = create_session
+
+
 def iceberg_catalog_properties(env: Mapping[str, str]) -> dict[str, str]:
     """Flat dotted-key pyiceberg REST catalog properties -- the same shape
     `pyiceberg.catalog.load_catalog(warehouse, **properties)` expects
@@ -296,6 +328,8 @@ def iceberg_catalog_properties(env: Mapping[str, str]) -> dict[str, str]:
     s3_region = env.get("S3_REGION", DEFAULT_S3_REGION)
     warehouse = _require_env(env, "LAKEKEEPER_WAREHOUSE")
     catalog_uri = _require_env(env, "LAKEKEEPER_URI").rstrip("/") + "/catalog"
+    # Here, because whoever makes a catalogue asks for these first.
+    _time_out_catalog_requests()
     return {
         "uri": catalog_uri,
         "type": "rest",

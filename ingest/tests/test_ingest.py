@@ -9,6 +9,7 @@ from decimal import Decimal
 
 import local_stack
 import pytest
+import requests
 from dlt.sources.sql_database.helpers import engine_from_credentials
 from hostile import hostile_jdls
 from pyiceberg.expressions import EqualTo
@@ -240,6 +241,31 @@ def test_a_night_in_which_dlt_merges_by_itself_fails(landing, lake, monkeypatch)
     add_job(landing, 1)
     with pytest.raises(RuntimeError, match="without lake.replace_rows"):
         nightly(landing, lake)
+
+
+def test_a_commit_that_lands_and_times_out_is_not_made_twice(landing, lake, monkeypatch):
+    """What the request timeouts can bring: the catalogue commits, the answer comes too late,
+    and the load is tried again."""
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    commit, lost = SqlCatalog.commit_table, []
+
+    def commit_table(self, table, requirements, updates):
+        done = commit(self, table, requirements, updates)
+        if any(update.action == "add-snapshot" for update in updates) and len(lost) < 3:
+            lost.append(table.name())
+            raise requests.exceptions.ReadTimeout("the answer came too late")
+        return done
+
+    add_job(landing, 1)
+    nightly(landing, lake)
+    monkeypatch.setattr(SqlCatalog, "commit_table", commit_table)
+    add_job(landing, 2)
+    landing.execute("UPDATE job_info SET status = 'KILLED' WHERE job_id = 1")
+    nightly(landing, lake)
+    assert lost
+    for table in ("job_info", "trace", "mon_jdls_parsed"):
+        assert sorted(row["job_id"] for row in lake.rows(table)) == [1, 2], table
 
 
 def test_no_single_row_stops_the_nightly_or_gets_lost(landing, lake):
