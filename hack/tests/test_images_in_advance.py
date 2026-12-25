@@ -57,6 +57,16 @@ class ImagesInAdvance(unittest.TestCase):
                 hook = notes.get("argocd.argoproj.io/hook") or notes.get("helm.sh/hook", "").replace("post-", "PostSync-")
                 self.assertNotIn("PostSync", hook, other["metadata"]["name"])
 
+    def test_first_to_go_on_a_full_disk(self):
+        # The kubelet ranks by "uses more than it asked for" before priority (pkg/kubelet/eviction/helpers.go): a pod that
+        # writes nothing goes after every pod with a log, whatever its priority
+        for tier in ("storage", "orchestration"):
+            (daemonset,) = holder("prod", tier)
+            (container,) = pod(daemonset)["containers"]
+            self.assertIn("echo ", " ".join(container["command"]))
+            self.assertNotIn("ephemeral-storage", container["resources"]["requests"])
+            self.assertEqual(pod(daemonset)["priorityClassName"], "images-in-advance")
+
     def test_not_on_kind(self):
         for env in ("kind", "kind-no-s3"):
             for tier in ("storage", "orchestration"):

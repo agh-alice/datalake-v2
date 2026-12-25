@@ -470,5 +470,5 @@ imagesInAdvance:
   # The platform's (addons/cluster-manifests/priorityclass-shared.yaml there): below everything else. Without it Kubernetes
   # creates no pod of the DaemonSet, and nothing else suffers.
   priorityClassName: images-in-advance
-  # A process that sleeps, 0.3 MB: it holds the mounts.
-  pause: "registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+  # On every node already (the platform's mesh-route).
+  busybox: "busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5"

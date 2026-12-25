@@ -27,7 +27,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: images-in-advance}
     spec:
-      # Below everything else: on a full disk it is the first to go, and then its images may be cleaned up.
+      # Below everything else: on a full disk it is the first to go, and then the kubelet removes its images.
       priorityClassName: {{ .Values.imagesInAdvance.priorityClassName }}
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -40,8 +40,12 @@ spec:
       {{- end }}
       securityContext: {runAsNonRoot: true, runAsUser: 65535, seccompProfile: {type: RuntimeDefault}}
       containers:
-        - name: pause
-          image: {{ .Values.imagesInAdvance.pause }}
+        - name: hold
+          image: {{ .Values.imagesInAdvance.busybox }}
+          # THE LINE IT WRITES IS NEEDED. On a full disk the kubelet first evicts pods that use more than they asked for, and
+          # only among those the ones of lowest priority. One that writes nothing would be the last to go, after every
+          # database that has a log (tried, 2026-12-25).
+          command: [sh, -c, "echo 'This pod only holds images on the node.'; exec tail -f /dev/null"]
           resources:
             requests: {cpu: 1m, memory: 4Mi}
             limits: {memory: 16Mi}
