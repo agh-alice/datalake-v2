@@ -4,17 +4,21 @@ earlier moment. Run through `hack/lake-restore.sh`; docs/runbooks/lake-versionin
 
   look                     what was deleted or written over, by hour and directory, in the order of time
   look <since>             what `files <since>` would bring back. Changes nothing
-  files <since>            undo every deletion and overwriting since then, in the whole lake
+  files <since>            undo what was done to files since then, in the whole lake
+  files <since> --written-over   the same, and put the OLDEST content back where a file was written over
   table <ns.table> <time>  the table as it was then: its files as above, and the catalog points to its metadata file
                            of that time. The other tables stay as they are
 
 Times are UTC, 2027-01-03T11:00. The bucket has to be versioned, and what is to come back younger than the days the rule
 `old-versions` keeps.
 
-Why this is enough: a file of the lake is written once and never changed, so the version FIRST written under a name is the
-right one, whatever was done to it since. It is found by the order in which S3 lists the versions, not by its time: on
-this S3 a version's own time can be moved (docs/runbooks/lake-versioning.md). The time of a deletion or of a later version
-decides only what was touched since.
+A file of the lake is written once and never changed, so a name has one right content. This program takes it for certain in
+two cases only: all versions of the name have the same content, or one of them carries the mark of an earlier repair.
+Otherwise something was written over. Then the oldest version is the right one, UNLESS the right one has run out already or
+somebody has repaired the file by other means. A program cannot know that: the file is left alone and named, and the end is
+a FAIL. A person who does know says `--written-over`; the repair then has the mark.
+
+Versions are taken in the order in which S3 lists them, never by their times, which can move on this S3.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ import lake_warehouse
 from s3_keys import Failure
 
 THREADS = 16
+MARK = "restored-from"  # x-amz-meta-restored-from: the version a repair was copied from
 
 
 def moment(text: str) -> dt.datetime:
@@ -40,32 +45,33 @@ def moment(text: str) -> dt.datetime:
     return dt.datetime.fromisoformat(text.rstrip("Z")).replace(tzinfo=dt.timezone.utc)
 
 
-def touched(s3, bucket: str, prefix: str) -> list[dict]:
-    """Every name of which a reader does not get the first version's content now: {key, first, size, when: since when,
-    over: written over or only deleted, markers: the marks of deletion that hide the right content}."""
-    names: dict[str, dict] = {}
+def touched(s3, bucket: str, prefix: str, since: dt.datetime | None = None) -> list[dict]:
+    """Every name (last touched since then) of which a reader does not get the right content for certain: {key, when: last
+    touched, right: the version that has it, None when that is not certain, versions, markers: its marks of deletion}."""
+    names: dict[str, tuple[list, list]] = collections.defaultdict(lambda: ([], []))
     for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket, Prefix=prefix):
-        # S3 lists a name's versions newest first, so the last one of a name is the one first written.
-        for version in page.get("Versions", []):
-            name = names.setdefault(version["Key"], {"versions": [], "markers": []})
-            name["versions"].append(version)
+        for version in page.get("Versions", []):  # of each name the newest first
+            names[version["Key"]][0].append(version)
         for marker in page.get("DeleteMarkers", []):
-            names.setdefault(marker["Key"], {"versions": [], "markers": []})["markers"].append(marker)
-    found = []
-    for key, name in sorted(names.items()):
-        if not name["versions"]:
-            continue  # its versions have run out: nothing to bring back
-        *later, first = name["versions"]
-        damage = []  # what happened since the name was last right, newest first
-        for event in sorted([*later, *name["markers"]], key=lambda e: (e["IsLatest"], e["LastModified"]), reverse=True):
-            # A copy of the first version, put on top by an earlier repair, is as good as the first.
-            if (event.get("ETag"), event.get("Size")) == (first["ETag"], first["Size"]):
-                break
-            damage.append(event)
-        if damage:
-            found.append({"key": key, "first": first["VersionId"], "size": first["Size"], "over": any("ETag" in e for e in damage),
-                          "markers": [e["VersionId"] for e in damage if "ETag" not in e], "when": min(e["LastModified"] for e in damage)})
-    return found
+            names[marker["Key"]][1].append(marker)
+
+    def judged(key: str) -> dict | None:
+        versions, markers = names[key]
+        if not versions or versions[-1]["IsLatest"]:
+            return None  # all have run out; or a reader gets the only version there is
+        when = next(one["LastModified"] for one in (*versions, *markers) if one["IsLatest"])
+        if since and when < since:
+            return None
+        if len({(v["ETag"], v["Size"]) for v in versions}) == 1:
+            right = versions[0]
+        else:
+            right = next((v for v in versions if MARK in s3.head_object(Bucket=bucket, Key=key, VersionId=v["VersionId"])["Metadata"]), None)
+        if right and right["IsLatest"]:
+            return None
+        return {"key": key, "when": when, "right": right, "versions": versions, "markers": markers}
+
+    with concurrent.futures.ThreadPoolExecutor(THREADS) as pool:
+        return [one for one in pool.map(judged, sorted(names)) if one]
 
 
 def directory(key: str) -> str:
@@ -75,7 +81,8 @@ def directory(key: str) -> str:
 def look(s3, bucket: str, prefix: str) -> None:
     hours = collections.defaultdict(list)
     for one in touched(s3, bucket, prefix):
-        hours[(f"{one['when']:%Y-%m-%dT%H}", directory(one["key"]), "written over" if one["over"] else "deleted")].append(one["when"])
+        what = "deleted" if one["right"] is one["versions"][0] else "written over"
+        hours[(f"{one['when']:%Y-%m-%dT%H}", directory(one["key"]), what)].append(one["when"])
     if not hours:
         print("nothing was deleted or written over, as far back as versions are kept")
     # By hour, but from which minute to which: the next question is for a time just before the damage.
@@ -83,42 +90,54 @@ def look(s3, bucket: str, prefix: str) -> None:
         print(f"  {min(when):%Y-%m-%dT%H:%M} to {max(when):%H:%M}  {len(when):6d} {what:12s}  {where}")
 
 
-def bring_back(s3, bucket: str, prefix: str, since: dt.datetime, really: bool = True) -> int:
-    chosen = [one for one in touched(s3, bucket, prefix) if one["when"] >= since]
+def bring_back(s3, bucket: str, prefix: str, since: dt.datetime, really: bool = True, written_over: bool = False) -> None:
+    found = touched(s3, bucket, prefix, since)
+    left = [] if written_over else [one for one in found if not one["right"]]
+    chosen = [one for one in found if one["right"] or written_over]
 
     def one_file(one: dict) -> None:
-        if one["over"]:  # the first version goes on top again, by a copy inside S3
-            s3.copy_object(Bucket=bucket, Key=one["key"], CopySource={"Bucket": bucket, "Key": one["key"], "VersionId": one["first"]})
-        else:  # only deleted: taking the marks of the deletion away is enough, nothing is copied
+        right = one["right"] or one["versions"][-1]
+        if right is one["versions"][0]:  # only deleted: without the marks of deletion the newest version is there again
             for marker in one["markers"]:
-                s3.delete_object(Bucket=bucket, Key=one["key"], VersionId=marker)
+                s3.delete_object(Bucket=bucket, Key=one["key"], VersionId=marker["VersionId"])
+        else:
+            s3.copy_object(Bucket=bucket, Key=one["key"], MetadataDirective="REPLACE", Metadata={MARK: right["VersionId"]},
+                           CopySource={"Bucket": bucket, "Key": one["key"], "VersionId": right["VersionId"]})
 
     if really:
         with concurrent.futures.ThreadPoolExecutor(THREADS) as pool:
             list(pool.map(one_file, chosen))  # the first failure is raised: with a gap this must not look done
-    counts = collections.Counter(directory(one["key"]) for one in chosen)
-    for where, count in sorted(counts.items()):
+    for where, count in sorted(collections.Counter(directory(one["key"]) for one in chosen).items()):
         print(f"  {count:6d} files  {where}")
-    size = sum(one["size"] for one in chosen)
-    print(f"{'brought back' if really else 'would be brought back'}: {len(chosen)} files, {size / 1e9:.3f} GB, "
-          f"{sum(one['over'] for one in chosen)} of them had been written over")
-    return len(chosen)
+    print(f"{'brought back' if really else 'would be brought back'}: {len(chosen)} files")
+    if left:
+        for one in left[:20]:
+            print(f"  LEFT ALONE  {one['key']}  written over {one['when']:%Y-%m-%dT%H:%M}, the oldest version is of {one['versions'][-1]['LastModified']:%Y-%m-%dT%H:%M}")
+        raise Failure(f"{len(left)} files were written over{', the first 20 above,' if len(left) > 20 else ''} and which content is right is not certain: "
+                      "left alone. Read \"Files that were written over\" in docs/runbooks/lake-versioning.md")
 
 
-def metadata_at(s3, bucket: str, place: str, at: dt.datetime) -> str:
-    """The table's metadata file that was the current one at that time. Each says itself when it was written; a table
-    that was made anew in the same directory has files of both there, and the time tells them apart."""
+def metadata_at(s3, bucket: str, place: str, at: dt.datetime, uuid: str | None) -> str:
+    """The table's metadata file that was the current one at that time; each says itself when it was written and of which
+    table it is. A table that was made anew in the same directory has files of both there."""
     keys = [o["Key"] for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=f"{place}/metadata/")
             for o in page.get("Contents", []) if o["Key"].endswith(".metadata.json")]
 
-    def written(key: str) -> tuple[int, str]:
+    def written(key: str) -> tuple[int, str, str]:
         raw = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
-        return json.loads(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)["last-updated-ms"], key
+        try:
+            content = json.loads(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
+        except ValueError:
+            print(f"  left out, it cannot be read: {key}")
+            return sys.maxsize, key, ""
+        return content["last-updated-ms"], key, content["table-uuid"]
 
     with concurrent.futures.ThreadPoolExecutor(THREADS) as pool:
-        before = [one for one in pool.map(written, keys) if one[0] <= at.timestamp() * 1000]
+        before = [one for one in pool.map(written, keys) if one[0] <= at.timestamp() * 1000 and uuid in (None, one[2])]
     if not before:
-        raise Failure(f"no metadata file of {at:%Y-%m-%dT%H:%M} or earlier under {place}: the table is younger, or the files have run out")
+        raise Failure(f"no metadata file of this table of {at:%Y-%m-%dT%H:%M} or earlier under {place}: it is younger, or the files have run out")
+    if len({one[2] for one in before}) > 1:
+        raise Failure(f"under {place} are metadata files of more than one table, and the catalog does not say which one is meant")
     return f"s3://{bucket}/{max(before)[1]}"
 
 
@@ -130,15 +149,15 @@ def restore_table(s3, warehouse: lake_warehouse.Warehouse, name: str, at: dt.dat
     tables = f"{namespaces}/{namespace}"
     status, loaded = warehouse.http("GET", f"{tables}/tables/{table}")
     if status == 200:
-        place, now = loaded["metadata"]["location"], loaded["metadata-location"]
+        place, now, uuid = loaded["metadata"]["location"], loaded["metadata-location"], loaded["metadata"]["table-uuid"]
     else:  # purged, or its metadata file itself is gone. The ingest's tables are where dlt puts them
-        place, now = f"{warehouse.s.location}/{namespace}/{table}", ""
+        place, now, uuid = f"{warehouse.s.location}/{namespace}/{table}", "", None
         print(f"the catalog cannot show {name} ({status}): taken to be at {place}")
     if not place.startswith(warehouse.s.location + "/"):
         raise Failure(f"{name} is at {place}, outside {warehouse.s.location}")
     place = place.removeprefix(f"s3://{bucket}/").rstrip("/")
-    bring_back(s3, bucket, place + "/", at)
-    wanted = metadata_at(s3, bucket, place, at)
+    bring_back(s3, bucket, place + "/", at)  # stops here when a file is left alone: the table might need it
+    wanted = metadata_at(s3, bucket, place, at, uuid)
     if wanted == now:
         print(f"the catalog has {name} at its metadata file of that time already: nothing to change there")
         return
@@ -159,9 +178,11 @@ It brings back what `landing` still has, the last 14 days. Older rows do not com
 
 
 def main(argv: list[str], env) -> int:
+    written_over = argv[0:1] == ["files"] and argv[-1] == "--written-over"
+    argv = argv[:-1] if written_over else argv
     wanted = {"look": (1, 2), "files": (2,), "table": (3,)}
     if not argv or len(argv) not in wanted.get(argv[0], ()):
-        print("usage: lake_restore.py {look [<since>] | files <since> | table <ns.table> <time>}", file=sys.stderr)
+        print("usage: lake_restore.py {look [<since>] | files <since> [--written-over] | table <ns.table> <time>}", file=sys.stderr)
         return 2
     try:
         settings = lake_warehouse.Settings.from_env(env)
@@ -183,7 +204,7 @@ def main(argv: list[str], env) -> int:
         if argv[0] == "table":
             restore_table(s3, lake_warehouse.Warehouse(settings, print), argv[1], at)
         elif at:
-            bring_back(s3, settings.bucket, prefix, at, really=argv[0] == "files")
+            bring_back(s3, settings.bucket, prefix, at, really=argv[0] == "files", written_over=written_over)
         else:
             look(s3, settings.bucket, prefix)
 

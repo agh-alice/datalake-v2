@@ -3,7 +3,7 @@
 # a merge, an image build or a deployment.
 #
 #   hack/try-ingest.sh run-nightly              any command of alice-ingest, with its options
-#   hack/try-ingest.sh -e RETENTION_DAYS=1 run-retention
+#   hack/try-ingest.sh -e INGEST_REREAD_SINCE=2027-01-02 run-nightly
 #   hack/try-ingest.sh --detach run-nightly     for hours: it goes on when this terminal is gone
 #   hack/try-ingest.sh status                   the detached runs, each with the end of its log
 #   hack/try-ingest.sh follow <name>            look on until it ends; may be stopped and started again
@@ -20,8 +20,9 @@
 # Do not run it beside the scheduled nightly (02:00 UTC): both take the same lock,
 # and the second one stops.
 #
-# To start over with an empty lake: hack/reset-pipeline.sh --yes --force-context. The
-# next nightly then loads everything that is still in landing.
+# Which lake: the one THIS CHECKOUT names. Not so for apply-views, check-freshness and
+# run-trino-maintenance: they only talk to the running Trino, which serves the lake that was
+# deployed. So they stop here when that is another one.
 #
 # Uses the current kubectl context. The pod and its ConfigMap are deleted at the end, also when this script is
 # stopped; with --detach they stay until `remove`, so that the log can be read.
@@ -83,6 +84,10 @@ unseen="$(yq -r .ingest.allowUnseenFields envs/prod/orchestration/values.yaml)"
 [ "$unseen" = true ] || unseen=""
 memory="$(yq -r .ingest.resources.nightly.limits.memory envs/prod/orchestration/values.yaml)"
 disk="$(yq -r '.ingest.resources.nightly.limits["ephemeral-storage"]' envs/prod/orchestration/values.yaml)"
+lake="s3://$(yq -r .ingest.settings.S3_BUCKET envs/prod/orchestration/values.yaml)"
+# Where the nightly runs, too: Trino's node and the control plane have less free disk (values.yaml). Kind has no pools.
+selector="{pool: $(yq -r .ingest.nodeSelector.pool envs/prod/orchestration/values.yaml)}"
+case "$(kubectl config current-context)" in kind-*) selector="{}" ;; esac
 settings=""
 for key in $(yq -r '.ingest.settings | keys | .[]' envs/prod/orchestration/values.yaml); do
   settings+="        - {name: $key, value: \"$(yq -r ".ingest.settings.$key" envs/prod/orchestration/values.yaml)\"}"$'\n'
@@ -93,6 +98,21 @@ done
 name="try-ingest-$(date +%H%M%S)"
 run='import sys, alice_ingest.pipeline as p; sys.exit(p.main(sys.argv[1:]))'
 quote() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
+
+echo "context $(kubectl config current-context), image ${image##*@}, source $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- ingest/src || echo ' with changes')"
+case "$1" in
+  apply-views | check-freshness | run-trino-maintenance)
+    # Trino itself is asked, through the address the ingest uses. Its ConfigMap may already name the next lake.
+    served="$(kubectl -n datalake-compute exec deploy/trino-coordinator -- trino --server "$(yq -r .ingest.settings.TRINO_URI envs/prod/orchestration/values.yaml)" \
+      --output-format=TSV --execute 'SHOW CREATE TABLE lake.alice.job_info' 2>/dev/null | grep -o "s3://[^']*/alice/job_info" | head -1)" || true
+    served="${served%/alice/job_info}"
+    [ "$served" = "$lake" ] || {
+      echo "FAIL: $1 works through the running Trino, which serves ${served:-no table lake.alice.job_info that says where it is}. This checkout names $lake. Nothing was done." >&2
+      exit 1
+    }
+    echo "through Trino, which serves $served" ;;
+  *) echo "into $lake, warehouse $(yq -r .ingest.settings.LAKEKEEPER_WAREHOUSE envs/prod/orchestration/values.yaml)" ;;
+esac
 
 cleanup() { remove "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -113,6 +133,7 @@ metadata:
   labels: {app: $name, app.kubernetes.io/name: try-ingest, datalake.agh.edu.pl/lake-client: "true"}
 spec:
   restartPolicy: Never
+  nodeSelector: $selector
   automountServiceAccountToken: false
   terminationGracePeriodSeconds: 5
   containers:
@@ -134,8 +155,6 @@ $extra
 YAML
 }
 
-echo "context $(kubectl config current-context), image ${image##*@}, source $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- ingest/src || echo ' with changes')"
-echo "into s3://$(yq -r .ingest.settings.S3_BUCKET envs/prod/orchestration/values.yaml), warehouse $(yq -r .ingest.settings.LAKEKEEPER_WAREHOUSE envs/prod/orchestration/values.yaml)"
 pod "$(quote python -c "$run" "$@")"
 if [ -n "$detach" ]; then
   trap - EXIT INT TERM
