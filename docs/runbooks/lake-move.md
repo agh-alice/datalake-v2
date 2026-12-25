@@ -204,4 +204,5 @@ collector that went on adding and changing jobs all the time.
 **Not rehearsed:** 4.4 million jobs, so the 1.8 hours stay an estimate. Trino was 476: production's 484 does not run on that
 machine's processor. That 484 reads, writes and maintains tables in such a bucket was shown apart from this, the same day.
 Argo CD was not part of it: the merge was a `kubectl apply` of the rendered charts. The ingest's new image with narrower
-partitions did not exist yet. `tools/nightly.sh` was not run: it looks at the real cluster.
+partitions did not exist yet. `tools/nightly.sh` was not run: it looks at the real cluster. Added afterwards and not rehearsed:
+`hack/lake-warehouse.sh tables` (tried on the metadata files of the real tables), and beginning again in another place.
