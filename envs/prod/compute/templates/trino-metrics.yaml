@@ -1,0 +1,73 @@
+{{- /* Trino's own numbers, eight of its some thousand: queries running and waiting, failures that were not the user's
+fault, the memory pool, queries killed for lack of memory. The names are those of Trino 484's source
+(/metrics?name[]=... leaves out a name it does not have, without an error).
+
+`/metrics` is on port 8080, which also takes queries, and Trino has no password: a plain "Prometheus may connect"
+would let it run queries. So Cilium's HTTP rule lets Prometheus's pods send `GET /metrics` and nothing else. It says
+nothing about other clients: their plain allow is in network-policies.yaml, and only Prometheus's connections go
+through the proxy. NEVER admit Prometheus in that NetworkPolicy: a plain allow of the same port wins over the rule.
+hack/tests/test_network_policies.py fails on that.
+
+The chart has a ServiceMonitor of its own (serviceMonitor.enabled). It cannot carry the name filter without writing
+the endpoint out, and it brings test objects without a namespace, which hack/check-seam.sh refuses. */}}
+{{- if and .Values.trinoMetrics.enabled .Values.networkPolicies.enabled }}
+---
+# Never without the NetworkPolicy `trino`: alone, this rule would shut out everybody but Prometheus.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: trino-metrics
+  namespace: datalake-compute
+spec:
+  endpointSelector:
+    matchLabels: {app.kubernetes.io/name: trino}
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: prometheus
+      toPorts:
+        - ports: [{port: "8080", protocol: TCP}]
+          rules:
+            http:
+              # regular expressions that have to match the whole value; the path includes the query string
+              - method: GET
+                path: '/metrics(\?.*)?'
+---
+# Not a secret: reading /metrics wants a user name, and this Trino asks for no password and takes none.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: trino-metrics-user
+  namespace: datalake-compute
+stringData:
+  username: prometheus
+  password: ""
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: trino
+  namespace: datalake-compute
+  labels:
+    release: monitoring
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: trino, app.kubernetes.io/component: coordinator}
+  endpoints:
+    - port: http
+      path: /metrics
+      basicAuth:
+        username: {name: trino-metrics-user, key: username}
+        password: {name: trino-metrics-user, key: password}
+      params:
+        "name[]":
+          - trino_execution_name_QueryManager_RunningQueries
+          - trino_execution_name_QueryManager_QueuedQueries
+          - trino_execution_name_QueryManager_InternalFailures
+          - trino_execution_name_QueryManager_ExternalFailures
+          - trino_execution_name_QueryManager_InsufficientResourcesFailures
+          - trino_memory_type_ClusterMemoryPool_name_general_FreeDistributedBytes
+          - trino_memory_type_ClusterMemoryPool_name_general_TotalDistributedBytes
+          - trino_memory_name_ClusterMemoryManager_QueriesKilledDueToOutOfMemory
+{{- end }}

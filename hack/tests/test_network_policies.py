@@ -12,6 +12,7 @@ policies), 2026-12-22, including re-cloning a destroyed replica.
 
 from __future__ import annotations
 
+import re
 import unittest
 
 import _render as r
@@ -158,8 +159,49 @@ class NetworkPolicies(unittest.TestCase):
             (O, self.collector, S, self.lakekeeper, 8181, "the collector has no business in the lake"),
             (O, self.collector, C, self.trino, 8080, "the collector has no business in Trino"),
             ("monitoring", PROMETHEUS, S, self.landing, 5432, "metrics only"),
+            # a plain allow here would win over the HTTP rule (below) and open every query
+            ("monitoring", PROMETHEUS, C, self.trino, 8080, "Trino's metrics only, by the CiliumNetworkPolicy"),
         ):
             self.assertFalse(self.can(src_ns, src, dst_ns, dst, port), why)
+
+    def test_prometheus_may_ask_trino_for_its_numbers_and_nothing_else(self):
+        """The CiliumNetworkPolicy, which the evaluator above does not model."""
+        seen = 0
+        for env in r.ENVIRONMENTS:
+            docs = r.render_env(env, "compute")
+            rules = r.of_kind(docs, "CiliumNetworkPolicy")
+            self.assertEqual(len(rules), len(r.of_kind(docs, "ServiceMonitor")), f"{env}: one without the other scrapes nothing")
+            if not rules:
+                continue
+            seen += 1
+            # alone it would deny every other client
+            self.assertIn("trino", [p["metadata"]["name"] for p in r.of_kind(docs, "NetworkPolicy")], env)
+            (spec,) = [p["spec"] for p in rules]
+            self.assertTrue(matches(spec["endpointSelector"], self.trino))
+            (ingress,) = spec["ingress"]
+            self.assertEqual(ingress["fromEndpoints"], [{"matchLabels": {
+                "io.kubernetes.pod.namespace": "monitoring", **PROMETHEUS}}])
+            (to,) = ingress["toPorts"]
+            self.assertEqual(to["ports"], [{"port": "8080", "protocol": "TCP"}])
+            (http,) = to["rules"]["http"]
+            self.assertEqual(set(http), {"method", "path"})
+            self.assertEqual(http["method"], "GET")
+            path = re.compile(http["path"])
+            for ok in ("/metrics", "/metrics?name%5B%5D=a&name%5B%5D=b"):
+                self.assertTrue(path.fullmatch(ok), ok)
+            for closed in ("/v1/statement", "/metrics/../v1/statement", "/metrics/x", "/metricsx", "/v1/query",
+                           "/v1/jmx/mbean", "/v1/status", "/ui/", "/x?/metrics"):
+                self.assertFalse(path.fullmatch(closed), closed)
+            # the rule's proxy adds x-forwarded-proto: without this setting Trino answers 406
+            (config,) = [d for d in r.of_kind(docs, "ConfigMap") if d["metadata"]["name"] == "trino-coordinator"]
+            self.assertIn("http-server.process-forwarded=ignore", config["data"]["config.properties"].split())
+            (monitor,) = r.of_kind(docs, "ServiceMonitor")
+            self.assertEqual(monitor["metadata"]["labels"].get("release"), "monitoring")
+            (endpoint,) = monitor["spec"]["endpoints"]
+            secrets = {d["metadata"]["name"]: d for d in r.of_kind(docs, "Secret")}
+            for key, ref in endpoint["basicAuth"].items():
+                self.assertIn(ref["key"], secrets[ref["name"]]["stringData"], key)
+        self.assertGreaterEqual(seen, 1)
 
     def test_each_workload_gets_all_its_rules_at_once(self):
         """Rules of one workload spread over several policies would cut it off
