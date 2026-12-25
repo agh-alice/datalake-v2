@@ -24,18 +24,21 @@ from typing import Iterator, Sequence
 KEY = "job_id"
 
 # Job ids per partition, by lake table. After the weekly OPTIMIZE a partition is
-# one file, so this decides two numbers:
+# one file, so this decides three numbers:
 #
 #   - files: the bucket should stay below 50,000 objects (Cyfronet's guide). At
-#     450 million ids a year (one million jobs a day) these widths make 1,400
-#     files of about 20 to 60 MB; at five times generation 1's traffic, 4,800.
-#   - memory: replacing one row of a partition takes all of it, decoded. That is
-#     0.8 GB for today's JDLs, and 1.6 GB if every job had one (3.9 KB each). The
-#     other two tables are far narrower.
+#     450 million ids a year (one million jobs a day) these widths make 2,700
+#     files of about 6 to 60 MB; at five times generation 1's traffic, 9,600.
+#   - memory: replacing one row of a partition takes all of it, decoded. For
+#     50,000 new JDLs spread over 2 million ids of compacted partitions the
+#     process took 6.2 GiB at a width of 500,000 and 3.1 at 200,000 (measured
+#     2026-12-25, made-up JDLs). The other two tables are far narrower.
+#   - partitions for Trino's OPTIMIZE, which opens at most 100 per writer: a week
+#     of JDLs has 35, the busiest so far 78 (calculated). Narrower would not fit.
 #
 # It takes effect when a table is created. A table that exists can be given
 # another width at any time (docs/runbooks/ingestion-pipeline.md, section 8).
-PARTITION_WIDTH = {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 500_000}
+PARTITION_WIDTH = {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 200_000}
 
 
 def open_table(catalog, name: str):
