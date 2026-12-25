@@ -72,7 +72,8 @@ cern-jobs-collector:
   # tables of its own, job_status_changes and job_counts, two pods side by side: docs/runbooks/mlclient.md.
   collector:
     enabled: true  # since 2026-12-25, on trial
-    # 0.3.0-collector: the small image of the chart's version. Not `image` below, which does not contain the program, and is
+    # 0.3.0-collector: the new collector's small image. 0.4.0 changes nothing in this program, so it stays and its pods are
+    # not replaced. Not `image` below, which does not contain the program, and is
     # what MLClient and the fetcher run from: named here, a new one does not restart those two.
     image:
       repository: ghcr.io/agh-alice/cern-jobs-collector
@@ -95,11 +96,12 @@ cern-jobs-collector:
     renewalNote: >-
       Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in
       namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.
-  # Built from collector/ in this repository, by the workflow collector-image: MLClient's image plus our classes. The same
-  # source is in cern-jobs-collector now; its image takes over in a change of its own, which restarts both programs.
+  # What MLClient and the fetcher run from: 0.4.0 of cern-jobs-collector, MLClient's image plus our classes. Until 27 December
+  # 2026 it was datalake-v2-collector, built from collector/ here. It belongs to the version of the chart (Chart.yaml): the
+  # chart adds the columns that this fetcher writes. A new one restarts both programs.
   image:
-    repository: ghcr.io/agh-alice/datalake-v2-collector
-    digest: sha256:f98eed682b2457155892ad5bc1565eadaa16fce19106b117cc9a5aa07d4bcdda
+    repository: ghcr.io/agh-alice/cern-jobs-collector
+    digest: sha256:39da18ca3376f81ae295e188b129081618cbd858ef44bd78b889f4567ffb82e0
   # The landing cluster's own PostgreSQL image, so that client and server cannot drift. hack/tests/test_mlclient.py asserts
   # that it equals the storage chart's. Tag and digest change together.
   psql:
