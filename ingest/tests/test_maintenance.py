@@ -784,6 +784,24 @@ class TestFormatFreshnessSummary:
         assert line == "FRESHNESS table=job_info status=MISSING"
 
 
+def _rows_and_completeness_are_fine(now=NOW):
+    """What `check-freshness` asks besides the commits (test_completeness.py has the answers
+    of a real database)."""
+    from alice_ingest.completeness import TABLES, portions_query, questions, quiet_before
+    from alice_ingest.maintenance import newest_row_query
+
+    before = quiet_before({}, now)
+    job_info, trace, mon_jdls = questions(before, 0).values()
+    return {
+        newest_row_query("job_info", now): [[["2026-07-13 02:00:00.000000"]]],
+        newest_row_query("trace", now): [[[int((now - timedelta(hours=1)).timestamp() * 1000)]]],
+        **{portions_query(table, before): [[[0]]] for table in TABLES},
+        job_info: [[[5, 0, 0, None, None]]],
+        trace: [[[5, 0, None]]],
+        mon_jdls: [[[5, 0, None]]],
+    }
+
+
 class TestRunFreshnessCheck:
     def test_requires_trino_uri_env_var(self):
         with pytest.raises(SystemExit, match="TRINO_URI"):
@@ -792,14 +810,13 @@ class TestRunFreshnessCheck:
     def test_all_fresh_exits_zero(self, monkeypatch, capsys):
         import alice_ingest.maintenance as maintenance_module
 
-        client = ScriptedTrinoClient(
-            {
-                f'SELECT max(committed_at) FROM lake.alice."{t}$snapshots" WHERE operation <> \'replace\'': [
-                    [["2026-07-13 02:00:00.000 UTC"]]
-                ]
-                for t in CORE_FRESHNESS_TABLES
-            }
-        )
+        commits = {
+            f'SELECT max(committed_at) FROM lake.alice."{t}$snapshots" WHERE operation <> \'replace\'': [
+                [["2026-07-13 02:00:00.000 UTC"]]
+            ]
+            for t in CORE_FRESHNESS_TABLES
+        }
+        client = ScriptedTrinoClient({**_rows_and_completeness_are_fine(), **commits})
         monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
 
         exit_code = run_freshness_check({"TRINO_URI": "http://trino.trino.svc:8080"}, now=NOW)
@@ -821,7 +838,7 @@ class TestRunFreshnessCheck:
         responses['SELECT max(committed_at) FROM lake.alice."trace$snapshots" WHERE operation <> \'replace\''] = [
             [["2026-07-10 00:00:00.000 UTC"]]
         ]
-        client = ScriptedTrinoClient(responses)
+        client = ScriptedTrinoClient({**_rows_and_completeness_are_fine(), **responses})
         monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
 
         exit_code = run_freshness_check({"TRINO_URI": "http://trino.trino.svc:8080"}, now=NOW)
@@ -846,7 +863,7 @@ class TestRunFreshnessCheck:
                 "'errorName': 'TABLE_NOT_FOUND'}"
             )
         ]
-        client = ScriptedTrinoClient(responses)
+        client = ScriptedTrinoClient({**_rows_and_completeness_are_fine(), **responses})
         monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
 
         exit_code = run_freshness_check({"TRINO_URI": "http://trino.trino.svc:8080"}, now=NOW)
@@ -865,7 +882,7 @@ class TestRunFreshnessCheck:
             ]
             for t in CORE_FRESHNESS_TABLES
         }
-        client = ScriptedTrinoClient(responses)
+        client = ScriptedTrinoClient({**_rows_and_completeness_are_fine(), **responses})
         monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
 
         exit_code = run_freshness_check(
@@ -877,14 +894,13 @@ class TestRunFreshnessCheck:
     def test_default_now_comes_from_the_now_seam_when_not_injected(self, monkeypatch, capsys):
         import alice_ingest.maintenance as maintenance_module
 
-        client = ScriptedTrinoClient(
-            {
-                f'SELECT max(committed_at) FROM lake.alice."{t}$snapshots" WHERE operation <> \'replace\'': [
-                    [["2026-07-13 02:00:00.000 UTC"]]
-                ]
-                for t in CORE_FRESHNESS_TABLES
-            }
-        )
+        commits = {
+            f'SELECT max(committed_at) FROM lake.alice."{t}$snapshots" WHERE operation <> \'replace\'': [
+                [["2026-07-13 02:00:00.000 UTC"]]
+            ]
+            for t in CORE_FRESHNESS_TABLES
+        }
+        client = ScriptedTrinoClient({**_rows_and_completeness_are_fine(), **commits})
         monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
         monkeypatch.setattr(maintenance_module, "_now", lambda: NOW)
 

@@ -113,6 +113,9 @@ spec:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
+            # What has to be in the lake is what was quiet before this night began. Argo
+            # fills it in: the workflow's creation time, the same for every try.
+            - {name: NIGHT_BEGAN, value: '{{ "{{workflow.creationTimestamp}}" }}'}
           args: ["check-freshness"]
           resources:
             {{- toYaml .Values.ingest.resources.freshness | nindent 12 }}
