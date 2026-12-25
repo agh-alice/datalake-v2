@@ -7,7 +7,14 @@ global:
   lake:
     enabled: false
 
+# kind has no Cilium, so no HTTP rule for Prometheus, and without it nothing to scrape.
+trinoMetrics:
+  enabled: false
+
 trino:
+  # Trino 476 (below) is older than the setting's value `ignore`, and nothing stands in front of it here.
+  additionalConfigProperties: []
+
   # Image digest override (NOT a values.yaml bug -- a genuine, verified
   # hardware constraint). values.yaml pins Trino 480 (appVersion 480,
   # ubi10-micro runtime base, requires x86-64-v3/AVX2 -- see that file's

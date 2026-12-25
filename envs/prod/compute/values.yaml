@@ -94,6 +94,11 @@ trino:
   server:
     workers: 0
 
+  # For Prometheus's scrape (templates/trino-metrics.yaml): the HTTP rule's proxy, Envoy, adds `x-forwarded-proto`, and
+  # Trino answers 406 to any X-Forwarded header unless told otherwise. `ignore` drops such headers; it believes none.
+  additionalConfigProperties:
+    - http-server.process-forwarded=ignore
+
   # Plan 5 Task 3 Step 2: `cpu: x86-64-v3` deliberately, not `pool: avx2`.
   # The db-0/1/2 nodes also carry cpu=x86-64-v3 (live-verified 2026-08-06,
   # `kubectl get nodes --show-labels`), so this selector alone would also
@@ -256,6 +261,10 @@ trino:
     # scope).
     tpch: null
     tpcds: null
+
+# Trino's numbers for Prometheus (templates/trino-metrics.yaml). Needs Cilium, and networkPolicies.enabled.
+trinoMetrics:
+  enabled: true
 
 # Who may connect to this tier's pods (templates/network-policies.yaml).
 networkPolicies:
