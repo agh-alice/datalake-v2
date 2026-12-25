@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import datetime
+import io
+import json
 import sys
 import unittest
 
@@ -41,6 +44,64 @@ class Read(unittest.TestCase):
             bucket_sizes.read(S3({"lake": 5}, leave_out="x-rgw-bytes-used"))
         with self.assertRaises(ValueError):
             bucket_sizes.read(S3({}))
+
+
+class Vaults(unittest.TestCase):
+    """The locks: each bucket's default, the newest object under a folder, and the last copy of the lake."""
+
+    class S3(S3):
+        def __init__(self):
+            super().__init__({"vault-lake": 5, "plain": 5})
+            now = datetime.datetime.now(datetime.timezone.utc)
+            self.objects = {"db/base/old": (now - datetime.timedelta(days=2), now + datetime.timedelta(days=5)),
+                            "db/base/new": (now - datetime.timedelta(days=1), now + datetime.timedelta(days=6)),
+                            "bare/base/x": (now, None)}
+            self.status = {"time": "2026-12-25T09:00:00+00:00", "ok": False, "refused": "the lake lists nothing", "hidden": 0,
+                           "would_hide": 283, "objects": 283, "min_lock_days": 29.9, "last_ok": "2026-12-24T09:00:00+00:00"}
+
+        def get_object_lock_configuration(self, Bucket):
+            if Bucket == "plain":
+                raise RuntimeError("ObjectLockConfigurationNotFoundError")
+            return {"ObjectLockConfiguration": {"Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": 30}}}}
+
+        def get_paginator(self, name):
+            objects = self.objects
+
+            class Pages:
+                def paginate(self, Bucket, Prefix):
+                    yield {"Contents": [{"Key": k, "LastModified": m} for k, (m, _) in objects.items() if k.startswith(Prefix)]}
+
+            return Pages()
+
+        def head_object(self, Bucket, Key):
+            until = self.objects[Key][1]
+            return {"ObjectLockRetainUntilDate": until} if until else {}
+
+        def get_object(self, Bucket, Key):
+            return {"Body": io.BytesIO(json.dumps(self.status).encode())}
+
+    def test_the_default_and_the_newest_object(self):
+        text = bucket_sizes.read(self.S3(), newest=("vault-lake/db/base/", "vault-lake/bare/base/", "vault-lake/nothing/"))
+        self.assertIn('s3_bucket_default_lock_days{bucket="vault-lake",mode="COMPLIANCE"} 30\n', text)
+        self.assertNotIn('s3_bucket_default_lock_days{bucket="plain"', text)
+        self.assertRegex(text, r'prefix="db/base/"\} (5\.99|6\.00)\n')  # the newer of the two
+        self.assertIn('prefix="bare/base/"} 0.00\n', text)
+        self.assertNotIn('prefix="nothing/"', text)
+
+    def test_the_last_copy_of_the_lake(self):
+        text = bucket_sizes.read(self.S3(), lake_vault="vault-lake")
+        for line in ("s3_lake_copy_refused 1", "s3_lake_copy_would_hide_files 283", "s3_lake_copy_min_lock_days 29.90",
+                     "s3_lake_copy_time_seconds 1798189200", "s3_lake_copy_last_ok_timestamp_seconds 1798102800"):
+            self.assertIn(line + "\n", text)
+
+    def test_a_vault_without_a_run_has_no_numbers_and_still_has_sizes(self):
+        class NoStatus(self.S3):
+            def get_object(self, Bucket, Key):
+                raise RuntimeError("NoSuchKey")
+
+        text = bucket_sizes.read(NoStatus(), lake_vault="vault-lake")
+        self.assertNotIn("s3_lake_copy", text)
+        self.assertIn('s3_bucket_bytes{bucket="vault-lake"} 5\n', text)
 
 
 if __name__ == "__main__":

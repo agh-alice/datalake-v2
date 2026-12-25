@@ -95,7 +95,7 @@ spec:
       {{- end }}
       # E4 (XID wraparound) protection is monitoring, not tuning: the LandingDBXidAgeHigh
       # alert (Task 6 / design D11) + CNPG's exported cnpg_pg_database_xid_age metric.
-  {{- include "datalake.backup.plugins" (dict "name" .Values.landingDb.name "backup" .Values.backups.landing "enabled" .Values.backups.enabled) }}
+  {{- include "datalake.backup.plugins" (dict "name" .Values.landingDb.name "backup" .Values.backups.landing "enabled" .Values.backups.enabled "bucket" .Values.backups.bucket) }}
   bootstrap:
     {{- if and .Values.backups.enabled .Values.backups.landing.restoreFrom }}
     recovery:

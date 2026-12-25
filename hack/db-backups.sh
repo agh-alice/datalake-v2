@@ -296,7 +296,8 @@ start() {
   is_stopped "$store" || fail "$cluster is not stopped: it uses $store. To see what it does: hack/db-backups.sh status"
   until="$(note "$cluster" good-until)" reason="$(note "$cluster" why)"
   # Before anything is changed: does S3 really take files, with the key of the backups?
-  ( bucket_pod try ) || fail "S3 does not take files yet. The stop stays, and the database goes on"
+  ( bucket_pod try "" "" "$(python3 hack/backup_bucket.py database "$database")" ) ||
+    fail "S3 does not take files yet. The stop stays, and the database goes on"
   new="$(python3 hack/next_directory.py "$database" "$used" "${until:-unknown}" "${reason:-S3 refused writes}" "$directory")"
   cat <<TEXT
 $VALUES now closes $used and gives $database the directory $new. Next:
@@ -308,8 +309,14 @@ TEXT
 # -- pods that look into the bucket -------------------------------------------
 
 endpoint="" region="" bucket=""
-bucket_pod() { # bucket_pod {try|chain|old-wal} [<directory> [<WAL file it has to reach>]]
-  endpoint="$(setting endpoint 'a-z0-9:/.-')" region="$(setting region 'a-z0-9-')" bucket="$(setting bucket 'a-z0-9.-')"
+# Each database has its bucket (backups.<database>.bucket, or backups.bucket), and a closed directory the one it was
+# written to (hack/backup_bucket.py).
+bucket_pod() { # bucket_pod {try|chain|old-wal} [<directory> [<WAL file it has to reach> [<bucket>]]]
+  endpoint="$(setting endpoint 'a-z0-9:/.-')" region="$(setting region 'a-z0-9-')"
+  if [ -n "${4:-}" ]; then bucket="$4"
+  elif [ -n "${2:-}" ]; then bucket="$(python3 hack/backup_bucket.py directory "$2")"
+  else bucket="$(setting bucket 'a-z0-9.-')"; fi
+  [[ "$bucket" =~ ^[a-z0-9.-]+$ ]] || fail "no bucket for ${2:-the backups}"
   # shellcheck disable=SC2034 # read by hack/lib/s3-pod.sh
   S3_POD_TITLE=db-backups S3_POD_KEY=db-backup-s3
   pod_command="$1" pod_directory="${2:-}" pod_reaches="${3:-}"
@@ -416,8 +423,18 @@ verify() {
 }
 
 case "$command" in
-  try) bucket_pod try ;;
-  chain) bucket_pod chain "$directory" ;;
+  try) for one in $(python3 hack/backup_bucket.py all); do ( bucket_pod try "" "" "$one" ); done ;;
+  chain)
+    if [ -n "$directory" ]; then bucket_pod chain "$directory"
+    else
+      ( bucket_pod chain ) # everything in backups.bucket
+      for database in landing catalog; do # and what a database writes to a bucket of its own
+        used="$(yq -r ".backups.$database.directory" "$VALUES")"
+        if [ -n "$used" ] && [ "$(python3 hack/backup_bucket.py directory "$used")" != "$(setting bucket 'a-z0-9.-')" ]; then
+          ( bucket_pod chain "$used" )
+        fi
+      done
+    fi ;;
   status) status ;;
   stop) stop ;;
   start) start ;;

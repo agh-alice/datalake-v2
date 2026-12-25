@@ -101,6 +101,31 @@ def closed_directories(text: Text, database: str) -> list[str]:
     return re.findall(r"^\s+- \{?\s*directory: ([a-z0-9-]+)", "\n".join(text.lines[first:last]), re.M)
 
 
+def bucket_of_database(text: Text, database: str) -> str:
+    """Where a database's backups go now: its own `bucket`, or backups.bucket."""
+    return text.get("backups", database, "bucket") or text.get("backups", "bucket")
+
+
+def bucket_of_directory(text: Text, directory: str) -> str:
+    """Where a directory lies: with its database now, or where its `closed` entry says."""
+    for database in ("landing", "catalog"):
+        if text.get("backups", database, "directory") == directory:
+            return bucket_of_database(text, database)
+        first, last = text.find("backups", database, "closed"), text.find("backups", database, "restoreFrom")
+        for line in text.lines[first:last]:
+            if re.match(rf"\s+- \{{?\s*directory: {re.escape(directory)}[,}}\s]", line + " "):
+                noted = re.search(r"\bbucket: ([a-z0-9.-]+)", line)
+                return noted.group(1) if noted else text.get("backups", "bucket")
+    return text.get("backups", "bucket")
+
+
+def closed_entry(text: Text, database: str, directory: str, until: str, why: str) -> str:
+    """What `closed` gets for the directory a database leaves: with its bucket, when that is not backups.bucket."""
+    bucket = bucket_of_database(text, database)
+    noted = "" if bucket == text.get("backups", "bucket") else f", bucket: {bucket}"
+    return f'{{directory: {directory}, until: "{until}", why: "{why}"{noted}}}'
+
+
 def recover(database: str, name: str, until: str, why: str, source: str = "") -> tuple[str, str, str]:
     texts = {tier: Text(path) for tier, path in VALUES.items()}
     storage = texts["storage"]
@@ -111,7 +136,7 @@ def recover(database: str, name: str, until: str, why: str, source: str = "") ->
         raise Refused(f"{database} is called {old} already")
     closed = closed_directories(storage, database)
     if directory:
-        storage.append(f'{{directory: {directory}, until: "{until}", why: "{why}"}}', "backups", database, "closed")
+        storage.append(closed_entry(storage, database, directory, until, why), "backups", database, "closed")
         closed.append(directory)
     if not closed:
         raise Refused(f"{database} was never backed up: there is no directory to recover from")

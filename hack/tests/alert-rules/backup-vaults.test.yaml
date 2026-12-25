@@ -1,0 +1,64 @@
+# The alerts of the locked vaults, with the copy of the lake on and the catalog's backups moved to the platform's vault
+# (templates/lake-copy.yaml, bucket-sizes.yaml). The numbers come from the exporter bucket-sizes, every 5 minutes.
+rule_files: [rules.yaml]
+evaluation_interval: 5m
+tests:
+  - name: everything as it should be
+    interval: 5m
+    input_series: &good
+      # a run succeeded at hour 0 and is looked at again until then; its locks were 29.9 days long
+      - {series: 's3_lake_copy_last_ok_timestamp_seconds', values: '0x300'}
+      - {series: 's3_lake_copy_time_seconds', values: '0x300'}
+      - {series: 's3_lake_copy_refused', values: '0x300'}
+      - {series: 's3_lake_copy_min_lock_days', values: '29.9x300'}
+      - {series: 's3_bucket_default_lock_days{bucket="alice-datalake-v2-vault-lake",mode="COMPLIANCE"}', values: '30x300'}
+      - {series: 's3_bucket_default_lock_days{bucket="alice-platform-vault",mode="COMPLIANCE"}', values: '30x300'}
+      - {series: 's3_newest_object_lock_days{bucket="alice-platform-vault",prefix="catalog-x/base/"}', values: '29.5x300'}
+    alert_rule_test:
+      - {eval_time: 20h, alertname: LakeCopyNotDone, exp_alerts: []}
+      - {eval_time: 20h, alertname: LakeCopyRefused, exp_alerts: []}
+      - {eval_time: 20h, alertname: LakeCopyLocksShort, exp_alerts: []}
+      - {eval_time: 20h, alertname: VaultWithoutDefaultLock, exp_alerts: []}
+      - {eval_time: 20h, alertname: VaultBackupNotLocked, exp_alerts: []}
+  - name: no run has succeeded for more than 30 hours
+    interval: 5m
+    input_series: *good
+    alert_rule_test:
+      - eval_time: 24h
+        alertname: LakeCopyNotDone
+        exp_alerts: []
+      - eval_time: 31h
+        alertname: LakeCopyNotDone
+        exp_alerts:
+          - exp_labels: {severity: warning}
+  - name: a refused run, and locks that run out because no run extends them
+    interval: 5m
+    input_series:
+      - {series: 's3_lake_copy_refused', values: '1x1600'}
+      - {series: 's3_lake_copy_time_seconds', values: '0x1600'}
+      - {series: 's3_lake_copy_min_lock_days', values: '29.9x1600'}
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: LakeCopyRefused
+        exp_alerts:
+          - exp_labels: {severity: critical}
+      - {eval_time: 100h, alertname: LakeCopyLocksShort, exp_alerts: []}
+      - eval_time: 130h
+        alertname: LakeCopyLocksShort
+        exp_alerts:
+          - exp_labels: {severity: critical}
+  - name: the default retention is gone, shorter or in the other mode, and the newest backup is not locked
+    interval: 5m
+    input_series:
+      - {series: 's3_bucket_default_lock_days{bucket="alice-datalake-v2-vault-lake",mode="GOVERNANCE"}', values: '30x300'}
+      - {series: 's3_newest_object_lock_days{bucket="alice-platform-vault",prefix="catalog-x/base/"}', values: '0x300'}
+    alert_rule_test:
+      - eval_time: 4h
+        alertname: VaultWithoutDefaultLock
+        exp_alerts:
+          - exp_labels: {severity: critical, bucket: alice-datalake-v2-vault-lake}
+          - exp_labels: {severity: critical, bucket: alice-platform-vault}
+      - eval_time: 4h
+        alertname: VaultBackupNotLocked
+        exp_alerts:
+          - exp_labels: {severity: critical, bucket: alice-platform-vault}

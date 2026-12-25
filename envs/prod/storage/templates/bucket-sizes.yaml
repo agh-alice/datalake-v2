@@ -56,6 +56,18 @@ spec:
           env:
             - {name: ENDPOINT, value: {{ .Values.backups.endpoint | quote }}}
             - {name: AWS_DEFAULT_REGION, value: {{ .Values.backups.region | quote }}}
+            {{- if .Values.lakeCopy.enabled }}
+            - {name: LAKE_VAULT, value: {{ .Values.lakeCopy.vault | quote }}}
+            {{- end }}
+            {{- $newest := list }}
+            {{- range $database := list .Values.backups.landing .Values.backups.catalog }}
+            {{- if and $database.bucket $database.directory }}
+            {{- $newest = append $newest (printf "%s/%s/base/" $database.bucket $database.directory) }}
+            {{- end }}
+            {{- end }}
+            {{- if $newest }}
+            - {name: NEWEST_LOCKED, value: {{ join "," $newest | quote }}}
+            {{- end }}
           ports:
             - {name: metrics, containerPort: 9340, protocol: TCP}
           livenessProbe:
@@ -165,6 +177,48 @@ spec:
               Which bucket grows: `deriv(s3_bucket_bytes[3d]) * 86400` in bytes a day. What can
               be done: docs/capacity/README.md, "S3".
             runbook_url: docs/capacity/README.md
+        {{- /* The vaults in use: each has to lock what it is given (values.yaml backups.vaultDays). */}}
+        {{- $vaults := dict }}
+        {{- range $database := list .Values.backups.landing .Values.backups.catalog }}
+        {{- if and $database.bucket $database.directory }}
+        {{- $days := index $.Values.backups.vaultDays $database.bucket | required (printf "backups: %s is not in backups.vaultDays" $database.bucket) }}
+        {{- $_ := set $vaults $database.bucket (dict "days" $days "mode" "COMPLIANCE") }}
+        {{- end }}
+        {{- end }}
+        {{- if .Values.lakeCopy.enabled }}
+        {{- $_ := set $vaults .Values.lakeCopy.vault (dict "days" .Values.lakeCopy.lockDays "mode" .Values.lakeCopy.lockMode) }}
+        {{- end }}
+        {{- range $bucket, $vault := $vaults }}
+        - alert: VaultWithoutDefaultLock
+          expr: absent(s3_bucket_default_lock_days{bucket="{{ $bucket }}",mode="{{ $vault.mode }}"} >= {{ $vault.days }})
+          for: 30m
+          labels:
+            severity: critical
+            bucket: {{ $bucket }}
+          annotations:
+            summary: What is written into {{ $bucket }} is not locked as it should be
+            description: >-
+              Its default retention is gone or shorter than {{ $vault.days }} days: somebody has the S3 key? `make
+              s3-vault VAULT={{ $bucket }}` (platform repository) shows it, `APPLY=1` sets it again.
+            runbook_url: docs/runbooks/backup-vaults.md
+        {{- end }}
+        {{- range $database := list .Values.backups.landing .Values.backups.catalog }}
+        {{- if and $database.bucket $database.directory }}
+        {{- $days := index $.Values.backups.vaultDays $database.bucket }}
+        # The newest base backup is less than a day old: its lock has all but one or two of its days left.
+        - alert: VaultBackupNotLocked
+          expr: >-
+            absent(s3_newest_object_lock_days{bucket="{{ $database.bucket }}",prefix="{{ $database.directory }}/base/"}
+            >= {{ sub $days 2 }})
+          for: 3h
+          labels:
+            severity: critical
+            bucket: {{ $database.bucket }}
+          annotations:
+            summary: The newest base backup in {{ $database.bucket }}/{{ $database.directory }} is not locked, or there is none
+            runbook_url: docs/runbooks/backup-vaults.md
+        {{- end }}
+        {{- end }}
         - alert: S3BucketSizesUnknown
           expr: absent(time() - s3_bucket_sizes_read_timestamp_seconds < 7200)
           for: 30m

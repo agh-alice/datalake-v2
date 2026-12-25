@@ -1,0 +1,384 @@
+"""The locked vaults (docs/runbooks/backup-vaults.md): what the lake's copy decides, what a restore takes, what the gates
+render, and that the backup tools know which bucket a directory lies in."""
+
+from __future__ import annotations
+
+import datetime as dt
+import gzip
+import hashlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+import _render as r
+
+sys.path.insert(0, str(r.chart_dir("storage") / "files"))
+sys.path.insert(0, str(r.REPO_ROOT / "hack"))
+import lake_copy  # noqa: E402
+import lake_restore  # noqa: E402
+import next_directory  # noqa: E402
+import recover_database  # noqa: E402
+
+NOW = dt.datetime.now(dt.timezone.utc)
+
+
+class NoSuchKey(Exception):
+    pass
+
+
+class S3:
+    """Versioned buckets with locks, as far as these programs use them."""
+
+    class exceptions:
+        NoSuchKey = NoSuchKey
+
+    def __init__(self):
+        self.versions: dict[tuple[str, str], list[dict]] = {}  # newest last; a delete marker has no Body
+        self.default_lock: dict[str, int] = {"vault": 30}
+        self.log: list[str] = []
+        self.number = 0
+
+    def add(self, bucket, key, body):
+        self.number += 1
+        lock = self.default_lock.get(bucket)
+        self.versions.setdefault((bucket, key), []).append(
+            {"VersionId": str(self.number), "Body": body, "until": NOW + dt.timedelta(days=lock) if lock else None,
+             "LastModified": NOW + dt.timedelta(seconds=self.number)})
+
+    def now(self, bucket):
+        return {k: h[-1] for (b, k), h in self.versions.items() if b == bucket and h and h[-1]["Body"] is not None}
+
+    def entry(self, key, v, **more):
+        return {"Key": key, "Size": len(v["Body"]), "ETag": hashlib.md5(v["Body"]).hexdigest(), "LastModified": v["LastModified"], **more}
+
+    def get_paginator(self, name):
+        def paginate(Bucket, Prefix=""):
+            if name == "list_objects_v2":
+                yield {"Contents": [self.entry(k, v) for k, v in sorted(self.now(Bucket).items()) if k.startswith(Prefix)]}
+            else:
+                yield self.list_object_versions(Bucket=Bucket, Prefix=Prefix)
+
+        return mock.Mock(paginate=paginate)
+
+    def list_object_versions(self, Bucket, Prefix=""):
+        return {"Versions": [self.entry(k, v, VersionId=v["VersionId"], IsLatest=v is h[-1])
+                             for (b, k), h in self.versions.items() if b == Bucket and k.startswith(Prefix) for v in h if v["Body"] is not None]}
+
+    def get_object(self, Bucket, Key):
+        if Key not in self.now(Bucket):
+            raise NoSuchKey()
+        return {"Body": io.BytesIO(self.now(Bucket)[Key]["Body"])}
+
+    def put_object(self, Bucket, Key, Body):
+        self.log.append(f"put {Bucket}/{Key}")
+        self.add(Bucket, Key, Body)
+
+    def delete_object(self, Bucket, Key):
+        self.log.append(f"hide {Bucket}/{Key}")
+        self.versions[(Bucket, Key)].append({"VersionId": "marker", "Body": None, "until": None, "LastModified": NOW})
+
+    def put_object_retention(self, Bucket, Key, Retention):
+        self.log.append(f"lock {Bucket}/{Key}")
+        self.now(Bucket)[Key]["until"] = Retention["RetainUntilDate"]
+
+    def head_object(self, Bucket, Key):
+        v = self.now(Bucket)[Key]
+        return {"ObjectLockMode": "COMPLIANCE", "ObjectLockRetainUntilDate": v["until"]} if v["until"] else {}
+
+    def copy_object(self, Bucket, Key, CopySource):
+        history = self.versions[(CopySource["Bucket"], CopySource["Key"])]
+        self.add(Bucket, Key, next(v["Body"] for v in history if v["VersionId"] == CopySource["VersionId"]))
+
+
+def manifest(path, files):
+    return mock.Mock(manifest_path=path, fetch_manifest_entry=lambda io_, discard_deleted: [mock.Mock(data_file=mock.Mock(file_path=f)) for f in files])
+
+
+class Catalog:
+    """pyiceberg's catalog, as far as lake_copy.table_files uses it: {table: its data files}, all in namespace `alice`."""
+
+    def __init__(self, s3, tables, broken=()):
+        self.s3, self.tables, self.broken = s3, tables, set(broken)
+
+    def list_namespaces(self, parent=()):
+        return [] if parent else [("alice",)]
+
+    def list_tables(self, namespace):
+        return [("alice", name) for name in self.tables]
+
+    def load_table(self, identifier):
+        name = identifier[1]
+        if name in self.broken:
+            raise FileNotFoundError(name)
+        url = f"s3://lake/warehouse/{name}"
+        snapshot = mock.Mock(manifest_list=f"{url}/metadata/list", manifests=lambda io_: [manifest(f"{url}/metadata/manifest", [f"{url}/data/{f}" for f in self.tables[name]])])
+        return mock.Mock(metadata_location=f"{url}/metadata/1.metadata.json", current_snapshot=lambda: snapshot)
+
+
+def fill(s3, tables):
+    for name, files in tables.items():
+        for part in ["metadata/1.metadata.json", "metadata/list", "metadata/manifest"] + [f"data/{f}" for f in files]:
+            key = f"warehouse/{name}/{part}"
+            if key not in s3.now("lake"):
+                s3.add("lake", key, key.encode())
+
+
+def rclone_sync(s3, calls):
+    """What `rclone sync --immutable` does to the vault, and the arguments it was given."""
+
+    def run(env, keys, endpoint, args):
+        calls.append(args)
+        source, target = s3.now("lake"), s3.now("vault")
+        for key, v in source.items():
+            if key in target and target[key]["Body"] != v["Body"]:
+                return 6  # immutable file modified: nothing is deleted then
+            if key not in target:
+                s3.add("vault", key, v["Body"])
+        for key in set(target) - set(source):
+            if key.startswith("warehouse/"):
+                s3.delete_object("vault", key)
+        return 0
+
+    return run
+
+
+class Copy(unittest.TestCase):
+    TABLES = {"jobs": [f"j{i}" for i in range(80)], "trace": [f"t{i}" for i in range(60)]}
+
+    def setUp(self):
+        self.s3, self.calls = S3(), []
+        fill(self.s3, self.TABLES)
+        self.dump = Path(tempfile.mkdtemp()) / "catalog.dump"
+        self.dump.write_bytes(b"dump")
+        self.assertEqual(self.run_copy(), 0)
+
+    def run_copy(self, tables=None, broken=(), **env):
+        env = {"LAKE_BUCKET": "lake", "LAKE_PREFIX": "warehouse", "VAULT_BUCKET": "vault", "LOCK_DAYS": "30", "MAX_HIDDEN_PERCENT": "75",
+               "KEYS_DIR": "/keys", "ENDPOINT": "x", "DUMP": str(self.dump), **env}
+        with mock.patch.object(lake_copy, "rclone", rclone_sync(self.s3, self.calls)), mock.patch("sys.stdout", io.StringIO()), \
+                mock.patch("sys.stderr", io.StringIO()):
+            return lake_copy.run(env, self.s3, Catalog(self.s3, self.TABLES if tables is None else tables, broken))
+
+    def status(self):
+        return json.loads(self.s3.now("vault")[lake_copy.STATUS]["Body"])
+
+    def drop(self, table, part=""):
+        for key in [k for k in self.s3.now("lake") if k.startswith(f"warehouse/{table}/{part}")]:
+            self.s3.delete_object("lake", key)
+
+    def vault_files(self):
+        return {k for k in self.s3.now("vault") if k.startswith("warehouse/")}
+
+    def test_a_run_copies_records_and_reads_the_locks_back(self):
+        self.assertEqual(self.vault_files(), set(self.s3.now("lake")))
+        catalog = sorted(k for k in self.s3.now("vault") if k.startswith("catalog/"))
+        self.assertEqual([k.split(".", 1)[1] for k in catalog], ["dump", "files.json.gz", "tables.json"])
+        listed = json.loads(gzip.decompress(self.s3.now("vault")[catalog[1]]["Body"]))
+        self.assertEqual(set(listed), self.vault_files())
+        self.assertTrue(self.status()["ok"])
+        self.assertGreater(self.status()["min_lock_days"], 29)
+        args = self.calls[-1]
+        self.assertEqual(args[args.index("--max-delete") + 1], "0")
+        self.assertIn("--immutable", args)
+        self.assertIn("--checksum", args)
+
+    def test_an_empty_lake_is_never_accepted_and_the_locks_are_extended_first(self):
+        before = self.vault_files()
+        for name in self.TABLES:
+            self.drop(name)
+        self.s3.log.clear()
+        self.assertEqual(self.run_copy(ACCEPT=str(len(before))), 1)
+        self.assertEqual(self.vault_files(), before)
+        self.assertEqual(self.status()["refused"], "the lake lists nothing")
+        self.assertFalse([line for line in self.s3.log if line.startswith("hide")])
+        locked = {line.split("vault/", 1)[1] for line in self.s3.log if line.startswith("lock vault/")}
+        self.assertLessEqual(before, locked)
+        self.assertEqual(len(self.calls), 1, "rclone was not started")
+
+    def test_a_file_that_a_table_needs_is_missing(self):
+        self.s3.delete_object("lake", "warehouse/jobs/data/j3")
+        self.assertEqual(self.run_copy(), 1)
+        self.assertIn("table alice.jobs: 1 files", self.status()["refused"])
+        self.assertIn("warehouse/jobs/data/j3", self.vault_files())
+
+    def test_a_table_that_cannot_be_read_is_said_once(self):
+        self.drop("jobs", "metadata/manifest")
+        self.assertEqual(self.run_copy(broken=("jobs",)), 1)
+        self.assertIn("table alice.jobs cannot be read (FileNotFoundError)", self.status()["refused"])
+        self.assertNotIn("is gone from the catalog", self.status()["refused"])
+
+    def test_a_dropped_table_that_keeps_its_files_is_fine(self):
+        self.assertEqual(self.run_copy(tables={"jobs": self.TABLES["jobs"]}), 0)
+        self.assertEqual(self.vault_files(), set(self.s3.now("lake")))
+
+    def test_a_purged_table_is_refused_until_a_person_accepts_the_number(self):
+        self.drop("trace")
+        jobs = {"jobs": self.TABLES["jobs"]}
+        self.assertEqual(self.run_copy(tables=jobs), 1)
+        self.assertIn("table alice.trace is gone from the catalog, and its files", self.status()["refused"])
+        would = self.status()["would_hide"]
+        self.assertEqual(would, 63)
+        self.assertEqual(self.run_copy(tables=jobs, ACCEPT=str(would + 1)), 1)
+        self.assertEqual(self.run_copy(tables=jobs, ACCEPT=str(would)), 0)
+        self.assertEqual(self.vault_files(), set(self.s3.now("lake")))
+        args = self.calls[-1]
+        self.assertEqual(args[args.index("--max-delete") + 1], str(would))
+
+    def test_more_than_the_share_is_refused_even_when_every_needed_file_is_there(self):
+        for i in range(500):
+            self.s3.add("lake", f"warehouse/jobs/data/old{i}", b"old%d" % i)
+        self.assertEqual(self.run_copy(), 0)
+        self.drop("jobs", "data/old")
+        self.assertEqual(self.run_copy(), 1)
+        self.assertEqual(self.status()["refused"], "500 of the 646 files would be hidden, more than 75%")
+
+    def test_a_changed_file_fails_and_hides_nothing(self):
+        self.s3.add("lake", "warehouse/jobs/data/j1", b"something else")
+        self.s3.delete_object("lake", "warehouse/jobs/data/j2")
+        self.assertEqual(self.run_copy(tables={"jobs": [f for f in self.TABLES["jobs"] if f != "j2"], "trace": self.TABLES["trace"]}), 1)
+        self.assertEqual(self.s3.now("vault")["warehouse/jobs/data/j1"]["Body"], b"warehouse/jobs/data/j1")
+        self.assertIn("warehouse/jobs/data/j2", self.vault_files())
+        self.assertFalse(self.status()["ok"])
+        self.assertEqual(self.status()["refused"], "")
+
+    def test_objects_without_a_lock_fail_the_run(self):
+        self.s3.default_lock.clear()
+        self.s3.add("lake", "warehouse/jobs/data/new", b"new")
+        self.assertEqual(self.run_copy(), 1)
+        self.assertFalse(self.status()["ok"])
+
+    def test_a_catalog_that_does_not_answer_leaves_a_status_and_hides_nothing(self):
+        class Down(Catalog):
+            def list_namespaces(self, parent=()):
+                raise ConnectionError("down")
+
+        with mock.patch.object(lake_copy, "rclone", rclone_sync(self.s3, self.calls)), mock.patch("sys.stdout", io.StringIO()), \
+                mock.patch("sys.stderr", io.StringIO()):
+            code = lake_copy.run({"LAKE_BUCKET": "lake", "LAKE_PREFIX": "warehouse", "VAULT_BUCKET": "vault", "LOCK_DAYS": "30",
+                                  "MAX_HIDDEN_PERCENT": "75"}, self.s3, Down(self.s3, {}))
+        self.assertEqual(code, 1)
+        self.assertFalse(self.status()["ok"])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_old_dumps_go_by_the_time_in_their_name(self):
+        self.s3.add("vault", "catalog/20200101T000000Z.dump", b"old")
+        self.assertEqual(self.run_copy(), 0)
+        self.assertNotIn("catalog/20200101T000000Z.dump", self.s3.now("vault"))
+
+
+class Restore(unittest.TestCase):
+    def test_the_version_with_the_size_and_etag_of_the_moment_is_taken(self):
+        s3 = S3()
+        s3.add("vault", "warehouse/a", b"right")
+        right = s3.now("vault")["warehouse/a"]["VersionId"]
+        s3.add("vault", "warehouse/a", b"wrong")  # somebody wrote over it
+        s3.delete_object("vault", "warehouse/a")  # and hid it
+        listed = {"warehouse/a": [5, hashlib.md5(b"right").hexdigest()]}
+        self.assertEqual(lake_restore.version_of(s3, "vault", "warehouse/a", *listed["warehouse/a"]), right)
+        self.assertEqual(lake_restore.bring_back(s3, "vault", "lake", listed), 1)
+        self.assertEqual(s3.now("lake")["warehouse/a"]["Body"], b"right")
+        self.assertEqual(lake_restore.bring_back(s3, "vault", "lake", listed), 0, "what is there is left alone")
+
+    def test_a_file_the_vault_does_not_have_stops_the_restore(self):
+        with self.assertRaises(lake_restore.Failure):
+            lake_restore.version_of(S3(), "vault", "warehouse/a", 1, "x")
+
+    def test_one_table_comes_back_and_is_registered(self):
+        s3, catalog = S3(), mock.Mock()
+        files = {f"warehouse/{t}/{n}": f"{t}{n}".encode() for t in ("u1", "u2") for n in ("data/x", "metadata/1.metadata.json")}
+        for key, body in files.items():
+            s3.add("vault", key, body)
+        s3.add("vault", "catalog/M.files.json.gz", gzip.compress(json.dumps({k: [len(v), hashlib.md5(v).hexdigest()] for k, v in files.items()}).encode()))
+        location = "s3://lake/warehouse/u2/metadata/1.metadata.json"
+        s3.add("vault", "catalog/M.tables.json", json.dumps({"alice.trace": location}).encode())
+        catalog.current.return_value = ""
+        with mock.patch("sys.stdout", io.StringIO()):
+            lake_restore.restore_table(s3, catalog, "vault", "lake", "M", "alice.trace")
+        self.assertEqual(set(s3.now("lake")), {"warehouse/u2/data/x", "warehouse/u2/metadata/1.metadata.json"})
+        catalog.register.assert_called_once_with("alice", "trace", location)
+
+
+def docs(chart="storage", *sets):
+    return r.render(chart, tuple(r.ENVIRONMENTS["prod"][chart]), sets)
+
+
+def named(documents, kind):
+    return {d["metadata"]["name"]: d for d in r.of_kind(documents, kind)}
+
+
+def exporter_env(documents):
+    env = named(documents, "Deployment")["bucket-sizes"]["spec"]["template"]["spec"]["containers"][0]["env"]
+    return {e["name"]: e.get("value") for e in env}
+
+
+def alerts(documents):
+    return [rule for d in r.of_kind(documents, "PrometheusRule") for g in d["spec"].get("groups") or [] for rule in g["rules"]]
+
+
+class Gates(unittest.TestCase):
+    MOVED = ("backups.catalog.bucket=alice-platform-vault", "backups.catalog.directory=catalog-x")
+
+    def test_off_nothing_of_it_is_there(self):
+        prod = docs()
+        self.assertNotIn("lake-copy", named(prod, "CronJob"))
+        self.assertNotIn("LAKE_VAULT", exporter_env(prod))
+        self.assertNotIn("NEWEST_LOCKED", exporter_env(prod))
+        self.assertFalse([a["alert"] for a in alerts(prod) if a["alert"].startswith(("Vault", "LakeCopy"))])
+
+    def test_the_copy_reads_the_lake_that_the_others_use(self):
+        on = docs("storage", "lakeCopy.enabled=true")
+        env = {e["name"]: e.get("value") for e in named(on, "CronJob")["lake-copy"]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]}
+        lake = yaml.safe_load((r.chart_dir("compute") / "values.yaml").read_text())["global"]["lake"]
+        self.assertEqual((env["LAKE_BUCKET"], env["LAKE_PREFIX"], env["WAREHOUSE"], env["ENDPOINT"]),
+                         (lake["bucket"], lake["keyPrefix"], lake["warehouse"], lake["endpoint"]))
+        self.assertEqual(env["ACCEPT"], "")
+        self.assertEqual(exporter_env(on)["LAKE_VAULT"], env["VAULT_BUCKET"])
+        dump = next(c for c in named(on, "CronJob")["lake-copy"]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["initContainers"] if c["name"] == "dump")
+        catalog = next(c for c in r.of_kind(on, "Cluster") if c["metadata"]["name"] == "catalog-b")
+        self.assertEqual(dump["image"], catalog["spec"]["imageName"], "pg_dump of the server's own version")
+        allowed = json.dumps(named(on, "NetworkPolicy")["catalog-b"])
+        self.assertIn('{"app": "lake-copy"}', allowed)
+        self.assertTrue({"LakeCopyNotDone", "LakeCopyRefused", "LakeCopyLocksShort", "VaultWithoutDefaultLock"} <= {a["alert"] for a in alerts(on)})
+
+    def test_a_database_moved_to_a_vault(self):
+        moved = docs("storage", *self.MOVED)
+        stores = {name: s["spec"]["configuration"]["destinationPath"] for name, s in named(moved, "ObjectStore").items()}
+        self.assertEqual(stores["backup-catalog-x"], "s3://alice-platform-vault/")
+        self.assertEqual(stores["restore-catalog"], "s3://alice-datalake-v2-db-backups/")
+        cluster = next(c for c in r.of_kind(moved, "Cluster") if c["metadata"]["name"] == "catalog-b")
+        self.assertEqual(cluster["spec"]["externalClusters"][0]["plugin"]["parameters"]["barmanObjectName"], "restore-catalog")
+        self.assertEqual(exporter_env(moved)["NEWEST_LOCKED"], "alice-platform-vault/catalog-x/base/")
+        expressions = {a["alert"]: a["expr"] for a in alerts(moved)}
+        self.assertIn('bucket="alice-platform-vault",mode="COMPLIANCE"} >= 30', expressions["VaultWithoutDefaultLock"])
+        self.assertIn(">= 28", expressions["VaultBackupNotLocked"])
+
+    def test_a_vault_nobody_knows_the_lock_of_fails_the_render(self):
+        with self.assertRaises(Exception):
+            docs("storage", "backups.catalog.bucket=somewhere", "backups.catalog.directory=catalog-x")
+
+
+class Tools(unittest.TestCase):
+    def test_a_move_notes_where_the_old_directory_lies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            values = Path(tmp, "values.yaml")
+            values.write_text((r.chart_dir("storage") / "values.yaml").read_text())
+            with mock.patch.dict(recover_database.VALUES, {"storage": values}), mock.patch.dict(next_directory.VALUES, {"storage": values}):
+                text = lambda: recover_database.Text(values)
+                first = text().get("backups", "catalog", "directory")
+                next_directory.next_directory("catalog", first, "2027-01-02T00:00Z", "to the vault", "catalog-v", bucket="alice-platform-vault")
+                self.assertEqual(recover_database.bucket_of_directory(text(), "catalog-v"), "alice-platform-vault")
+                self.assertEqual(recover_database.bucket_of_directory(text(), first), "alice-datalake-v2-db-backups")
+                next_directory.next_directory("catalog", "catalog-v", "2027-02-02T00:00Z", "S3 refused", "catalog-w")
+                self.assertEqual(recover_database.bucket_of_directory(text(), "catalog-v"), "alice-platform-vault", "noted when closed")
+                self.assertEqual(recover_database.bucket_of_directory(text(), "catalog-w"), "alice-platform-vault", "a database stays where it is")
+                self.assertEqual(recover_database.bucket_of_database(text(), "landing"), "alice-datalake-v2-db-backups")
+
+
+if __name__ == "__main__":
+    unittest.main()

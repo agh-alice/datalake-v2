@@ -114,7 +114,7 @@ metadata:
 spec:
   retentionPolicy: {{ $backup.retention }}
   configuration:
-    destinationPath: s3://{{ $.Values.backups.bucket }}/
+    destinationPath: s3://{{ $backup.bucket | default $.Values.backups.bucket }}/
     endpointURL: {{ $.Values.backups.endpoint }}
     s3AddressingStyle: path
     s3Credentials:
@@ -148,6 +148,35 @@ spec:
       - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
     resources:
       {{- toYaml $.Values.backups.resources | nindent 6 }}
+{{- $where := dict "name" $cluster "backup" $backup "bucket" $.Values.backups.bucket }}
+{{- if and $backup.restoreFrom (ne (include "datalake.backup.sourceBucket" $where) (include "datalake.backup.bucket" $where)) }}
+---
+# The directory to restore from lies in another bucket than this database writes to (templates/_helpers.tpl).
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: restore-{{ $backup.restoreFrom }}
+  namespace: datalake-storage
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+    argocd.argoproj.io/sync-options: PruneLast=true
+spec:
+  configuration:
+    destinationPath: s3://{{ include "datalake.backup.sourceBucket" $where }}/
+    endpointURL: {{ $.Values.backups.endpoint }}
+    s3AddressingStyle: path
+    s3Credentials:
+      accessKeyId: {name: db-backup-s3, key: access-key-id}
+      secretAccessKey: {name: db-backup-s3, key: secret-access-key}
+    wal: {compression: gzip, maxParallel: 4}
+    data: {compression: gzip}
+  instanceSidecarConfiguration:
+    logLevel: info
+    env:
+      - {name: AWS_DEFAULT_REGION, value: {{ $.Values.backups.region | quote }}}
+      - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
+      - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
+{{- end }}
 {{- if $backup.directory }}
 ---
 apiVersion: postgresql.cnpg.io/v1
