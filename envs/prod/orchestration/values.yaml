@@ -33,110 +33,93 @@ helloCron:
 externalSecrets:
   enabled: true
 
-# The landing CNPG Cluster's name, for everything in this tier that connects
-# to it: `<landingDbCluster>-rw.datalake-storage.svc`. MUST equal
-# envs/prod/storage/values.yaml's `landingDb.name` (the compute chart keeps the
-# same copy as `global.landingDbCluster`; hack/tests/test_cluster_names.py and
-# test_mlclient.py enforce both).
-landingDbCluster: landing
-
-# MLClient -- the generation-1 collector (MonALISA Jini subscription + JAliEn
-# fetchers writing mon_jdls, job_info and trace into the
-# landing database), run here beside gen-1 with the same image build, command,
-# environment contract, certificate layout and daily restart. Runbook:
-# docs/runbooks/mlclient.md. Templates: mlclient.yaml,
-# mlclient-restarter.yaml, mlclient-external-secrets.yaml.
+# Collecting the job data from CERN: the chart cern-jobs-collector, a dependency (Chart.yaml). What each setting means and
+# why the defaults are as they are: `helm show values oci://ghcr.io/agh-alice/charts/cern-jobs-collector`. Here is only what
+# is ours. Runbooks: docs/runbooks/mlclient.md says where.
 #
-# `enabled` is the gate, default FALSE in every environment: the owner has to
-# provision the remote secrets `mlclient-grid` (the grid certificate gen-1 runs
-# with now: renewed, CERN CA 2, valid until 2028-01-17 per the owner) and
-# `landing-mon-user`, and accept that JAliEn load doubles, before the collector
-# runs. The certificate's expiry is watched (certWatch below). It is a pair with the
-# storage chart's own `mlclient.enabled` (the database owner role and its
-# password): switch both in the same change. Not enabled on kind either (no
-# grid certificate there). With it false nothing below renders.
-mlclient:
-  enabled: true
-  # The collector's own three loops that fetch JDL, status and trace, one question at
-  # a time. Off only together with `fetcher.enabled`, which then does their work.
-  detailLoops: false  # since 2026-12-23, on trial
-  # Every site, as the live gen-1 collector subscribes (its Helm chart in Git
-  # still lists six CERN farms; that is not what runs). Handed over as -Dsites.
-  sites: "*"
-  # Where the collector reports its own metrics (ApMon), as on gen-1. It reports
-  # under its pod name, so the two parallel collectors stay distinguishable.
-  apmonConfig: alice-box.grid.cyfronet.pl
-  # Database target. Host = <landingDbCluster>-rw.datalake-storage.svc. `user`
-  # MUST equal storage's `landingDb.owner` (the role CNPG creates at bootstrap
-  # and the managed role the storage chart declares); the password is never a
-  # value here: it comes from the Secret `landing-mon-user`, materialised from
-  # the remote key of that name.
-  postgres:
-    port: "5432"
-    database: mon_data
+# MLClient and the fetcher each have a twin in envs/prod/storage/values.yaml, which makes the database's user and lets the
+# pods in: switch both in the same change. hack/tests/test_mlclient.py compares them. On kind all of it is off.
+cern-jobs-collector:
+  # The names from before the chart. They are the labels by which the Deployments find their pods, which cannot be changed,
+  # and by which envs/prod/storage lets the pods into the database.
+  mlclient:
+    enabled: true
+    fullnameOverride: mlclient
+    # Its own three loops that fetch JDL, status and trace, one question at a time. Off only while the fetcher does that.
+    detailLoops: false  # since 2026-12-23, on trial
+    # Where it reports its own metrics (ApMon), as V1 does. It reports under its pod name, so the two stay distinguishable.
+    apmonConfig: alice-box.grid.cyfronet.pl
+    # The CPU limit is 14, not V1's 16: that is ALL of a worker node here, and Prometheus, Argo and the network agent run
+    # on it too. Revisit in the first-month right-sizing review.
+    resources:
+      requests: {cpu: "4", memory: 20Gi}
+      limits: {cpu: "14", memory: 26Gi}
+    # Daily at midnight (controller's time zone): design decision D8, a guard against the DB-writer hang that silently
+    # stopped V1 in May 2026. V1 itself no longer runs its restarter.
+    restart:
+      fullnameOverride: mlclient-restarter
+  fetcher:
+    enabled: true  # since 2026-12-23, on trial: stage 5
+    fullnameOverride: job-details-fetcher
+    # The most CERN has been told about, and the most the chart and the program take. If answers get slower, go back a
+    # stage (the fetcher's runbook, sections 4 and 9). 0 in either: it asks CERN nothing.
+    maxRequestsPerSecond: 120
+    maxConnections: 8
+    # Only if CERN wants us to stop altogether: allows MLClient's loops to be off while the limits are 0. Job details are
+    # lost after a day of that.
+    nobodyAsks: false
+  # The new collector, which is to take MLClient's place. Off: a trial of the same name runs, applied by hand (Deployment
+  # `jobs-collector`, label `trial-of`). Before it is switched on, here and in envs/prod/storage/values.yaml: an image that
+  # contains it (`image` below does not), and then docs/runbooks/mlclient.md, "Taking over the trial".
+  collector:
+    enabled: false
+    # The chart's own (rather not two on one node), and never on the nodes of the databases.
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions: [{key: pool, operator: NotIn, values: [db]}]
+      podAntiAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector: {matchLabels: {app: jobs-collector}}
+  certificateWatch:
+    enabled: true
+    fullnameOverride: mlclient-cert-exporter
+    renewalNote: >-
+      Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in
+      namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.
+  # Built from collector/ in this repository, by the workflow collector-image: MLClient's image plus our classes. The same
+  # source is in cern-jobs-collector now; its image takes over in a change of its own, which restarts both programs.
+  image:
+    repository: ghcr.io/agh-alice/datalake-v2-collector
+    digest: sha256:f98eed682b2457155892ad5bc1565eadaa16fce19106b117cc9a5aa07d4bcdda
+  # The landing cluster's own PostgreSQL image, so that client and server cannot drift. hack/tests/test_mlclient.py asserts
+  # that it equals the storage chart's. Tag and digest change together.
+  psql:
+    image:
+      repository: ghcr.io/cloudnative-pg/postgresql
+      tag: 19.0-202612210809-standard-trixie
+      digest: sha256:3cf030e4f55fe5cc8f1ca8b8cd8ae0de8f6a3e532500a6d6e4c13131e99f559c
+  # The landing database. `host` is <landingDb.name>-rw.datalake-storage.svc and `user` landingDb.owner, both of
+  # envs/prod/storage/values.yaml: hack/tests/test_mlclient.py compares them, hack/recover_database.py changes the host.
+  # The password is never a value here.
+  database:
+    host: landing-rw.datalake-storage.svc
+    port: 5432
+    name: mon_data
     user: mon_user
-  # Measured on the live gen-1 pod over 43.7 h (2026-12-22): 8.1 cores on
-  # average, bursts throttled at its 16-CPU limit, 10.7 GiB peak with a 16 GiB
-  # maximum heap (-Xmx16G in the command line). The memory
-  # limit is gen-1's; the CPU limit is 14, not 16, because 16 is ALL of a worker
-  # node here, and Prometheus, Argo and the network agent run on it too.
-  # The CPU request follows what it uses here, not on gen-1: with
-  # -XX:+DisableExplicitGC it stayed below 2.1 CPUs 99% of the time (two hours,
-  # 2026-12-23), and what a pod requests is kept from every other pod. Revisit in
-  # the first-month right-sizing review.
-  resources:
-    requests: {cpu: "4", memory: 20Gi}
-    limits: {cpu: "14", memory: 26Gi}
-  # Daily restart at midnight (controller's time zone): design decision D8, a
-  # guard against the DB-writer hang that silently stopped gen-1 in May 2026.
-  # Gen-1 itself no longer runs its restarter.
-  restart:
-    schedule: "0 0 * * *"
-    resources:
-      requests: {cpu: 10m, memory: 64Mi}
-      # kubectl reads the whole API discovery on start; 64Mi was a guess.
-      limits: {memory: 256Mi}
-  # Expiry watch on the grid certificate (templates/mlclient-certificate-watch.yaml):
-  # the owner rotates it BY HAND (nothing renews a CERN grid certificate
-  # automatically) and wants one month's warning. A tiny exporter Deployment
-  # reads the certificate from the same Secret through a read-only volume --
-  # no ServiceAccount token, no Role, no Kubernetes API access of any kind --
-  # and the PrometheusRule alerts `warnDays` and `criticalDays` before the end
-  # of the certificate's validity, plus when the exporter goes blind.
-  certWatch:
-    warnDays: 30
-    criticalDays: 7
-    # Not 5m: that is exactly how long Prometheus remembers a sample, so one late
-    # scrape would make the certificate vanish and reset the alerts.
-    scrapeInterval: 1m
-    resources:
-      requests: {cpu: 10m, memory: 32Mi}
-      limits: {memory: 64Mi}
-
-# The job details fetcher: asks CERN for JDL, status and trace over several
-# connections, in place of the collector's own loops (mlclient.detailLoops).
-# Template: job-details-fetcher.yaml. Stages, checks, the brake and the way back:
-# docs/runbooks/job-details-fetcher.md. Start with 15 requests a second over one
-# connection, what the collector's loops ask, and go up only stage by stage: what the
-# one before has shown decides. `enabled` has a twin in envs/prod/storage/values.yaml,
-# which lets the pod reach the database: switch both in the same change.
-fetcher:
-  enabled: true  # since 2026-12-23, on trial: stage 5
-  # For all connections together; opening one counts as a request. 0 in either: it
-  # looks at the database and asks CERN nothing. Numbers, no more than 120 and 8, the
-  # most CERN has been told about: values.schema.json and the program refuse the rest.
-  maxRequestsPerSecond: 120
-  maxConnections: 8
-  # Only if CERN wants us to stop altogether: allows the collector's loops to be off
-  # while the limits are 0. Job details are lost after a day of that.
-  nobodyAsks: false
-  server: alice-jcentral.cern.ch:8098
-  # Measured with collector/tests, 2026-12-23: 0.2 CPUs and 0.7 GB at 80 requests a
-  # second, 1.5 GB with 5 million jobs waiting, a day at five times today's load. The
-  # limit is the heap (-Xmx2g in the template), the traces kept in memory, and some room.
-  resources:
-    requests: {cpu: 250m, memory: 1Gi}
-    limits: {memory: 3Gi}
+    existingSecret: landing-mon-user  # templates/collection-secrets.yaml
+  certificate:
+    existingSecret: mlclient-grid  # templates/collection-secrets.yaml
+  monitoring:
+    serviceMonitor: {enabled: true}
+    prometheusRule: {enabled: true}
+    labels: {release: monitoring}  # the platform's Prometheus adopts nothing without it
+  networkPolicy:
+    enabled: true
 
 # echo-receiver: kind-only Slack-webhook stand-in the `slack-datalake`
 # Alertmanager receiver posts to (the platform's Alertmanager, per Plan 5
@@ -171,38 +154,9 @@ echoReceiver:
 # by templates/ingest-cronworkflows.yaml (Task 4 nightly/sitesonar, Task 5
 # maintenance) and hack/run-ingest-once.sh/hack/kind-verify.sh's probes
 # (via `yq -r '.images.ingest' <values file>`).
-#
-# mlclient: groundnuty/mlclient:66ff27d on Docker Hub (pushed 2025-10-29,
-# linux/amd64 only) -- the build generation 1 actually ran in production, NOT
-# the 0.1.6 tag its uncommitted chart template names. Digest read from the
-# registry API (Docker Hub v2 manifest endpoint, tag 66ff27d ->
-# Docker-Content-Digest; the Hub tags API agrees). Consumed by
-# templates/mlclient.yaml.
-# kubectl: registry.k8s.io/kubectl:v1.37.4, the version the cluster goes to (k3s
-# v1.37.4; one minor release apart is supported, so it works with 1.36, too), the
-# index digest from registry.k8s.io's manifest endpoint; entrypoint
-# /bin/kubectl, no shell. Consumed by templates/mlclient-restarter.yaml.
 images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
   ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:5235a3f61daf72a39dacf40333f43e301903f735ad3a669fc37d36d8738a13fd"
-  mlclient: "groundnuty/mlclient@sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d"
-  # fetcher: `mlclient` above plus our classes (collector/), built by the workflow
-  # collector-image on every change of them on `main`, which prints the digest. Used
-  # by nothing while `fetcher.enabled` is false and `mlclient.detailLoops` true.
-  fetcher: "ghcr.io/agh-alice/datalake-v2-collector@sha256:f98eed682b2457155892ad5bc1565eadaa16fce19106b117cc9a5aa07d4bcdda"
-  # psql: the landing cluster's own PostgreSQL image (client and server cannot
-  # drift; hack/tests/test_mlclient.py asserts it equals the storage chart's).
-  psql: "ghcr.io/cloudnative-pg/postgresql:19.0-202612210809-standard-trixie@sha256:3cf030e4f55fe5cc8f1ca8b8cd8ae0de8f6a3e532500a6d6e4c13131e99f559c"
-  kubectl: "registry.k8s.io/kubectl@sha256:ffa73f706fa1bd37dee6b5300670334b0275a8754ac263f7623b1ff51e219c21"
-  # certExporter: enix/x509-certificate-exporter v4.2.7 (released 2026-12-18),
-  # the default `scratch` variant (no shell), multi-arch index digest.
-  # Resolved 2026-12-22 two ways that agree: the quay.io tag API
-  # (tag 4.2.7 -> manifest_digest) and the registry v2 manifest endpoint
-  # (Docker-Content-Digest of quay.io/enix/x509-certificate-exporter:4.2.7).
-  # The cosign signature the project publishes (docs/hardening.md) was NOT
-  # verified here: no cosign on the build host. Consumed by
-  # templates/mlclient-certificate-watch.yaml.
-  certExporter: "quay.io/enix/x509-certificate-exporter@sha256:2b00f1cc16a0e942a91ca7e6683c796b7fcb0f599a6a5c86b585aa5557ebb92e"
 
 # CronWorkflow scheduling (Plan 2 Task 4). Consumed by
 # templates/ingest-cronworkflows.yaml's `.Values.ingest.schedules.*`.

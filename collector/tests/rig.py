@@ -23,7 +23,7 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(REPO / "ingest" / "tests"))
 from local_stack import PostgresServer  # noqa: E402, F401
 
-INDEXES = REPO / "envs/prod/orchestration/files/job-details-indexes.sql"
+INDEXES = HERE / "job-details-indexes.sql"
 PASSPHRASE = "for this test only"
 
 

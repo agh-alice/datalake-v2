@@ -1,18 +1,13 @@
-# The MLClient collector's opt-in state (docs/runbooks/mlclient.md). Not
-# deployed by anything: production's `values.yaml` keeps `mlclient.enabled:
-# false` until the owner has provisioned the remote secrets and given the
-# go-ahead. This file is the `prod+mlclient` environment of
-# hack/tests/_render.py, so the enabled state is rendered, schema-checked
-# (kubeconform), promtool-tested and seam-gated by `make lint` before anyone
-# flips the switch. Switch-on in production is the change of
-# `mlclient.enabled` to true in BOTH charts' values.yaml (storage: the owner
-# role and its password; orchestration: the collector and its expiry watch)
-# plus the one pin test, `Gate.test_production_is_pinned_off`.
-#
-# `detailLoops` is stated so that this stays the collector as generation 1 ran it, also
-# once production has it without its loops: that state is `prod+fetcher`.
-mlclient:
-  enabled: true
-  detailLoops: true
-fetcher:
-  enabled: false
+# MLClient as V1 runs it: with its own loops, from its own image, and without the fetcher. Not deployed by anything: the
+# environment `prod+mlclient` of hack/tests/_render.py, so that this state, the way back from the fetcher, is rendered and
+# checked by `make lint` whatever production has.
+cern-jobs-collector:
+  mlclient:
+    enabled: true
+    detailLoops: true
+    # groundnuty/mlclient:66ff27d on Docker Hub, the build V1 runs. ingest/tests/fixtures/collector_schema.sql was read from it.
+    image:
+      repository: groundnuty/mlclient
+      digest: sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d
+  fetcher:
+    enabled: false
