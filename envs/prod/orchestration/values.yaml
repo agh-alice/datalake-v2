@@ -321,8 +321,8 @@ ingest:
 networkPolicies:
   enabled: true
 
-# The ingest's image
-# lies on every node where its pod may land (templates/images-in-advance.yaml). Off on kind.
+# The ingest's image and the new collector's
+# lie on every worker before a pod needs them (templates/images-in-advance.yaml). Off on kind.
 imagesInAdvance:
   enabled: true
   # The platform's (addons/cluster-manifests/priorityclass-shared.yaml there): below everything else. Without it Kubernetes
