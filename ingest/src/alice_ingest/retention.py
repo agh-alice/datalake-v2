@@ -79,6 +79,8 @@ from alice_ingest.pipeline import (
     NEWEST_JDL_FIRST,
     NO_SEQ,
     _require_env,
+    done_kept_line,
+    done_stands_over,
     exclusive_run,
     iceberg_catalog_properties,
     lake_status_stands,
@@ -418,12 +420,14 @@ class TableResult:
     kept: int
     deleted: int
     unverified: int
+    done_kept: int = 0  # job_info: jobs compared by the lake's DONE (`done_stands_over`)
 
     def __add__(self, other: "TableResult") -> "TableResult":
         return TableResult(
             kept=self.kept + other.kept,
             deleted=self.deleted + other.deleted,
             unverified=self.unverified + other.unverified,
+            done_kept=self.done_kept + other.done_kept,
         )
 
 
@@ -495,9 +499,16 @@ def retain_batch(conn, lake: Lake, job_ids: list[int], cutoffs: Mapping[str, dat
 
     unverified: dict[str, dict[int, str]] = {}
     versions: dict[str, dict[int, list[tuple[str, str]]]] = {}
+    done_kept = dict.fromkeys(LANDING_TABLES, 0)
     for table in LANDING_TABLES:
         present = list(landing[table])
-        unverified[table] = find_unverified(table, landing[table], lake.rows(table, present) if present else {})
+        served = lake.rows(table, present) if present else {}
+        unverified[table] = find_unverified(table, landing[table], served)
+        if table == "job_info":
+            done_kept[table] = sum(
+                any(done_stands_over(row["status"], other["status"]) for other in served.get(job_id, ()))
+                for job_id, (row,) in landing[table].items()
+            )
         if table == "mon_jdls":
             _log_superseded_jdls(landing[table], unverified[table])
         # Only the identity of the rows is needed from here on.
@@ -522,6 +533,7 @@ def retain_batch(conn, lake: Lake, job_ids: list[int], cutoffs: Mapping[str, dat
             kept=sum(len(rows) for job_id, rows in versions[table].items() if job_id in held),
             deleted=deleted[table],
             unverified=len(unverified[table]),
+            done_kept=done_kept[table],
         )
         for table in LANDING_TABLES
     }
@@ -631,4 +643,5 @@ def run(env: Mapping[str, str] | None = None) -> int:
         )
         total = total + result
     print(format_summary(total))
+    print(done_kept_line(total.done_kept))
     return exit_code(total)

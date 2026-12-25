@@ -205,6 +205,28 @@ def test_no_submit_time_does_not_replace_a_good_one(landing, lake, monkeypatch):
     assert landing.rows("SELECT job_id FROM job_info") == []
 
 
+def test_a_done_of_the_lake_that_overrides_another_status_is_counted(landing, lake, monkeypatch, capsys):
+    """The rule rests on the collector never writing a status after DONE. Kept without a word,
+    a collector that does would leave the lake wrong and nobody would know."""
+    kept = "STATUS: DONE of the lake kept over another status for %d job(s)"
+    add_job(landing, 1)
+    add_job(landing, 2, status="RUNNING")
+    nightly(landing, lake)
+    assert kept % 0 in capsys.readouterr().out
+
+    landing.execute("UPDATE job_info SET status = 'ERROR_E' WHERE job_id = 1")
+    landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id = 2")  # the ordinary way: not counted
+    nightly(landing, lake)
+    assert served(lake, "job_info", "status") == {1: "DONE", 2: "DONE"}
+    assert kept % 1 in capsys.readouterr().out
+
+    later = lambda: (NOW + timedelta(days=15)).replace(tzinfo=timezone.utc)  # noqa: E731
+    monkeypatch.setattr(pipeline, "_now", later)
+    monkeypatch.setattr(retention, "_now", later)
+    assert retention.run(landing.env) == 0  # and it deletes the row, as before
+    assert kept % 1 in capsys.readouterr().out
+
+
 def test_a_night_in_which_dlt_merges_by_itself_fails(landing, lake, monkeypatch):
     """Ours is put in place of dlt's merge by name. Were dlt to call another function one day, the
     load would go on with dlt's own: slow with every night, and without an error."""

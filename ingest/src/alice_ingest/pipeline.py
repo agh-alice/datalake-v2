@@ -209,6 +209,21 @@ def lake_status_stands(status, lake_status) -> bool:
     return status is None or lake_status == "DONE"
 
 
+def done_stands_over(status, lake_status) -> bool:
+    """Where `lake_status_stands` keeps the lake's DONE over another status that
+    PostgreSQL has. Counted and printed by the load and by retention: on a night without
+    a failover there is no such job, and if there is one, the rule no longer fits."""
+    return lake_status == "DONE" and status not in (None, "DONE")
+
+
+def done_kept_line(jobs: int) -> str:
+    return f"STATUS: DONE of the lake kept over another status for {jobs} job(s)"
+
+
+# The jobs of the load under way for which `done_stands_over` held.
+_done_kept: set[int] = set()
+
+
 def _now() -> datetime:
     """Seam for tests to move the clock, same as maintenance.py's."""
     return datetime.now(timezone.utc)
@@ -542,6 +557,8 @@ def _keep_what_the_lake_knows(env: Mapping[str, str], through: _Pass):
             if row is None:
                 continue
             ours, theirs = columns["last_update"][i], row["last_update"]
+            if done_stands_over(columns["status"][i], row["status"]):
+                _done_kept.add(job_id)
             if lake_status_stands(columns["status"][i], row["status"]):
                 columns["status"][i] = row["status"]
             if theirs is not None and (ours is None or ours < theirs):
@@ -760,7 +777,10 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
     configure_dlt(env)
     _load_job_tables_in_one_commit()
     with exclusive_run(env["PG_URL"]):
-        return _load_all_tables(env)
+        _done_kept.clear()
+        code = _load_all_tables(env)
+        print(done_kept_line(len(_done_kept)))
+        return code
 
 
 def _load_all_tables(env: Mapping[str, str]) -> int:
