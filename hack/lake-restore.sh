@@ -5,6 +5,7 @@
 #   hack/lake-restore.sh look                                     when was something deleted or written over?
 #   hack/lake-restore.sh look 2027-01-03T11:00                    what would come back. Changes nothing
 #   hack/lake-restore.sh files 2027-01-03T11:00                   undo it, in the whole lake
+#   hack/lake-restore.sh files 2027-01-03T11:00 --written-over    ... also where files were written over: read the runbook first
 #   hack/lake-restore.sh table alice.job_info 2027-01-03T11:00    one table as it was then
 #   add --print to see the manifests instead of applying them
 #
@@ -12,7 +13,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage() { sed -n '5,9p' "$0" | cut -c3- >&2; exit 2; }
+usage() { sed -n '5,10p' "$0" | cut -c3- >&2; exit 2; }
 words=() print=""
 for arg in "$@"; do
   case "$arg" in
@@ -20,7 +21,12 @@ for arg in "$@"; do
     *) [[ "$arg" =~ ^[A-Za-z0-9_.:-]+$ ]] || usage; words+=("$arg") ;; # they go into a manifest
   esac
 done
-case "${words[0]:-}/${#words[@]}" in look/1|look/2|files/2|table/3) ;; *) usage ;; esac
+[[ "${words[1]:-}" != -* ]] || usage
+case "${words[0]:-}/${#words[@]}" in
+  look/1|look/2|files/2|table/3) ;;
+  files/3) [ "${words[2]}" = --written-over ] || usage ;;
+  *) usage ;;
+esac
 
 # shellcheck source=lib/lake-settings.sh
 . hack/lib/lake-settings.sh
@@ -60,4 +66,10 @@ if [ -n "$print" ]; then
   exit 0
 fi
 echo "${words[*]}: s3://$bucket/$key_prefix at $endpoint, kubectl context $(kubectl config current-context)"
+if [ "${words[0]}" != look ]; then
+  # shellcheck source=lib/ingest-env.sh
+  . hack/lib/ingest-env.sh
+  running="$(ingest_running)"
+  [ -z "$running" ] || { echo "$running"; echo "FAIL: this is writing into the lake now. Let it end, or stop it, then again. Nothing was done." >&2; exit 1; }
+fi
 s3_pod_run
