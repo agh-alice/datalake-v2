@@ -117,9 +117,14 @@ hack/lake-restore.sh files <moment>                     # every file of that mom
 hack/lake-restore.sh dump <moment>                      # the catalog's dump of it, into the lake bucket
 ```
 
-They read each run's lists as first written, so hiding them or writing over them does not stop a restore. After an attack
-take a moment from before it: somebody with the key can also add names that look like moments. Suspend nothing first: the
-copy refuses by itself when the lake is damaged.
+They read each run's lists as first written, so hiding them or writing over them does not stop a restore. Suspend nothing
+first: the copy refuses by itself when the lake is damaged.
+
+**The first version is the job's, or Barman's, only for what was written before anybody else had the key.** Names can be
+guessed (a run's time, the next change-log file), and somebody with the key can write one first; theirs is then the first.
+After a leak, use what is from before it: a moment from before the leak, a recovery target before it. Nothing in a file
+proves who wrote it. A recovery can also end early at a bad change-log file and report success: look where the restored
+database ends.
 
 `table` copies back the files the table had then and, when the catalog no longer has it, registers it again with its
 metadata file of that moment. When the catalog still has it at a LATER metadata file, it is left as it is: if the data
