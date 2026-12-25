@@ -123,7 +123,7 @@ missing -- `pipeline.py`'s `_REQUIRED_ENV_VARS` / `_check_required_env`):
 | `S3_SECRET_KEY` | S3 secret access key; likewise | `minio-creds` Secret |
 | `S3_BUCKET` | bucket **+ Lakekeeper storage-profile key-prefix** backing the warehouse -- NOT just the bucket name (that gives an InvalidLocation error). The compute chart's `global.lake` has the same pair; on kind `hack/lib/warehouse-config.sh` | `warehouse/lakekeeper-warehouse` |
 | `LAKEKEEPER_URI` | Lakekeeper base URI, no `/catalog` suffix (appended by the code) | `http://lakekeeper.datalake-storage.svc:8181` |
-| `LAKEKEEPER_WAREHOUSE` | Lakekeeper warehouse name | `default` |
+| `LAKEKEEPER_WAREHOUSE` | Lakekeeper warehouse name; `lake-b` in production | `default` |
 
 Optional, with defaults:
 

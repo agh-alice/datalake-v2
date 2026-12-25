@@ -47,10 +47,11 @@ global:
     enabled: true  # since 2026-12-22; the warehouse was created and checked first
     endpoint: https://s3p.cloud.cyfronet.pl
     region: us-east-1
-    # `bucket` and `keyPrefix` cannot be changed once the warehouse exists.
-    bucket: alice-datalake-v2-lake  # created 2026-12-22
+    # `bucket` and `keyPrefix` cannot be changed once the warehouse exists: another bucket is another warehouse, and
+    # the lake is loaded into it anew (docs/runbooks/lake-move.md). Until 2026-12-28 alice-datalake-v2-lake, `default`.
+    bucket: alice-datalake-v2-lake-b  # made with object lock, so that it can be locked later; nothing in it is locked
     keyPrefix: warehouse
-    warehouse: default
+    warehouse: lake-b
     # Only if creating the warehouse fails over a checksum or Content-MD5: some S3
     # servers want that header on deletes (Lakekeeper: `legacy-md5-behavior`).
     legacyMd5: false

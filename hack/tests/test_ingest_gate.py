@@ -151,6 +151,7 @@ class Settings(unittest.TestCase):
             self.assertEqual(given["S3_BUCKET"], f"{bucket}/{prefix}", name)
             self.assertEqual(given["S3_ENDPOINT"], lake["s3.endpoint"], name)
             self.assertEqual(given["S3_REGION"], lake["s3.region"], name)
+            self.assertEqual(given["LAKEKEEPER_WAREHOUSE"], lake["iceberg.rest-catalog.warehouse"], name)
 
 
 class LakeCatalog(unittest.TestCase):

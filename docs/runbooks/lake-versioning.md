@@ -210,8 +210,8 @@ this S3 removes anything by such a rule **has not been seen yet** (the first loo
 If it does not:
 
 ```bash
-rclone backend cleanup-hidden s3:alice-datalake-v2-lake --dry-run
-rclone backend cleanup-hidden s3:alice-datalake-v2-lake
+rclone backend cleanup-hidden s3:alice-datalake-v2-lake-b --dry-run
+rclone backend cleanup-hidden s3:alice-datalake-v2-lake-b
 ```
 
 This removes **every** old version and deletion mark, whatever its age, also what was deleted a minute ago. Current files

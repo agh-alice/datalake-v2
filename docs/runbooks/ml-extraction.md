@@ -23,7 +23,7 @@ python tools/extract_training_data.py \
   --output-dir ./training-data \
   --catalog-uri http://<lakekeeper-host>:8181/catalog \
   --token <bearer-token> \
-  --warehouse default
+  --warehouse lake-b
 ```
 
 Produces, in `./training-data/`:
@@ -83,7 +83,7 @@ python tools/extract_training_data.py \
   --output-dir ./training-data \
   --catalog-uri http://127.0.0.1:18181/catalog \
   --token dummy \
-  --warehouse default \
+  --warehouse lake-b \
   --s3-endpoint http://127.0.0.1:19000 \
   --s3-access-key "$S3_ACCESS_KEY" \
   --s3-secret-key "$S3_SECRET_KEY" \
@@ -201,7 +201,7 @@ python tools/extract_training_data.py \
   --output-dir "$SCRATCH/alice-training-data/$(date +%Y%m%d)" \
   --catalog-uri "$ALICE_CATALOG_URI" \
   --token "$ALICE_CATALOG_TOKEN" \
-  --warehouse default
+  --warehouse lake-b
 ```
 
 The resource request (A100/128GB/16CPU/6h) is carried over unchanged for

@@ -194,10 +194,10 @@ ingest:
   # hack/tests/test_ingest_gate.py compares them.
   settings:
     S3_ENDPOINT: https://s3p.cloud.cyfronet.pl
-    S3_BUCKET: alice-datalake-v2-lake/warehouse
+    S3_BUCKET: alice-datalake-v2-lake-b/warehouse
     S3_REGION: us-east-1
     LAKEKEEPER_URI: http://lakekeeper.datalake-storage.svc:8181
-    LAKEKEEPER_WAREHOUSE: default
+    LAKEKEEPER_WAREHOUSE: lake-b
     TRINO_URI: http://trino.datalake-compute.svc:8080
   # The newest files one Site Sonar run fetches; one appears per day. Without a
   # limit the first run would fetch all 1,903 since 2021 in one go, about 300 GB
