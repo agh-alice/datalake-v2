@@ -456,6 +456,8 @@ kubectl -n eso-secret-source-datalake get secret lakekeeper-pg-encryption \
   kubectl -n eso-secret-source-datalake get secret lakekeeper-pg-encryption \
     -o jsonpath='{.data.encryptionKey}' | base64 -d | sha256sum
   ```
+- Done 2026-12-24: it is also in the platform repository, encrypted (`secrets/escrow/`; `make
+  lakekeeper-key-check` compares it with the one in use).
 - Rollback: none needed.
 
 **5. Create the warehouse** — us, from a checkout of `main`, with kubectl on the

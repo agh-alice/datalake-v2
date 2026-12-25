@@ -1,0 +1,160 @@
+# The locked vaults: copies that our own S3 key cannot delete
+
+One S3 key reaches every bucket of the grant and can delete every object and every version in them. A vault is a bucket
+with **object lock**: what is written there cannot be removed, by anybody, before its time is over.
+
+| Vault | Lock (COMPLIANCE) | What goes in | By |
+|---|---|---|---|
+| `alice-platform-vault` | 30 days | the catalog database's backups (and the platform's own) | Barman Cloud plugin |
+| `alice-datalake-v2-vault-landing` | 7 days | `landing`'s change log and base backups | Barman Cloud plugin |
+| `alice-datalake-v2-vault-lake` | 30 days, extended by every run | a copy of the lake, dumps of the catalog | CronJob `lake-copy` |
+
+The buckets are made in the platform repository (`make s3-vault VAULT=... APPLY=1`, `scripts/s3-vault.sh` there).
+
+**What cannot be undone.** A bucket made as a vault keeps object lock for good. From its first object on, everything
+written there stays for the whole lock, mistakes included. Job descriptions hold users' CERN names: nothing in a vault
+can be removed on request before its lock ends.
+
+**What a lock does not stop.** With the key somebody can still hide or overwrite everything (the older versions stay for
+the lock's time), take the default retention away (an alert: `VaultWithoutDefaultLock`), and fill the grant with data
+nobody can delete. The grant's end (2027-05-27, then 30 days) removes all of it, locked or not.
+
+## How much is held that nobody can free
+
+GB locked so many days after a vault's first object. **[M]** from measurements of 2026-12-25, **[C]** calculated, **[G]**
+guessed. The grant has 2 TB for everything.
+
+| Vault | today: 7 days | 30 days | 90 days | five times the load: 7 | 30 | 90 |
+|---|---|---|---|---|---|---|
+| `vault-landing`: 14 GB of change log and 1.2 GB of base backup a day [M], 7 days [C] | 110 | 110 | 110 | 550 | 550 | 550 |
+| `vault-lake`: the lake and what left it in the last 30 days [G, may be off by two] | 6 | 25 | 30 | 25 | 110 | 150 |
+| `alice-platform-vault`: etcd snapshots of 69 MB, six a day [M], hub, states, catalog | 3 | 14 | 14 | 3 | 14 | 14 |
+| **together** | **120** | **150** | **155** | **580** | **675** | **715** |
+
+A program that writes much more than it should, for instance a nightly that rewrites the whole lake again and again, has
+no ceiling here but the grant: the alerts `S3NearlyFull` and `S3FullInThirtyDays` are what notices.
+
+## Switching on, one step at a time
+
+Each step is a change of its own. Nothing of this is on when `lakeCopy.enabled` is false, no database has a `bucket` of
+its own, and versioning was never switched on.
+
+### 1. Versioning of the lake
+
+A delete or an overwrite in the lake then only hides what was there; the rule removes it 14 days later. It protects
+against a wrong command or a fault of a program, not against somebody with the key.
+
+```bash
+hack/lake-versioning.sh status      # before: "never switched on", and the rules that are there
+hack/lake-versioning.sh on
+```
+
+- Check: `versioning Enabled`, the rule `old-versions` **and the rules that were there before**; Trino reads a table.
+- Back: `hack/lake-versioning.sh suspend`. It cannot be taken off again, only suspended.
+- Not yet seen on this S3: that the rule really removes anything. Look at `status` again 15 days later.
+
+### 2. The copy of the lake
+
+1. Make the vault: `make s3-vault VAULT=alice-datalake-v2-vault-lake APPLY=1` (platform repository). **Irreversible from
+   the first object written into it.**
+2. Merge `lakeCopy.enabled: true`.
+3. `hack/lake-copy.sh run`. The log ends with `"ok": true`, how many files the vault holds and `min_lock_days` near 30.
+4. Proof, on the real vault, before anybody calls the lake protected:
+   - lock read back from the newest object of each kind (the job does it; its `min_lock_days` covers all);
+   - a restore: delete one data file of a table on purpose, `hack/lake-restore.sh table <moment> alice.<table>` copies it
+     back, and Trino reads the table.
+
+It runs every day at 09:00 UTC, after the nightly and before the Sunday maintenance.
+
+- Back: `lakeCopy.enabled: false`. What was written stays until its lock ends.
+
+### 3. The catalog's backups into the platform's vault
+
+A move is a new chain of backups: a new directory, a first base backup in the vault, the old directory closed with its
+`until`.
+
+```bash
+now=$(date -u +%Y-%m-%dT%H:%MZ)
+python3 hack/next_directory.py catalog "$(yq -r .backups.catalog.directory envs/prod/storage/values.yaml)" \
+  "$now" "moves to the platform's vault" <new-directory> --bucket alice-platform-vault
+```
+
+Merge the diff, then `hack/db-backups.sh verify catalog`. Proof: the newest base backup read back locked (the alert
+`VaultBackupNotLocked` stays quiet, `s3_newest_object_lock_days`), and a restore as below.
+
+- The old directory stays in the old bucket. Nothing removes its files any more: that is a person's decision later.
+- Back: the same with `--bucket alice-datalake-v2-db-backups` and another new directory.
+
+### 4. `landing`'s backups into their vault
+
+As step 3, with `make s3-vault VAULT=alice-datalake-v2-vault-landing APPLY=1` first and `landing` /
+`alice-datalake-v2-vault-landing`. Every base backup is 1.2 GB and the change log about 14 GB a day (2026-12-25), all of
+it held for 7 days. If another change needs a new directory anyway (page checksums), make both in one.
+
+## Restoring
+
+**First resorts, without any vault.** A dropped table: `hack/lake-warehouse.sh undrop` (kept 30 days). A file deleted or
+overwritten in the versioned lake, within 14 days: an earlier version is there.
+
+```bash
+# RCLONE_CONFIG_S3_* as for the platform's vault: docs/UPGRADES-HUB.md there. The time goes on the SOURCE only.
+rclone copy "s3,version_at='2027-01-03T12:00:00Z':alice-datalake-v2-lake/warehouse/<table>/" s3:alice-datalake-v2-lake/warehouse/<table>/
+```
+
+### From the lake's vault
+
+**Do not use `--s3-version-at` on `alice-datalake-v2-vault-lake`.** Every run extends the locks, which gives each object a
+new time on this S3, and a file hidden later then looks as if it had not been there: a restore would silently miss just
+the files it is for (seen: 179 of 283). The restore goes by the list of files each run wrote.
+
+```bash
+hack/lake-restore.sh list                               # the moments: one per run
+hack/lake-restore.sh table <moment> alice.<table>       # one table, while the rest of the catalog lives on
+hack/lake-restore.sh files <moment>                     # every file of that moment
+```
+
+`table` copies back the files the table had then and, when the catalog no longer has it, registers it again with its
+metadata file of that moment. When the catalog still has it at a LATER metadata file, it is left as it is: if the data
+itself is wrong (not only missing), drop it without purge and run the command again, so that the earlier one is
+registered. Rows loaded since that moment come again from `landing` (14 days): `docs/runbooks/backfill.md`.
+
+**Everything lost, the catalog too:** `files <moment>`, then the catalog from the dump of the same moment
+(`catalog/<moment>.dump`, `pg_restore --clean --if-exists` into the catalog's database with Lakekeeper stopped), with
+the same `lakekeeper-pg-encryption` as before (`secrets/escrow/` of the platform repository).
+
+### A database from a vault, after somebody hid or overwrote things
+
+Barman reads only what is current. Copy the vault as it was into the ordinary bucket, under a new directory, and recover
+from there (the databases' vaults are never extended, so `--s3-version-at` works in them):
+
+```bash
+rclone copy "s3,version_at='<time before the damage>':<vault>/<directory>" s3:alice-datalake-v2-db-backups/<directory>-recovered
+```
+
+Add `- {directory: <directory>-recovered, until: "<that time>", why: "copied out of the vault"}` to the database's `closed`,
+then `hack/recover_database.py <database> --source <directory>-recovered` (`bootstrap-cyfronet.md`, 8.6).
+
+## When the copy was refused
+
+Alert `LakeCopyRefused`. Nothing was hidden, and the locks in the vault went on as usual. The job's log says why:
+
+- `a file that the current snapshot needs is not in the lake`, or `table ... cannot be read`: the lake is damaged.
+  Restore it (above) before anything else.
+- `table ... is gone from the catalog, and its files from the lake`: it was purged. On purpose? Then accept.
+- `... files would be hidden, more than 75%`: more went than a weekly maintenance removes. Find out what removed it.
+- `the lake lists nothing`: never accepted.
+
+`hack/lake-copy.sh accept <number>` runs once and hides what is gone, when you know why it is gone. What it hides stays
+in the vault, locked, for up to 30 days, and the restore still finds it.
+
+## What has been tried, and what has not
+
+Tried on 2026-12-25 on trial buckets (GOVERNANCE, one day) and a `kind` cluster with Lakekeeper 0.15.3: the job's runs;
+an emptied and a half-deleted lake (refused, locks extended); a changed file (run fails, nothing hidden); versioning
+switched on for a lake that already held tables; a restore of everything to an earlier moment, and of one purged table
+while the catalog lived on; `undrop`; a Barman base backup and change log restored after the vault's objects had been
+overwritten and hidden (90,000 rows equal).
+
+Not tried: any of it on the real buckets and clusters; COMPLIANCE on the two new vaults; that lifecycle rules really
+expire anything here; the CloudNativePG plugin writing into a vault and a recovery through it; a move's effect on a
+running cluster (the render changes `externalClusters`).

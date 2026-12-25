@@ -90,6 +90,11 @@ pick a table up by itself: loading, retention and view need code.
 
 "50,000 files per bucket" is a recommendation in Cyfronet's guide and no limit.
 
+## The locked vaults
+
+What the backups and the copy of the lake hold in buckets that nobody can empty before the locks end, today and at five
+times the load: `docs/runbooks/backup-vaults.md`, "How much is held".
+
 ## What to do, in this order
 
 1. **Now, at today's rate: the nightly's memory.** Its limit is 12 GiB since 2026-12-23, against being killed. The cure is `PARTITION_WIDTH["mon_jdls_parsed"]` (next section). A nightly that is killed for memory is killed again every
