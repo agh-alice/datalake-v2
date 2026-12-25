@@ -125,6 +125,9 @@ hack/lake-restore.sh dump <moment>                      # the catalog's dump of 
 - `NOT WHOLE: <tables>`: the vault did not have all the files of those tables; `table` does not offer them then.
 - `TABLES UNKNOWN`: the catalog did not answer that run. `NO DUMP`: there is no dump of it.
 - `THE COPY HAD ERRORS`: a file could not be copied.
+- `HELD`: the copy refused to hide anything that day, so the list of that moment still has files the lake had already
+  dropped (a purged table's, say). **`files <moment>` puts those back into the lake, too**; `list` says how many. `table`
+  brings only the directory of its table.
 
 Take an unmarked moment when there is a choice; after a leaked key, one from before the leak. The copy need not be stopped
 first: it hides nothing by itself when the lake is damaged.
@@ -166,6 +169,8 @@ Alert `LakeCopyRefused`. New files are still copied and the locks go on; nothing
   maintenance. Find out what removed it.
 - `the catalog cannot be asked`: Lakekeeper does not answer. It goes away with that.
 - `the record of the last run that hid cannot be read`: somebody wrote into the vault (below), then accept.
+- `the vault holds files but there is no record of a run that hid`: the first run did not end well, or the record was
+  removed. Find out which, then accept (after a first run with errors: `hack/lake-copy.sh accept 0`, once).
 - `the lake lists nothing`: nothing is copied either, and it is never accepted.
 - After `hack/reset-pipeline.sh` the reason is that: once the next ingest has filled the lake again, accept.
 

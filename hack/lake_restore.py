@@ -14,7 +14,8 @@ The lists and dumps are read as they were first written (the oldest version of e
 with the size and ETag of that list is copied, hidden or not. Files that are in the lake as listed are left alone.
 
 A moment is NOT WHOLE for a table some of whose files the vault did not have (the run that wrote it says so): that table
-is not offered at that moment.
+is not offered at that moment. A HELD moment is one whose run refused to hide: its list still has what the lake had
+dropped by then, and `files` brings that back too.
 """
 
 from __future__ import annotations
@@ -58,6 +59,11 @@ def said(marks: dict) -> str:
     parts = []
     if marks.get("not_whole"):
         parts.append("NOT WHOLE: " + ", ".join(sorted(marks["not_whole"])))
+    extra = f"`files` also brings back {marks['dropped']} files the lake had already dropped" if marks.get("dropped") else ""
+    if marks.get("held"):
+        parts.append(f"HELD: {extra}" if extra else "HELD (the lake had dropped nothing)")
+    elif extra:
+        parts.append(extra)
     for name, words in (("tables_unknown", "TABLES UNKNOWN"), ("no_dump", "NO DUMP"), ("copy_errors", "THE COPY HAD ERRORS")):
         if marks.get(name):
             parts.append(words)

@@ -6,7 +6,8 @@ before its lock ends. One run, in this order:
 1. The lock of EVERY object that is current in the vault is extended, before anything is asked of the catalog or read
    from the vault. So nothing that is wrong there starts a clock: only what a run has hidden runs out.
 2. The lake is listed and compared with what the catalog needs (`refusals`). A reason to refuse stops the hiding, and
-   nothing else.
+   nothing else. One of them: the vault holds files and there is no record of a run that hid. Only the very first run has
+   none for a good reason, and its vault is empty.
 3. `rclone copy --immutable`: new files are copied; a changed file is an error, never an overwrite. rclone only adds.
 4. Unless refused, what left the lake is hidden: exactly the names counted in 2, never what another listing says. (A
    listing that fails part way raises: it is not taken for a shorter one.) Their versions stay, locked.
@@ -89,12 +90,12 @@ def read_json(s3, bucket: str, key: str, default):
         return default
 
 
-def read_record(s3, bucket: str) -> tuple[dict[str, list[str]], set[str]]:
-    """(tables, files) of the last run that hid. What is there but is not such a record raises."""
+def read_record(s3, bucket: str) -> tuple[dict[str, list[str]], set[str]] | None:
+    """(tables, files) of the last run that hid; None when there is no record. What is there but is not one raises."""
     try:
         raw = s3.get_object(Bucket=bucket, Key=ACCEPTED)["Body"].read()
     except s3.exceptions.NoSuchKey:
-        return {}, set()
+        return None
     record = json.loads(gzip.decompress(raw))
     return dict(record["tables"]), set(record["files"])
 
@@ -230,11 +231,15 @@ def run(env: dict, s3, open_catalog) -> int:
         except Exception as exc:  # noqa: BLE001 - the copy goes on without it
             known = False
             reasons.append(f"the catalog cannot be asked ({type(exc).__name__})")
-        before_tables, before_files = {}, set()
+        before = None
         try:
-            before_tables, before_files = read_record(s3, vault)
+            before = read_record(s3, vault)
         except Exception as exc:  # noqa: BLE001 - whatever is there
             reasons.append(f"the record of the last run that hid cannot be read ({type(exc).__name__}): was the vault written into?")
+        else:
+            if before is None and there:
+                reasons.append("the vault holds files but there is no record of a run that hid: did the first run fail, or was it removed?")
+        before_tables, before_files = before or ({}, set())
         reasons += refusals(source, hidden, tables, unreadable, before_tables if known else {}, before_files,
                             int(env["MAX_HIDDEN_PERCENT"]))
         hide = not reasons or env.get("ACCEPT", "") == str(len(hidden))
@@ -280,6 +285,8 @@ def run(env: dict, s3, open_catalog) -> int:
             marks["tables_unknown"] = True
         if code != 0:
             marks["copy_errors"] = code
+        if kept := len(hidden & files.keys()):  # in this moment's list although the lake no longer had them
+            marks["dropped"] = kept
         stamp = started.strftime("%Y%m%dT%H%M%SZ")
         dump = Path(env["DUMP"]) if env.get("DUMP") else None
         dumped = bool(dump and dump.is_file())

@@ -302,9 +302,48 @@ class Copy(unittest.TestCase):
         self.assertFalse(self.hidden_by_this())
         self.assertIn(key, self.of_moment("files.json.gz"))
         self.assertIn("is gone from the catalog", self.of_moment("marks.json")["held"][0])
+        self.assertEqual(self.of_moment("marks.json")["dropped"], 63)
         self.assertNotIn("not_whole", self.of_moment("marks.json"), "every table the catalog has can be restored")
         self.assertEqual(set(self.of_moment("tables.json")), {"alice.jobs"})
         self.assertEqual(self.s3.now("vault")[lake_copy.ACCEPTED]["VersionId"], record, "what a later run compares with stays")
+
+    def test_files_in_the_vault_and_no_record_hide_nothing_until_accepted(self):
+        self.s3.delete_object("vault", lake_copy.ACCEPTED)  # removed, not written over: nothing raises for it
+        self.s3.delete_object("lake", "warehouse/jobs/data/j0")
+        jobs = {"jobs": self.TABLES["jobs"][1:], "trace": self.TABLES["trace"]}
+        key = self.new_file()
+        self.s3.log.clear()
+        self.later()
+        self.assertEqual(self.run_copy(tables=jobs), 1)
+        self.assertIn("no record of a run that hid", self.status()["refused"])
+        self.assertFalse(self.hidden_by_this())
+        self.assertIn(key, self.vault_files())
+        self.assertEqual(self.of_moment("marks.json")["dropped"], 1)
+        self.assertEqual(self.run_copy(tables=jobs), 1, "held until a person accepts")
+        self.assertEqual(self.run_copy(tables=jobs, ACCEPT=str(self.status()["would_hide"])), 0)
+        self.assertNotIn("warehouse/jobs/data/j0", self.vault_files())
+        self.assertEqual(self.run_copy(tables=jobs), 0)
+
+    def test_after_a_first_run_whose_copy_failed_one_accept_of_nothing_is_the_price(self):
+        self.s3, self.calls = S3(), []
+        fill(self.s3, self.TABLES)
+
+        def half_then_fail(env, keys, endpoint, args):
+            for key, v in list(self.s3.now("lake").items())[::2]:
+                self.s3.add("vault", key, v["Body"])
+            return 1
+
+        env = {"LAKE_BUCKET": "lake", "LAKE_PREFIX": "warehouse", "VAULT_BUCKET": "vault", "LOCK_DAYS": "30", "MAX_HIDDEN_PERCENT": "75",
+               "KEYS_DIR": "/keys", "ENDPOINT": "x", "DUMP": str(self.dump)}
+        with mock.patch.object(lake_copy, "rclone", half_then_fail), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(lake_copy.run(env, self.s3, lambda: Catalog(self.s3, self.TABLES)), 1)
+        self.later()
+        self.assertEqual(self.run_copy(), 1)
+        self.assertEqual(self.status()["would_hide"], 0)
+        self.assertIn("no record of a run that hid", self.status()["refused"])
+        self.assertEqual(self.vault_files(), set(self.s3.now("lake")), "copied all the same")
+        self.assertEqual(self.run_copy(ACCEPT="0"), 0)
+        self.assertEqual(self.run_copy(), 0)
 
     def test_a_table_whose_files_the_vault_does_not_have_is_marked_and_not_offered(self):
         self.later()
@@ -447,10 +486,17 @@ class Restore(unittest.TestCase):
 
     def test_list_says_which_moments_are_not_good(self):
         s3 = S3()
-        for moment in ("A", "B"):
+        marks = {"A": None, "B": {"held": ["x"], "dropped": 81, "not_whole": {"alice.trace": "1 file"}, "no_dump": True},
+                 "C": {"held": ["the catalog cannot be asked"], "tables_unknown": True}, "D": {"copy_errors": 6, "dropped": 2}}
+        for moment, said in marks.items():
             s3.add("vault", f"catalog/{moment}.files.json.gz", gzip.compress(b"{}"))
-        s3.add("vault", "catalog/B.marks.json", json.dumps({"held": ["x"], "not_whole": {"alice.trace": "1 file"}, "no_dump": True}).encode())
-        self.assertEqual(lake_restore.listing(s3, "vault"), ["  A", "  B  NOT WHOLE: alice.trace; NO DUMP"])
+            if said:
+                s3.add("vault", f"catalog/{moment}.marks.json", json.dumps(said).encode())
+        self.assertEqual(lake_restore.listing(s3, "vault"), [
+            "  A",
+            "  B  NOT WHOLE: alice.trace; HELD: `files` also brings back 81 files the lake had already dropped; NO DUMP",
+            "  C  HELD (the lake had dropped nothing); TABLES UNKNOWN",
+            "  D  `files` also brings back 2 files the lake had already dropped; THE COPY HAD ERRORS"])
 
     def test_a_file_the_vault_does_not_have_stops_the_restore(self):
         with self.assertRaises(lake_restore.Failure):
