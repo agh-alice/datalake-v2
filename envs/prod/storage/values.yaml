@@ -245,17 +245,25 @@ backups:
   endpoint: https://s3p.cloud.cyfronet.pl
   region: us-east-1
   bucket: alice-datalake-v2-db-backups  # created 2026-12-22, versioned, old versions kept 7 days
+  # The vaults a database may be moved to (`bucket` below; docs/runbooks/backup-vaults.md), and the days their default
+  # retention locks what is written (scripts/s3-vault.sh in the platform repository, where the buckets are made).
+  vaultDays:
+    alice-platform-vault: 30
+    alice-datalake-v2-vault-landing: 7
   # Per database:
   #   directory   where in the bucket its WAL and base backups go now. Empty: nowhere;
   #               PostgreSQL throws its WAL away, as it does today. The second switch,
   #               after `enabled`, in a merge of its own; changing it restarts nothing.
-  #   closed      the directories that are finished: {directory, until, why}. ONE
+  #   closed      the directories that are finished: {directory, until, why}, and `bucket`
+  #               when it is not backups.bucket. ONE
   #               DIRECTORY IS ONE UNBROKEN CHAIN: after any interruption the next one
   #               gets a new name, and the render fails if an old one is used again. A
   #               restore from a directory with a gap would stop at the gap, without an
   #               error, and miss everything after it.
   #   restoreFrom one of `closed`. A Cluster that does not exist yet is then created
   #               from its newest backup instead of empty (hack/recover_database.py).
+  #   restoreUntil  "" replays the whole change log; a time (UTC, 2027-01-03T11:00:00Z) stops
+  #               the recovery there, before a leak or a wrong write (--target-time).
   #   schedule    six fields, seconds first (CloudNativePG's format), in UTC.
   #   retention   the recovery window in days: any moment in it can be restored.
   #   waitingWal  WALArchivingFailing also fires when more 16 MB files than this
@@ -266,10 +274,12 @@ backups:
   #               hold what is written until the space is back, at the latest one
   #               checkpoint after the stop: at five times today's load 8 GB in an hour.
   landing:
+    bucket: ""  # where its backups go; empty: backups.bucket. A move is a new directory (hack/next_directory.py)
     directory: landing-19
     closed:
       - {directory: landing, until: "2026-12-25T05:14Z", why: "PostgreSQL 16: only an image of 16 can start from it"}
     restoreFrom: ""
+    restoreUntil: ""
     schedule: "0 30 0 * * *"
     # Everything in it can be fetched from JAliEn again and is moved to the lake
     # after 14 days; a base backup is a full copy. Hence one week, not a month.
@@ -277,12 +287,14 @@ backups:
     waitingWal: 64
     stopBelowGB: 15
   catalog:
+    bucket: ""
     directory: catalog-b-19
     closed:
       - {directory: catalog, until: "2026-12-23T02:25Z", why: "rehearsal: a lost catalog, brought back with a larger volume"}
       - {directory: catalog-b, until: "2026-12-23T17:24Z", why: "ends before Lakekeeper 0.15 changes the schema: the way back to 0.12.2"}
       - {directory: catalog-b-2, until: "2026-12-24T03:43Z", why: "PostgreSQL 16: only an image of 16 can start from it"}
     restoreFrom: catalog
+    restoreUntil: ""
     schedule: "0 15 0 * * *"
     # Small, and the only record of which files make up the lake's tables. Dropped
     # tables keep their files as long (global.lake.softDeleteDays, compute chart).

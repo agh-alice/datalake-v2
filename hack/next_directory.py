@@ -14,14 +14,15 @@ import datetime
 import re
 import sys
 
-from recover_database import VALUES, Refused, Text, closed_directories
+from recover_database import VALUES, Refused, Text, closed_directories, closed_entry
 
 
 def default_name(directory: str, today: datetime.date) -> str:
     return f"{re.sub(r'-20[0-9]{6}$', '', directory)}-{today:%Y%m%d}"
 
 
-def next_directory(database: str, stopped: str, until: str, why: str, name: str = "", today: datetime.date | None = None) -> str:
+def next_directory(database: str, stopped: str, until: str, why: str, name: str = "", today: datetime.date | None = None,
+                   bucket: str = "") -> str:
     text = Text(VALUES["storage"])
     now = text.get("backups", database, "directory")
     if now != stopped:
@@ -34,15 +35,24 @@ def next_directory(database: str, stopped: str, until: str, why: str, name: str 
     if new in taken:
         raise Refused(f"there is a directory {new} already: give another name")
     why = re.sub(r'["\\\n]', " ", why)
-    text.append(f'{{directory: {now}, until: "{until}", why: "{why}"}}', "backups", database, "closed")
+    if bucket and not re.fullmatch(r"[a-z0-9][a-z0-9-]*", bucket):
+        raise Refused(f"{bucket}: not a bucket's name")
+    text.append(closed_entry(text, database, now, until, why), "backups", database, "closed")  # before the bucket changes
     text.set(new, "backups", database, "directory")
+    if bucket:  # a move to another bucket is a new directory, too: the chain of backups begins again there
+        text.set(bucket, "backups", database, "bucket")
     text.write()
     return new
 
 
 if __name__ == "__main__":
+    # next_directory.py <database> <the directory it leaves> <good until> <why> [<new directory>] [--bucket <bucket>]
+    argv, to_bucket = sys.argv[1:], ""
+    if "--bucket" in argv:
+        at = argv.index("--bucket")
+        to_bucket, argv = argv[at + 1], argv[:at] + argv[at + 2:]
     try:
-        print(next_directory(*sys.argv[1:6]))
+        print(next_directory(*argv[:5], bucket=to_bucket))
     except Refused as exc:
         print(f"REFUSED, nothing was changed: {exc}", file=sys.stderr)
         sys.exit(1)

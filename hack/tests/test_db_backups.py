@@ -5,6 +5,7 @@ for kubectl. The whole of it against real servers: see test_backups.py.
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -19,6 +21,7 @@ import _render as r
 
 sys.path.insert(0, str(r.REPO_ROOT / "hack"))
 import db_backups as db  # noqa: E402
+from recover_database import Text  # noqa: E402
 
 
 def files(first: int, last: int, timeline: int = 1) -> set[str]:
@@ -79,6 +82,70 @@ class FakeBucket(db.Bucket):
 
 def backup(name: str, begin: int, end: int, status: str = "DONE") -> dict:
     return {"backup_id": name, "begin_wal": db.file_name(1, begin), "end_wal": db.file_name(1, end), "status": status}
+
+
+class Versions:
+    """A vault and an ordinary bucket, as far as `originals` uses them. A name's versions are listed newest first."""
+
+    def __init__(self, vault: dict[str, list[bytes]]):
+        self.vault = vault  # name: what was written, oldest first
+        self.bucket: dict[str, bytes] = {}
+
+    def list_objects_v2(self, Bucket, Prefix, **more):
+        found = [{"Key": k, "Size": len(v)} for k, v in sorted(self.bucket.items()) if k.startswith(Prefix)]
+        return {"Contents": found, "KeyCount": len(found)}
+
+    def get_paginator(self, name):
+        def paginate(Bucket, Prefix):
+            if name == "list_objects_v2":
+                yield self.list_objects_v2(Bucket, Prefix)
+            else:
+                yield {"Versions": [{"Key": k, "VersionId": str(i), "Size": len(history[i])} for k, history in sorted(self.vault.items())
+                                    if k.startswith(Prefix) for i in reversed(range(len(history)))]}
+
+        return mock.Mock(paginate=paginate)
+
+    def get_object(self, Bucket, Key, VersionId):
+        return {"Body": io.BytesIO(self.vault[Key][int(VersionId)])}
+
+    def copy(self, source, bucket, key, Config=None):
+        self.bucket[key] = self.vault[source["Key"]][int(source["VersionId"])]
+
+
+class Originals(unittest.TestCase):
+    def setUp(self):
+        self.s3 = Versions({"landing-x/base/b1/data.tar.gz": [b"base", b"ransom"], "landing-x/wals/1.gz": [b"wal one", b"ran"],
+                            "landing-xy/wals/9.gz": [b"another directory"]})
+
+    def originals(self):
+        with mock.patch("sys.stdout", io.StringIO()):
+            db.originals(self.s3, "vault", "landing-x", "ordinary", "recovered")
+
+    def test_every_name_comes_back_as_first_written(self):
+        self.originals()
+        self.assertEqual(self.s3.bucket, {"recovered/base/b1/data.tar.gz": b"base", "recovered/wals/1.gz": b"wal one"})
+
+    def test_of_backup_info_the_first_version_that_says_done(self):
+        # Barman writes it twice: STARTED, then DONE. One that never finished stays as it started.
+        self.s3.vault = {"landing-x/base/b1/backup.info": [b"status=STARTED\n", b"status=DONE\n", b"status=DONE\nransom\n"],
+                         "landing-x/base/b2/backup.info": [b"status=STARTED\n", b"ransom"]}
+        self.originals()
+        self.assertEqual(self.s3.bucket, {"recovered/base/b1/backup.info": b"status=DONE\n", "recovered/base/b2/backup.info": b"status=STARTED\n"})
+
+    def test_a_run_that_was_cut_short_is_gone_on_with(self):
+        self.s3.bucket["recovered/wals/1.gz"] = b"wal one"
+        self.originals()
+        self.assertEqual(len(self.s3.bucket), 2)
+
+    def test_a_directory_with_other_things_in_it_is_left_alone(self):
+        self.s3.bucket["recovered/base/b0/data.tar.gz"] = b"somebody's"
+        with self.assertRaises(db.Failure):
+            self.originals()
+        self.assertEqual(list(self.s3.bucket), ["recovered/base/b0/data.tar.gz"])
+
+    def test_an_empty_directory_of_the_vault_is_a_failure(self):
+        with self.assertRaises(db.Failure):
+            db.originals(Versions({}), "vault", "landing-x", "ordinary", "recovered")
 
 
 class Chain(unittest.TestCase):
@@ -255,6 +322,9 @@ class Order(unittest.TestCase):
 
     def test_start_writes_the_new_directory(self):
         shutil.copy(r.chart_dir("storage") / "values.yaml", self.values)
+        text = Text(self.values)  # the ordinary bucket, whatever production does: a vault's name is noted on a closed directory
+        text.set('""', "backups", "landing", "bucket")
+        text.write()
         used = yaml.safe_load(self.values.read_text())["backups"]["landing"]["directory"]
         self.answer(store=f"backup-{used}", directory=used, args='["--version"]', good_from="1", **{"note-good-until": "2027-01-01T00:00Z", "note-why": "S3 refused writes"})
         run = self.run_it("start", "landing", "landing-x")

@@ -12,7 +12,8 @@
 # failure, Ctrl-C, a closed terminal or a `kill`. If this script dies without a chance
 # to do that (kill -9, a lost connection), Kubernetes does it: the Job owns the
 # ExternalSecret, which owns the Secret, and the Job removes itself two minutes after
-# it has ended, which it does after 15 minutes at the latest.
+# it has ended, which it does after 15 minutes at the latest, or after the caller's
+# S3_POD_DEADLINE seconds.
 #
 # The names are unique, so two runs do not disturb each other. The pod runs in
 # datalake-storage with the lake-client label, because the network policies let such
@@ -31,7 +32,7 @@ metadata:
   labels: {app.kubernetes.io/name: $S3_POD_TITLE}
 spec:
   backoffLimit: 0
-  activeDeadlineSeconds: 900
+  activeDeadlineSeconds: ${S3_POD_DEADLINE:-900}
   ttlSecondsAfterFinished: 120
   template:
     metadata:
@@ -114,7 +115,7 @@ s3_pod_cleanup() {
     return 0
   fi
   echo "WARNING: not everything of $S3_POD_NS/$S3_POD_NAME could be removed, and its Secret holds an S3 key." >&2
-  echo "Kubernetes removes it with the Job within 17 minutes. To do it now:" >&2
+  echo "Kubernetes removes it with the Job within $((${S3_POD_DEADLINE:-900} / 60 + 2)) minutes. To do it now:" >&2
   echo "  kubectl -n $S3_POD_NS delete externalsecret,secret,job,configmap $S3_POD_NAME" >&2
 }
 
@@ -142,7 +143,7 @@ s3_pod_run() {
     kubectl -n "$S3_POD_NS" get externalsecret "$S3_POD_NAME" -o jsonpath='{.status.conditions[*].message}{"\n"}' >&2
     return 1
   fi
-  for i in $(seq 1 190); do
+  for i in $(seq 1 $((${S3_POD_DEADLINE:-900} / 5 + 10))); do
     phase="$(s3_pod_get '{.status.phase}')"
     case "$phase" in Succeeded | Failed) break ;; esac
     if [ "$phase" != Running ]; then
