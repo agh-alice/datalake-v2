@@ -148,10 +148,13 @@ few thousand rows:
 - `recover_database.py --target-time` from the pruned vault: every row written before the moment, none after it; the
   recovered database then wrote a usable backup into a new directory of the vault.
 
-With Barman's own programs, not the plugin: a vault attacked with the full key (every lock extended, every file hidden or
-written over), `db-backups.sh originals`, and a recovery from what it copied: 60,000 rows equal.
+The same day, `landing` as the chart renders it (one small instance): the database deleted, its trial vault attacked with
+the full key (every lock moved, every file written over or hidden, the default retention removed; no earlier version could
+be deleted), `db-backups.sh originals` as the script prints its Job, a `closed` entry and `recover_database.py --source`,
+recovered by the plugin: the same 1500 rows by checksum, the same rights on the database, `landing_ro` connects.
 
 Not tried: anything on the real buckets and clusters; COMPLIANCE (Barman 3.20.1 has nothing that asks to bypass a lock,
-so GOVERNANCE refuses it what COMPLIANCE would); that lifecycle rules remove anything here; `landing`, its restore beside
-and its sizes (hours for a backup, for `originals`); `db-backups.sh verify` and `originals` as they are, in the cluster's
-namespace and through Argo CD (their steps were run by hand); the alerts firing on a live Prometheus.
+so GOVERNANCE refuses it what COMPLIANCE would); that lifecycle rules remove anything here; a move of
+`landing`, its restore beside and its sizes (hours for a backup, for `originals`); `db-backups.sh verify` as it is (its
+steps were run by hand); either script in the cluster's own namespace, with the key from its store, and through Argo CD;
+the alerts firing on a live Prometheus.
