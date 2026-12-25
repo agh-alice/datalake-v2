@@ -67,7 +67,7 @@ python3 hack/next_directory.py catalog "$(yq -r .backups.catalog.directory envs/
 Merge the diff, then `hack/db-backups.sh verify catalog`, and let it finish. **It is not optional.** The first base backups
 after a move are made on a standby and begin at its last restartpoint, which can lie before the first change-log file
 the vault has: such a backup cannot be restored from the vault, though Barman calls it `DONE` and it is locked. `verify`
-asks for newer ones until one can. Until then the vault holds nothing to restore from, the old directory covers the time
+asks for up to three newer ones, each after a checkpoint, and fails if none of them can: run it again then. Until then the vault holds nothing to restore from, the old directory covers the time
 up to the move, and the unusable backups stay in the vault until their lock ends. The vault alone never reaches a moment
 before its first usable backup.
 
