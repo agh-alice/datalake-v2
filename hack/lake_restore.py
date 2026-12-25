@@ -57,8 +57,8 @@ def touched(s3, bucket: str, prefix: str, since: dt.datetime | None = None) -> l
 
     def judged(key: str) -> dict | None:
         versions, markers = names[key]
-        if not versions or versions[-1]["IsLatest"]:
-            return None  # all have run out; or a reader gets the only version there is
+        if not versions:
+            return None  # all have run out
         when = next(one["LastModified"] for one in (*versions, *markers) if one["IsLatest"])
         if since and when < since:
             return None
