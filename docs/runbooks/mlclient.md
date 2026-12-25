@@ -27,31 +27,17 @@ make fetcher-stop NAMESPACE=datalake-orchestration KUBECONFIG=<yours> CONFIRM=ye
 - **Another version of the chart:** the number in `envs/prod/orchestration/Chart.yaml`, then `helm dependency update envs/prod/orchestration`, and commit `Chart.lock`. An exact version, never a range. If the package cannot be fetched without a login, **nothing of the orchestration tier renders**, the nightly included: `make chart-public VERSION=...` in cern-jobs-collector says so beforehand.
 - **Another image:** `cern-jobs-collector.image`. It restarts MLClient and the fetcher.
 
-## The new collector, and what is left of its trial
+## The new collector
 
-It ran as a trial on 25 December 2026, applied by hand: from its own files first, since 07:00 UTC from the released chart 0.2.0. Since this change it is the chart's here, too.
+On trial beside MLClient since 25 December 2026, from the chart like the other two programs; nothing of it is applied by hand. It has two pods, always, and writes two tables of its own in `mon_data`, which it makes itself:
 
-**The takeover restarts nothing.** The Deployment, the Service, the budget and the network policy `jobs-collector` that were applied by hand have the same names and the same `spec` as those that are rendered here. Argo CD finds them and makes them its own: it first takes over the fields that `kubectl apply` has set ([client-side apply migration](https://argo-cd.readthedocs.io/en/stable/user-guide/sync-options/), on by default), and only labels change. New are the ServiceMonitor and the alerts `JobsCollector...`.
+| Table | |
+|---|---|
+| `job_status_changes` | every change of status of every job, kept for 7 days (`KEEP_DAYS`) |
+| `job_counts`, since chart 0.3.0 | CERN's own counts of jobs by site, a set every two minutes: running, waiting, and how many started, ended or failed. Views by hour, day and set. **Never deleted,** because CERN keeps these numbers for some hours only: about 12 MB a day. Off with `COUNTS: "off"` in `cern-jobs-collector.collector.settings` |
 
-The policy `landing` in `envs/prod/storage` lets it into the database from now on. The one of the trial does so until it is deleted, so it does not matter which of the two tiers is synced first.
+What the counts mean is in the comments on the table's columns, and in [decision 7 there](https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/decisions/0007-cerns-counts-of-jobs.md). As CSV: `make counts` in cern-jobs-collector, for example with `SITE='*' RESOLUTION=1h`.
 
-**After the merge,** in this order:
+**Another version of it** is another chart version and the digest of its image, `cern-jobs-collector.collector.image`, together. Its pods are replaced one after the other, and the one that is left hears everything meanwhile. MLClient and the fetcher have an image of their own and are not restarted. Look at it afterwards: `make status NAMESPACE=datalake-orchestration KUBECONFIG=<yours>` in cern-jobs-collector.
 
-1. Both pods are as old as before, and both hear:
-
-   ```bash
-   kubectl -n datalake-orchestration get pods -l app=jobs-collector
-   make status NAMESPACE=datalake-orchestration KUBECONFIG=<yours>     # in cern-jobs-collector
-   ```
-
-2. The database lets it in by the rule here. Only then remove what is left of the trial:
-
-   ```bash
-   kubectl -n datalake-storage get networkpolicy landing -o yaml | grep 'app: jobs-collector'
-   kubectl -n datalake-storage delete networkpolicy landing-from-jobs-collector
-   kubectl -n datalake-orchestration label deployment jobs-collector trial-of-
-   ```
-
-3. `make status` once more: without its own policy it still writes.
-
-**The way back:** revert the change. Argo CD then deletes the Deployment, and nothing hears for the new table any more; `job_status_changes` stays, and the programs drop its old days only while they run. MLClient and the fetcher do not notice.
+**The way back:** revert the change. To an older version: its pods are replaced again, `job_counts` stays as it is and gets no new rows. Without it altogether: Argo CD deletes the Deployment, and both tables stay; `job_status_changes` loses its old days only while the programs run. MLClient and the fetcher do not notice.

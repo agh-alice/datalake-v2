@@ -12,5 +12,5 @@ dependencies:
   # An exact version, never a range. Chart.lock does not hold the content of the package, so a version there is never
   # overwritten (its scripts/chart-push.sh refuses that): new content, new number.
   - name: cern-jobs-collector
-    version: "0.2.0"
+    version: "0.3.0"
     repository: oci://ghcr.io/agh-alice/charts
