@@ -18,13 +18,13 @@ works because the scripts take bucket and warehouse from the checkout they are s
 ## Before you begin
 
 - The nightly of 02:00 has ended well, and whoever owns the ingest says so.
-- The ingest's new image (`images.ingest`) is merged **and that nightly ran with it**: the width of the partitions counts
-  only when a table is made.
+- The ingest's new image (`images.ingest`) is merged: with it the JDLs get partitions of 200,000 job ids instead of 500,000,
+  and that counts only when a table is made. `hack/check-ingest-pin.sh` says whether the pinned image is behind `ingest/`.
 - `run-retention` has not deleted anything that matters: the first jobs leave `landing` on 6 January.
 - A checkout of the pull request's branch, up to date with `main`; `kubectl` on the cluster:
 
   ```bash
-  git fetch && git switch feat/lake-b && git merge origin/main
+  git fetch && git switch feat/lake-b && git pull && git merge origin/main && git push
   yq '.global.lake | [.bucket, .warehouse]' envs/prod/compute/values.yaml      # alice-datalake-v2-lake-b, lake-b
   kubectl config current-context
   ```
@@ -38,7 +38,8 @@ hack/lake-versioning.sh create
 ```
 
 - Check: `made alice-datalake-v2-lake-b: object lock possible, no default retention`, versioning `Enabled`, both rules, `OK`.
-- It refuses a bucket that exists. If it failed half-way, delete the bucket (it holds a README at most) and repeat.
+- It refuses a bucket that exists. If it failed half-way, the bucket has to go first (it holds a README at most), in
+  Cyfronet's panel; then repeat.
 - Back: delete it. Nothing in it is locked.
 
 ## 2. The warehouse
@@ -61,6 +62,8 @@ hack/try-ingest.sh follow <name>          # may be stopped with Ctrl-C and start
 
 It runs in the cluster by itself. The first lines name the bucket and the warehouse.
 
+- **It has to be through before 02:00 of the next night,** or it and the nightly stand in each other's way (below). With a
+  start at about 03:00 there are some 20 hours in reserve.
 - Time: about 1.8 hours for 4.4 million jobs, reckoned from the 25th (2.0 million in 52 minutes). The nightly itself is given 6.
 - **`landing` meanwhile:** no transaction is open for the whole load, but one for as long as a slice of 50,000 JDLs is read
   and parsed: a session `idle in transaction`, 82 seconds in the rehearsal, about 77 on the real system. Meanwhile dead
@@ -71,8 +74,10 @@ It runs in the cluster by itself. The first lines name the bucket and the wareho
   SELECT pid, state, now() - xact_start AS open_for, left(query, 60) FROM pg_stat_activity WHERE xact_start < now() - interval '5 minutes';
   ```
 
-  **Something here for more than ten minutes is not normal:** the first slice is then read by a bad plan (`fix: the JDLs are
-  read by a plan for the whole slice`, pull request 68, cures that and has to be in the image). Stop the load
+  **It must not become longer than that.** `landing` ends a session that waits for 10 minutes inside a transaction, and the
+  load would fail with it; here it waits for seconds at a time, between two portions of 5,000 rows. If something stands in
+  this list, the slices are read by a bad plan (pull request 68, `fix: the JDLs are read by a plan for the whole slice`,
+  cures that and has to be in the image). Stop the load
   (`hack/try-ingest.sh remove <name>`) and ask the ingest's owner.
 - **Another run at the same time** cannot do harm: a session lock in `landing` lets one run in, and the other one stops at
   once with `another nightly or retention is running on this landing database`. They share nothing else: the note of how
@@ -111,8 +116,9 @@ hack/lake-warehouse.sh verify --trino
 
 - Check: `3 of 3 view(s) applied`; `verify --trino` says that Trino reads the table; both end with `OK` or exit 0.
 - What does not answer, as measured in the rehearsal: Trino as a whole for about 6 seconds, when the new pod takes over (a
-  query that is running then is lost); `lake.alice` about 11 seconds; `lake.contract` until `apply-views` is through, about
-  a minute after Trino is back. The old Trino pod serves until the new one is ready, so the node needs room for both.
+  query that is running then is lost); `lake.alice` about 11 seconds; `lake.contract` until `apply-views` is through, 49
+  seconds by itself (the rehearsal had `verify` before it and lost 68; this order was not timed). The old Trino pod serves
+  until the new one is ready, so the node needs room for both.
 - Back: revert the merge. Trino and the nightly are on the old lake again, whose views are still there. The next nightly
   loads what it has missed.
 
@@ -162,9 +168,9 @@ collector that went on adding and changing jobs all the time.
 | 5. Trino, `verify`, views | 45 s, 31 s, 49 s | in this order then, so the views were away for 68 s; the order above is shorter |
 | 6. comparison | | 0 missing, 0 twice, no other status |
 | the next nightly on the new lake | 4 min 42 s | all four steps |
-| the way back | 33 s | Trino away for 1 s, the old lake with its views at once; its next nightly caught up CAUGHT_UP |
+| the way back | 33 s | Trino away for 1 s, the old lake with its views at once; its next nightly (4 min 29 s) caught up: every job of the new one, none twice |
 
 **Not rehearsed:** 4.4 million jobs, so the 1.8 hours stay an estimate. Trino was 476: production's 484 does not run on that
 machine's processor. That 484 reads, writes and maintains tables in such a bucket was shown apart from this, the same day.
 Argo CD was not part of it: the merge was a `kubectl apply` of the rendered charts. The ingest's new image with narrower
-partitions did not exist yet.
+partitions did not exist yet. `tools/nightly.sh` was not run: it looks at the real cluster.
