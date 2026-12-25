@@ -7,8 +7,8 @@
            stay: setting the rules replaces ALL of a bucket's, so they are read first and written back.
   suspend  no new versions; those there stay until the rule removes them. Versioning cannot be taken off again.
 
-It is a protection against a wrong command or a fault of a program, NOT against somebody with the S3 key, who can delete
-versions: that is what the vault is for (templates/lake-copy.yaml).
+It is a protection against a wrong command or a fault of a program. The copy that lasts is the vault's
+(templates/lake-copy.yaml).
 """
 
 from __future__ import annotations

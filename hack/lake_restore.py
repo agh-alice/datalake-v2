@@ -2,20 +2,19 @@
 """Bring files of the lake back from the vault (envs/prod/storage/files/lake_copy.py writes it). Run through
 `hack/lake-restore.sh`; docs/runbooks/backup-vaults.md. Commands:
 
-  list                          the moments there are: one per run of the copy
+  list                          the moments there are: one per run of the copy, marked when not a good one
   table <moment> <ns.table>     the files that table had then, back into the lake; if the catalog no longer has the
                                 table, it is registered again with its metadata file of that moment
   files <moment>                every file the lake had then, back into the lake (for the loss of everything; the
                                 catalog's dump of the same moment comes with `dump`)
   dump <moment>                 the catalog's dump of that moment, into the lake bucket under recovered/
 
-The lists and dumps are read as they were FIRST written (the oldest version of each name), so hiding them or writing over
-them with our key does not stop a restore. After an attack, take a moment from before it: somebody with the key can also
-add names that look like moments.
+A moment is taken from the file list that run wrote, not from the versions' times, which move on this gateway.
+The lists and dumps are read as they were first written (the oldest version of each name), and of each file the version
+with the size and ETag of that list is copied, hidden or not. Files that are in the lake as listed are left alone.
 
-A moment is taken from the file list that run wrote, not from the versions' times: extending a lock gives an object a new
-time on this gateway. Of each name the version with the size and ETag of that list is copied, hidden or not, so neither a
-later delete nor something written over it gets in the way. Files that are in the lake as listed are left alone.
+A moment is NOT WHOLE for a table some of whose files the vault did not have (the run that wrote it says so): that table
+is not offered at that moment.
 """
 
 from __future__ import annotations
@@ -50,8 +49,32 @@ def original(s3, vault: str, moment: str, what: str) -> dict:
     key = f"catalog/{moment}.{what}"
     version = first_written(s3, vault, key).get(key)
     if not version:
-        raise Failure(f"there is no moment {moment}: see `list`")
+        raise Failure(f"there is no {key} in the vault: see `list` for the moments and what they lack")
     return {"Bucket": vault, "Key": key, "VersionId": version}
+
+
+def said(marks: dict) -> str:
+    """What the run said against its moment; "" for a good one."""
+    parts = []
+    if marks.get("not_whole"):
+        parts.append("NOT WHOLE: " + ", ".join(sorted(marks["not_whole"])))
+    for name, words in (("tables_unknown", "TABLES UNKNOWN"), ("no_dump", "NO DUMP"), ("copy_errors", "THE COPY HAD ERRORS")):
+        if marks.get(name):
+            parts.append(words)
+    return "; ".join(parts)
+
+
+def marks_of(s3, vault: str, moment: str) -> dict:
+    key = f"catalog/{moment}.marks.json"
+    version = first_written(s3, vault, key).get(key)
+    return json.loads(s3.get_object(Bucket=vault, Key=key, VersionId=version)["Body"].read()) if version else {}
+
+
+def listing(s3, vault: str) -> list[str]:
+    lines = []
+    for moment in moments(s3, vault):
+        lines.append(f"  {moment}  {said(marks_of(s3, vault, moment))}".rstrip())
+    return lines
 
 
 def read(s3, vault: str, moment: str, what: str):
@@ -60,8 +83,9 @@ def read(s3, vault: str, moment: str, what: str):
 
 
 def version_of(s3, vault: str, key: str, size: int, etag: str) -> str:
-    versions = s3.list_object_versions(Bucket=vault, Prefix=key).get("Versions", [])
-    good = [v for v in versions if v["Key"] == key and v["Size"] == size and v["ETag"] == etag]
+    good = []
+    for page in s3.get_paginator("list_object_versions").paginate(Bucket=vault, Prefix=key):
+        good += [v for v in page.get("Versions", []) if v["Key"] == key and v["Size"] == size and v["ETag"] == etag]
     if not good:
         raise Failure(f"the vault has no version of {key} with the size and ETag of that moment")
     return max(good, key=lambda v: (v["IsLatest"], v["LastModified"]))["VersionId"]
@@ -125,9 +149,13 @@ class Catalog:
 
 
 def restore_table(s3, catalog, vault: str, lake: str, moment: str, name: str) -> None:
+    marks = marks_of(s3, vault, moment)
+    if why := marks.get("not_whole", {}).get(name):
+        raise Failure(f"{name} was not whole at {moment} ({why}): take another moment, `list` marks them")
     metadata = read(s3, vault, moment, "tables.json")
     if name not in metadata:
-        raise Failure(f"no table {name} at {moment}; there were: {', '.join(sorted(metadata))}")
+        unknown = ": which tables there were then is not known" if marks.get("tables_unknown") else f"; there were: {', '.join(sorted(metadata))}"
+        raise Failure(f"no table {name} at {moment}{unknown}")
     location = metadata[name]
     directory = location.split("/", 3)[3].split("/metadata/")[0] + "/"
     files = {k: v for k, v in read(s3, vault, moment, "files.json.gz").items() if k.startswith(directory)}
@@ -164,9 +192,11 @@ def main(argv: list[str], env) -> int:
                           config=Config(s3={"addressing_style": "path"}, max_pool_connections=THREADS * 2))
         vault, lake = env["VAULT_BUCKET"], env["LAKE_BUCKET"]
         if argv[0] == "list":
-            for moment in moments(s3, vault):
-                print(" ", moment)
-        elif argv[0] == "files":
+            print("\n".join(listing(s3, vault)))
+            return
+        if argv[0] != "table" and (note := said(marks_of(s3, vault, argv[1]))):
+            print(f"NOTE: the run of {argv[1]} said: {note}")
+        if argv[0] == "files":
             files = read(s3, vault, argv[1], "files.json.gz")
             print(f"the lake at {argv[1]}: {len(files)} files")
             print(f"{bring_back(s3, vault, lake, files)} of them copied back")

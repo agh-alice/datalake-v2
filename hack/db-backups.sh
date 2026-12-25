@@ -25,7 +25,7 @@
 #   hack/db-backups.sh chain [<directory>]    what is in the bucket, and up to where each
 #                                             base backup can be restored
 #   hack/db-backups.sh originals <directory> <new-directory>
-#                                             a vault somebody used our key on: every
+#                                             a vault whose current files cannot be used: every
 #                                             file as Barman left it, into a new directory
 #                                             of `backups.bucket` (docs/runbooks/
 #                                             backup-vaults.md)

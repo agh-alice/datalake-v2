@@ -324,9 +324,9 @@ lakeCopy:
   catalogUri: http://lakekeeper.datalake-storage.svc:8181/catalog
   lockMode: COMPLIANCE
   lockDays: 30
-  # A run that would hide a larger share of the files in the vault is refused. A weekly maintenance hides the files
-  # superseded more than 7 days earlier: on 2026-12-25 three quarters of all files were superseded after three days,
-  # so a normal week may come near a half. To be measured again after 2027-01-03, the first maintenance that expires.
+  # A run that would hide a larger share of the files the last hiding run left hides nothing until a person accepts; new
+  # files are copied either way, so a refusal too many costs space and a look. NOT MEASURED: no maintenance has removed
+  # anything yet (the first that can is 2027-01-03, and by the count of 2026-12-25 it may pass this).
   maxHiddenPercent: 75
   nodeSelector: {pool: workers} # where the ingest's image already is
   # The ingest's image, for pyiceberg; the catalog's own, for pg_dump of the same version (a test compares them).

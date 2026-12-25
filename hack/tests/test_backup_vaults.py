@@ -46,6 +46,7 @@ class S3:
         self.default_lock: dict[str, int] = {"vault": 30}
         self.log: list[str] = []
         self.number = 0
+        self.page = 1000  # versions per page of a listing
 
     def add(self, bucket, key, body):
         self.number += 1
@@ -65,7 +66,9 @@ class S3:
             if name == "list_objects_v2":
                 yield {"Contents": [self.entry(k, v) for k, v in sorted(self.now(Bucket).items()) if k.startswith(Prefix)]}
             else:
-                yield self.list_object_versions(Bucket=Bucket, Prefix=Prefix)
+                versions = self.list_object_versions(Bucket=Bucket, Prefix=Prefix)["Versions"]
+                for i in range(0, len(versions), self.page):
+                    yield {"Versions": versions[i:i + self.page]}
 
         return mock.Mock(paginate=paginate)
 
@@ -134,21 +137,20 @@ def fill(s3, tables):
                 s3.add("lake", key, key.encode())
 
 
-def rclone_sync(s3, calls):
-    """What `rclone sync --immutable` does to the vault, and the arguments it was given."""
+def rclone_copy(s3, calls):
+    """What `rclone copy --immutable` does: new names are copied, a changed one is an error, nothing is removed."""
 
     def run(env, keys, endpoint, args):
         calls.append(args)
+        assert args[0] == "copy", "only ever adds: the job itself hides what it counted"
+        changed = 0
         source, target = s3.now("lake"), s3.now("vault")
         for key, v in source.items():
-            if key in target and target[key]["Body"] != v["Body"]:
-                return 6  # immutable file modified: nothing is deleted then
-            if key not in target:
+            if key in target:
+                changed += target[key]["Body"] != v["Body"]
+            else:
                 s3.add("vault", key, v["Body"])
-        for key in set(target) - set(source):
-            if key.startswith("warehouse/"):
-                s3.delete_object("vault", key)
-        return 0
+        return 6 if changed else 0
 
     return run
 
@@ -166,9 +168,36 @@ class Copy(unittest.TestCase):
     def run_copy(self, tables=None, broken=(), **env):
         env = {"LAKE_BUCKET": "lake", "LAKE_PREFIX": "warehouse", "VAULT_BUCKET": "vault", "LOCK_DAYS": "30", "MAX_HIDDEN_PERCENT": "75",
                "KEYS_DIR": "/keys", "ENDPOINT": "x", "DUMP": str(self.dump), **env}
-        with mock.patch.object(lake_copy, "rclone", rclone_sync(self.s3, self.calls)), mock.patch("sys.stdout", io.StringIO()), \
-                mock.patch("sys.stderr", io.StringIO()):
-            return lake_copy.run(env, self.s3, Catalog(self.s3, self.TABLES if tables is None else tables, broken))
+        catalog = Catalog(self.s3, self.TABLES if tables is None else tables, broken)
+        return self.run_with(env, lambda: catalog)
+
+    def run_with(self, env, open_catalog):
+        out = io.StringIO()
+        with mock.patch.object(lake_copy, "rclone", rclone_copy(self.s3, self.calls)), mock.patch("sys.stdout", out), \
+                mock.patch("sys.stderr", out):
+            code = lake_copy.run(env, self.s3, open_catalog)
+        self.run_output = out.getvalue()
+        return code
+
+    def moments(self):
+        return lake_restore.moments(self.s3, "vault")
+
+    def of_moment(self, what, moment=None):
+        return lake_restore.read(self.s3, "vault", moment or self.moments()[-1], what)
+
+    def later(self):
+        """The next run gets a later moment: the test's runs would otherwise share one second."""
+        self.hours = getattr(self, "hours", 0) + 1
+        patch = mock.patch.object(lake_copy, "now", lambda h=self.hours: NOW + dt.timedelta(hours=h))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def new_file(self, key="warehouse/jobs/data/new"):
+        self.s3.add("lake", key, key.encode())
+        return key
+
+    def hidden_by_this(self):
+        return [line for line in self.s3.log if line.startswith("hide vault/warehouse/")]
 
     def status(self):
         return json.loads(self.s3.now("vault")[lake_copy.STATUS]["Body"])
@@ -189,9 +218,13 @@ class Copy(unittest.TestCase):
         self.assertTrue(self.status()["ok"])
         self.assertGreater(self.status()["min_lock_days"], 29)
         args = self.calls[-1]
-        self.assertEqual(args[args.index("--max-delete") + 1], "0")
+        self.assertEqual(args[0], "copy")
         self.assertIn("--immutable", args)
         self.assertIn("--checksum", args)
+        self.assertEqual(lake_restore.marks_of(self.s3, "vault", self.moments()[-1]), {}, "a good moment has no marks")
+        tables, files = lake_copy.read_record(self.s3, "vault")
+        self.assertEqual(files, self.vault_files())
+        self.assertEqual(set(tables), {"alice.jobs", "alice.trace"})
 
     def test_an_empty_lake_is_never_accepted_and_the_locks_are_extended_first(self):
         before = self.vault_files()
@@ -232,8 +265,6 @@ class Copy(unittest.TestCase):
         self.assertEqual(self.run_copy(tables=jobs, ACCEPT=str(would + 1)), 1)
         self.assertEqual(self.run_copy(tables=jobs, ACCEPT=str(would)), 0)
         self.assertEqual(self.vault_files(), set(self.s3.now("lake")))
-        args = self.calls[-1]
-        self.assertEqual(args[args.index("--max-delete") + 1], str(would))
 
     def test_more_than_the_share_is_refused_even_when_every_needed_file_is_there(self):
         for i in range(500):
@@ -241,7 +272,7 @@ class Copy(unittest.TestCase):
         self.assertEqual(self.run_copy(), 0)
         self.drop("jobs", "data/old")
         self.assertEqual(self.run_copy(), 1)
-        self.assertEqual(self.status()["refused"], "500 of the 646 files would be hidden, more than 75%")
+        self.assertEqual(self.status()["refused"], "500 of the 646 files the last run that hid had left would be hidden, more than 75%")
 
     def test_a_changed_file_fails_and_hides_nothing(self):
         self.s3.add("lake", "warehouse/jobs/data/j1", b"something else")
@@ -258,18 +289,121 @@ class Copy(unittest.TestCase):
         self.assertEqual(self.run_copy(), 1)
         self.assertFalse(self.status()["ok"])
 
-    def test_a_catalog_that_does_not_answer_leaves_a_status_and_hides_nothing(self):
+    def test_a_refused_run_copies_what_is_new_and_hides_nothing(self):
+        record = self.s3.now("vault")[lake_copy.ACCEPTED]["VersionId"]
+        self.drop("trace")
+        key = self.new_file()
+        self.s3.log.clear()
+        self.later()
+        self.assertEqual(self.run_copy(tables={"jobs": self.TABLES["jobs"] + ["new"]}), 1)
+        self.assertIn(key, self.vault_files(), "protected although refused")
+        self.assertIn("warehouse/trace/data/t0", self.vault_files())
+        self.assertFalse(self.hidden_by_this())
+        self.assertIn(key, self.of_moment("files.json.gz"))
+        self.assertIn("is gone from the catalog", self.of_moment("marks.json")["held"][0])
+        self.assertNotIn("not_whole", self.of_moment("marks.json"), "every table the catalog has can be restored")
+        self.assertEqual(set(self.of_moment("tables.json")), {"alice.jobs"})
+        self.assertEqual(self.s3.now("vault")[lake_copy.ACCEPTED]["VersionId"], record, "what a later run compares with stays")
+
+    def test_a_table_whose_files_the_vault_does_not_have_is_marked_and_not_offered(self):
+        self.later()
+        self.assertEqual(self.run_copy(tables={"jobs": self.TABLES["jobs"] + ["never-copied"], "trace": self.TABLES["trace"]}), 1)
+        self.assertEqual(self.of_moment("marks.json")["not_whole"], {"alice.jobs": "1 of its files are not in the vault"})
+        self.assertEqual(set(self.of_moment("tables.json")), {"alice.trace"})
+        with self.assertRaisesRegex(lake_restore.Failure, "alice.jobs was not whole"):
+            lake_restore.restore_table(self.s3, mock.Mock(), "vault", "lake", self.moments()[-1], "alice.jobs")
+
+    def test_a_table_that_lost_a_file_the_vault_has_is_whole_in_that_moment(self):
+        self.s3.delete_object("lake", "warehouse/jobs/data/j3")
+        self.later()
+        self.assertEqual(self.run_copy(), 1)
+        self.assertNotIn("not_whole", self.of_moment("marks.json"))
+        self.assertIn("warehouse/jobs/data/j3", self.of_moment("files.json.gz"), "a restore of this moment brings it back")
+
+    def test_new_files_do_not_wear_the_share_down(self):
+        for i in range(500):
+            self.s3.add("lake", f"warehouse/jobs/data/old{i}", b"old%d" % i)
+        self.assertEqual(self.run_copy(), 0)
+        self.drop("jobs", "data/old")
+        self.assertEqual(self.run_copy(), 1)
+        said = self.status()["refused"]
+        for i in range(2000):
+            self.s3.add("lake", f"warehouse/jobs/data/more{i}", b"more%d" % i)
+        self.assertEqual(self.run_copy(), 1)
+        self.assertEqual(self.status()["refused"], said, "held until the files are back or a person accepts")
+        for i in range(500):
+            self.s3.add("lake", f"warehouse/jobs/data/old{i}", b"old%d" % i)
+        self.assertEqual(self.run_copy(), 0, "the files are back: nothing to hold any more")
+
+    def test_a_catalog_that_does_not_answer_stops_neither_the_locks_nor_the_copy(self):
         class Down(Catalog):
             def list_namespaces(self, parent=()):
                 raise ConnectionError("down")
 
-        with mock.patch.object(lake_copy, "rclone", rclone_sync(self.s3, self.calls)), mock.patch("sys.stdout", io.StringIO()), \
-                mock.patch("sys.stderr", io.StringIO()):
-            code = lake_copy.run({"LAKE_BUCKET": "lake", "LAKE_PREFIX": "warehouse", "VAULT_BUCKET": "vault", "LOCK_DAYS": "30",
-                                  "MAX_HIDDEN_PERCENT": "75"}, self.s3, Down(self.s3, {}))
-        self.assertEqual(code, 1)
-        self.assertFalse(self.status()["ok"])
-        self.assertEqual(len(self.calls), 1)
+        def cannot_open():
+            raise ConnectionError("down")
+
+        for number, open_catalog in enumerate((cannot_open, lambda: Down(self.s3, {}))):
+            with self.subTest(number=number):
+                key = self.new_file(f"warehouse/jobs/data/while-down-{number}")
+                self.s3.delete_object("lake", f"warehouse/jobs/data/j{number}")
+                self.s3.log.clear()
+                self.later()
+                env = {"LAKE_BUCKET": "lake", "LAKE_PREFIX": "warehouse", "VAULT_BUCKET": "vault", "LOCK_DAYS": "30",
+                       "MAX_HIDDEN_PERCENT": "75", "KEYS_DIR": "/keys", "ENDPOINT": "x", "DUMP": str(self.dump)}
+                self.assertEqual(self.run_with(env, open_catalog), 1)
+                self.assertIn(f"lock vault/warehouse/jobs/data/j{number}", self.s3.log)
+                self.assertIn(key, self.vault_files())
+                self.assertFalse(self.hidden_by_this(), "nothing is known about the tables")
+                self.assertEqual(self.status()["refused"], "the catalog cannot be asked (ConnectionError)")
+                self.assertTrue(self.of_moment("marks.json")["tables_unknown"])
+
+    def test_a_listing_that_fails_part_way_hides_nothing(self):
+        real = self.s3.get_paginator
+
+        def broken(name):
+            paginator = real(name)
+
+            def paginate(Bucket, Prefix=""):
+                pages = paginator.paginate(Bucket=Bucket, Prefix=Prefix)
+                if Bucket != "lake":
+                    yield from pages
+                    return
+                yield {"Contents": next(iter(pages))["Contents"][:3]}
+                raise ConnectionError("the second page")
+
+            return mock.Mock(paginate=paginate)
+
+        self.s3.log.clear()
+        with mock.patch.object(self.s3, "get_paginator", broken):
+            self.assertEqual(self.run_copy(), 1)
+        self.assertFalse(self.hidden_by_this())
+        self.assertIn("lock vault/warehouse/jobs/data/j0", self.s3.log)
+        self.assertIn("stopped: ConnectionError", self.run_output)
+
+    def test_no_dump_is_said_and_stops_neither_the_locks_nor_the_copy(self):
+        self.s3.add("vault", "catalog/20200101T000000Z.dump", b"old")
+        self.dump.unlink()
+        key = self.new_file()
+        self.s3.log.clear()
+        self.later()
+        self.assertEqual(self.run_copy(), 1)
+        self.assertIn("lock vault/warehouse/jobs/data/j0", self.s3.log)
+        self.assertIn(key, self.vault_files())
+        self.assertTrue(self.of_moment("marks.json")["no_dump"])
+        self.assertIn("catalog/20200101T000000Z.dump", self.s3.now("vault"), "no old dump goes while there is no new one")
+
+    def test_a_written_over_record_of_the_last_run_holds_the_hiding_until_accepted(self):
+        self.s3.add("vault", lake_copy.ACCEPTED, b"ransom")
+        self.s3.delete_object("lake", "warehouse/jobs/data/j0")
+        key = self.new_file()
+        self.later()
+        jobs = {"jobs": self.TABLES["jobs"][1:] + ["new"], "trace": self.TABLES["trace"]}
+        self.assertEqual(self.run_copy(tables=jobs), 1)
+        self.assertIn("cannot be read", self.status()["refused"])
+        self.assertIn(key, self.vault_files())
+        self.assertEqual(self.run_copy(tables=jobs, ACCEPT=str(self.status()["would_hide"])), 0)
+        self.assertEqual(self.run_copy(tables=jobs), 0, "the accepted run wrote a record of its own")
 
     def test_junk_written_over_the_status_does_not_stop_the_locks(self):
         self.assertEqual(self.run_copy(), 0)
@@ -277,7 +411,7 @@ class Copy(unittest.TestCase):
             with self.subTest(junk=junk):
                 self.s3.add("vault", "status/lake-copy.json", junk)
                 self.s3.log.clear()
-                self.assertEqual(self.run_copy(), 1, "somebody wrote into the vault: said loudly")
+                self.assertEqual(self.run_copy(), 1, "what is there is not a status: said loudly")
                 locked = {line for line in self.s3.log if line.startswith("lock vault/")}
                 self.assertIn("lock vault/warehouse/jobs/data/j0", locked)
                 self.assertEqual(self.run_copy(), 0, "that run wrote a status of its own")
@@ -301,6 +435,22 @@ class Restore(unittest.TestCase):
         self.assertEqual(s3.now("lake")["warehouse/a"]["Body"], b"right")
         self.assertEqual(lake_restore.bring_back(s3, "vault", "lake", listed), 0, "what is there is left alone")
 
+    def test_a_name_written_over_more_often_than_one_listing_holds(self):
+        s3 = S3()
+        s3.page = 3
+        s3.add("vault", "warehouse/a", b"right")
+        right = s3.now("vault")["warehouse/a"]["VersionId"]
+        for i in range(10):
+            s3.add("vault", "warehouse/a", b"wrong%d" % i)
+        self.assertEqual(lake_restore.version_of(s3, "vault", "warehouse/a", 5, hashlib.md5(b"right").hexdigest()), right)
+
+    def test_list_says_which_moments_are_not_good(self):
+        s3 = S3()
+        for moment in ("A", "B"):
+            s3.add("vault", f"catalog/{moment}.files.json.gz", gzip.compress(b"{}"))
+        s3.add("vault", "catalog/B.marks.json", json.dumps({"held": ["x"], "not_whole": {"alice.trace": "1 file"}, "no_dump": True}).encode())
+        self.assertEqual(lake_restore.listing(s3, "vault"), ["  A", "  B  NOT WHOLE: alice.trace; NO DUMP"])
+
     def test_a_file_the_vault_does_not_have_stops_the_restore(self):
         with self.assertRaises(lake_restore.Failure):
             lake_restore.version_of(S3(), "vault", "warehouse/a", 1, "x")
@@ -319,7 +469,7 @@ class Restore(unittest.TestCase):
         self.assertEqual(set(s3.now("lake")), {"warehouse/u2/data/x", "warehouse/u2/metadata/1.metadata.json"})
         catalog.register.assert_called_once_with("alice", "trace", location)
 
-    def test_lists_hidden_or_written_over_with_our_key_do_not_stop_a_restore(self):
+    def test_lists_hidden_or_written_over_do_not_stop_a_restore(self):
         s3 = S3()
         s3.add("vault", "warehouse/a", b"right")
         listed = {"warehouse/a": [5, hashlib.md5(b"right").hexdigest()]}
@@ -373,6 +523,9 @@ class Gates(unittest.TestCase):
         self.assertEqual(env["ACCEPT"], "")
         self.assertEqual(exporter_env(on)["LAKE_VAULT"], env["VAULT_BUCKET"])
         dump = next(c for c in named(on, "CronJob")["lake-copy"]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["initContainers"] if c["name"] == "dump")
+        # A dump that fails ends with success: the run behind it has the locks to extend.
+        self.assertIn("||", dump["command"][-1])
+        self.assertTrue(all(e["valueFrom"]["secretKeyRef"]["optional"] for e in dump["env"] if "valueFrom" in e))
         catalog = next(c for c in r.of_kind(on, "Cluster") if c["metadata"]["name"] == "catalog-b")
         self.assertEqual(dump["image"], catalog["spec"]["imageName"], "pg_dump of the server's own version")
         allowed = json.dumps(named(on, "NetworkPolicy")["catalog-b"])

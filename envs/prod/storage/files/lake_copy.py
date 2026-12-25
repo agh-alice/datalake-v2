@@ -3,18 +3,20 @@
 The vault is versioned and has object lock (make s3-vault, platform repository): what is written there cannot be removed
 before its lock ends. One run, in this order:
 
-1. The lock of EVERY object that is current in the vault is extended, whatever the lake looks like. So a job that is
-   refused, or a lake that is damaged, starts no clock: only what an accepted copy has hidden runs out.
-2. The stops. The lake is compared with what the catalog needs before anything is hidden (`refusals`).
-3. `rclone sync --immutable`: new files are copied, files that left the lake are hidden (their versions stay, locked),
-   a changed file makes rclone fail and delete nothing.
-4. Into `catalog/`, under the run's time: the catalog's dump (made before this, by pg_dump), each table's current
-   metadata file, and the list of every file of the lake as the vault holds it now. A restore to that moment goes by
-   this list (hack/lake_restore.py). NOT by the versions' times (`rclone --s3-version-at`): on this gateway, extending
-   a lock gives the object a new time, and a file hidden later then looks as if it had not been there yet.
-5. The locks are read back, and the outcome written to `status/lake-copy.json`, which the exporter bucket-sizes reads.
+1. The lock of EVERY object that is current in the vault is extended, before anything is asked of the catalog or read
+   from the vault. So nothing that is wrong there starts a clock: only what a run has hidden runs out.
+2. The lake is listed and compared with what the catalog needs (`refusals`). A reason to refuse stops the hiding, and
+   nothing else.
+3. `rclone copy --immutable`: new files are copied; a changed file is an error, never an overwrite. rclone only adds.
+4. Unless refused, what left the lake is hidden: exactly the names counted in 2, never what another listing says. (A
+   listing that fails part way raises: it is not taken for a shorter one.) Their versions stay, locked.
+5. The moment, into `catalog/` under the run's time: the catalog's dump (made before this, by pg_dump), the metadata file
+   of each table whose files are all in the vault, marks when the moment is not a good one, and the list of the files. A
+   restore goes by that list (hack/lake_restore.py), not by the versions' times, which move on this gateway.
+6. The locks are read back, and the outcome written to `status/lake-copy.json`, which the exporter bucket-sizes reads.
 
-The stops are about hiding. Extending never hides anything, copying new files neither.
+A refused run stays refused until what it refused is gone (the files are back in the lake, the catalog answers) or a
+person accepts (hack/lake-copy.sh). Meanwhile every run copies what is new and records its moment.
 """
 
 from __future__ import annotations
@@ -29,9 +31,10 @@ import sys
 from pathlib import Path
 
 STATUS = "status/lake-copy.json"
-TABLES = "status/tables.json"  # the tables of the last accepted run, with the files each needed
+# What the last run that hid left: {"tables": {table: the keys it needed}, "files": [the keys]}. Runs compare with it.
+ACCEPTED = "status/accepted.json.gz"
 THREADS = 16
-# Below this many files in the vault a share says nothing (the first days, a test lake).
+# Below this many files a share says nothing (the first days, a test lake).
 SHARE_FROM = 100
 # Dumps of the catalog are hidden after this many days; their lock has then run out 30 days later, and the lifecycle
 # removes them. Backups of the catalog are kept as long (backups.catalog.retention).
@@ -42,11 +45,11 @@ def now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
 
-def refusals(source: set[str], vault: set[str], tables: dict[str, list[str]], unreadable: dict[str, str],
-             previous: dict[str, list[str]], max_hidden_percent: int) -> list[str]:
-    """Why this copy must not hide anything. Empty: it may. `source` and `vault` are the keys under the lake's prefix in
-    the lake and (current) in the vault; `tables` is {table: keys its current snapshot needs}, `unreadable` {table: why},
-    `previous` the tables of the last accepted run."""
+def refusals(source: set[str], hidden: set[str], tables: dict[str, list[str]], unreadable: dict[str, str],
+             before_tables: dict[str, list[str]], before_files: set[str], max_hidden_percent: int) -> list[str]:
+    """Why this run must not hide anything. Empty: it may. `source` is what the lake lists, `hidden` what the vault has and
+    the lake does not; `tables` is {table: keys its current snapshot needs}, `unreadable` {table: why}; `before_tables`
+    and `before_files` are what the last run that hid left."""
     if not source:
         return ["the lake lists nothing"]
     found = [f"table {name} {why}" for name, why in sorted(unreadable.items())]
@@ -55,12 +58,14 @@ def refusals(source: set[str], vault: set[str], tables: dict[str, list[str]], un
         if missing:
             found.append(f"table {name}: {len(missing)} files that its current snapshot needs are not in the lake")
     # A table that is gone from the catalog: dropped tables keep their files for 30 days (soft delete), so they are there.
-    for name, needed in sorted(previous.items()):
+    for name, needed in sorted(before_tables.items()):
         if name not in tables and name not in unreadable and any(key not in source for key in needed):
             found.append(f"table {name} is gone from the catalog, and its files from the lake")
-    hidden = vault - source
-    if len(vault) >= SHARE_FROM and len(hidden) * 100 > max_hidden_percent * len(vault):
-        found.append(f"{len(hidden)} of the {len(vault)} files would be hidden, more than {max_hidden_percent}%")
+    # Of the files the last run that hid had left: files that came since do not thin the share out.
+    gone = hidden & before_files
+    if len(before_files) >= SHARE_FROM and len(gone) * 100 > max_hidden_percent * len(before_files):
+        found.append(f"{len(gone)} of the {len(before_files)} files the last run that hid had left would be hidden, "
+                     f"more than {max_hidden_percent}%")
     return found
 
 
@@ -82,6 +87,16 @@ def read_json(s3, bucket: str, key: str, default):
         return json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
     except s3.exceptions.NoSuchKey:
         return default
+
+
+def read_record(s3, bucket: str) -> tuple[dict[str, list[str]], set[str]]:
+    """(tables, files) of the last run that hid. What is there but is not such a record raises."""
+    try:
+        raw = s3.get_object(Bucket=bucket, Key=ACCEPTED)["Body"].read()
+    except s3.exceptions.NoSuchKey:
+        return {}, set()
+    record = json.loads(gzip.decompress(raw))
+    return dict(record["tables"]), set(record["files"])
 
 
 def each(function, keys) -> list[str]:
@@ -169,7 +184,7 @@ def rclone(env: dict, keys: Path, endpoint: str, args: list[str]) -> int:
     return subprocess.run([env["RCLONE"], *args], env={**env, **config}).returncode
 
 
-def run(env: dict, s3, catalog) -> int:
+def run(env: dict, s3, open_catalog) -> int:
     lake, prefix, vault = env["LAKE_BUCKET"], env["LAKE_PREFIX"].strip("/") + "/", env["VAULT_BUCKET"]
     mode, days = env.get("LOCK_MODE", "COMPLIANCE"), int(env["LOCK_DAYS"])
     started = now()
@@ -194,67 +209,110 @@ def run(env: dict, s3, catalog) -> int:
         problems.append(f"{len(failed)} locks could not be extended")
     try:
         status["last_ok"] = str(read_json(s3, vault, STATUS, {}).get("last_ok", ""))
-    except Exception as exc:  # noqa: BLE001 - somebody with the key can write anything there
+    except Exception as exc:  # noqa: BLE001 - whatever is there
         problems.append(f"the last status in the vault cannot be read ({type(exc).__name__}): was the vault written into?")
 
     try:
-        # 2. the stops. The listing first: an empty one needs no catalog to be refused.
+        # 2. the listing and the stops
         source = list_keys(s3, lake, prefix)
         there = list_keys(s3, vault, prefix)
         hidden = there - source
-        status["would_hide"] = len(hidden)
-        status["objects"] = len(there)
-        tables, metadata, unreadable = table_files(catalog, f"s3://{lake}/{prefix}") if source else ({}, {}, {})
-        previous = read_json(s3, vault, TABLES, {})
-        reasons = refusals(source, there, tables, unreadable, previous, int(env["MAX_HIDDEN_PERCENT"]))
-        accepted = env.get("ACCEPT", "") == str(len(hidden)) and bool(source)  # an empty lake is never accepted
-        if reasons and not accepted:
-            status["refused"] = "; ".join(reasons)
-            print("REFUSED, nothing was copied or hidden:", *reasons, sep="\n  ", file=sys.stderr)
-            if source:
-                print(f"If this is what happened to the lake on purpose: hack/lake-copy.sh accept {len(hidden)}", file=sys.stderr)
+        status["would_hide"], status["objects"] = len(hidden), len(there)
+        if not source:  # nothing to copy, and never accepted
+            status["refused"] = "the lake lists nothing"
+            print("REFUSED: the lake lists nothing", file=sys.stderr)
             status["min_lock_days"], _ = shortest_lock(s3, vault, mode)
             return finish()
-        if reasons:
+        reasons: list[str] = []
+        tables, metadata, unreadable, known = {}, {}, {}, True
+        try:
+            tables, metadata, unreadable = table_files(open_catalog(), f"s3://{lake}/{prefix}")
+        except Exception as exc:  # noqa: BLE001 - the copy goes on without it
+            known = False
+            reasons.append(f"the catalog cannot be asked ({type(exc).__name__})")
+        before_tables, before_files = {}, set()
+        try:
+            before_tables, before_files = read_record(s3, vault)
+        except Exception as exc:  # noqa: BLE001 - whatever is there
+            reasons.append(f"the record of the last run that hid cannot be read ({type(exc).__name__}): was the vault written into?")
+        reasons += refusals(source, hidden, tables, unreadable, before_tables if known else {}, before_files,
+                            int(env["MAX_HIDDEN_PERCENT"]))
+        hide = not reasons or env.get("ACCEPT", "") == str(len(hidden))
+        if not hide:
+            status["refused"] = "; ".join(reasons)
+            print("REFUSED: new files are copied, nothing is hidden:", *reasons, sep="\n  ", file=sys.stderr)
+            print(f"If this is what happened to the lake on purpose: hack/lake-copy.sh accept {len(hidden)}", file=sys.stderr)
+        elif reasons:
             print(f"accepted by a person ({len(hidden)} files to hide), although:", *reasons, sep="\n  ")
 
-        # 3. the copy. --max-delete: rclone may hide what was counted above, and no more
+        # 3. the copy
         keys = Path(env["KEYS_DIR"])
         code = rclone(env, keys, env["ENDPOINT"], [
-            "sync", f"s3:{lake}/{prefix.rstrip('/')}", f"s3:{vault}/{prefix.rstrip('/')}", "--immutable",
+            "copy", f"s3:{lake}/{prefix.rstrip('/')}", f"s3:{vault}/{prefix.rstrip('/')}", "--immutable",
             # By content, not by time: a copy made by the server has a new time, and every file would count as changed.
-            "--checksum",
-            "--max-delete", str(len(hidden)), "--fast-list", "--transfers", str(THREADS), "--checkers", str(THREADS),
+            "--checksum", "--fast-list", "--transfers", str(THREADS), "--checkers", str(THREADS),
             "--stats-one-line", "--stats-log-level", "NOTICE",
         ])
-        files = list_objects(s3, vault, prefix)
-        after = set(files)
-        status["hidden"] = len(there - after)
         if code != 0:
-            problems.append(f"rclone sync ended with {code}: see above. A changed file in the lake, or in the vault?")
-        else:
-            # 4. the catalog of the same moment, then the list the next run compares with
-            stamp = started.strftime("%Y%m%dT%H%M%SZ")
-            dump = env.get("DUMP", "")
-            if dump:
-                s3.put_object(Bucket=vault, Key=f"catalog/{stamp}.dump", Body=Path(dump).read_bytes())
-            s3.put_object(Bucket=vault, Key=f"catalog/{stamp}.tables.json", Body=json.dumps(metadata, indent=1).encode())
-            s3.put_object(Bucket=vault, Key=f"catalog/{stamp}.files.json.gz", Body=gzip.compress(json.dumps(files).encode()))
-            s3.put_object(Bucket=vault, Key=TABLES, Body=json.dumps(tables).encode())
-            # by the time in the name: an object's own time moves with every extension of its lock
-            oldest = (started - dt.timedelta(days=DUMP_DAYS)).strftime("%Y%m%dT%H%M%SZ")
-            for key in list_keys(s3, vault, "catalog/"):
-                if key.removeprefix("catalog/").split(".")[0] < oldest:
-                    s3.delete_object(Bucket=vault, Key=key)  # hides it; its version stays until the lock ends
+            problems.append(f"rclone copy ended with {code}: see above. A changed file in the lake, or in the vault?")
 
-        # 5. read back
+        # 4. hide what was counted and checked, those names and no others
+        unhidden: list[str] = []
+        if hide and code == 0:
+            unhidden = each(lambda k: s3.delete_object(Bucket=vault, Key=k), sorted(hidden))
+            if unhidden:
+                problems.append(f"{len(unhidden)} files could not be hidden")
+        hid = hide and code == 0 and not unhidden
+        files = list_objects(s3, vault, prefix)
+        status["hidden"] = len(there - set(files))
+
+        # 5. the moment
+        not_whole = dict(unreadable)
+        for name, needed in tables.items():
+            if lost := [key for key in needed if key not in files]:
+                not_whole[name] = f"{len(lost)} of its files are not in the vault"
+        marks: dict = {}
+        if status["refused"]:
+            marks["held"] = reasons
+        if not_whole:
+            marks["not_whole"] = not_whole
+        if not known:
+            marks["tables_unknown"] = True
+        if code != 0:
+            marks["copy_errors"] = code
+        stamp = started.strftime("%Y%m%dT%H%M%SZ")
+        dump = Path(env["DUMP"]) if env.get("DUMP") else None
+        dumped = bool(dump and dump.is_file())
+        if dumped:
+            s3.put_object(Bucket=vault, Key=f"catalog/{stamp}.dump", Body=dump.read_bytes())
+        elif dump:
+            problems.append("the catalog was not dumped: see the log of the container `dump`")
+            marks["no_dump"] = True
+        whole = {name: location for name, location in metadata.items() if name not in not_whole}
+        s3.put_object(Bucket=vault, Key=f"catalog/{stamp}.tables.json", Body=json.dumps(whole, indent=1).encode())
+        if marks:
+            s3.put_object(Bucket=vault, Key=f"catalog/{stamp}.marks.json", Body=json.dumps(marks, indent=1).encode())
+        # The list last: a moment is listed only once everything about it is there.
+        s3.put_object(Bucket=vault, Key=f"catalog/{stamp}.files.json.gz", Body=gzip.compress(json.dumps(files).encode()))
+        if hid:
+            # A table that cannot be read keeps what it was last known to need.
+            needs = {**{n: v for n, v in before_tables.items() if n in unreadable or not known}, **tables}
+            s3.put_object(Bucket=vault, Key=ACCEPTED, Body=gzip.compress(json.dumps({"tables": needs, "files": sorted(files)}).encode()))
+            if dumped or not dump:  # without a new dump the old ones stay
+                # by the time in the name: an object's own time moves with every extension of its lock
+                oldest = (started - dt.timedelta(days=DUMP_DAYS)).strftime("%Y%m%dT%H%M%SZ")
+                for key in list_keys(s3, vault, "catalog/"):
+                    if key.removeprefix("catalog/").split(".")[0] < oldest:
+                        s3.delete_object(Bucket=vault, Key=key)  # hides it; its version stays until the lock ends
+
+        # 6. read back
         status["min_lock_days"], unlocked = shortest_lock(s3, vault, mode)
-        status["objects"] = len(after)
+        status["objects"] = len(files)
         if unlocked:
             problems.append(f"{len(unlocked)} current objects are NOT locked: is the bucket's default retention gone?")
         elif status["min_lock_days"] < days - 5:
             problems.append(f"the lock that ends first ends in {status['min_lock_days']:.1f} days")
-        print(f"the vault holds {len(after)} files of the lake; {status['hidden']} hidden by this run")
+        print(f"the vault holds {len(files)} files of the lake; {status['hidden']} hidden by this run")
         return finish()
     except Exception as exc:  # noqa: BLE001 - said in the status, too
         problems.append(f"stopped: {type(exc).__name__} {getattr(exc, 'response', {}).get('Error', {}).get('Code', '')}".strip())
@@ -275,15 +333,15 @@ def main() -> int:
         config=Config(s3={"addressing_style": "path"}, max_pool_connections=THREADS * 2, connect_timeout=10, read_timeout=120,
                       retries={"max_attempts": 5, "mode": "standard"}),
     )
-    catalog = load_catalog("lake", **{
+    # Opened by the run, after the locks: a catalog that does not answer must not end it before them.
+    return run(env, s3, lambda: load_catalog("lake", **{
         "type": "rest", "uri": env["CATALOG_URI"], "warehouse": env["WAREHOUSE"],
         "token": "dummy",  # Lakekeeper runs without authentication but wants a token
         "header.X-Iceberg-Access-Delegation": "vended-credentials",
         "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO",
         "s3.endpoint": env["ENDPOINT"], "s3.region": env["AWS_DEFAULT_REGION"], "s3.access-key-id": access,
         "s3.secret-access-key": secret,
-    })
-    return run(env, s3, catalog)
+    }))
 
 
 if __name__ == "__main__":

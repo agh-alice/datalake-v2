@@ -32,7 +32,7 @@ spec:
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
-      backoffLimit: 0 # a refusal is final until somebody has looked
+      backoffLimit: 0 # what a run finds it says once; the next one is tomorrow's
       activeDeadlineSeconds: 7200
       template:
         metadata:
@@ -66,14 +66,21 @@ spec:
                 limits: {memory: 128Mi}
               volumeMounts:
                 - {name: tools, mountPath: /tools}
+            # Never fails the pod: the container behind it extends the locks first, and says when there is no dump. So a
+            # catalog database that is down, gone or slow costs that run its dump and nothing else.
             - name: dump
               image: {{ .Values.lakeCopy.pgImage | quote }}
-              command: [pg_dump, --host, {{ printf "%s-rw" .Values.lakekeeperDb.name | quote }}, --format=custom, --file=/work/catalog.dump]
+              command:
+                - sh
+                - -c
+                - timeout 1800 pg_dump --format=custom --file=/work/catalog.dump || { rm -f /work/catalog.dump; echo "the catalog was not dumped" >&2; }
               env:
+                - {name: PGHOST, value: {{ printf "%s-rw" .Values.lakekeeperDb.name | quote }}}
+                - {name: PGCONNECT_TIMEOUT, value: "30"}
                 {{- range $env, $key := dict "PGUSER" "username" "PGPASSWORD" "password" "PGDATABASE" "dbname" }}
                 - name: {{ $env }}
                   valueFrom:
-                    secretKeyRef: {name: {{ printf "%s-app" $.Values.lakekeeperDb.name }}, key: {{ $key }}}
+                    secretKeyRef: {name: {{ printf "%s-app" $.Values.lakekeeperDb.name }}, key: {{ $key }}, optional: true}
                 {{- end }}
               securityContext:
                 allowPrivilegeEscalation: false
@@ -163,11 +170,11 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: The lake's copy was refused; something is missing in the lake
+            summary: The lake's copy hides nothing until somebody has looked
             description: >-
-              It would have hidden {{ "{{ with query \"s3_lake_copy_would_hide_files\" }}{{ . | first | value }}{{ end }}" }}
-              files of the vault. Nothing was hidden and the locks go on. Read the job's log before anything else:
-              docs/runbooks/backup-vaults.md, "The copy was refused".
+              It would hide {{ "{{ with query \"s3_lake_copy_would_hide_files\" }}{{ . | first | value }}{{ end }}" }}
+              files of the vault. New files are still copied and the locks go on; nothing is hidden. Read the job's log:
+              docs/runbooks/backup-vaults.md, "When the copy was refused".
             runbook_url: docs/runbooks/backup-vaults.md
         # What the last run read back, less the days since.
         - alert: LakeCopyLocksShort

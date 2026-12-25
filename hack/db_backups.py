@@ -16,11 +16,11 @@ make the backups. Commands:
            only with DELETE set. The bucket keeps deleted files for another week.
   originals
            every name under DIRECTORY as Barman left it, hidden or written over since,
-           into TARGET_BUCKET under INTO. For a vault after somebody used our key on it.
-           Not by time: a lock can be extended without deleting anything, which gives
-           the object a new time, and `rclone --s3-version-at` then leaves it out.
-           The first version written, except backup.info (STARTED, then DONE): the
-           first that says DONE. Can be run again until it says it has all.
+           into TARGET_BUCKET under INTO: for a vault whose current objects cannot be
+           used. By the versions, never by their times (the platform repository's
+           docs/BACKUP-VAULT.md says why). The first version written, except backup.info
+           (STARTED, then DONE): the first that says DONE. Can be run again until it
+           says it has all.
 
 Why `chain` exists: nothing else notices a missing WAL file. PostgreSQL counts what the
 emergency stop throws away as archived, Barman calls a base backup complete whose WAL
