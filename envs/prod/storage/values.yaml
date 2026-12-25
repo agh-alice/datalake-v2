@@ -121,11 +121,13 @@ landingDb:
   # the first sync (not verifiable from this repo).
   storageSize: 100Gi
   storageClass: cinder-perf
-  # 100, not 60: the live gen-1 collector was measured holding up to 43
-  # connections at once (median 10, p95 42; 2026-12-22), and ingest, retention,
-  # Trino and the metrics exporter share this database with it. Still far from
-  # E6's connection storm, which came from many collectors, not from this.
-  maxConnections: "100"
+  # 250, as the people from CERN set it on generation 1. The collector was measured holding up
+  # to 43 at once, a second one comes at twice today's rate, and at 100 the trial of 2026-12-25
+  # ran out ("remaining connection slots are reserved") as soon as two loads overlapped. One in
+  # use takes about 6 MB. ONE WAY: every restore and every replica needs at least as many as the
+  # change log says, or it stops for good with "recovery has paused". Going back takes the primary
+  # first (the operator does that), and a restore to a moment before that still needs 250.
+  maxConnections: "250"
   # Memory per instance: 20Gi of a node's 31. PostgreSQL's processes need well under 1 GiB,
   # the rest is `shared_buffers` and the page cache, which counts against the limit: with 8Gi
   # it was full (8.3 of 8.6 GB). Measured with 14 days of rows on 2026-12-25, this change and
@@ -151,11 +153,14 @@ landingDb:
   # false and would reach PostgreSQL as "false" -- the template fails the
   # render on a non-string) and every size MUST carry a unit (bare numbers
   # mean 8kB blocks / kB / MB depending on the parameter).
-  #   shared_buffers          2 GB, the brief's figure for a limit of 8 GiB
+  #   shared_buffers          8 GB, CERN's value on generation 1, 40% of the limit. Against 2 GB, both with
+  #                           20Gi: a nightly's queries take 261 instead of 287 s, beside five times today's
+  #                           load 361 instead of 391; right after a restart 301 instead of 296, no gain while
+  #                           it is empty. Writes equally fast (14 days of rows, three rounds, 2026-12-25)
   #   effective_cache_size    75% of the limit (brief: 60-75%); planner hint only, allocates nothing
-  #   work_mem                16MB (brief: 16-64MB). Per sort, per connection: 100 connections
-  #                           x 16MB, doubled for hash nodes, is ~3GB; gen-1's 1GB was sized for the
-  #                           monolithic ETL's giant sorts and is a foot-gun here
+  #   work_mem                16MB (brief: 16-64MB), CERN had 1GB on generation 1. Per sort and per
+  #                           connection, twice that for a hash; who sorts here is the ingest and Trino,
+  #                           not the collector. Under trial, a change needs no restart
   #   max_wal_size            4GB (brief: 2-4GB), with checkpoint_completion_target 0.9: fewer,
   #                           smoother checkpoints under the sustained update load
   #   wal_compression         lz4, for the full page images: the change log was 40 to 48
@@ -176,11 +181,8 @@ landingDb:
   #   synchronous_commit     "off" -- landing DB ONLY, deliberate; see the comment on the
   #                           Cluster itself (templates/landing-db.yaml)
   parameters:
-    shared_buffers: "2GB"
+    shared_buffers: "8GB"
     effective_cache_size: "15GB"
-    # 16MB, the brief's floor, since the connection limit went from 60 to 100:
-    # PostgreSQL lets one hash join or aggregate take twice this, and a query
-    # can have several. The collector's upserts need almost none.
     work_mem: "16MB"
     max_wal_size: "4GB"
     wal_compression: "lz4"

@@ -17,7 +17,7 @@ long, would be 1.6 times the busiest day of nine years: that is room for MORE DA
 
 **In one paragraph.** Neither of the two large yardsticks fits today without changes; most of them are settings. **The nightly's memory comes first, and not because of growth:** rewriting one JDL partition that Trino has
 compacted takes most of the old limit, and compacted partitions exist from the first Sunday on, at today's rate. Then, as the load grows: the disk of `landing` at about 1.6 times today's rate, once every job gets its
-details [C]; its 100 connections, when a second collector is needed (2.2 times today [C]); the time of a nightly after a failover (3.5 times today [C]); our own ceiling for questions to CERN (55 jobs a second: enough for 5x V1, just the
+details [C]; the time of a nightly after a failover (3.5 times today [C]); our own ceiling for questions to CERN (55 jobs a second: enough for 5x V1, just the
 average of 5x today, not its peaks [C]); the space for backups on S3 (5x today does not fit without step 2 [C]). The database itself took 5x V1 and the peaks of 5x today without
 falling behind; it kept up to 7,800 events a second [M].
 
@@ -38,7 +38,7 @@ hack/capacity.py --all-details --add-table samples=500,150
 | S3 refuses the backups: `wal-guard` gives them up after | 25 hours | 0 hours | 0 hours | 0 hours |
 | ... the 15 GB that are free then would last | 10 hours | 5 hours | 3 hours | 2 hours |
 | ... full without `wal-guard`, after | 1.5 days | 0.0 days | 0.0 days | 0.0 days |
-| `landing`, connections in peaks, of 100 | 76 | 119 | 119 | 162 |
+| `landing`, connections in peaks, of 250 | 76 | 119 | 119 | 162 |
 | `landing`, processors in peaks, of 8 | 1.0 | 2.2 | 3.7 | 5.1 |
 | change log a day | 35 GB | 78 GB | 130 GB | 177 GB |
 | collectors | 1 | 2 | 2 | 3 |
@@ -73,7 +73,7 @@ pick a table up by itself: loading, retention and view need code.
 | Nightly, memory | 12 GiB, until 2026-12-23 8 | 1.0 GiB without compacted partitions, 3.7 for a slice in one, 5.0 in a whole nightly, **5.9 for a slice spread over seven** (6.6 with file cache). With partitions of 100,000 ids 2.2 | same | step 1 | [M] |
 | `landing`, disk | 51 or 49 GB for rows; the rest holds the change log, the new collector's list (2 days of it) and the `monitor_*` tables at their largest | 4 days, not 14 | 3 days, not 14; 4 without the `monitor_*` tables | step 2; larger volumes, step 7 | [C] |
 | ... when S3 refuses the change log | what is free then, less 15 GB: then `wal-guard` gives the backups up and the database goes on | **2.7 hours** with 4 days of rows | **1.8 hours** with 3 days | an alert that reaches a person; fewer days, larger volumes; `docs/runbooks/volume-full.md` | [C]; the stop itself [M] |
-| `landing`, connections | 100 | no, 119 | no, 162 | step 4; the fetcher needs 3 at any rate | [C] |
+| `landing`, connections | 250, until 2026-12-27 100 | 119 | 162 | nothing | [C] |
 | Nightly, time | 6 hours, loading and retention | 3.0 | 4.0 | step 5 | [M] loading 1.8 hours, retention 720 jobs a second; [C] sum |
 | ... the first one after a failover | the same | 6.3: killed before retention | 8.4 | step 5: `activeDeadlineSeconds.nightly` up to 36000 | [C]: it reads three days of JDLs again |
 | ... the first one after a restore or a new major version | the same | about 6 hours with 4 days of rows | about 6 with 3 days | plan it like that: the lake lags, nothing is lost, a run that is cut off goes on the next night | [C] from [M]: it reads everything, 1.47 ms a job, one CPU busy all the time. 2.0 million jobs took 52 minutes on 2026-12-25; 14 days of 0.76 million jobs are 4.3 hours |
@@ -107,8 +107,8 @@ pick a table up by itself: loading, retention and view need code.
 3. **Done on `landing`, 2026-12-23.** Settings against dead sessions (`tcp_keepalives_*` 60/15/4, `tcp_user_timeout: "180000"`, `idle_in_transaction_session_timeout: 10min`; "Lessons").
    `wal_compression: lz4` with `checkpoint_timeout: 30min`: 19% less change log than without both, at 5x V1 and in whole checkpoint intervals: 394 instead of 488 bytes an event, 13% fewer bytes on S3, no more CPU, no slower writes [M]. The rarer checkpoints do most of it:
    alone they bring 16%, `lz4` alone 12% and nothing on S3. At 5x V1 `max_wal_size` starts a checkpoint after 25 minutes already, at 5x today after 18 [C]. Price: up to 2 GB to replay after a crash, and a new replica first waits up to an hour for a checkpoint (a base backup no longer, since 2026-12-25: `immediateCheckpoint`).
-4. **At twice today's rate: a second collector and `landingDb.maxConnections: "200"`.** Not `replicas: 2`: that would write everything twice. It takes a second Deployment, with the sites divided between them (`mlclient.sites` is `"*"`), its own restarter, network
-   policy and alerts. 200 connections need `landingDb.resources.limits.memory` of 13Gi (`hack/tests/test_postgres_sizing.py`), and every instance restarts.
+4. **At twice today's rate: a second collector.** Not `replicas: 2`: that would write everything twice. It takes a second Deployment, with the sites divided between them (`mlclient.sites` is `"*"`), its own restarter, network
+   policy and alerts. The connections for it are there: 250 since 2026-12-27.
 5. **Before 3 times today: more time for the nightly,** `activeDeadlineSeconds.nightly: 36000`. A failover makes the next one read three days of JDLs again, and if it is killed, retention never runs. Not more than 10 hours: weekly maintenance starts on Sunday at 12:00,
    and gives way to a running nightly without a word. Also the other two changes in the ingest.
 6. **Before 50 jobs a second: 170 questions a second over 10 connections.** The ceilings are ours: `Brake.MOST_REQUESTS` and `Jalien.MOST_CONNECTIONS` in the program, and `values.schema.json`. What CERN's server can take we do not know; it answered 114 a second as fast as 15 (48 and 45 ms [M]). Go up in
