@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "81451ffe27f57421d02cdd692bfaeed47426c011",
+  "drySha": "ca521ae661110892cefd0465337a74447dcdd277",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-25T07:01:47Z",
-  "subject": "Merge: the collector, the fetcher and the certificate watch from their own chart (PR #63)",
-  "body": "What collects the job data comes from its own chart\n"
+  "date": "2026-12-25T07:14:15Z",
+  "subject": "Merge: Lakekeeper's own metrics (PR #64)",
+  "body": "feat: collect Lakekeeper's metrics\n"
 }

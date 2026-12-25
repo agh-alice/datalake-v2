@@ -1449,6 +1449,21 @@ spec:
       cnpg.io/cluster: catalog-b
 ---
 apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  labels:
+    release: monitoring
+  name: lakekeeper
+  namespace: datalake-storage
+spec:
+  podMetricsEndpoints:
+    - honorLabels: true
+      port: metrics
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: lakekeeper
+---
+apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   labels:
