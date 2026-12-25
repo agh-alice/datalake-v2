@@ -205,6 +205,21 @@ def test_no_submit_time_does_not_replace_a_good_one(landing, lake, monkeypatch):
     assert landing.rows("SELECT job_id FROM job_info") == []
 
 
+def test_a_night_in_which_dlt_merges_by_itself_fails(landing, lake, monkeypatch):
+    """Ours is put in place of dlt's merge by name. Were dlt to call another function one day, the
+    load would go on with dlt's own: slow with every night, and without an error."""
+    from dlt.common.libs import pyiceberg as dlt_pyiceberg
+
+    def somebody_elses(table, data, schema, load_table_name):
+        pass
+
+    somebody_elses.in_one_commit = True  # so that ours is not put in its place
+    monkeypatch.setattr(dlt_pyiceberg, "merge_iceberg_table", somebody_elses)
+    add_job(landing, 1)
+    with pytest.raises(RuntimeError, match="without lake.replace_rows"):
+        nightly(landing, lake)
+
+
 def test_no_single_row_stops_the_nightly_or_gets_lost(landing, lake):
     """Values that each aborted the whole load, every night, before; and what
     retention then does with the row."""

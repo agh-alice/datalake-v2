@@ -697,6 +697,10 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None, t
     return resource
 
 
+# The lake tables that `lake.replace_rows` has written in the load under way.
+_replaced: set[str] = set()
+
+
 def _load_job_tables_in_one_commit() -> None:
     """Make dlt load our tables with `lake.replace_rows`. Its own merge hands
     1,000 rows at a time to pyiceberg's `Table.upsert`, which reads every file
@@ -717,6 +721,7 @@ def _load_job_tables_in_one_commit() -> None:
         with table.update_schema() as update:
             update.union_by_name(data.schema)
         lake.replace_rows(table, data)
+        _replaced.add(load_table_name)
 
     merge_iceberg_table.in_one_commit = True
     dlt_pyiceberg.merge_iceberg_table = merge_iceberg_table
@@ -788,12 +793,23 @@ def _remove_old_load_records(pipeline) -> None:
                 client.fs_client.rm_file(path)
 
 
+def _check_the_merge_was_ours(info) -> None:
+    """`_load_job_tables_in_one_commit` replaces a function of dlt's by its name. Should dlt
+    call another one day, the load would go on with dlt's own: slow, and without an error."""
+    loaded = {job.job_file_info.table_name for package in info.load_packages for job in package.jobs["completed_jobs"]}
+    if missed := sorted((loaded & lake.PARTITION_WIDTH.keys()) - _replaced):
+        raise RuntimeError(f"alice-ingest: dlt has loaded {', '.join(missed)} without lake.replace_rows")
+
+
 def _load_table(pipeline, build, pg_url: str, env: Mapping[str, str]) -> None:
     """One pass, or two: what a killed run has left, then this one's own."""
     while True:
         through = _Pass()
         while not through.done:
-            print(pipeline.run(build(pg_url, env, through)))
+            _replaced.clear()
+            info = pipeline.run(build(pg_url, env, through))
+            print(info)
+            _check_the_merge_was_ours(info)
             through.loaded()
         if not through.resumed:
             return
