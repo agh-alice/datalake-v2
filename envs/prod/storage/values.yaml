@@ -177,7 +177,7 @@ landingDb:
     shared_buffers: "2GB"
     effective_cache_size: "5GB"
     # 16MB, the brief's floor, since the connection limit went from 60 to 100:
-    # PostgreSQL 16 lets one hash join or aggregate take twice this, and a query
+    # PostgreSQL lets one hash join or aggregate take twice this, and a query
     # can have several. The collector's upserts need almost none.
     work_mem: "16MB"
     max_wal_size: "4GB"
@@ -260,8 +260,9 @@ backups:
   #   waitingWal  WALArchivingFailing also fires when more 16 MB files than this
   #               wait for 15 minutes. About 5% of catalog's volume, 1% of landing's.
   landing:
-    directory: landing
-    closed: []  # - {directory: landing, until: "2027-01-03T02:10Z", why: "S3 refused writes"}
+    directory: landing-19
+    closed:
+      - {directory: landing, until: "the merge that added this line", why: "PostgreSQL 16: only an image of 16 can start from it"}
     restoreFrom: ""
     schedule: "0 30 0 * * *"
     # Everything in it can be fetched from JAliEn again and is moved to the lake
@@ -273,7 +274,7 @@ backups:
     closed:
       - {directory: catalog, until: "2026-12-23T02:25Z", why: "rehearsal: a lost catalog, brought back with a larger volume"}
       - {directory: catalog-b, until: "2026-12-23T17:24Z", why: "ends before Lakekeeper 0.15 changes the schema: the way back to 0.12.2"}
-      - {directory: catalog-b-2, until: "the merge that added this line", why: "PostgreSQL 16: only an image of 16 can start from it"}
+      - {directory: catalog-b-2, until: "2026-12-24T03:43Z", why: "PostgreSQL 16: only an image of 16 can start from it"}
     restoreFrom: catalog
     schedule: "0 15 0 * * *"
     # Small, and the only record of which files make up the lake's tables. Dropped
