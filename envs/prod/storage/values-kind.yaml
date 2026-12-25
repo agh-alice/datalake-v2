@@ -109,6 +109,8 @@ landingDb:
   resources:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {memory: 1Gi}
+  resourcesUpdateStrategy: ""  # not known to kind's operator, 1.30
+  primaryUpdateStrategy: unsupervised
   parameters:
     shared_buffers: "256MB"
     max_slot_wal_keep_size: "1GB"

@@ -126,31 +126,33 @@ landingDb:
   # Trino and the metrics exporter share this database with it. Still far from
   # E6's connection storm, which came from many collectors, not from this.
   maxConnections: "100"
-  # Memory: request 4Gi / limit 8Gi per instance -- the July brief's figure
-  # ("mon-data CNPG x3: request 4 GiB / limit 8 GiB each (shared_buffers
-  # 2 GiB) -- the working set is ~10 GB total data; generous"). Plan 5 had
-  # landed at half of that (2Gi/4Gi) while leaving PostgreSQL on container
-  # defaults; the two belong together: the parameters below are sized from
-  # THIS limit, and hack/tests/test_postgres_sizing.py fails if
-  # shared_buffers is not comfortably below it in ANY environment (a
-  # PostgreSQL whose shared_buffers approaches its memory limit is
-  # OOM-killed or refuses to start, and CNPG then loops on it). CPU: no
-  # limit, per this repo's convention (templates/echo-receiver.yaml).
-  # 3 x 8Gi limit = 24Gi, plus the catalog DB's 2 x 1Gi: confirm against the
-  # storage tier's memory quota (not verifiable from this repo).
+  # Memory per instance: 20Gi of a node's 31. PostgreSQL's processes need well under 1 GiB,
+  # the rest is `shared_buffers` and the page cache, which counts against the limit: with 8Gi
+  # it was full (8.3 of 8.6 GB). Measured with 14 days of rows on 2026-12-25, this change and
+  # effective_cache_size alone, median of three rounds: a nightly's queries take 295 s instead of
+  # 438 after a restart, 393 instead of 469 beside five times today's load. Writes: no difference.
+  # The request is smaller than the limit on purpose. It must not be below `shared_buffers`
+  # (the operator refuses that), and it has to fit TWICE on a node: a lost database is restored
+  # beside the old one (hack/recover_database.py). No CPU limit, per this repo's convention.
   resources:
-    requests: {cpu: 500m, memory: 4Gi}
-    limits: {memory: 8Gi}
+    requests: {cpu: 500m, memory: 9Gi}
+    limits: {memory: 20Gi}
+  # `inPlace`: memory and CPU change while the instances run, nothing restarts (CloudNativePG
+  # 1.31; a SMALLER memory limit still restarts them). Empty: not set.
+  resourcesUpdateStrategy: inPlace
+  # `supervised` ONLY FOR THE DAYS OF docs/runbooks/bootstrap-cyfronet.md, 8.11: changes that
+  # need a restart then stop before the primary and wait for a person. Back to `unsupervised`
+  # after that, or the next new image waits, too.
+  primaryUpdateStrategy: supervised
   # PostgreSQL tuning -- NEVER container defaults again (owner history,
   # 2026-07-12: gen-1 ran on defaults until a CERN-assisted rescue; the
   # brief calls the CR's bare max_connections "the exact mistake repeated
-  # declaratively"). Rationale per parameter, all sized from the 8Gi limit
-  # above; every value MUST be a string (an unquoted `off` is YAML boolean
+  # declaratively"). Rationale per parameter; every value MUST be a string (an unquoted `off` is YAML boolean
   # false and would reach PostgreSQL as "false" -- the template fails the
   # render on a non-string) and every size MUST carry a unit (bare numbers
   # mean 8kB blocks / kB / MB depending on the parameter).
-  #   shared_buffers          25% of the limit (the brief: "2 GiB at the 8 GiB limit")
-  #   effective_cache_size    62.5% of the limit (brief: 60-75%); planner hint only, allocates nothing
+  #   shared_buffers          2 GB, the brief's figure for a limit of 8 GiB
+  #   effective_cache_size    75% of the limit (brief: 60-75%); planner hint only, allocates nothing
   #   work_mem                16MB (brief: 16-64MB). Per sort, per connection: 100 connections
   #                           x 16MB, doubled for hash nodes, is ~3GB; gen-1's 1GB was sized for the
   #                           monolithic ETL's giant sorts and is a foot-gun here
@@ -175,7 +177,7 @@ landingDb:
   #                           Cluster itself (templates/landing-db.yaml)
   parameters:
     shared_buffers: "2GB"
-    effective_cache_size: "5GB"
+    effective_cache_size: "15GB"
     # 16MB, the brief's floor, since the connection limit went from 60 to 100:
     # PostgreSQL lets one hash join or aggregate take twice this, and a query
     # can have several. The collector's upserts need almost none.
