@@ -99,7 +99,7 @@ def test_layout_of_the_tables(landing, lake):
     would only get slower and slower."""
     add_job(landing, 1)
     nightly(landing, lake)
-    for name, width in {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 500_000}.items():
+    for name, width in {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 200_000}.items():
         table = lake.catalog().load_table(f"alice.{name}")
         (field,) = table.spec().fields
         assert (table.schema().find_column_name(field.source_id), str(field.transform)) == ("job_id", f"truncate[{width}]")
