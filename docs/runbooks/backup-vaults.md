@@ -106,6 +106,9 @@ running database. Apply the manifest of `bootstrap-cyfronet.md`, "Restore once" 
 `hack/recover_database.py <database>` as in `bootstrap-cyfronet.md`, 8.6; it reads a closed directory where it lies,
 vault or not.
 
+**After a recovery of `catalog` there is one step more, for the ingest:** the tables lack what was loaded since the moment
+recovered to, and nothing says so (`bootstrap-cyfronet.md`, 8.6, "After every recovery of `catalog`").
+
 **After a leaked key or a wrong write, recover to a moment before it:** add `--target-time 2027-01-03T11:00:00Z` (UTC).
 Without it the recovery replays every change-log file it finds, those written after the damage too. The time has to lie
 before the last change the log has, or PostgreSQL ends the recovery with an error

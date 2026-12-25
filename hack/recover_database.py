@@ -154,6 +154,16 @@ def recover(database: str, name: str, until: str, why: str, source: str = "", ta
     return old, new, source
 
 
+def reread_since(moment: str) -> str:
+    """One day before the moment a catalog is recovered to, as INGEST_REREAD_SINCE takes it: UTC, without Z."""
+    for form in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%MZ"):
+        try:
+            return f"{datetime.datetime.strptime(moment, form) - datetime.timedelta(days=1):%Y-%m-%dT%H:%M:%S}"
+        except ValueError:
+            pass
+    return "<the moment recovered to, less one day>"
+
+
 def main(argv: list[str]) -> int:
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     parser = argparse.ArgumentParser(description="Prepare the recovery of a database under a new name.")
@@ -184,6 +194,10 @@ def main(argv: list[str]) -> int:
     if args.database == "landing":
         print(f"  the remote Secret `ingest-env`: PG_URL has to say {new}-rw instead of {old}-rw")
     print(f"  after the merge: hack/db-backups.sh verify {args.database}")
+    if args.database == "catalog":  # the ingest's position is in the lake's bucket and does not go back with the tables
+        print("  then the tables get back what was loaded since that moment (bootstrap-cyfronet.md, 8.6): tell whoever keeps")
+        print("  the pipeline, and run one nightly by hand:")
+        print(f"    hack/try-ingest.sh -e INGEST_REREAD_SINCE={reread_since(args.target_time or args.until)} run-nightly")
     return 0
 
 

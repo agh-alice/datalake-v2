@@ -3,6 +3,7 @@ a directory lies in."""
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import shutil
@@ -59,7 +60,8 @@ class Gates(unittest.TestCase):
         stores = {name: s["spec"]["configuration"]["destinationPath"] for name, s in named(moved, "ObjectStore").items()}
         self.assertEqual(stores["backup-catalog-x"], "s3://alice-platform-vault/")
         self.assertEqual(stores["restore-catalog"], "s3://alice-datalake-v2-db-backups/")
-        cluster = next(c for c in r.of_kind(moved, "Cluster") if c["metadata"]["name"] == "catalog-b")
+        name = yaml.safe_load((r.chart_dir("storage") / "values.yaml").read_text())["lakekeeperDb"]["name"]  # a recovery renames it
+        cluster = next(c for c in r.of_kind(moved, "Cluster") if c["metadata"]["name"] == name)
         self.assertEqual(cluster["spec"]["externalClusters"][0]["plugin"]["parameters"]["barmanObjectName"], "restore-catalog")
         self.assertEqual(exporter_env(moved)["NEWEST_LOCKED"], "alice-platform-vault/catalog-x/base/")
         expressions = {a["alert"]: a["expr"] for a in alerts(moved)}
@@ -147,6 +149,18 @@ class Tools(unittest.TestCase):
             self.assertIsInstance(written(), str)
             recover_database.recover("catalog", "", "2027-01-05T00:00Z", "a test")
             self.assertEqual(written(), "")
+
+    def test_after_a_recovery_of_the_catalog_the_reread_is_printed_one_day_earlier(self):
+        others = {}
+        for tier in ("compute", "orchestration"):
+            others[tier] = self.tree / f"{tier}.yaml"
+            shutil.copy(r.chart_dir(tier) / "values.yaml", others[tier])
+        for args, line in ((["--target-time", "2027-01-03T11:00:00Z"], "INGEST_REREAD_SINCE=2027-01-02T11:00:00 run-nightly"),
+                           (["--until", "2027-03-01T00:30Z"], "INGEST_REREAD_SINCE=2027-02-28T00:30:00 run-nightly")):
+            with self.subTest(args=args), mock.patch.dict(recover_database.VALUES, others), \
+                    mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(recover_database.main(["catalog", *args]), 0)
+            self.assertIn(f"    hack/try-ingest.sh -e {line}\n", out.getvalue())
 
     def test_a_moment_written_otherwise_is_refused_before_anything_changes(self):
         before = self.values.read_text()

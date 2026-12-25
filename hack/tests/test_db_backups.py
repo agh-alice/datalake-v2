@@ -21,6 +21,7 @@ import _render as r
 
 sys.path.insert(0, str(r.REPO_ROOT / "hack"))
 import db_backups as db  # noqa: E402
+from recover_database import Text  # noqa: E402
 
 
 def files(first: int, last: int, timeline: int = 1) -> set[str]:
@@ -321,6 +322,9 @@ class Order(unittest.TestCase):
 
     def test_start_writes_the_new_directory(self):
         shutil.copy(r.chart_dir("storage") / "values.yaml", self.values)
+        text = Text(self.values)  # the ordinary bucket, whatever production does: a vault's name is noted on a closed directory
+        text.set('""', "backups", "landing", "bucket")
+        text.write()
         used = yaml.safe_load(self.values.read_text())["backups"]["landing"]["directory"]
         self.answer(store=f"backup-{used}", directory=used, args='["--version"]', good_from="1", **{"note-good-until": "2027-01-01T00:00Z", "note-why": "S3 refused writes"})
         run = self.run_it("start", "landing", "landing-x")
