@@ -1,0 +1,73 @@
+# envs/prod/storage/templates/bucket-sizes.yaml. The limit is Cyfronet's: 2,147,483,648,000
+# bytes and 5,000,000 files for all buckets of the grant.
+rule_files: [rules.yaml]
+evaluation_interval: 10m
+tests:
+  # As on 2026-12-24, about 50 GB.
+  - name: today
+    interval: 10m
+    input_series: &rest
+      - {series: 's3_bucket_bytes{bucket="backups"}', values: '30e9+36e7x1000'}
+      - {series: 's3_bucket_bytes{bucket="lake"}', values: '1.2e9x1000'}
+      - {series: 's3_bucket_objects{bucket="backups"}', values: '5000x1000'}
+      - {series: 's3_quota_bytes', values: '2147483648000x1000'}
+      - {series: 's3_quota_objects', values: '5000000x1000'}
+      - {series: 's3_bucket_sizes_read_timestamp_seconds', values: '0+600x1000'}
+    alert_rule_test:
+      - {eval_time: 100h, alertname: S3NearlyFull, exp_alerts: []}
+      # 52 GB a day would be too much within a month, but only 12% are used.
+      - {eval_time: 100h, alertname: S3FullInThirtyDays, exp_alerts: []}
+      - {eval_time: 100h, alertname: S3BucketSizesUnknown, exp_alerts: []}
+  # No bucket is large by itself, the sum is what counts.
+  - name: together
+    interval: 10m
+    input_series:
+      - {series: 's3_bucket_bytes{bucket="backups"}', values: '900e9x100 1100e9x100'}
+      - {series: 's3_bucket_bytes{bucket="lake"}', values: '950e9x201'}
+      - {series: 's3_quota_bytes', values: '2147483648000x201'}
+      - {series: 's3_bucket_objects{bucket="lake"}', values: '1x201'}
+      - {series: 's3_quota_objects', values: '5000000x201'}
+    alert_rule_test:
+      - eval_time: 10h
+        alertname: S3NearlyFull
+        exp_alerts:
+          - exp_labels: {severity: warning}
+      - eval_time: 30h
+        alertname: S3NearlyFull
+        exp_alerts:
+          - exp_labels: {severity: warning}
+          - exp_labels: {severity: critical}
+  - name: many-small-files
+    interval: 10m
+    input_series:
+      - {series: 's3_bucket_bytes{bucket="lake"}', values: '1e9x20'}
+      - {series: 's3_quota_bytes', values: '2147483648000x20'}
+      - {series: 's3_bucket_objects{bucket="lake"}', values: '4200000x20'}
+      - {series: 's3_quota_objects', values: '5000000x20'}
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: S3NearlyFull
+        exp_alerts:
+          - exp_labels: {severity: warning}
+  # 600 GB and 72 GB more every day: full after three weeks.
+  - name: growing
+    interval: 10m
+    input_series:
+      - {series: 's3_bucket_bytes{bucket="backups"}', values: '600e9+5e8x1000'}
+      - {series: 's3_quota_bytes', values: '2147483648000x1000'}
+    alert_rule_test:
+      - {eval_time: 5h, alertname: S3FullInThirtyDays, exp_alerts: []}
+      - eval_time: 80h
+        alertname: S3FullInThirtyDays
+        exp_alerts:
+          - exp_labels: {severity: warning}
+  - name: nobody-looks
+    interval: 10m
+    input_series:
+      - {series: 's3_bucket_sizes_read_timestamp_seconds', values: '0+600x10 6000x40'}
+    alert_rule_test:
+      - {eval_time: 3h, alertname: S3BucketSizesUnknown, exp_alerts: []}
+      - eval_time: 5h
+        alertname: S3BucketSizesUnknown
+        exp_alerts:
+          - exp_labels: {severity: warning}

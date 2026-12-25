@@ -10,6 +10,10 @@ make the backups. Commands:
            With DIRECTORY set only that one; with REACHES set as well (a WAL file's
            name) it fails unless a base backup exists from which the WAL goes on
            without a gap to that file.
+  old-wal  the WAL files in DIRECTORY that no base backup needs any more. Barman's own
+           deletion leaves those of older timelines after a failover (open bugs
+           EnterpriseDB/barman#1245 and #1252, read 2026-12-24). Lists them; deletes them
+           only with DELETE set. The bucket keeps deleted files for another week.
 
 Why `chain` exists: nothing else notices a missing WAL file. PostgreSQL counts what the
 emergency stop throws away as archived, Barman calls a base backup complete whose WAL
@@ -49,6 +53,17 @@ def file_name(timeline: int, number: int) -> str:
 class Reach:
     last: str  # the last file up to which there is no gap; "" when the first is missing
     gap: str  # the file that is missing although later ones exist; "" when none is
+
+
+def not_needed(backups: list[dict], files: set[str]) -> list[str]:
+    """WAL files older than the first one of the oldest usable base backup, on whatever
+    timeline. A restore starts at that file and only goes on to higher numbers, also
+    across failovers, so nothing before it is ever read again. A backup that failed is
+    no reason to keep anything; without a usable one everything stays."""
+    begins = [position(b["begin_wal"])[1] for b in backups if b.get("status") == "DONE" and b.get("begin_wal")]
+    if not begins:
+        raise Failure("no usable base backup: nothing may be deleted")
+    return sorted(f for f in files if position(f)[1] < min(begins))
 
 
 def reach(begin: str, files: set[str]) -> Reach:
@@ -120,6 +135,25 @@ class Bucket:
     def wal_files(self, directory: str) -> set[str]:
         return {"".join(m.groups()) for key in self.keys(f"{directory}/wals/") if (m := WAL_FILE.search("/" + key))}
 
+    def old_wal(self, directory: str, delete: bool) -> None:
+        backups = self.backups(directory)
+        old = set(not_needed(backups, self.wal_files(directory)))
+        by_timeline: dict[str, list[str]] = {}
+        for name in sorted(old):
+            by_timeline.setdefault(name[:8], []).append(name)
+        for timeline, names in by_timeline.items():
+            print(f"{directory}: timeline {int(timeline, 16)}: {len(names)} files not needed any more, {names[0]} to {names[-1]}")
+        if not old:
+            print(f"{directory}: every WAL file is still needed")
+        if not old or not delete:
+            return
+        keys = [k for k in self.keys(f"{directory}/wals/") if (m := WAL_FILE.search("/" + k)) and "".join(m.groups()) in old]
+        self.store.delete_objects(keys)
+        if left := old & self.wal_files(directory):
+            raise Failure(f"{len(left)} of them are still there")
+        print(f"{len(keys)} deleted; the bucket keeps them as old versions for its lifecycle's time")
+        self.chain(directory)
+
     def chain(self, directory: str, reaches: str = "") -> None:
         files, backups = self.wal_files(directory), self.backups(directory)
         newest = max(files, key=lambda f: position(f)[::-1], default="")
@@ -144,8 +178,8 @@ class Bucket:
 
 
 def main(argv: list[str], env) -> int:
-    if len(argv) != 1 or argv[0] not in ("try", "chain"):
-        print("usage: db_backups.py {try,chain}", file=sys.stderr)
+    if len(argv) != 1 or argv[0] not in ("try", "chain", "old-wal"):
+        print("usage: db_backups.py {try,chain,old-wal}", file=sys.stderr)
         return 2
     try:
         keys = Keys.read(env["BACKUP_KEYS_DIR"])
@@ -160,6 +194,8 @@ def main(argv: list[str], env) -> int:
         bucket = Bucket(env["BACKUP_ENDPOINT"], env["BACKUP_BUCKET"])
         if argv[0] == "try":
             bucket.try_out()
+        elif argv[0] == "old-wal":
+            bucket.old_wal(env["DIRECTORY"], env.get("DELETE") == "--delete")
         elif env.get("DIRECTORY"):
             bucket.chain(env["DIRECTORY"], env.get("REACHES", ""))
         else:

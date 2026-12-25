@@ -52,3 +52,7 @@ cern-jobs-collector:
   fetcher: {enabled: false}
   collector: {enabled: false}
   certificateWatch: {enabled: false}
+
+# One worker, and no PriorityClass of the platform's: there is nothing to prepare here.
+imagesInAdvance:
+  enabled: false

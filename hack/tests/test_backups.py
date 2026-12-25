@@ -105,6 +105,7 @@ class On(unittest.TestCase):
             for reference in configuration["s3Credentials"].values():
                 self.assertEqual(reference["name"], "db-backup-s3", name)
             self.assertNotIn("serverName", configuration, "the plugin wants it empty")
+            self.assertIs(configuration["data"].get("immediateCheckpoint"), True, f"{name}: a base backup would wait half an hour")
         (secret,) = [e for e in r.of_kind(self.docs, "ExternalSecret") if e["metadata"]["name"] == "db-backup-s3"]
         self.assertEqual({d["remoteRef"]["key"] for d in secret["spec"]["data"]}, {"db-backup-s3"})
 
@@ -215,7 +216,7 @@ class OneDirectoryIsOneChain(unittest.TestCase):
             alerts = {
                 a["alert"]: a
                 for rule in r.of_kind(docs, "PrometheusRule")
-                for group in rule["spec"]["groups"]
+                for group in rule["spec"].get("groups", [])
                 for a in group["rules"]
                 if a["labels"].get("cluster") == database(docs)["metadata"]["name"]
             }
@@ -349,7 +350,7 @@ class Alerts(unittest.TestCase):
             Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": groups}, sort_keys=False))
             full = production_rule_groups("storage", ON, keep_annotations=True)
             Path(tmp, "full.yaml").write_text(yaml.safe_dump({"groups": full}, sort_keys=False))
-            tests = ["database-backups.test.yaml", "database-backups-days.test.yaml"]
+            tests = ["database-backups.test.yaml", "database-backups-days.test.yaml", "volume-full.test.yaml", "bucket-sizes.test.yaml"]
             for name in tests:
                 shutil.copy(TESTS_DIR / name, tmp)
             for command in (["check", "rules", "full.yaml"], ["test", "rules", *tests]):

@@ -36,7 +36,8 @@ to try a change on the real system without merging it, and how to look at the da
   and when (`hack/capacity.py`)
 - `docs/runbooks/` — operator guides (ingestion, backfill, tenant
   deployment, ML extraction, the MLClient collector, XID wraparound, adding a
-  component, first-month right-sizing review).
+  component, first-month right-sizing review, **S3 refuses writes or a
+  database's volume is full: `volume-full.md`**).
 - `hack/` — `make lint`/`make kind-up`/`make kind-verify` and their
   supporting scripts, including `check-seam.sh` (the cluster-scoped-kind
   gate, reused locally, in CI, and conceptually by the platform's

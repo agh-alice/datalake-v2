@@ -229,9 +229,10 @@ landingDb:
 # Cluster that names a missing one.
 # `enabled` restarts every instance once (a sidecar comes or goes). Archiving has a
 # hazard of its own: PostgreSQL keeps every WAL file it could not archive, so an S3
-# that refuses writes fills the primary's volume, `landing`'s in about two days. The way
-# out of that is hack/db-backups.sh stop, NOT `enabled: false`. Everything else, too:
-# docs/runbooks/bootstrap-cyfronet.md, section 8.
+# that refuses writes fills the primary's volume, `landing`'s in about two days. Before
+# that happens wal-guard stops the archiving (templates/wal-guard.yaml), or a person
+# does with hack/db-backups.sh stop; NOT `enabled: false`. A volume that is full already:
+# docs/runbooks/volume-full.md. Everything else: docs/runbooks/bootstrap-cyfronet.md, 8.
 #
 # The bucket is a separate one, and so is the remote Secret (`db-backup-s3`, properties
 # `access-key-id` and `secret-access-key`), so that it can have a key of its own: whoever
@@ -259,16 +260,22 @@ backups:
   #   retention   the recovery window in days: any moment in it can be restored.
   #   waitingWal  WALArchivingFailing also fires when more 16 MB files than this
   #               wait for 15 minutes. About 5% of catalog's volume, 1% of landing's.
+  #   stopBelowGB below this much free space, and with more than `waitingWal` files
+  #               waiting, wal-guard gives the backups up so that the database goes on
+  #               (templates/wal-guard.yaml; the hours: docs/capacity/README.md). It has to
+  #               hold what is written until the space is back, at the latest one
+  #               checkpoint after the stop: at five times today's load 8 GB in an hour.
   landing:
     directory: landing-19
     closed:
-      - {directory: landing, until: "the merge that added this line", why: "PostgreSQL 16: only an image of 16 can start from it"}
+      - {directory: landing, until: "2026-12-25T05:14Z", why: "PostgreSQL 16: only an image of 16 can start from it"}
     restoreFrom: ""
     schedule: "0 30 0 * * *"
     # Everything in it can be fetched from JAliEn again and is moved to the lake
     # after 14 days; a base backup is a full copy. Hence one week, not a month.
     retention: 7d
     waitingWal: 64
+    stopBelowGB: 15
   catalog:
     directory: catalog-b-19
     closed:
@@ -281,6 +288,11 @@ backups:
     # tables keep their files as long (global.lake.softDeleteDays, compute chart).
     retention: 30d
     waitingWal: 16
+    stopBelowGB: 2
+  # wal-guard and bucket-sizes run in the plugin's own sidecar image: it has Python and
+  # boto3, and the database nodes hold it already. The same digest as in
+  # hack/db-backups.sh (a test compares them).
+  toolsImage: ghcr.io/cloudnative-pg/plugin-barman-cloud-sidecar@sha256:c669259e20ed1e11fad821f735c396c19d929985aa05b9544b13ecc8b5a386d0
   # Per sidecar, one in every instance pod. Requests and limits because the
   # platform may set a ResourceQuota (none today), which wants them on every container.
   # Measured with Barman 3.20.1: 78 MiB for a WAL upload, of which four run at once
@@ -466,3 +478,13 @@ networkPolicies:
   enabled: true
   # Where a helper pod labelled datalake.agh.edu.pl/lake-client may run.
   clientNamespaces: [datalake-storage, datalake-compute, datalake-orchestration]
+
+# Lakekeeper's image
+# lies on every node where its pod may land (templates/images-in-advance.yaml). Off on kind.
+imagesInAdvance:
+  enabled: true
+  # The platform's (addons/cluster-manifests/priorityclass-shared.yaml there): below everything else. Without it Kubernetes
+  # creates no pod of the DaemonSet, and nothing else suffers.
+  priorityClassName: images-in-advance
+  # On every node already (the platform's mesh-route).
+  busybox: "busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5"

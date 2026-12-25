@@ -1,0 +1,179 @@
+{{- /*
+How full our S3 is: a small exporter (files/bucket_sizes.py) and its alerts. All buckets
+of the grant are in it, the platform's too, because they share one limit of 2 TB; when it
+is reached S3 refuses writes, and with them the databases' WAL. It has the key of the
+backups (`db-backup-s3`), as everything has today; with one key per bucket it will need
+one that may HEAD them all, or it sees only its own.
+*/}}
+{{- if .Values.backups.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bucket-sizes
+  namespace: datalake-storage
+data:
+  bucket_sizes.py: |
+    {{- .Files.Get "files/bucket_sizes.py" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bucket-sizes
+  namespace: datalake-storage
+  labels: {app: bucket-sizes}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: bucket-sizes}
+  template:
+    metadata:
+      labels: {app: bucket-sizes}
+      annotations:
+        # A new script has to restart it.
+        checksum/script: {{ .Files.Get "files/bucket_sizes.py" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.placement.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.placement.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: exporter
+          image: {{ .Values.backups.toolsImage | quote }}
+          command: [/venv/bin/python3, -B, /script/bucket_sizes.py]
+          env:
+            - {name: ENDPOINT, value: {{ .Values.backups.endpoint | quote }}}
+            - {name: AWS_DEFAULT_REGION, value: {{ .Values.backups.region | quote }}}
+          ports:
+            - {name: metrics, containerPort: 9340, protocol: TCP}
+          livenessProbe:
+            httpGet: {path: /metrics, port: metrics}
+            periodSeconds: 60
+            timeoutSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 96Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: script, mountPath: /script, readOnly: true}
+            - {name: keys, mountPath: /keys, readOnly: true}
+      volumes:
+        - name: script
+          configMap: {name: bucket-sizes}
+        - name: keys
+          secret:
+            secretName: db-backup-s3
+            defaultMode: 0440
+            items:
+              - {key: access-key-id, path: access-key-id}
+              - {key: secret-access-key, path: secret-access-key}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bucket-sizes
+  namespace: datalake-storage
+  labels: {app: bucket-sizes}
+spec:
+  selector: {app: bucket-sizes}
+  ports:
+    - {name: metrics, port: 9340, targetPort: metrics, protocol: TCP}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: bucket-sizes
+  namespace: datalake-storage
+  labels: {release: monitoring}
+spec:
+  selector:
+    matchLabels: {app: bucket-sizes}
+  endpoints:
+    - port: metrics
+      interval: 5m
+{{- if .Values.networkPolicies.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bucket-sizes
+  namespace: datalake-storage
+spec:
+  podSelector:
+    matchLabels: {app: bucket-sizes}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- include "datalake.np.prometheus" . | nindent 8 }}
+      ports: [{port: 9340, protocol: TCP}]
+{{- end }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: bucket-sizes
+  namespace: datalake-storage
+  labels: {release: monitoring}
+spec:
+  groups:
+    - name: bucket-sizes
+      rules:
+        # Bytes or files, whichever is nearer to its limit.
+        {{- range $severity, $part := dict "warning" 0.8 "critical" 0.95 }}
+        - alert: S3NearlyFull
+          expr: >-
+            max(label_replace(sum(s3_bucket_bytes) / max(s3_quota_bytes), "of", "bytes", "", "")
+            or label_replace(sum(s3_bucket_objects) / max(s3_quota_objects), "of", "files", "", "")) > {{ $part }}
+          for: 1h
+          labels:
+            severity: {{ $severity }}
+          annotations:
+            summary: S3 is {{ "{{ $value | humanizePercentage }}" }} full, all buckets of the grant together
+            description: >-
+              At 100% S3 refuses writes, the lake's, the backups' and the control plane's, and
+              the databases give their backups up (WALArchivingStopped). Which bucket:
+              `sort_desc(s3_bucket_bytes)`. What can go: docs/capacity/README.md, "S3".
+            runbook_url: docs/capacity/README.md
+        {{- end }}
+        # A month is about what it takes to get more room. Not below 20%, where a few
+        # busy days look like growth without end.
+        - alert: S3FullInThirtyDays
+          expr: >-
+            predict_linear(sum(s3_bucket_bytes)[3d:1h], 30 * 86400) > scalar(max(s3_quota_bytes))
+            and sum(s3_bucket_bytes) > 0.2 * scalar(max(s3_quota_bytes))
+          for: 6h
+          labels:
+            severity: warning
+          annotations:
+            summary: S3 will be full within thirty days if it goes on growing as in the last three
+            description: >-
+              Which bucket grows: `deriv(s3_bucket_bytes[3d]) * 86400` in bytes a day. What can
+              be done: docs/capacity/README.md, "S3".
+            runbook_url: docs/capacity/README.md
+        - alert: S3BucketSizesUnknown
+          expr: absent(time() - s3_bucket_sizes_read_timestamp_seconds < 7200)
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: Nobody knows how full S3 is
+            description: >-
+              The exporter `bucket-sizes` in datalake-storage has not read the buckets for two
+              hours, or is gone. If S3 refuses its key, it refuses the backups' too.
+            runbook_url: docs/capacity/README.md
+{{- end }}
