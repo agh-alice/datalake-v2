@@ -402,13 +402,32 @@ def run(env: Mapping[str, str] | None = None) -> int:
         print(f"MAINTENANCE SKIPPED: no tables found in namespace {DATASET_NAME}")
         return 0
 
-    total_expired = 0
+    total_expired, failed = 0, []
     for table_identifier in sorted(identifiers):
-        result = expire_table_snapshots(catalog, table_identifier, cutoff)
-        print(format_table_summary(result))
-        total_expired += result.expired
+        result = _go_on(failed, "MAINTENANCE", table_identifier, expire_table_snapshots, catalog, table_identifier, cutoff)
+        if result is not None:
+            print(format_table_summary(result))
+            total_expired += result.expired
 
     print(f"MAINTENANCE tables={len(identifiers)} total_expired={total_expired}")
+    return _end("MAINTENANCE", failed)
+
+
+def _go_on(failed: list[str], prefix: str, what: str, step, *args):
+    """`step(*args)`, or None and a line in `failed`: one table or one statement that fails
+    must not keep the others from being maintained, week after week."""
+    try:
+        return step(*args)
+    except Exception as exc:  # whatever it is, it is reported and ends the run with 1
+        failed.append(what)
+        print(f"{prefix} ERROR {what}: {type(exc).__name__}: {str(exc)[:500]}")
+        return None
+
+
+def _end(prefix: str, failed: list[str]) -> int:
+    if failed:
+        print(f"{prefix} FAILED: {', '.join(failed)}")
+        return 1
     return 0
 
 
@@ -428,11 +447,13 @@ class TrinoMaintenanceResult:
     table's CURRENT snapshot (module docstring)."""
 
     table: str
-    files_before: int
-    files_after: int
+    files_before: int | None  # None: could not be counted
+    files_after: int | None
 
     @property
     def files_removed(self) -> int:
+        if self.files_before is None or self.files_after is None:
+            return 0
         return self.files_before - self.files_after
 
 
@@ -452,23 +473,24 @@ def run_trino_table_maintenance(
     client,
     table: str,
     retention_threshold: str = DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD,
+    failed: list[str] | None = None,
 ) -> TrinoMaintenanceResult:
     """Runs the verified `optimize` -> `expire_snapshots` -> `remove_orphan_
     files` sequence on ONE table (module docstring, "Trino 476 procedure
     syntax"), counting `"<table>$files"` before and after as the physical-GC
-    proof (before/after file counts -- brief's acceptance line)."""
+    proof (before/after file counts -- brief's acceptance line). Each of them
+    is tried whatever became of the one before; what failed is added to `failed`."""
+    failed = [] if failed is None else failed
     qualified = f"{CATALOG}.{SOURCE_SCHEMA}.{table}"
-    files_before = _trino_files_count(client, table)
-    client.run(f"ALTER TABLE {qualified} EXECUTE optimize")
-    client.run(
-        f"ALTER TABLE {qualified} EXECUTE "
-        f"expire_snapshots(retention_threshold => '{retention_threshold}')"
-    )
-    client.run(
-        f"ALTER TABLE {qualified} EXECUTE "
-        f"remove_orphan_files(retention_threshold => '{retention_threshold}')"
-    )
-    files_after = _trino_files_count(client, table)
+    keep = f"retention_threshold => '{retention_threshold}'"
+    files_before = _go_on(failed, "TRINO MAINTENANCE", f"{table} count", _trino_files_count, client, table)
+    for name, call in (
+        ("optimize", "optimize"),
+        ("expire_snapshots", f"expire_snapshots({keep})"),
+        ("remove_orphan_files", f"remove_orphan_files({keep})"),
+    ):
+        _go_on(failed, "TRINO MAINTENANCE", f"{table} {name}", client.run, f"ALTER TABLE {qualified} EXECUTE {call}")
+    files_after = _go_on(failed, "TRINO MAINTENANCE", f"{table} count", _trino_files_count, client, table)
     return TrinoMaintenanceResult(table=table, files_before=files_before, files_after=files_after)
 
 
@@ -486,13 +508,14 @@ def run_trino_maintenance(
     client,
     tables: list[str],
     retention_threshold: str = DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD,
+    failed: list[str] | None = None,
 ) -> list[TrinoMaintenanceResult]:
     """Runs `run_trino_table_maintenance()` over every table, in sorted
     order, printing a per-table summary line as it goes (brief, Step 2:
     "with per-table summary lines")."""
     results = []
     for table in sorted(tables):
-        result = run_trino_table_maintenance(client, table, retention_threshold=retention_threshold)
+        result = run_trino_table_maintenance(client, table, retention_threshold=retention_threshold, failed=failed)
         print(format_trino_maintenance_summary(result))
         results.append(result)
     return results
@@ -647,10 +670,11 @@ def run_trino(env: Mapping[str, str] | None = None) -> int:
         print(f"TRINO MAINTENANCE SKIPPED: no tables found in {CATALOG}.{SOURCE_SCHEMA}")
         return 0
 
-    results = run_trino_maintenance(client, tables, retention_threshold=retention_threshold)
+    failed: list[str] = []
+    results = run_trino_maintenance(client, tables, retention_threshold=retention_threshold, failed=failed)
     total_removed = sum(result.files_removed for result in results)
     print(f"TRINO MAINTENANCE tables={len(results)} total_files_removed={total_removed}")
-    return 0
+    return _end("TRINO MAINTENANCE", list(dict.fromkeys(failed)))
 
 
 # --------------------------------------------------------------------------
