@@ -7,6 +7,8 @@
 #   hack/lake-warehouse.sh verify --trino    ... and read it through Trino's `lake` catalog
 #   hack/lake-warehouse.sh rotate-keys       give Lakekeeper the key that is in the store now
 #   hack/lake-warehouse.sh undrop            bring back dropped tables and views (kept 30 days)
+#   hack/lake-warehouse.sh tables            the ingest's tables in it: partitions, rows, files
+#   hack/lake-warehouse.sh compare <other>   does this warehouse have every job of the other one, once?
 #   add --print to see the manifests instead of applying them
 #
 # Uses the current kubectl context. The settings are `global.lake` in
@@ -19,10 +21,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage() { echo "usage: $0 {ensure|verify [--trino]|rotate-keys|undrop} [--print]" >&2; exit 2; }
+usage() { echo "usage: $0 {ensure|verify [--trino]|rotate-keys|undrop|tables|compare <other warehouse>} [--print]" >&2; exit 2; }
 [ "$#" -ge 1 ] || usage
 command="$1"; shift
-case "$command" in ensure|verify|rotate-keys|undrop) ;; *) usage ;; esac
+other=""
+case "$command" in
+  ensure|verify|rotate-keys|undrop|tables) ;;
+  compare) other="${1:-}"; [[ "$other" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || usage; shift; other=", \"$other\"" ;; # it goes into a manifest
+  *) usage ;;
+esac
 trino="" print=""
 for arg in "$@"; do
   case "$arg" in
@@ -32,21 +39,8 @@ for arg in "$@"; do
   esac
 done
 
-setting() { # setting <name> <allowed characters>
-  local value
-  value="$(yq -r ".global.lake.$1" envs/prod/compute/values.yaml)"
-  case "$value" in ""|null) echo "FAIL: global.lake.$1 is not set in envs/prod/compute/values.yaml" >&2; exit 1 ;; esac
-  [[ "$value" =~ ^[$2]+$ ]] || { echo "FAIL: global.lake.$1 has unexpected characters: $value" >&2; exit 1; }
-  printf '%s' "$value"
-}
-endpoint="$(setting endpoint 'a-z0-9:/.-')"
-region="$(setting region 'a-z0-9-')"
-bucket="$(setting bucket 'a-z0-9.-')"
-key_prefix="$(setting keyPrefix 'A-Za-z0-9/_-')"
-warehouse="$(setting warehouse 'A-Za-z0-9_-')"
-read_only="$(setting readOnlyKey 'a-z')"
-legacy_md5="$(setting legacyMd5 'a-z')"
-soft_delete_days="$(setting softDeleteDays '0-9')"
+# shellcheck source=lib/lake-settings.sh
+. hack/lib/lake-settings.sh
 image="$(yq -r .images.ingest envs/prod/orchestration/values.yaml)"
 trino_uri="${trino:+http://trino.datalake-compute.svc:8080}"
 
@@ -60,7 +54,7 @@ s3_pod_files() { echo hack/lake_warehouse.py hack/s3_keys.py; }
 s3_pod_container() {
   cat <<YAML
           image: "$image"
-          command: [python3, /script/lake_warehouse.py, $command]
+          command: [python3, /script/lake_warehouse.py, $command$other]
           env:
             - {name: LAKEKEEPER_URI, value: "http://lakekeeper.datalake-storage.svc:8181"}
             - {name: LAKE_ENDPOINT, value: "$endpoint"}
@@ -79,7 +73,7 @@ s3_pod_container() {
             - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
           resources:
             requests: {cpu: 250m, memory: 512Mi}
-            limits: {memory: 1Gi}
+            limits: {memory: 3Gi} # compare holds the job_ids of two lakes
 YAML
 }
 

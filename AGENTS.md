@@ -47,7 +47,8 @@ hack/try-ingest.sh -e RETENTION_DAYS=1 run-retention   # deletes from landing wh
 hack/reset-pipeline.sh --yes --force-context           # empty the lake for good, see below
 ```
 
-Not beside the scheduled nightly: both take the same lock.
+Not beside the scheduled nightly: both take the same lock. For a run of hours add `--detach`: it goes
+on when your terminal is gone (`status`, `follow`, `remove`).
 
 **To deploy it:** merge the change, wait for the workflow "ingest-image" on `main`, copy the
 digest from its log into `images.ingest`, and merge that. Every change under `ingest/` needs
@@ -60,8 +61,8 @@ days. From 2027-01-05 on, older jobs would be gone from V2 for good. Tables that
 dropped can be brought back for 30 days (`docs/runbooks/backfill.md`, section 5); after a
 reset they cannot.
 
-**A file of the lake deleted or written over by mistake** can be brought back for 14 days, once
-versioning is on: `docs/runbooks/lake-versioning.md`.
+**A file of the lake deleted or written over, or a table that is wrong since yesterday,** can be
+brought back for 14 days: `hack/lake-restore.sh look`, then `docs/runbooks/lake-versioning.md`.
 
 Locally: `pytest ingest/tests` (a simulated collector and a lake on disk, no cluster),
 `make lint` for the charts, `make kind-up-no-s3` for the rest on one machine (without a
