@@ -18,8 +18,8 @@ works because the scripts take bucket and warehouse from the checkout they are s
 ## Before you begin
 
 - The nightly of 02:00 has ended well, and whoever owns the ingest says so.
-- The ingest's new image (`images.ingest`) is merged: with it the JDLs get partitions of 200,000 job ids instead of 500,000,
-  and that counts only when a table is made. `hack/check-ingest-pin.sh` says whether the pinned image is behind `ingest/`.
+- **The ingest's new image is live** (pull request 78 and the new digest in `images.ingest`). With it the JDLs get partitions
+  of 200,000 job ids instead of 500,000, and that counts only when a table is made: a lake made too early keeps the old width.
 - `run-retention` has not deleted anything that matters: the first jobs leave `landing` on 6 January.
 - A checkout of the pull request's branch, up to date with `main`; `kubectl` on the cluster:
 
@@ -29,7 +29,23 @@ works because the scripts take bucket and warehouse from the checkout they are s
   kubectl config current-context
   ```
 
+- In that checkout (`hack/try-ingest.sh` lays its `ingest/src` over the image, so this is what will run):
+
+  ```bash
+  grep 'PARTITION_WIDTH =' ingest/src/alice_ingest/lake.py                        # "mon_jdls_parsed": 200_000
+  yq '.ingest.allowUnseenFields' envs/prod/orchestration/values.yaml              # true, and it stays so during the move
+  yq '.images.ingest' envs/prod/orchestration/values.yaml                         # the two are the same: it is live
+  kubectl -n datalake-orchestration get cronworkflow ingest-nightly -o json | jq -r '.spec.workflowSpec.templates[] | select(.name=="run-nightly").container.image'
+  ```
+
+  `allowUnseenFields` has to be on because a new lake has no column for a rare field until the first job brings it
+  (`HardBins`, for one): without it `apply-views` ends with 2 and leaves the view as it is.
+
 **Every script below prints the bucket it works on. If that is not `alice-datalake-v2-lake-b`, stop.**
+
+> **Use no other script than those named here before the merge. `hack/reset-pipeline.sh` and `hack/run-ingest-once.sh` take
+> the bucket from the running cluster, not from this checkout: until the merge that is the OLD lake, and the reset would
+> empty it.**
 
 ## 1. The bucket
 
@@ -62,6 +78,16 @@ hack/try-ingest.sh follow <name>          # may be stopped with Ctrl-C and start
 
 It runs in the cluster by itself. The first lines name the bucket and the warehouse.
 
+- **After the first slice of JDLs, some minutes in, look at the width.** Trino cannot show it, it still points to the old lake:
+
+  ```bash
+  hack/lake-warehouse.sh tables        # mon_jdls_parsed: partitions truncate(job_id, 200000); ...
+  ```
+
+  If it says another number, stop the load (`hack/try-ingest.sh remove <name>`) and begin again **in another place; delete
+  nothing.** On this branch set `keyPrefix: warehouse-2` and `warehouse: lake-b-2` in `envs/prod/compute/values.yaml`,
+  `S3_BUCKET: alice-datalake-v2-lake-b/warehouse-2` and `LAKEKEEPER_WAREHOUSE: lake-b-2` in `envs/prod/orchestration/values.yaml`,
+  correct the width, commit, push, and go on with step 2. What was begun stays behind as a few MB and can go later.
 - **It has to be through before 02:00 of the next night,** or it and the nightly stand in each other's way (below). With a
   start at about 03:00 there are some 20 hours in reserve.
 - Time: about 1.8 hours for 4.4 million jobs, reckoned from the 25th (2.0 million in 52 minutes). The nightly itself is given 6.
@@ -102,6 +128,8 @@ hack/lake-warehouse.sh compare default
 - The new lake is then as old as this second run, minutes, while the old one has been standing still since 02:00. Nobody
   sees older data after the switch than before it. What arrives from then on comes with the next nightly.
 - Anything missing or twice: do not merge. Readers still have the old lake.
+- This compares the tables, not the views. There one difference is expected: `HardBins` was always NULL in the old lake's view
+  and has values in the new one's (pull request 78).
 
 ## 5. The switch
 
