@@ -100,6 +100,10 @@ spec:
     {{- if and .Values.backups.enabled .Values.backups.landing.restoreFrom }}
     recovery:
       source: backup
+      {{- with .Values.backups.landing.restoreUntil }}
+      recoveryTarget:
+        targetTime: {{ . | quote }}
+      {{- end }}
     {{- else }}
     initdb:
     {{- end }}

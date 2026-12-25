@@ -113,7 +113,7 @@ def closed_entry(text: Text, database: str, directory: str, until: str, why: str
     return f'{{directory: {directory}, until: "{until}", why: "{why}"{noted}}}'
 
 
-def recover(database: str, name: str, until: str, why: str, source: str = "") -> tuple[str, str, str]:
+def recover(database: str, name: str, until: str, why: str, source: str = "", target: str = "") -> tuple[str, str, str]:
     texts = {tier: Text(path) for tier, path in VALUES.items()}
     storage = texts["storage"]
     key = {"landing": "landingDb", "catalog": "lakekeeperDb"}[database]
@@ -135,6 +135,7 @@ def recover(database: str, name: str, until: str, why: str, source: str = "") ->
     storage.set(new, key, "name")
     storage.set(new, "backups", database, "directory")
     storage.set(source, "backups", database, "restoreFrom")
+    storage.set(f'"{target}"', "backups", database, "restoreUntil")  # "" takes an earlier recovery's moment away
     if database == "catalog":
         for item, suffix in (("host_read", "-rw.datalake-storage.svc"), ("host_write", "-rw.datalake-storage.svc"),
                              ("userSecret", "-app"), ("passwordSecret", "-app")):
@@ -161,15 +162,23 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--source", default="", help="the directory to recover from (default: the newest, which may be too new to have a base backup)")
     parser.add_argument("--until", default=now, help="when the old directory ends (default: now, %(default)s)")
     parser.add_argument("--why", default="the Cluster was lost")
+    parser.add_argument("--target-time", default="", help="recover up to this moment only, as 2027-01-03T11:00:00Z: before a leak or a "
+                        "wrong write (default: everything the change log has)")
     args = parser.parse_args(argv)
+    if args.target_time:
+        try:
+            datetime.datetime.strptime(args.target_time, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            parser.error("--target-time: as 2027-01-03T11:00:00Z (UTC, with seconds)")
     if args.name and not re.fullmatch(r"[a-z][a-z0-9-]*[a-z0-9]", args.name):
         parser.error("--name: a-z, 0-9 and - only")
     try:
-        old, new, source = recover(args.database, args.name, args.until, args.why, args.source)
+        old, new, source = recover(args.database, args.name, args.until, args.why, args.source, args.target_time)
     except Refused as exc:
         print(f"REFUSED, nothing was changed: {exc}", file=sys.stderr)
         return 1
-    print(f"{args.database}: Cluster {new} from directory {source}, in place of {old}. Next:")
+    upto = f", up to {args.target_time}" if args.target_time else ""
+    print(f"{args.database}: Cluster {new} from directory {source}{upto}, in place of {old}. Next:")
     print(f"  hack/db-backups.sh chain {source}: is its newest base backup usable, and up to when?")
     print("  git diff; make lint; then a pull request")
     if args.database == "landing":

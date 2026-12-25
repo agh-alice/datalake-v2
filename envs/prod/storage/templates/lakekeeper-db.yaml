@@ -77,6 +77,10 @@ spec:
     {{- if and .Values.backups.enabled .Values.backups.catalog.restoreFrom }}
     recovery:
       source: backup
+      {{- with .Values.backups.catalog.restoreUntil }}
+      recoveryTarget:
+        targetTime: {{ . | quote }}
+      {{- end }}
     {{- else }}
     initdb:
     {{- end }}

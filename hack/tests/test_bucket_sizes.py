@@ -53,9 +53,17 @@ class Vaults(unittest.TestCase):
         def __init__(self):
             super().__init__({"vault-lake": 5, "plain": 5})
             now = datetime.datetime.now(datetime.timezone.utc)
-            self.objects = {"db/base/old": (now - datetime.timedelta(days=2), now + datetime.timedelta(days=5)),
-                            "db/base/new": (now - datetime.timedelta(days=1), now + datetime.timedelta(days=6)),
-                            "bare/base/x": (now, None)}
+            day = datetime.timedelta(days=1)
+            # key: written, locked until, mode
+            self.objects = {"db/base/20261223T0000/data.tar.gz": (now - 2 * day, now + 5 * day, "COMPLIANCE"),
+                            "db/base/20261224T0000/data.tar.gz": (now - day, now + 6 * day, "COMPLIANCE"),
+                            "db/base/20261224T0000/backup.info": (now - day, now + 6 * day, "COMPLIANCE"),
+                            "db/base/20261225T0000/backup.info": (now, now + 7 * day, "COMPLIANCE"),  # still running
+                            "bare/base/x/data.tar.gz": (now, None, None),
+                            "weak/base/x/data_0000.tar.gz": (now, now + 6 * day, "GOVERNANCE"),
+                            "weak/base/x/backup.info": (now, now + 6 * day, "GOVERNANCE"),
+                            "half/base/x/data.tar.gz": (now, None, None),
+                            "half/base/x/backup.info": (now, now + 6 * day, "COMPLIANCE")}
             self.status = {"time": "2026-12-25T09:00:00+00:00", "ok": False, "refused": "the lake lists nothing", "hidden": 0,
                            "would_hide": 283, "objects": 283, "min_lock_days": 29.9, "last_ok": "2026-12-24T09:00:00+00:00"}
 
@@ -69,23 +77,26 @@ class Vaults(unittest.TestCase):
 
             class Pages:
                 def paginate(self, Bucket, Prefix):
-                    yield {"Contents": [{"Key": k, "LastModified": m} for k, (m, _) in objects.items() if k.startswith(Prefix)]}
+                    yield {"Contents": [{"Key": k, "LastModified": v[0]} for k, v in objects.items() if k.startswith(Prefix)]}
 
             return Pages()
 
         def head_object(self, Bucket, Key):
-            until = self.objects[Key][1]
-            return {"ObjectLockRetainUntilDate": until} if until else {}
+            _, until, mode = self.objects[Key]
+            return {"ObjectLockRetainUntilDate": until, "ObjectLockMode": mode} if until else {}
 
         def get_object(self, Bucket, Key):
             return {"Body": io.BytesIO(json.dumps(self.status).encode())}
 
     def test_the_default_and_the_newest_object(self):
-        text = bucket_sizes.read(self.S3(), newest=("vault-lake/db/base/", "vault-lake/bare/base/", "vault-lake/nothing/"))
+        text = bucket_sizes.read(self.S3(), newest=tuple(f"vault-lake/{d}/base/" for d in ("db", "bare", "weak", "half")) + ("vault-lake/nothing/",))
         self.assertIn('s3_bucket_default_lock_days{bucket="vault-lake",mode="COMPLIANCE"} 30\n', text)
         self.assertNotIn('s3_bucket_default_lock_days{bucket="plain"', text)
-        self.assertRegex(text, r'prefix="db/base/"\} (5\.99|6\.00)\n')  # the newer of the two
-        self.assertIn('prefix="bare/base/"} 0.00\n', text)
+        # The newest folder with data, not the running one with only its backup.info.
+        self.assertRegex(text, r'mode="COMPLIANCE",prefix="db/base/"\} (5\.99|6\.00)\n')
+        self.assertIn('mode="none",prefix="bare/base/"} 0.00\n', text)
+        self.assertRegex(text, r'mode="GOVERNANCE",prefix="weak/base/"\} (5\.99|6\.00)\n')
+        self.assertIn('mode="none",prefix="half/base/"} 0.00\n', text)  # the data itself is not locked
         self.assertNotIn('prefix="nothing/"', text)
 
     def test_the_last_copy_of_the_lake(self):

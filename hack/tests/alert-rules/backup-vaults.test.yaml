@@ -13,7 +13,7 @@ tests:
       - {series: 's3_lake_copy_min_lock_days', values: '29.9x300'}
       - {series: 's3_bucket_default_lock_days{bucket="alice-datalake-v2-vault-lake",mode="COMPLIANCE"}', values: '30x300'}
       - {series: 's3_bucket_default_lock_days{bucket="alice-platform-vault",mode="COMPLIANCE"}', values: '30x300'}
-      - {series: 's3_newest_object_lock_days{bucket="alice-platform-vault",prefix="catalog-x/base/"}', values: '29.5x300'}
+      - {series: 's3_newest_object_lock_days{bucket="alice-platform-vault",mode="COMPLIANCE",prefix="catalog-x/base/"}', values: '29.5x300'}
     alert_rule_test:
       - {eval_time: 20h, alertname: LakeCopyNotDone, exp_alerts: []}
       - {eval_time: 20h, alertname: LakeCopyRefused, exp_alerts: []}
@@ -51,7 +51,7 @@ tests:
     interval: 5m
     input_series:
       - {series: 's3_bucket_default_lock_days{bucket="alice-datalake-v2-vault-lake",mode="GOVERNANCE"}', values: '30x300'}
-      - {series: 's3_newest_object_lock_days{bucket="alice-platform-vault",prefix="catalog-x/base/"}', values: '0x300'}
+      - {series: 's3_newest_object_lock_days{bucket="alice-platform-vault",mode="none",prefix="catalog-x/base/"}', values: '0x300'}
     alert_rule_test:
       - eval_time: 4h
         alertname: VaultWithoutDefaultLock

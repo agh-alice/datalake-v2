@@ -84,8 +84,14 @@ python3 hack/next_directory.py catalog "$(yq -r .backups.catalog.directory envs/
   "$now" "moves to the platform's vault" <new-directory> --bucket alice-platform-vault
 ```
 
-Merge the diff, then `hack/db-backups.sh verify catalog`. Proof: the newest base backup read back locked (the alert
-`VaultBackupNotLocked` stays quiet, `s3_newest_object_lock_days`), and a restore as below.
+Merge the diff, then `hack/db-backups.sh verify catalog`. Proof, both:
+
+- the newest base backup read back locked in COMPLIANCE (the alert `VaultBackupNotLocked` stays quiet,
+  `s3_newest_object_lock_days`);
+- that backup restored **beside** the running database, looked at and deleted: `bootstrap-cyfronet.md`, "Restore once",
+  with `barmanObjectName: backup-<new-directory>` and `serverName: <new-directory>`. For `landing` the same with its
+  image, a volume of its size, its own name (`landing-restore`) and database `mon_data`. Nothing of the running database
+  changes. Not `recover_database.py`: that replaces the running Cluster.
 
 - The old directory stays in the old bucket. Nothing removes its files any more: that is a person's decision later.
 - Back: the same with `--bucket alice-datalake-v2-db-backups` and another new directory.
@@ -157,6 +163,13 @@ Add `- {directory: <directory>-recovered, until: "<time before the damage>", why
 database's `closed`, then `hack/recover_database.py <database> --source <directory>-recovered`
 (`bootstrap-cyfronet.md`, 8.6). Then look where the restored database ends: a recovery can stop early at a bad
 change-log file and report success.
+
+`originals` may take hours (its Job gets 12 hours): run it where the session survives, since closing it removes the Job.
+
+**After a leaked key or a wrong write, recover to a moment before it:** add `--target-time 2027-01-03T11:00:00Z` (UTC) to
+`recover_database.py`. Without it the recovery replays every change-log file it finds, those written after the damage
+too. The time has to lie before the last change the log has, or PostgreSQL ends the recovery with an error
+([CloudNativePG, recovery targets](https://github.com/cloudnative-pg/cloudnative-pg/blob/main/docs/src/recovery.md#recovery-targets)).
 
 ## When the copy was refused
 

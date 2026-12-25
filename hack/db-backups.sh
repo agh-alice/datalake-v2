@@ -475,6 +475,8 @@ case "$command" in
     # name, and the check then passes; a yq that fails must not pass it either.
     taken="$(yq -r '.backups.landing.directory, .backups.catalog.directory, ((.backups.landing.closed // [])[] | .directory), ((.backups.catalog.closed // [])[] | .directory)' "$VALUES")" || fail "cannot read $VALUES"
     ! grep -qx -- "$into" <<<"$taken" || fail "$into is a directory a database has or had: take a new name"
+    # Every file of every base backup and the change log is copied: hundreds of GB take longer than the usual 15 minutes.
+    S3_POD_DEADLINE=43200
     bucket_pod originals "$directory" ;;
   verify) verify ;;
 esac

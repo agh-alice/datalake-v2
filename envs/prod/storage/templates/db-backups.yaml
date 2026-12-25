@@ -176,6 +176,8 @@ spec:
       - {name: AWS_DEFAULT_REGION, value: {{ $.Values.backups.region | quote }}}
       - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
       - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
+    resources:
+      {{- toYaml $.Values.backups.resources | nindent 6 }}
 {{- end }}
 {{- if $backup.directory }}
 ---

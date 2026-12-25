@@ -590,6 +590,26 @@ class Gates(unittest.TestCase):
         expressions = {a["alert"]: a["expr"] for a in alerts(moved)}
         self.assertIn('bucket="alice-platform-vault",mode="COMPLIANCE"} >= 30', expressions["VaultWithoutDefaultLock"])
         self.assertIn(">= 28", expressions["VaultBackupNotLocked"])
+        self.assertIn('mode="COMPLIANCE",prefix="catalog-x/base/"', expressions["VaultBackupNotLocked"])
+        sidecar = {name: s["spec"]["instanceSidecarConfiguration"] for name, s in named(moved, "ObjectStore").items()}
+        self.assertEqual(sidecar["restore-catalog"]["resources"], sidecar["backup-catalog-x"]["resources"])
+
+    def test_the_environment_with_backups_on_does_not_follow_a_move(self):
+        own = yaml.safe_load((r.chart_dir("storage") / "values-backups.yaml").read_text())["backups"]
+        for database in ("landing", "catalog"):
+            self.assertEqual((own[database]["bucket"], own[database]["restoreUntil"]), ("", ""), database)
+
+    def test_a_recovery_up_to_a_moment(self):
+        for database, cluster in (("catalog", "lakekeeperDb"), ("landing", "landingDb")):
+            values = yaml.safe_load((r.chart_dir("storage") / "values.yaml").read_text())
+            name, before = values[cluster]["name"], values["backups"][database]["closed"][-1]["directory"]
+            recovery = lambda *sets: next(c for c in r.of_kind(docs("storage", f"backups.{database}.restoreFrom={before}", *sets), "Cluster")
+                                          if c["metadata"]["name"] == name)["spec"]["bootstrap"]["recovery"]
+            self.assertNotIn("recoveryTarget", recovery(), database)
+            # A string: unquoted, YAML would make a timestamp of it.
+            upto = recovery(f"backups.{database}.restoreUntil=2027-01-03T11:00:00Z")
+            self.assertEqual(upto["recoveryTarget"], {"targetTime": "2027-01-03T11:00:00Z"}, database)
+            self.assertIn("database", upto)
 
     def test_a_vault_nobody_knows_the_lock_of_fails_the_render(self):
         with self.assertRaises(Exception):
@@ -629,6 +649,32 @@ class Tools(unittest.TestCase):
         self.move("catalog", "catalog-w")  # after a stop: the database stays where it is
         self.assertEqual(self.buckets("chain", "catalog-w"), ["alice-platform-vault"])
         self.assertEqual(self.buckets("chain", "catalog-v"), ["alice-platform-vault"], "noted when it was closed")
+
+    def test_originals_may_take_longer_than_the_other_jobs(self):
+        printed = lambda *args: subprocess.run([str(self.tree / "hack/db-backups.sh"), *args, "--print"], capture_output=True,
+                                               text=True, check=True).stdout
+        self.assertIn("activeDeadlineSeconds: 43200\n", printed("originals", "some-vault-directory", "some-new-directory"))
+        self.assertIn("activeDeadlineSeconds: 900\n", printed("chain"))
+
+    def test_a_recovery_to_a_moment_is_written_and_the_next_one_takes_it_away(self):
+        others = {}
+        for tier in ("compute", "orchestration"):
+            others[tier] = self.tree / f"{tier}.yaml"
+            shutil.copy(r.chart_dir(tier) / "values.yaml", others[tier])
+        written = lambda: yaml.safe_load(self.values.read_text())["backups"]["catalog"]["restoreUntil"]
+        with mock.patch.dict(recover_database.VALUES, others):
+            recover_database.recover("catalog", "", "2027-01-04T00:00Z", "a test", target="2027-01-03T11:00:00Z")
+            self.assertEqual(written(), "2027-01-03T11:00:00Z")
+            self.assertIsInstance(written(), str)
+            recover_database.recover("catalog", "", "2027-01-05T00:00Z", "a test")
+            self.assertEqual(written(), "")
+
+    def test_a_moment_written_otherwise_is_refused_before_anything_changes(self):
+        before = self.values.read_text()
+        for wrong in ("2027-01-03", "2027-01-03T11:00Z", "2027-01-03T11:00:00+01:00", "yesterday"):
+            with self.subTest(wrong=wrong), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                recover_database.main(["catalog", "--target-time", wrong])
+        self.assertEqual(self.values.read_text(), before)
 
     def test_originals_go_from_the_vault_into_a_new_directory_of_the_ordinary_bucket(self):
         self.move("catalog", "catalog-v", bucket="alice-platform-vault")

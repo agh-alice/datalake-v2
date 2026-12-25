@@ -23,6 +23,7 @@ import datetime
 import http.server
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -41,15 +42,24 @@ def default_lock(client, bucket: str) -> list[str]:
 
 
 def newest_lock(client, bucket: str, prefix: str) -> list[str]:
-    """The days left on the lock of the newest object under `prefix`, read back from that object; 0 when it has none."""
+    """The lock of the newest base backup under `prefix` (`<directory>/base/`), read back from its files: the folder that
+    holds the newest `data*.tar*`, the shortest of them, and their mode ("none" when one has no lock or they differ).
+    `backup.info` alone does not count: it is there while a backup runs and after one that failed. Nothing is said when
+    no folder has a data file."""
     try:
         objects = [o for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
                    for o in page.get("Contents", [])]
-        if not objects:
+        data = [o for o in objects if re.fullmatch(r"data(_\d+)?\.tar(\.\w+)?", o["Key"].rsplit("/", 1)[-1])]
+        if not data:
             return []
-        until = client.head_object(Bucket=bucket, Key=max(objects, key=lambda o: o["LastModified"])["Key"]).get("ObjectLockRetainUntilDate")
-        days = max(0.0, (until - datetime.datetime.now(datetime.timezone.utc)).total_seconds() / 86400) if until else 0.0
-        return [f's3_newest_object_lock_days{{bucket="{bucket}",prefix="{prefix}"}} {days:.2f}']
+        folder = max(data, key=lambda o: o["LastModified"])["Key"].rsplit("/", 1)[0] + "/"
+        heads = [client.head_object(Bucket=bucket, Key=o["Key"]) for o in objects if o["Key"].startswith(folder)]
+        modes = {h.get("ObjectLockMode") for h in heads}
+        mode = (modes.pop() if len(modes) == 1 else None) or "none"
+        now = datetime.datetime.now(datetime.timezone.utc)
+        days = min((h["ObjectLockRetainUntilDate"] - now).total_seconds() / 86400 if h.get("ObjectLockRetainUntilDate") else 0.0
+                   for h in heads)
+        return [f's3_newest_object_lock_days{{bucket="{bucket}",mode="{mode}",prefix="{prefix}"}} {max(0.0, days):.2f}']
     except Exception as exc:  # noqa: BLE001
         print(f"FAIL: newest under {bucket}/{prefix}: {type(exc).__name__}", file=sys.stderr, flush=True)
         return []

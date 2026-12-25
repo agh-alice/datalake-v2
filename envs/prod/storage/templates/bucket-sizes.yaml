@@ -208,14 +208,14 @@ spec:
         # The newest base backup is less than a day old: its lock has all but one or two of its days left.
         - alert: VaultBackupNotLocked
           expr: >-
-            absent(s3_newest_object_lock_days{bucket="{{ $database.bucket }}",prefix="{{ $database.directory }}/base/"}
+            absent(s3_newest_object_lock_days{bucket="{{ $database.bucket }}",mode="COMPLIANCE",prefix="{{ $database.directory }}/base/"}
             >= {{ sub $days 2 }})
           for: 3h
           labels:
             severity: critical
             bucket: {{ $database.bucket }}
           annotations:
-            summary: The newest base backup in {{ $database.bucket }}/{{ $database.directory }} is not locked, or there is none
+            summary: The newest base backup in {{ $database.bucket }}/{{ $database.directory }} is not locked in COMPLIANCE, or there is none
             runbook_url: docs/runbooks/backup-vaults.md
         {{- end }}
         {{- end }}
