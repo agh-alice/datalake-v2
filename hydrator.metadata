@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "f90631eed72f16fd6556cf1e4d159e3a3ff91083",
+  "drySha": "5bdfb45f6bbd81e2920ee6880f655ef5185b70a4",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-25T07:29:31Z",
-  "subject": "Merge: a base backup no longer waits for a slow checkpoint (PR #66)",
-  "body": "fix: a base backup no longer waits for a slow checkpoint\n"
+  "date": "2026-12-25T11:31:30Z",
+  "subject": "Merge: the new collector beside MLClient, from its chart (PR #70)",
+  "body": "The new collector runs from the chart\n"
 }

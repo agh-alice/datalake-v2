@@ -83,6 +83,12 @@ spec:
             matchLabels:
               app: job-details-fetcher
         - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: datalake-orchestration
+          podSelector:
+            matchLabels:
+              app: jobs-collector
+        - namespaceSelector:
             matchExpressions:
               - key: kubernetes.io/metadata.name
                 operator: In
