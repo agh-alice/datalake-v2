@@ -129,7 +129,7 @@ class TestParseArgs(unittest.TestCase):
             ]
         )
         self.assertEqual(args.tables, ",".join(etd.DEFAULT_TABLES))
-        self.assertEqual(args.warehouse, "default")
+        self.assertEqual(args.warehouse, "lake-b")
         self.assertIsNone(args.s3_endpoint)
 
     def test_s3_override_without_keys_exits(self):

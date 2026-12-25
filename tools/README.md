@@ -23,7 +23,7 @@ python extract_training_data.py \
   --output-dir ./training-data \
   --catalog-uri http://<lakekeeper-host>:8181/catalog \
   --token <bearer-token> \
-  --warehouse default
+  --warehouse lake-b
 ```
 
 DuckDB 2.0.1 ends with `Illegal instruction` on a CPU without AVX2, our own
