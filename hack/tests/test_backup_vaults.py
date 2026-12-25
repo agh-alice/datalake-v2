@@ -410,5 +410,21 @@ class Tools(unittest.TestCase):
         self.assertEqual(self.buckets("chain"), ["alice-datalake-v2-db-backups", "alice-datalake-v2-vault-landing"])
 
 
+class Pods(unittest.TestCase):
+    """The Jobs the lake's scripts print, read as the API server reads them: in YAML 1.1 an unquoted `on` is true."""
+
+    def test_every_command_word_and_env_value_is_a_string(self):
+        calls = {"lake-versioning.sh": (["status"], ["on"], ["suspend"]),
+                 "lake-restore.sh": (["list"], ["table", "20270103T090000Z", "alice.job_info"], ["files", "20270103T090000Z"])}
+        for script, arguments in calls.items():
+            for args in arguments:
+                with self.subTest(script=script, args=args):
+                    printed = subprocess.run([str(r.REPO_ROOT / "hack" / script), *args, "--print"], capture_output=True, text=True, check=True).stdout
+                    job = next(d for d in yaml.safe_load_all(printed) if d and d["kind"] == "Job")
+                    container = job["spec"]["template"]["spec"]["containers"][0]
+                    words = container["command"] + [e["value"] for e in container["env"]]
+                    self.assertEqual([w for w in words if not isinstance(w, str)], [])
+
+
 if __name__ == "__main__":
     unittest.main()

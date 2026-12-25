@@ -42,7 +42,7 @@ s3_pod_files() { echo hack/lake_versioning.py hack/s3_keys.py; }
 s3_pod_container() {
   cat <<YAML
           image: "$image"
-          command: [/venv/bin/python3, /script/lake_versioning.py, $command]
+          command: [/venv/bin/python3, /script/lake_versioning.py, "$command"]
           env:
             - {name: LAKE_ENDPOINT, value: "$endpoint"}
             - {name: LAKE_REGION, value: "$region"}
