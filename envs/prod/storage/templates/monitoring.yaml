@@ -46,3 +46,23 @@ spec:
       cnpg.io/cluster: {{ .Values.lakekeeperDb.name }}
   podMetricsEndpoints:
     - port: metrics
+---
+# Lakekeeper's own numbers: requests, answer times, database pools, task queues (port 9000, container port `metrics`).
+# NetworkPolicy `lakekeeper` lets Prometheus's pods in there and nobody else. The Lakekeeper chart (0.16.0) has no
+# monitor object of its own, only scrape annotations, which the Prometheus Operator does not read.
+# honorLabels: Lakekeeper's HTTP numbers carry a label `endpoint` (the route), and the operator puts a target label of
+# the same name on every series (here `metrics`). Without this the route would arrive as `exported_endpoint`.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: lakekeeper
+  namespace: datalake-storage
+  labels:
+    release: monitoring
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: lakekeeper
+  podMetricsEndpoints:
+    - port: metrics
+      honorLabels: true
