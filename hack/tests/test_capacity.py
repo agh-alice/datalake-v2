@@ -49,6 +49,16 @@ class Capacity(unittest.TestCase):
         self.assertAlmostEqual(table["per_day"] - base["per_day"], 50 * 120 * 86400 / 1e9)
         self.assertGreater(table["wal"], base["wal"])
 
+    def test_a_table_that_drops_its_days_takes_space_but_no_night(self):
+        """43 rows a second of 177 bytes, 7 days: 4.6 GB for good."""
+        none = capacity.forecast({**MODEL, "dropped_tables": {}}, LIMIT, capacity.load({**MODEL, "dropped_tables": {}}, argparse.Namespace(
+            v1x=None, today=None, add_field=[], add_table=[], all_details=False)), True)
+        with_it = forecast()
+        self.assertAlmostEqual(none["room"] - with_it["room"], 43 * 177 * 7 * 86400 / 1e9)
+        self.assertGreater(with_it["wal"], none["wal"])
+        for same in ("per_day", "tables", "nightly_hours", "lake_per_year"):
+            self.assertEqual(with_it[same], none[same], same)
+
     def test_a_new_table_takes_time_at_night(self):
         table = forecast(add_table=[capacity.table("samples=500,150")])
         self.assertGreater(table["nightly_hours"], forecast()["nightly_hours"] + 0.3)

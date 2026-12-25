@@ -19,8 +19,16 @@ wal_bytes_per_event: 480       # 623 over the first 21 hours (35.3 GB, 56.6 mill
                                # 2,850 events/s, 2026-12-23. The real database in the first two hours with both: 440 to 490, the fetcher's rows included
 wal_bytes_per_new_byte: 1.5    # ASSUMED: a new row is logged with its index entries
 
-# The collector's own MonALISA tables: rotated every few hours, so a constant size.
-monalisa_gb: {now: 1.5, v1: 1.5}  # `v1` assumed equal; not measured there
+# Tables that drop their old days themselves, one partition a day: they take space and change log, but no nightly, no lake,
+# and no dead rows. `days` is what they keep.
+dropped_tables:
+  # The new collector's list of every change (KEEP_DAYS). 04:00 to 11:30 UTC on 2026-12-25, a quiet day: 43 a second, 59 in
+  # the busiest hour. `v1` ASSUMED: as many changes for a job as here.
+  job_status_changes: {now: 43, v1: 33, bytes: 177, days: 7}
+
+# The collector's own MonALISA tables (`monitor_*`, the CPU use of every job): rotated every few hours, so no growth, but
+# they go up and down between 1.0 and 4.75 GB (22 to 25 December 2026, every ten minutes). The disk has to hold the most.
+monalisa_gb: {now: 4.75, v1: 4.75}  # `v1` assumed equal; not measured there. ASSUMED to grow with the load
 
 lake_bytes_per_db_byte: 0.045  # 2026-12-23, the real lake: a job takes 11 + 52 + 42 bytes there (job_info, JDL, trace), 2,344 in PostgreSQL
 lake_overhead: 3               # ASSUMED: old snapshots, small files, metadata
