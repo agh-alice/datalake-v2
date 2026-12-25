@@ -465,6 +465,33 @@ class TestSlices:
             pipeline._Pass().loaded()
 
 
+def test_columns_that_job_info_gets_later_and_a_trace_that_is_replaced(landing, lake):
+    """The job details fetcher notes when it asked (`status_read_at`, `trace_read_at`), and asks again for the trace of a
+    job that has run once more. The columns come while the lake has rows, first NULL everywhere; and retention, which
+    compares every column, deletes the jobs in the end."""
+    old = NOW - timedelta(days=20)
+    for job_id in (1, 2):
+        add_job(landing, job_id, last_update=old)
+    nightly(landing, lake)
+    landing.execute("ALTER TABLE job_info ADD COLUMN status_read_at timestamptz, ADD COLUMN trace_read_at timestamptz")
+    add_job(landing, 3, last_update=old)
+    nightly(landing, lake)
+    assert served(lake, "job_info") == {1: 1, 2: 2, 3: 3}
+
+    asked = datetime(2026, 11, 20, 1, 2, 3, 456789, tzinfo=timezone.utc)
+    landing.execute("UPDATE job_info SET status_read_at = %s, trace_read_at = %s WHERE job_id = 1", (asked, asked))
+    landing.execute("UPDATE trace SET walltime = 777, laststatuschangetimestamp = 1790000009000 WHERE job_id = 1")
+    nightly(landing, lake)
+    for column in ("status_read_at", "trace_read_at"):
+        assert served(lake, "job_info", column) == {1: asked, 2: None, 3: None}
+    assert served(lake, "trace", "walltime") == {1: 777, 2: None, 3: None}
+    assert served(lake, "job_info", "status") == {1: "DONE", 2: "DONE", 3: "DONE"}
+
+    assert retention.run(landing.env) == 0
+    assert landing.rows("SELECT job_id FROM job_info UNION SELECT job_id FROM trace UNION SELECT job_id FROM mon_jdls") == []
+    assert set(served(lake, "job_info")) == set(served(lake, "trace")) == set(served(lake, "mon_jdls_parsed")) == {1, 2, 3}
+
+
 def test_the_weekly_maintenance_commits_at_the_same_moment(landing, lake, monkeypatch):
     """The commit is refused, and dlt does the load again on the table as it is
     then: nothing of the other commit is undone, and the night succeeds."""
