@@ -144,12 +144,10 @@ class Collector(unittest.TestCase):
         self.assertEqual(init["image"], landing_cluster(r.render_env(ON, "storage"))["spec"]["imageName"])
 
     def test_every_image_is_pinned_by_digest(self):
-        for env in ("prod", "prod+mlclient", "prod+collector"):
+        for env in ("prod", "prod+mlclient"):
             for d in r.of_kind(r.render_env(env, "orchestration"), "Deployment") + r.of_kind(r.render_env(env, "orchestration"), "CronJob"):
                 spec = d["spec"]["template"]["spec"] if d["kind"] == "Deployment" else d["spec"]["jobTemplate"]["spec"]["template"]["spec"]
                 for c in spec["containers"] + spec.get("initContainers", []):
-                    if (env, d["metadata"]["name"]) == ("prod+collector", "jobs-collector"):
-                        continue  # the image that contains it comes with the change that switches it on
                     self.assertRegex(c["image"], r"@sha256:[0-9a-f]{64}$", d["metadata"]["name"])
 
     def test_resources_fit_a_worker_node(self):
@@ -301,7 +299,7 @@ class NoSecretMaterial(unittest.TestCase):
                     self.assertIsNone(pat.search(text), f"{chart}: {d['kind']}/{d['metadata']['name']} matches {pat.pattern}")
 
     def test_no_secret_object_is_rendered_by_the_new_templates(self):
-        off = {(d["kind"], d["metadata"]["name"]) for d in r.render("orchestration", ("values.yaml",), tuple(f"{CHART}.{part}.enabled=false" for part in ("mlclient", "fetcher", "certificateWatch")))}
+        off = {(d["kind"], d["metadata"]["name"]) for d in r.render("orchestration", ("values.yaml",), tuple(f"{CHART}.{part}.enabled=false" for part in ("mlclient", "fetcher", "collector", "certificateWatch")))}
         on = {(d["kind"], d["metadata"]["name"]) for d in r.render_env(ON, "orchestration")}
         self.assertEqual([k for k, _ in on - off if k == "Secret"], [])
         self.assertNotIn("Secret", {k for k, _ in on})

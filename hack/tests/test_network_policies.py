@@ -137,16 +137,17 @@ class NetworkPolicies(unittest.TestCase):
         self.assertFalse(allowed(on, "default", {}, O, fetcher, 9404))
         self.assertFalse(self.can(O, fetcher, S, self.landing, 5432), "off: no door for it")
 
-    def test_the_new_collector_when_it_is_on(self):
-        on = [p for t in ("storage", "orchestration") for p in r.of_kind(r.render_env("prod+collector", t), "NetworkPolicy")]
-        (deployment,) = [d for d in r.of_kind(r.render_env("prod+collector", "orchestration"), "Deployment") if d["metadata"]["name"] == "jobs-collector"]
+    def test_the_new_collector(self):
+        on = [p for t in ("storage", "orchestration") for p in r.of_kind(r.render_env("prod", t), "NetworkPolicy")]
+        (deployment,) = [d for d in r.of_kind(r.render_env("prod", "orchestration"), "Deployment") if d["metadata"]["name"] == "jobs-collector"]
         collector = deployment["spec"]["template"]["metadata"]["labels"]
         self.assertTrue(allowed(on, O, collector, S, self.landing, 5432))
         self.assertTrue(allowed(on, "monitoring", PROMETHEUS, O, collector, 9405))
         for dst in ((S, self.catalog, 5432), (S, self.lakekeeper, 8181)):
             self.assertFalse(allowed(on, O, collector, *dst), dst)
         self.assertFalse(allowed(on, "default", {}, O, collector, 9405))
-        self.assertFalse(self.can(O, collector, S, self.landing, 5432), "off: no door for it")
+        off = r.of_kind(r.render("storage", ("values.yaml",), ("collector.enabled=false",)), "NetworkPolicy")
+        self.assertFalse(allowed(off, O, collector, S, self.landing, 5432), "off: no door for it")
 
     def test_nobody_gets_more_than_they_need(self):
         for src_ns, src, dst_ns, dst, port, why in (

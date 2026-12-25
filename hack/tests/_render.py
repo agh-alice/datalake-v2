@@ -73,12 +73,6 @@ ENVIRONMENTS: dict[str, dict[str, list[str]]] = {
         "compute": ["values.yaml"],
         "orchestration": ["values.yaml", "values-fetcher.yaml"],
     },
-    # The new collector beside MLClient. Off in production.
-    "prod+collector": {
-        "storage": ["values.yaml", "values-collector.yaml"],
-        "compute": ["values.yaml"],
-        "orchestration": ["values.yaml", "values-collector.yaml"],
-    },
     "kind": {
         "storage": ["values.yaml", "values-kind.yaml"],
         "compute": ["values.yaml", "values-kind.yaml", "values-kind-s3.yaml"],
