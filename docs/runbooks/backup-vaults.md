@@ -21,15 +21,30 @@ days) removes all of it, locked or not.
 
 ## How much is held that nobody can free
 
-GB locked so many days after a vault's first object. **[M]** from measurements of 2026-12-25, **[C]** calculated, **[G]**
-guessed. The grant has 2 TB for everything.
+GB, calculated **[C]** with `hack/capacity.py` and `docs/capacity/model.yaml` as of 2026-12-25 and their assumptions
+**[G]** (a base backup compresses like the change log, to 0.37; the lake takes three times its bytes for old snapshots
+and small files). "Locked" is what nobody can free; "held" counts against the grant's 2 TB. The two columns at five
+times the load assume the days of rows that fit `landing`'s disk then (`docs/capacity/README.md`, step 2).
 
-| Vault | today: 7 days | 30 days | 90 days | five times the load: 7 | 30 | 90 |
-|---|---|---|---|---|---|---|
-| `vault-landing`: 14 GB of change log and 1.2 GB of base backup a day [M], 7 days [C] | 110 | 110 | 110 | 550 | 550 | 550 |
-| `vault-lake`: the lake and what left it in the last 30 days [G, may be off by two] | 6 | 25 | 30 | 25 | 110 | 150 |
-| `alice-platform-vault`: etcd snapshots of 69 MB, six a day [M], hub, states, catalog | 3 | 14 | 14 | 3 | 14 | 14 |
-| **together** | **120** | **150** | **155** | **580** | **675** | **715** |
+| | today, 14 days of rows (from about 8 January) | 5x V1, 4 days of rows | 5x today, 3 days of rows |
+|---|---|---|---|
+| `vault-landing`: a day adds (base backup + change log) | 31 (18 + 13) | 75 (26 + 48) | 92 (27 + 65) |
+| `vault-landing`: locked (7 days) | 220 | 520 | 650 |
+| `vault-landing`: held (9 days: Barman's window keeps 8 base backups, one more day until removed) | 280 | 670 | 830 |
+| `vault-lake`: 30 days after its first copy | 20 | 70 | 90 |
+| `vault-lake`: 90 days after | 35 | 135 | 175 |
+| `alice-platform-vault`: etcd snapshots (71 MB, six a day) [M], hub, states, catalog | 15 | 15 | 15 |
+| **held together, after 90 days** | **330** | **820** | **1,020** |
+
+Measured today **[M]**: `landing`'s base backup is 1.2 GB only because the database is young; its change log is about
+15 GB a day. The lake is 2.2 GB, and 1.0 GB was written into it in the last 24 hours, three times what the model gives
+for a day: the `vault-lake` rows may be off by that much. The lake bucket's own old versions (14 days) come on top: up to
+4, 16 and 20 GB.
+
+**If this S3 does not remove hidden versions by the lifecycle rules** (not seen yet), `vault-landing` grows by what a day
+adds, for good: the grant would be full in about two months today, three weeks at 5x today. Versions whose lock has ended
+can then be removed by hand (`rclone backend cleanup-hidden`, `--dry-run` first; not tried on a locked bucket). Never
+after a suspected leak: then the hidden versions are the good ones.
 
 While the copy refuses, nothing leaves the lake's vault and everything in it stays locked: what is held there grows for
 as long as the refusal lasts.
@@ -99,8 +114,8 @@ Merge the diff, then `hack/db-backups.sh verify catalog`. Proof, both:
 ### 4. `landing`'s backups into their vault
 
 As step 3, with `make s3-vault VAULT=alice-datalake-v2-vault-landing APPLY=1` first and `landing` /
-`alice-datalake-v2-vault-landing`. Every base backup is 1.2 GB and the change log about 14 GB a day (2026-12-25), all of
-it held for 7 days. This move stands on its own: switching page checksums on needs no new directory, so it may come before
+`alice-datalake-v2-vault-landing`. A base backup is 1.2 GB today and about 18 GB once `landing` holds 14 days of rows; the
+change log is about 15 GB a day (2026-12-25). "How much is held", above. This move stands on its own: switching page checksums on needs no new directory, so it may come before
 or after. After the checksums are on, a base backup is taken at once, and only a restore from that one or a later one has
 them; if the move comes after that, its first base backup in the vault is such a one.
 
