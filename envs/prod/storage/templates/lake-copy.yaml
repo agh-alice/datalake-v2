@@ -161,8 +161,9 @@ spec:
           annotations:
             summary: No run of the lake's copy has succeeded for more than a day
             description: >-
-              The locks in the vault are only extended by a run, so what is there runs out 30 days after the last one.
-              `kubectl -n datalake-storage logs job/<the newest lake-copy job> -c copy`.
+              Refused (then LakeCopyRefused says why, and the run still copies and extends the locks), failed, or not run
+              at all. Only runs extend the locks: with none, what is in the vault runs out 30 days after the last one
+              (LakeCopyLocksShort). `kubectl -n datalake-storage logs job/<the newest lake-copy job> -c copy`.
             runbook_url: docs/runbooks/backup-vaults.md
         - alert: LakeCopyRefused
           expr: s3_lake_copy_refused == 1

@@ -31,6 +31,9 @@ guessed. The grant has 2 TB for everything.
 | `alice-platform-vault`: etcd snapshots of 69 MB, six a day [M], hub, states, catalog | 3 | 14 | 14 | 3 | 14 | 14 |
 | **together** | **120** | **150** | **155** | **580** | **675** | **715** |
 
+While the copy refuses, nothing leaves the lake's vault and everything in it stays locked: what is held there grows for
+as long as the refusal lasts.
+
 A program that writes much more than it should, for instance a nightly that rewrites the whole lake again and again, has
 no ceiling here but the grant: the alerts `S3NearlyFull` and `S3FullInThirtyDays` are what notices.
 
@@ -98,8 +101,7 @@ them; if the move comes after that, its first base backup in the vault is such a
 ## Restoring
 
 **First resorts, without any vault.** A dropped table: `hack/lake-warehouse.sh undrop` (kept 30 days). A file deleted or
-overwritten in the versioned lake, within 14 days: an earlier version is there. (The lake has no lock, so its versions
-keep their times.)
+overwritten in the versioned lake, within 14 days: an earlier version is there.
 
 ```bash
 # RCLONE_CONFIG_S3_* as for the platform's vault: docs/UPGRADES-HUB.md there. The time goes on the SOURCE only.
