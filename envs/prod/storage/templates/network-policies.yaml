@@ -70,6 +70,10 @@ spec:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
           podSelector: {matchLabels: {app: job-details-fetcher}}
         {{- end }}
+        {{- if $.Values.collector.enabled }}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
+          podSelector: {matchLabels: {app: jobs-collector}}
+        {{- end }}
         {{- include "datalake.np.helpers" $ | nindent 8 }}
         {{- else }}
         # Lakekeeper and its migration hook carry the same name label

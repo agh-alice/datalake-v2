@@ -20,11 +20,12 @@ TIERS=(storage compute orchestration)
 # for, and a fresh CI runner (or a fresh machine) has none. This script
 # worked locally only because the repos had been added by hand once. Add
 # every dependency repository URL, derived from the Chart.yaml files, so the
-# gate needs no manual setup and cannot drift from them. Idempotent.
+# gate needs no manual setup and cannot drift from them. Idempotent. Not those in
+# a registry (oci://): helm fetches them without, and `repo add` refuses them.
 while IFS= read -r url; do
   [ -z "$url" ] && continue
   helm repo add "datalake-lint-$(printf '%s' "$url" | cksum | cut -d' ' -f1)" "$url" --force-update >/dev/null
-done < <(grep -h '^[[:space:]]*repository:' envs/prod/*/Chart.yaml | sed -e 's/^[[:space:]]*repository:[[:space:]]*//' -e "s/[\"']//g" | sort -u)
+done < <(grep -h '^[[:space:]]*repository:' envs/prod/*/Chart.yaml | grep -v 'oci://' | sed -e 's/^[[:space:]]*repository:[[:space:]]*//' -e "s/[\"']//g" | sort -u)
 for tier in "${TIERS[@]}"; do
   chart_dir="envs/prod/$tier"
   if [ -f "$chart_dir/Chart.lock" ]; then
@@ -52,7 +53,7 @@ echo "== hack/ unit + render tests =="
 python3 -m unittest discover -s hack/tests
 
 echo "== seam gate: every namespaced object, every deployed render state (Global Constraints) =="
-# values-lake.yaml, values-backups.yaml, values-mlclient.yaml and values-fetcher.yaml are distinct
+# values-lake.yaml, values-backups.yaml, values-mlclient.yaml, values-fetcher.yaml and values-collector.yaml are distinct
 # RENDER STATES, not charts: gates that production still has off, switched on by
 # an overlay. Production will run those states, so they pass this gate first.
 #
@@ -72,6 +73,8 @@ hack/check-seam.sh envs/prod/storage envs/prod/compute envs/prod/orchestration \
   envs/prod/storage:values-fetcher.yaml \
   envs/prod/orchestration:values-fetcher-looks.yaml \
   envs/prod/orchestration:values-fetcher.yaml \
+  envs/prod/storage:values-collector.yaml \
+  envs/prod/orchestration:values-collector.yaml \
   envs/prod/storage:values-kind.yaml \
   envs/prod/compute:values-kind.yaml \
   envs/prod/orchestration:values-kind.yaml \
@@ -113,14 +116,12 @@ for tier in "${TIERS[@]}"; do
     helm template "$chart_dir" "${kind_files[@]}" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
   fi
   if [ -f "$chart_dir/values-mlclient.yaml" ]; then
-    # The MLClient collector's opt-in state (docs/runbooks/mlclient.md):
-    # production keeps `mlclient.enabled: false`, so without this pass nothing
-    # would ever schema-check the objects it adds until the owner switches it
-    # on in production.
-    echo "== helm template + kubeconform ($tier, mlclient overlay -- the opt-in collector state) =="
+    # MLClient with its own loops and without the fetcher: the way back from it,
+    # checked whatever production has.
+    echo "== helm template + kubeconform ($tier, mlclient overlay -- its own loops, no fetcher) =="
     helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-mlclient.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
   fi
-  for overlay in lake backups fetcher-looks fetcher; do
+  for overlay in lake backups fetcher-looks fetcher collector; do
     [ -f "$chart_dir/values-$overlay.yaml" ] || continue
     echo "== helm template + kubeconform ($tier, $overlay overlay -- a gate still off in production) =="
     helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-$overlay.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -

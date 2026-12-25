@@ -34,6 +34,8 @@ spec:
     - https://charts.min.io/
     - https://trinodb.github.io/charts
     - https://charts.dexidp.io
+    # the chart cern-jobs-collector, a dependency of envs/prod/orchestration; Argo CD writes registries without oci://
+    - ghcr.io/agh-alice/charts
   destinations:
     - namespace: '*'
       server: https://kubernetes.default.svc

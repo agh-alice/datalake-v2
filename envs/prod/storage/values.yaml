@@ -297,16 +297,21 @@ backups:
 # and makes the same Secret the cluster's application secret, so CNPG has ONE
 # source for the owner's password. Default FALSE: nothing may run until the
 # owner has provisioned the remote secrets and given the go-ahead. The
-# orchestration chart has its own `mlclient.enabled`; switch both together
+# orchestration chart has `cern-jobs-collector.mlclient.enabled`; switch both together
 # (hack/tests/test_mlclient.py renders the enabled state as `prod+mlclient`).
 mlclient:
   enabled: true
   secret: landing-mon-user
 
 # The job details fetcher's twin switch: true lets its pod connect to the landing
-# database. The program itself is in envs/prod/orchestration (`fetcher` there).
+# database. The program itself is in envs/prod/orchestration (`cern-jobs-collector.fetcher` there).
 fetcher:
   enabled: true
+
+# The new collector's twin switch, the same: `cern-jobs-collector.collector` there. Off with it. The trial that runs since
+# 2026-12-25 has a network policy of its own, `landing-from-jobs-collector`, applied by hand.
+collector:
+  enabled: false
 
 # Lakekeeper's Postgres secret-store encryption key lives in Secret
 # datalake-storage/lakekeeper-pg-encryption -- created by hack/kind-up.sh on
