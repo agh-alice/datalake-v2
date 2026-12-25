@@ -8,7 +8,10 @@ before its lock ends. One run, in this order:
 2. The stops. The lake is compared with what the catalog needs before anything is hidden (`refusals`).
 3. `rclone sync --immutable`: new files are copied, files that left the lake are hidden (their versions stay, locked),
    a changed file makes rclone fail and delete nothing.
-4. The catalog's dump (made before this, by pg_dump) and each table's current metadata file, into `catalog/`.
+4. Into `catalog/`, under the run's time: the catalog's dump (made before this, by pg_dump), each table's current
+   metadata file, and the list of every file of the lake as the vault holds it now. A restore to that moment goes by
+   this list (hack/lake_restore.py). NOT by the versions' times (`rclone --s3-version-at`): on this gateway, extending
+   a lock gives the object a new time, and a file hidden later then looks as if it had not been there yet.
 5. The locks are read back, and the outcome written to `status/lake-copy.json`, which the exporter bucket-sizes reads.
 
 The stops are about hiding. Extending never hides anything, copying new files neither.
@@ -18,6 +21,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
+import gzip
 import json
 import os
 import subprocess
@@ -60,12 +64,17 @@ def refusals(source: set[str], vault: set[str], tables: dict[str, list[str]], un
     return found
 
 
-def list_keys(s3, bucket: str, prefix: str = "") -> set[str]:
-    """The current keys under `prefix`. An error is an error: a part of a listing would look like a loss."""
-    keys: set[str] = set()
+def list_objects(s3, bucket: str, prefix: str = "") -> dict[str, list]:
+    """{key: [size, ETag]} of the current objects under `prefix`. An error is an error: a part of a listing would look
+    like a loss."""
+    found: dict[str, list] = {}
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-        keys.update(o["Key"] for o in page.get("Contents", []))
-    return keys
+        found.update({o["Key"]: [o["Size"], o["ETag"]] for o in page.get("Contents", [])})
+    return found
+
+
+def list_keys(s3, bucket: str, prefix: str = "") -> set[str]:
+    return set(list_objects(s3, bucket, prefix))
 
 
 def read_json(s3, bucket: str, key: str, default):
@@ -215,7 +224,8 @@ def run(env: dict, s3, catalog) -> int:
             "--max-delete", str(len(hidden)), "--fast-list", "--transfers", str(THREADS), "--checkers", str(THREADS),
             "--stats-one-line", "--stats-log-level", "NOTICE",
         ])
-        after = list_keys(s3, vault, prefix)
+        files = list_objects(s3, vault, prefix)
+        after = set(files)
         status["hidden"] = len(there - after)
         if code != 0:
             problems.append(f"rclone sync ended with {code}: see above. A changed file in the lake, or in the vault?")
@@ -226,11 +236,13 @@ def run(env: dict, s3, catalog) -> int:
             if dump:
                 s3.put_object(Bucket=vault, Key=f"catalog/{stamp}.dump", Body=Path(dump).read_bytes())
             s3.put_object(Bucket=vault, Key=f"catalog/{stamp}.tables.json", Body=json.dumps(metadata, indent=1).encode())
+            s3.put_object(Bucket=vault, Key=f"catalog/{stamp}.files.json.gz", Body=gzip.compress(json.dumps(files).encode()))
             s3.put_object(Bucket=vault, Key=TABLES, Body=json.dumps(tables).encode())
-            for page in s3.get_paginator("list_objects_v2").paginate(Bucket=vault, Prefix="catalog/"):
-                for old in page.get("Contents", []):
-                    if started - old["LastModified"] > dt.timedelta(days=DUMP_DAYS):
-                        s3.delete_object(Bucket=vault, Key=old["Key"])  # hides it; its version stays until the lock ends
+            # by the time in the name: an object's own time moves with every extension of its lock
+            oldest = (started - dt.timedelta(days=DUMP_DAYS)).strftime("%Y%m%dT%H%M%SZ")
+            for key in list_keys(s3, vault, "catalog/"):
+                if key.removeprefix("catalog/").split(".")[0] < oldest:
+                    s3.delete_object(Bucket=vault, Key=key)  # hides it; its version stays until the lock ends
 
         # 5. read back
         status["min_lock_days"], unlocked = shortest_lock(s3, vault, mode)
