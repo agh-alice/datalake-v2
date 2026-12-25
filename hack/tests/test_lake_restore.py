@@ -116,8 +116,8 @@ class Files(unittest.TestCase):
         before = self.s3.count
         self.assertIn("would be brought back: 4 files", said(lr.bring_back, self.s3, "lake", "warehouse/", self.damage, really=False))
         out = said(lr.look, self.s3, "lake", "warehouse/")
-        self.assertRegex(out, r"2027-01-03 03:00 +1 deleted +warehouse/alice/job_info")
-        self.assertRegex(out, r"2027-01-03 07:00 +2 written over +warehouse/alice/job_info")
+        self.assertRegex(out, r"2027-01-03T03:00 to 03:00 +1 deleted +warehouse/alice/job_info")
+        self.assertRegex(out, r"2027-01-03T07:00 to 07:00 +2 written over +warehouse/alice/job_info")
         self.assertEqual((self.s3.count, self.s3.copies), (before, 0))
 
     def test_a_moved_time_of_the_first_version_changes_nothing(self):

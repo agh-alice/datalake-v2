@@ -45,7 +45,8 @@ kubectl -n datalake-orchestration get workflows          # is one running? Let i
 
 ### A. Files were deleted or written over
 
-1. When did it happen? This lists every deletion and every overwriting that S3 still knows, by hour:
+1. When did it happen? This lists every deletion and every overwriting that S3 still knows, in the order of time, hour by
+   hour with the first and the last minute:
 
    ```bash
    hack/lake-restore.sh look
@@ -65,7 +66,12 @@ kubectl -n datalake-orchestration get workflows          # is one running? Let i
    hack/lake-restore.sh files 2027-01-03T11:00
    ```
 
-4. Check, in Trino (`AGENTS.md`, "Look at the data"), for each table: `SELECT count(*), max(last_update) FROM lake.alice.job_info`.
+4. Check: `hack/lake-restore.sh look 2027-01-03T11:00` says `would be brought back: 0 files`. Then in Trino (`AGENTS.md`,
+   "Look at the data"), for each table: `SELECT count(*), count(job_id) FROM lake.alice.job_info`.
+
+**Do not go by Trino alone, neither for the damage nor for the repair:** it keeps small files in its memory for a while and
+went on giving right answers from there when half the files had been deleted or written over (seen on 2026-12-25). Restart it
+to be sure: `kubectl -n datalake-compute rollout restart deployment/trino-coordinator`.
 
 Files written after that time stay. If the time was too early, files that a maintenance had removed come back, too: that
 does no harm, the next maintenances remove them again.

@@ -2,7 +2,7 @@
 """Files of the lake that were deleted or written over, brought back inside the bucket, and one table put back to an
 earlier moment. Run through `hack/lake-restore.sh`; docs/runbooks/lake-versioning.md. Commands:
 
-  look                     what was deleted or written over, by hour and directory: when did it happen?
+  look                     what was deleted or written over, by hour and directory, in the order of time
   look <since>             what `files <since>` would bring back. Changes nothing
   files <since>            undo every deletion and overwriting since then, in the whole lake
   table <ns.table> <time>  the table as it was then: its files as above, and the catalog points to its metadata file
@@ -71,13 +71,14 @@ def directory(key: str) -> str:
 
 
 def look(s3, bucket: str, prefix: str) -> None:
-    hours = collections.Counter()
+    hours = collections.defaultdict(list)
     for one in touched(s3, bucket, prefix):
-        hours[(f"{one['when']:%Y-%m-%d %H}:00", directory(one["key"]), "written over" if one["over"] else "deleted")] += 1
+        hours[(f"{one['when']:%Y-%m-%dT%H}", directory(one["key"]), "written over" if one["over"] else "deleted")].append(one["when"])
     if not hours:
         print("nothing was deleted or written over, as far back as versions are kept")
-    for (hour, where, what), count in sorted(hours.items()):
-        print(f"  {hour}  {count:6d} {what:12s}  {where}")
+    # By hour, but from which minute to which: the next question is for a time just before the damage.
+    for (_, where, what), when in sorted(hours.items(), key=lambda item: (min(item[1]), item[0])):
+        print(f"  {min(when):%Y-%m-%dT%H:%M} to {max(when):%H:%M}  {len(when):6d} {what:12s}  {where}")
 
 
 def bring_back(s3, bucket: str, prefix: str, since: dt.datetime, really: bool = True) -> int:
