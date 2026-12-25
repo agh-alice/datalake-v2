@@ -96,6 +96,14 @@ pick a table up by itself: loading, retention and view need code.
 
 "50,000 files per bucket" is a recommendation in Cyfronet's guide and no limit.
 
+## The locked vaults
+
+Once the databases' backups are moved into buckets that nobody can empty before the locks end, `landing`'s vault holds
+**280 GB at today's rate** (220 of them locked) once `landing` keeps 14 days of rows, 490 GB at 3x V1 with 7 days, 670 GB
+at 5x V1 with 4 and 830 GB at 5x today with 3 [C]; the other vault about 15 GB. This takes the place of "S3, database
+backups" above, which is the ordinary bucket: it keeps old versions for 7 days, the vault for one. The table by day and
+what it assumes: `docs/runbooks/backup-vaults.md`, "How much is held".
+
 ## What to do, in this order
 
 1. **Now, at today's rate: the nightly's memory.** Its limit is 12 GiB since 2026-12-23, against being killed. The cure is `PARTITION_WIDTH["mon_jdls_parsed"]` (next section). A nightly that is killed for memory is killed again every
