@@ -1,6 +1,13 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  labels:
+    app.kubernetes.io/component: certificate-watch
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -24,6 +31,13 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  labels:
+    app.kubernetes.io/component: fetcher
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -60,12 +74,26 @@ apiVersion: v1
 automountServiceAccountToken: false
 kind: ServiceAccount
 metadata:
+  labels:
+    app.kubernetes.io/component: certificate-watch
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
+  labels:
+    app.kubernetes.io/component: mlclient-restart
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 ---
@@ -73,35 +101,6 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: pipeline-runner
-  namespace: datalake-orchestration
----
-apiVersion: v1
-data:
-  indexes.sql: |
-    -- For the job details fetcher (docs/runbooks/job-details-fetcher.md), run by psql before it starts.
-    -- Which jobs have no JDL, which no trace, and which have one but may be started again: without these
-    -- every look reads the whole table. CONCURRENTLY: the collector goes on writing.
-    --
-    -- None of them mentions last_update, on purpose: the collector changes it ~530 times a second, and an
-    -- index on it would make each change several times as expensive (no HOT updates). collector/tests check it.
-
-    -- CloudNativePG reads its metrics as a member of pg_monitor, which may not read tables. One of them counts
-    -- the jobs the collector has heard of (landing-metrics.yaml in the storage chart).
-    GRANT SELECT ON job_info TO pg_monitor;
-
-    -- An index whose creation was interrupted stays behind, broken.
-    SELECT format('DROP INDEX CONCURRENTLY %I', c.relname)
-    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-    WHERE c.relname IN ('job_info_no_jdl_idx', 'job_info_no_trace_idx', 'job_info_not_done_idx') AND NOT i.indisvalid
-    \gexec
-    CREATE INDEX CONCURRENTLY IF NOT EXISTS job_info_no_jdl_idx ON job_info (job_id) WHERE jdl_set IS FALSE;
-    CREATE INDEX CONCURRENTLY IF NOT EXISTS job_info_no_trace_idx ON job_info (job_id) WHERE trace_set IS FALSE;
-    CREATE INDEX CONCURRENTLY IF NOT EXISTS job_info_not_done_idx ON job_info (job_id) WHERE trace_set IS TRUE AND status IS DISTINCT FROM 'DONE';
-kind: ConfigMap
-metadata:
-  labels:
-    app: job-details-fetcher
-  name: job-details-fetcher
   namespace: datalake-orchestration
 ---
 apiVersion: v1
@@ -122,7 +121,48 @@ kind: ConfigMap
 metadata:
   labels:
     app: mlclient-cert-exporter
+    app.kubernetes.io/component: certificate-watch
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: mlclient-cert-exporter
+  namespace: datalake-orchestration
+---
+apiVersion: v1
+data:
+  indexes.sql: |
+    -- For the job details fetcher (docs/operations/job-details-fetcher.md), run by psql before it starts.
+    -- Which jobs have no JDL, which no trace, and which have one but may be started again: without these
+    -- every look reads the whole table. CONCURRENTLY: the collector goes on writing.
+    --
+    -- None of them mentions last_update, on purpose: the collector changes it ~530 times a second, and an
+    -- index on it would make each change several times as expensive (no HOT updates). tests/test_landing.py checks it.
+
+    -- CloudNativePG reads its metrics as a member of pg_monitor, which may not read tables. This lets a metric count
+    -- the jobs the collector has heard of (tests/jobs_heard_of.sql).
+    GRANT SELECT ON job_info TO pg_monitor;
+
+    -- An index whose creation was interrupted stays behind, broken.
+    SELECT format('DROP INDEX CONCURRENTLY %I', c.relname)
+    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE c.relname IN ('job_info_no_jdl_idx', 'job_info_no_trace_idx', 'job_info_not_done_idx') AND NOT i.indisvalid
+    \gexec
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS job_info_no_jdl_idx ON job_info (job_id) WHERE jdl_set IS FALSE;
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS job_info_no_trace_idx ON job_info (job_id) WHERE trace_set IS FALSE;
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS job_info_not_done_idx ON job_info (job_id) WHERE trace_set IS TRUE AND status IS DISTINCT FROM 'DONE';
+kind: ConfigMap
+metadata:
+  labels:
+    app: job-details-fetcher
+    app.kubernetes.io/component: fetcher
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
+  name: job-details-fetcher
   namespace: datalake-orchestration
 ---
 apiVersion: v1
@@ -131,6 +171,13 @@ data:
     sslmode=disable
 kind: ConfigMap
 metadata:
+  labels:
+    app.kubernetes.io/component: mlclient
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: mlclient-jdbc
   namespace: datalake-orchestration
 ---
@@ -156,12 +203,26 @@ data:
     done
 kind: ConfigMap
 metadata:
+  labels:
+    app.kubernetes.io/component: mlclient
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: mlclient-watch
   namespace: datalake-orchestration
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
+  labels:
+    app.kubernetes.io/component: mlclient-restart
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 rules:
@@ -199,6 +260,13 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
+  labels:
+    app.kubernetes.io/component: mlclient-restart
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 roleRef:
@@ -228,22 +296,13 @@ apiVersion: v1
 kind: Service
 metadata:
   labels:
-    app: job-details-fetcher
-  name: job-details-fetcher
-  namespace: datalake-orchestration
-spec:
-  ports:
-    - name: metrics
-      port: 9404
-      targetPort: metrics
-  selector:
-    app: job-details-fetcher
----
-apiVersion: v1
-kind: Service
-metadata:
-  labels:
     app: mlclient-cert-exporter
+    app.kubernetes.io/component: certificate-watch
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -254,11 +313,119 @@ spec:
   selector:
     app: mlclient-cert-exporter
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app: job-details-fetcher
+    app.kubernetes.io/component: fetcher
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
+  name: job-details-fetcher
+  namespace: datalake-orchestration
+spec:
+  ports:
+    - name: metrics
+      port: 9404
+      targetPort: metrics
+  selector:
+    app: job-details-fetcher
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: mlclient-cert-exporter
+    app.kubernetes.io/component: certificate-watch
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
+  name: mlclient-cert-exporter
+  namespace: datalake-orchestration
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mlclient-cert-exporter
+  template:
+    metadata:
+      labels:
+        app: mlclient-cert-exporter
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - args:
+            - --config=/etc/x509-certificate-exporter/config.yaml
+          image: quay.io/enix/x509-certificate-exporter@sha256:2b00f1cc16a0e942a91ca7e6683c796b7fcb0f599a6a5c86b585aa5557ebb92e
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          name: exporter
+          ports:
+            - containerPort: 9793
+              name: metrics
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 10
+          resources:
+            limits:
+              memory: 64Mi
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /etc/x509-certificate-exporter
+              name: config
+              readOnly: true
+            - mountPath: /grid
+              name: grid
+              readOnly: true
+      securityContext:
+        runAsGroup: 65534
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: mlclient-cert-exporter
+      volumes:
+        - configMap:
+            name: mlclient-cert-exporter
+          name: config
+        - name: grid
+          secret:
+            items:
+              - key: usercert.pem
+                path: usercert.pem
+            secretName: mlclient-grid
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   labels:
     app: job-details-fetcher
+    app.kubernetes.io/component: fetcher
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -424,82 +591,13 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   labels:
-    app: mlclient-cert-exporter
-  name: mlclient-cert-exporter
-  namespace: datalake-orchestration
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: mlclient-cert-exporter
-  template:
-    metadata:
-      labels:
-        app: mlclient-cert-exporter
-    spec:
-      automountServiceAccountToken: false
-      containers:
-        - args:
-            - --config=/etc/x509-certificate-exporter/config.yaml
-          image: quay.io/enix/x509-certificate-exporter@sha256:2b00f1cc16a0e942a91ca7e6683c796b7fcb0f599a6a5c86b585aa5557ebb92e
-          imagePullPolicy: IfNotPresent
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: metrics
-            initialDelaySeconds: 10
-            periodSeconds: 30
-          name: exporter
-          ports:
-            - containerPort: 9793
-              name: metrics
-          readinessProbe:
-            httpGet:
-              path: /readyz
-              port: metrics
-            periodSeconds: 10
-          resources:
-            limits:
-              memory: 64Mi
-            requests:
-              cpu: 10m
-              memory: 32Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-            readOnlyRootFilesystem: true
-          volumeMounts:
-            - mountPath: /etc/x509-certificate-exporter
-              name: config
-              readOnly: true
-            - mountPath: /grid
-              name: grid
-              readOnly: true
-      securityContext:
-        runAsGroup: 65534
-        runAsNonRoot: true
-        runAsUser: 65534
-        seccompProfile:
-          type: RuntimeDefault
-      serviceAccountName: mlclient-cert-exporter
-      volumes:
-        - configMap:
-            name: mlclient-cert-exporter
-          name: config
-        - name: grid
-          secret:
-            items:
-              - key: usercert.pem
-                path: usercert.pem
-            secretName: mlclient-grid
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  labels:
     app: mlclient
+    app.kubernetes.io/component: mlclient
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: mlclient
   namespace: datalake-orchestration
 spec:
@@ -687,6 +785,13 @@ spec:
 apiVersion: batch/v1
 kind: CronJob
 metadata:
+  labels:
+    app.kubernetes.io/component: mlclient-restart
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 spec:
@@ -1041,43 +1146,6 @@ spec:
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
-  name: ingest-env
-  namespace: datalake-orchestration
-spec:
-  data:
-    - remoteRef:
-        conversionStrategy: Default
-        decodingStrategy: None
-        key: ingest-env
-        metadataPolicy: None
-        property: PG_URL
-      secretKey: PG_URL
-    - remoteRef:
-        conversionStrategy: Default
-        decodingStrategy: None
-        key: lake-s3
-        metadataPolicy: None
-        property: access-key-id
-      secretKey: S3_ACCESS_KEY
-    - remoteRef:
-        conversionStrategy: Default
-        decodingStrategy: None
-        key: lake-s3
-        metadataPolicy: None
-        property: secret-access-key
-      secretKey: S3_SECRET_KEY
-  refreshInterval: 1h
-  secretStoreRef:
-    kind: ClusterSecretStore
-    name: datalake
-  target:
-    creationPolicy: Owner
-    deletionPolicy: Retain
-    name: ingest-env
----
-apiVersion: external-secrets.io/v1
-kind: ExternalSecret
-metadata:
   name: mlclient-grid
   namespace: datalake-orchestration
 spec:
@@ -1134,6 +1202,187 @@ spec:
     creationPolicy: Owner
     deletionPolicy: Retain
     name: landing-mon-user
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: ingest-env
+  namespace: datalake-orchestration
+spec:
+  data:
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: ingest-env
+        metadataPolicy: None
+        property: PG_URL
+      secretKey: PG_URL
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: lake-s3
+        metadataPolicy: None
+        property: access-key-id
+      secretKey: S3_ACCESS_KEY
+    - remoteRef:
+        conversionStrategy: Default
+        decodingStrategy: None
+        key: lake-s3
+        metadataPolicy: None
+        property: secret-access-key
+      secretKey: S3_SECRET_KEY
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: datalake
+  target:
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    name: ingest-env
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  labels:
+    app.kubernetes.io/component: certificate-watch
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
+    release: monitoring
+  name: mlclient-cert-exporter
+  namespace: datalake-orchestration
+spec:
+  groups:
+    - name: mlclient-grid-certificate
+      rules:
+        - alert: GridCertificateExpiresInAMonth
+          annotations:
+            description: 'Certificate serial {{ $labels.serial_number }} (issuer {{ $labels.issuer_CN }}) in Secret mlclient-grid is valid for another {{ $value | humanizeDuration }}. Nothing renews it automatically. Renew it on the CERN CA portal (same DN), replace certificate, key and passphrase in the Secret, and check the new notAfter. Steps: the runbook, sections 3 and 4. Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/mlclient.md
+            summary: The Grid certificate of the collector expires in less than 30 days
+          expr: (x509_cert_not_after{namespace="datalake-orchestration", job="mlclient-cert-exporter", filepath="/grid/usercert.pem"} - time()) < 2592000
+          for: 10m
+          labels:
+            severity: warning
+        - alert: GridCertificateExpiresInAWeek
+          annotations:
+            description: 'Certificate serial {{ $labels.serial_number }} (issuer {{ $labels.issuer_CN }}) has {{ $value | humanizeDuration }} of validity left (negative means it has expired: JAliEn calls are failing and no new rows are written). Renew it on the CERN CA portal (same DN), replace it in the Secret mlclient-grid, then restart the collector and the fetcher: they read it only when they start. Steps: the runbook, sections 3 and 4. Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/mlclient.md
+            summary: The Grid certificate of the collector expires in less than 7 days, or has expired
+          expr: (x509_cert_not_after{namespace="datalake-orchestration", job="mlclient-cert-exporter", filepath="/grid/usercert.pem"} - time()) < 604800
+          for: 10m
+          labels:
+            severity: critical
+        - alert: GridCertificateReadErrors
+          annotations:
+            description: 'x509_source_errors_total{reason="{{ $labels.reason }}"} grew in the last hour for source grid-certificate. Typical reasons: not_found or permission_denied (the Secret volume is empty or unreadable), bad_pem or no_certificate_found (usercert.pem in mlclient-grid is not a PEM certificate). Until it reads the file again the expiry alerts cannot fire. Check the exporter logs (kubectl -n datalake-orchestration logs deploy/mlclient-cert-exporter) and the Secret; the runbook, section 4.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/mlclient.md
+            summary: The certificate exporter could not read or parse the Grid certificate
+          expr: increase(x509_source_errors_total{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"}[1h]) > 0 or sum without () (x509_source_errors_total{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"} unless x509_source_errors_total{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"} offset 1h) > 0
+          for: 5m
+          labels:
+            severity: warning
+        - alert: GridCertificateNotMonitored
+          annotations:
+            description: 'No x509_cert_not_after series exists for /grid/usercert.pem (or the source reports down) for 30 minutes: the exporter pod is not running or not scraped, the Secret mlclient-grid does not exist yet, or the file is unreadable. Without it the month and week alerts stay silent whatever the certificate''s real age. kubectl -n datalake-orchestration get pods -l app=mlclient-cert-exporter; the runbook, section 4.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/mlclient.md
+            summary: Nothing is watching the expiry of the collector's Grid certificate
+          expr: absent(x509_cert_not_after{namespace="datalake-orchestration", job="mlclient-cert-exporter", filepath="/grid/usercert.pem"}) or x509_source_up{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"} == 0
+          for: 30m
+          labels:
+            severity: warning
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  labels:
+    app.kubernetes.io/component: fetcher
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
+    release: monitoring
+  name: job-details-fetcher
+  namespace: datalake-orchestration
+spec:
+  groups:
+    - name: job-details-fetcher
+      rules:
+        - alert: JobDetailsLate
+          annotations:
+            description: 'For its JDL a job waits since it appeared; for its status since its last report (it is asked about after five minutes); for its trace since CERN has said that it has ended. Jobs that are silent and still run do not count. So more jobs arrive or end than the fetcher may ask about: compare job_details_allowed_requests_per_second, the limit in force, with twice the number of new jobs a second. If the brake has lowered it, JobDetailsSlowedDown says so. After a day the details are lost.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
+            summary: Jobs wait for more than 20 minutes for the first question about their {{ $labels.kind }}
+          expr: max by (kind) (job_details_oldest_unasked_seconds{namespace="datalake-orchestration", job="job-details-fetcher", backlog="false"}) > 1200
+          for: 15m
+          labels:
+            severity: warning
+        - alert: JobDetailsSlowedDown
+          annotations:
+            description: CERN answers slowly or with errors, or somebody has stopped it (a file `stop`), or it has no database. Its log says which. Do not raise the limit; if CERN is the reason, ask there.
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
+            summary: The job details fetcher has run at less than half its speed for half an hour
+          expr: job_details_allowed_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"} < 0.5 * job_details_limit_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"}
+          for: 30m
+          labels:
+            severity: warning
+        - alert: JobDetailsWithoutStatus
+          annotations:
+            description: 'Questions about the status (GetPS) are answered, but the answers do not name the jobs. These get their JDL and trace, and no status and no submit time. If it is nearly all of them, GetPS does not work for us: go back to the collector''s own loops, which ask in another way.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
+            summary: CERN's lists of jobs lack many of those we ask about
+          expr: increase(job_details_status_jobs_total{namespace="datalake-orchestration", job="job-details-fetcher", listed="false"}[1h]) > ignoring (listed) (100 + 0.2 * increase(job_details_status_jobs_total{namespace="datalake-orchestration", job="job-details-fetcher", listed="true"}[1h]))
+          for: 15m
+          labels:
+            severity: warning
+        - alert: JobDetailsStatusFails
+          annotations:
+            description: 'Jobs get their JDL and trace, but no status and no submit time, and everything else looks well. The fetcher''s log says why. Perhaps CERN has changed the form of the answer (GetPS), so that our library of 2022 cannot read it any more: then go back to the collector''s own loops, which ask in another way.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
+            summary: Most questions about the status of jobs fail
+          expr: sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status", result="failed"}[1h])) > 20 and sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status", result="failed"}[1h])) > 0.5 * sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status"}[1h]))
+          for: 15m
+          labels:
+            severity: warning
+        - alert: JobDetailsLooksFail
+          annotations:
+            description: Its looks at the database fail, or it has not passed its jobs for 15 minutes. It goes on with the jobs it knows, and new ones get no details. Its log names the query and the reason.
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
+            summary: The job details fetcher cannot see which jobs lack something
+          expr: sum by (namespace) (increase(job_details_looks_failed_total{namespace="datalake-orchestration", job="job-details-fetcher"}[30m])) > 5 or max by (namespace) (time() - job_details_last_look_timestamp_seconds{namespace="datalake-orchestration", job="job-details-fetcher"}) > 900
+          for: 15m
+          labels:
+            severity: warning
+        - alert: JobDetailsGivenUp
+          annotations:
+            description: CERN answers, but five times without what was asked for. Perhaps the form of the answers has changed, or details appear later than an hour after a job has ended. A restart of the fetcher tries them all again.
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
+            summary: More than 5% of the jobs get no {{ $labels.kind }}
+          expr: sum by (kind) (job_details_jobs_given_up{namespace="datalake-orchestration", job="job-details-fetcher"}) > 100 + 0.05 * sum by (kind) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", result="ok"}[1d]))
+          for: 15m
+          labels:
+            severity: warning
+        - alert: JobDetailsIncomplete
+          annotations:
+            description: 'Of the jobs whose last report is 7 to 60 minutes old, fewer than 95 in 100 have it: jdl (their description), status, submitted (their submit time) or trace_of_ended (their trace, of those that have ended). A job is asked about for a day after its last report, then the detail is lost. The fetcher''s log says which questions fail; JobDetailsLate fires if there are more jobs than it may ask about.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
+            summary: More than 5% of the jobs of the last hour lack a detail, {{ $labels.what }}
+          expr: min by (what) (job_details_recent_share{namespace="datalake-orchestration", job="job-details-fetcher"}) < 0.95 and on () max(job_details_recent_jobs{namespace="datalake-orchestration", job="job-details-fetcher"}) > 100
+          for: 30m
+          labels:
+            severity: warning
+        - alert: JobDetailsNotMeasured
+          annotations:
+            description: 'The fetcher has not measured it for an hour, or not once since it started: the measurement takes more than 30 seconds or fails, or another fetcher is the one at work. Its log says which. JobDetailsIncomplete goes by the last numbers, however old they are.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
+            summary: Nobody knows how complete the job details are
+          expr: max by (namespace) (time() - job_details_recent_timestamp_seconds{namespace="datalake-orchestration", job="job-details-fetcher"}) > 3600
+          for: 15m
+          labels:
+            severity: warning
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -1193,138 +1442,15 @@ spec:
             severity: warning
 ---
 apiVersion: monitoring.coreos.com/v1
-kind: PrometheusRule
-metadata:
-  labels:
-    release: monitoring
-  name: job-details-fetcher
-  namespace: datalake-orchestration
-spec:
-  groups:
-    - name: job-details-fetcher
-      rules:
-        - alert: JobDetailsLate
-          annotations:
-            description: 'For its JDL a job waits since it appeared; for its status since its last report (it is asked about after five minutes); for its trace since CERN has said that it has ended. Jobs that are silent and still run do not count. So more jobs arrive or end than the fetcher may ask about: compare job_details_allowed_requests_per_second, the limit in force, with twice the number of new jobs a second. If the brake has lowered it, JobDetailsSlowedDown says so. After a day the details are lost.'
-            runbook: docs/runbooks/job-details-fetcher.md
-            summary: Jobs wait for more than 20 minutes for the first question about their {{ $labels.kind }}
-          expr: max by (kind) (job_details_oldest_unasked_seconds{namespace="datalake-orchestration", job="job-details-fetcher", backlog="false"}) > 1200
-          for: 15m
-          labels:
-            severity: warning
-        - alert: JobDetailsSlowedDown
-          annotations:
-            description: CERN answers slowly or with errors, or somebody has stopped it (a file `stop`), or it has no database. Its log says which. Do not raise the limit; if CERN is the reason, ask there.
-            runbook: docs/runbooks/job-details-fetcher.md
-            summary: The job details fetcher has run at less than half its speed for half an hour
-          expr: job_details_allowed_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"} < 0.5 * job_details_limit_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"}
-          for: 30m
-          labels:
-            severity: warning
-        - alert: JobDetailsWithoutStatus
-          annotations:
-            description: 'Questions about the status (GetPS) are answered, but the answers do not name the jobs. These get their JDL and trace, and no status and no submit time. If it is nearly all of them, GetPS does not work for us: go back to the collector''s own loops, which ask in another way.'
-            runbook: docs/runbooks/job-details-fetcher.md
-            summary: CERN's lists of jobs lack many of those we ask about
-          expr: increase(job_details_status_jobs_total{namespace="datalake-orchestration", job="job-details-fetcher", listed="false"}[1h]) > ignoring (listed) (100 + 0.2 * increase(job_details_status_jobs_total{namespace="datalake-orchestration", job="job-details-fetcher", listed="true"}[1h]))
-          for: 15m
-          labels:
-            severity: warning
-        - alert: JobDetailsStatusFails
-          annotations:
-            description: 'Jobs get their JDL and trace, but no status and no submit time, and everything else looks well. The fetcher''s log says why. Perhaps CERN has changed the form of the answer (GetPS), so that our library of 2022 cannot read it any more: then go back to the collector''s own loops, which ask in another way.'
-            runbook: docs/runbooks/job-details-fetcher.md
-            summary: Most questions about the status of jobs fail
-          expr: sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status", result="failed"}[1h])) > 20 and sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status", result="failed"}[1h])) > 0.5 * sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status"}[1h]))
-          for: 15m
-          labels:
-            severity: warning
-        - alert: JobDetailsLooksFail
-          annotations:
-            description: Its looks at the database fail, or it has not passed its jobs for 15 minutes. It goes on with the jobs it knows, and new ones get no details. Its log names the query and the reason.
-            runbook: docs/runbooks/job-details-fetcher.md
-            summary: The job details fetcher cannot see which jobs lack something
-          expr: sum by (namespace) (increase(job_details_looks_failed_total{namespace="datalake-orchestration", job="job-details-fetcher"}[30m])) > 5 or max by (namespace) (time() - job_details_last_look_timestamp_seconds{namespace="datalake-orchestration", job="job-details-fetcher"}) > 900
-          for: 15m
-          labels:
-            severity: warning
-        - alert: JobDetailsGivenUp
-          annotations:
-            description: CERN answers, but five times without what was asked for. Perhaps the form of the answers has changed, or details appear later than an hour after a job has ended. A restart of the fetcher tries them all again.
-            runbook: docs/runbooks/job-details-fetcher.md
-            summary: More than 5% of the jobs get no {{ $labels.kind }}
-          expr: sum by (kind) (job_details_jobs_given_up{namespace="datalake-orchestration", job="job-details-fetcher"}) > 100 + 0.05 * sum by (kind) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", result="ok"}[1d]))
-          for: 15m
-          labels:
-            severity: warning
----
-apiVersion: monitoring.coreos.com/v1
-kind: PrometheusRule
-metadata:
-  labels:
-    release: monitoring
-  name: mlclient-cert-exporter
-  namespace: datalake-orchestration
-spec:
-  groups:
-    - name: mlclient-grid-certificate
-      rules:
-        - alert: GridCertificateExpiresInAMonth
-          annotations:
-            description: 'Certificate serial {{ $labels.serial_number }} (issuer {{ $labels.issuer_CN }}) in Secret mlclient-grid is valid for another {{ $value | humanizeDuration }}. Nothing renews it automatically. Renew it on the CERN CA portal (same DN), update the source Secret mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in namespace eso-secret-source-datalake, and check the new notAfter. Generation 1 authenticates with the same identity and needs the same file. Steps: docs/runbooks/mlclient.md, sections 3 and 4.'
-            runbook: docs/runbooks/mlclient.md
-            summary: The MLClient grid certificate expires in less than 30 days
-          expr: (x509_cert_not_after{namespace="datalake-orchestration", job="mlclient-cert-exporter", filepath="/grid/usercert.pem"} - time()) < 2592000
-          for: 10m
-          labels:
-            severity: warning
-        - alert: GridCertificateExpiresInAWeek
-          annotations:
-            description: 'Certificate serial {{ $labels.serial_number }} (issuer {{ $labels.issuer_CN }}) has {{ $value | humanizeDuration }} of validity left (negative means it has expired: JAliEn calls are failing and no new rows are written). Renew it on the CERN CA portal (same DN), update the source Secret mlclient-grid in namespace eso-secret-source-datalake, then restart the collector. See docs/runbooks/mlclient.md, sections 3 and 4.'
-            runbook: docs/runbooks/mlclient.md
-            summary: The MLClient grid certificate expires in less than 7 days, or has expired
-          expr: (x509_cert_not_after{namespace="datalake-orchestration", job="mlclient-cert-exporter", filepath="/grid/usercert.pem"} - time()) < 604800
-          for: 10m
-          labels:
-            severity: critical
-        - alert: GridCertificateReadErrors
-          annotations:
-            description: 'x509_source_errors_total{reason="{{ $labels.reason }}"} grew in the last hour for source grid-certificate. Typical reasons: not_found or permission_denied (the Secret volume is empty or unreadable), bad_pem or no_certificate_found (usercert.pem in mlclient-grid is not a PEM certificate). Until it reads the file again the expiry alerts cannot fire. Check the exporter logs (kubectl -n datalake-orchestration logs deploy/mlclient-cert-exporter) and the Secret; docs/runbooks/mlclient.md, section 4.'
-            runbook: docs/runbooks/mlclient.md
-            summary: The certificate exporter could not read or parse the MLClient grid certificate
-          expr: increase(x509_source_errors_total{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"}[1h]) > 0 or sum without () (x509_source_errors_total{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"} unless x509_source_errors_total{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"} offset 1h) > 0
-          for: 5m
-          labels:
-            severity: warning
-        - alert: GridCertificateNotMonitored
-          annotations:
-            description: 'No x509_cert_not_after series exists for /grid/usercert.pem (or the source reports down) for 30 minutes: the exporter pod is not running or not scraped, the Secret mlclient-grid does not exist yet (the ExternalSecret has no remote secret behind it), or the file is unreadable. Without it the month and week alerts stay silent whatever the certificate''s real age. kubectl -n datalake-orchestration get pods -l app=mlclient-cert-exporter; docs/runbooks/mlclient.md, section 4.'
-            runbook: docs/runbooks/mlclient.md
-            summary: Nothing is watching the MLClient grid certificate's expiry
-          expr: absent(x509_cert_not_after{namespace="datalake-orchestration", job="mlclient-cert-exporter", filepath="/grid/usercert.pem"}) or x509_source_up{namespace="datalake-orchestration", job="mlclient-cert-exporter", source_name="grid-certificate"} == 0
-          for: 30m
-          labels:
-            severity: warning
----
-apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
   labels:
-    release: monitoring
-  name: job-details-fetcher
-  namespace: datalake-orchestration
-spec:
-  endpoints:
-    - interval: 30s
-      port: metrics
-  selector:
-    matchLabels:
-      app: job-details-fetcher
----
-apiVersion: monitoring.coreos.com/v1
-kind: ServiceMonitor
-metadata:
-  labels:
+    app.kubernetes.io/component: certificate-watch
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
     release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -1335,3 +1461,24 @@ spec:
   selector:
     matchLabels:
       app: mlclient-cert-exporter
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  labels:
+    app.kubernetes.io/component: fetcher
+    app.kubernetes.io/instance: datalake-orchestration
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: cern-jobs-collector
+    app.kubernetes.io/version: 0.1.0
+    helm.sh/chart: cern-jobs-collector-0.1.0
+    release: monitoring
+  name: job-details-fetcher
+  namespace: datalake-orchestration
+spec:
+  endpoints:
+    - interval: 30s
+      port: metrics
+  selector:
+    matchLabels:
+      app: job-details-fetcher

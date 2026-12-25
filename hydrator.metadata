@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "9c2a14bbe25550e2615bae1cd6601b52132011c1",
+  "drySha": "81451ffe27f57421d02cdd692bfaeed47426c011",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-25T06:55:51Z",
-  "subject": "Merge: the databases go on when S3 refuses writes; bucket sizes (PR #62)",
-  "body": "feat: a database gives its backups up before its volume is full\n"
+  "date": "2026-12-25T07:01:47Z",
+  "subject": "Merge: the collector, the fetcher and the certificate watch from their own chart (PR #63)",
+  "body": "What collects the job data comes from its own chart\n"
 }
