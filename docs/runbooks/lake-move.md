@@ -128,7 +128,7 @@ In Trino (`AGENTS.md`, "Look at the data"):
 
 ```sql
 -- every job that has been quiet for an hour, in the lake, with the same status
-SELECT count(*) AS jobs, count_if(l.job_id IS NULL) AS missing, count_if(l.status IS DISTINCT FROM p.status AND l.job_id IS NOT NULL) AS other_status
+SELECT count(*) AS jobs, count_if(l.job_id IS NULL) AS missing, count_if(l.status IS DISTINCT FROM p.status AND l.job_id IS NOT NULL) AS other_status, count_if(l.last_update < p.last_update) AS older_in_the_lake
 FROM landing.public.job_info p LEFT JOIN lake.alice.job_info l ON l.job_id = p.job_id
 WHERE p.last_update < localtimestamp - INTERVAL '1' HOUR;
 -- none twice
@@ -136,7 +136,10 @@ SELECT count(*) AS rows, count(DISTINCT job_id) AS jobs FROM lake.alice.job_info
 SELECT count(*) FROM lake.contract.job_info;
 ```
 
-- Check: `missing` 0 for jobs older than the second run; `rows` = `jobs`; the view answers.
+- Check: `missing` and `older_in_the_lake` are 0 if the second run began less than an hour ago; later they count what has come
+  since and waits for the nightly. `rows` = `jobs`; the view answers.
+- Then the three queries at the beginning of "Something is wrong with the lake" (`docs/runbooks/lake-versioning.md`), which go by
+  what the last scheduled load had to bring: 0 missing in all three.
 
 **The next morning:** the nightly of 02:00 ran on the new lake, all four steps. The pipeline's agent has a script that
 judges it (missing and double jobs against `landing`, time, memory): `tools/nightly.sh <workflow>` in its own directory.
