@@ -517,6 +517,62 @@ class TestRunTrino:
         assert exit_code == 0
 
 
+class TestMaintenanceGoesOn:
+    """One table or one statement that fails must not stop the rest: a compaction that
+    cannot be made would otherwise stop the clean-up, too, week after week."""
+
+    def test_trino_runs_every_statement_of_every_table_and_names_what_failed(self, monkeypatch, capsys):
+        import alice_ingest.maintenance as maintenance_module
+        import requests
+
+        statements = {
+            table: [
+                f"ALTER TABLE lake.alice.{table} EXECUTE optimize",
+                f"ALTER TABLE lake.alice.{table} EXECUTE expire_snapshots(retention_threshold => '7d')",
+                f"ALTER TABLE lake.alice.{table} EXECUTE remove_orphan_files(retention_threshold => '7d')",
+            ]
+            for table in ("job_info", "trace")
+        }
+        responses = {sql: [[]] for each in statements.values() for sql in each}
+        responses[statements["job_info"][0]] = [TrinoQueryError("Exceeded limit of 100 open writers for partitions")]
+        responses[statements["trace"][1]] = [requests.exceptions.ConnectionError("refused")]
+        responses["SHOW TABLES FROM lake.alice"] = [[["job_info"], ["trace"]]]
+        responses['SELECT count(*) FROM lake.alice."job_info$files"'] = [[[5]], [[5]]]
+        responses['SELECT count(*) FROM lake.alice."trace$files"'] = [TrinoQueryError("no metadata"), [[2]]]
+        client = ScriptedTrinoClient(responses)
+        monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
+
+        exit_code = run_trino({"TRINO_URI": "http://trino.trino.svc:8080"})
+
+        assert exit_code == 1
+        assert [s for s in client.statements if s.startswith("ALTER")] == statements["job_info"] + statements["trace"]
+        out = capsys.readouterr().out
+        assert "TRINO MAINTENANCE FAILED: job_info optimize, trace count, trace expire_snapshots" in out
+        assert "Exceeded limit of 100 open writers" in out
+
+    def test_one_table_whose_snapshots_do_not_expire_does_not_stop_the_others(self, monkeypatch, capsys):
+        import alice_ingest.maintenance as maintenance_module
+
+        catalog = FakeCatalog({name: FakeTable(name, [OLD]) for name in ("alice.job_info", "alice.trace")})
+        load = catalog.load_table
+
+        def load_table(identifier):
+            if identifier == "alice.job_info":
+                raise RuntimeError("commit failed")
+            return load(identifier)
+
+        catalog.load_table = load_table
+        monkeypatch.setattr(maintenance_module, "load_iceberg_catalog", lambda env: catalog)
+
+        exit_code = run({})
+
+        assert exit_code == 1
+        out = capsys.readouterr().out
+        assert "MAINTENANCE table=alice.trace" in out
+        assert "MAINTENANCE FAILED: alice.job_info" in out
+        assert "commit failed" in out
+
+
 # ---------------------------------------------------------------------------
 # Plan 3 Task 3: data-layer freshness gate (design D11 completion). Nightly
 # workflow's final `check-freshness` step: `max(committed_at)` from each core
