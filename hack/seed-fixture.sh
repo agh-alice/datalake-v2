@@ -166,9 +166,9 @@ SELECT
     WHEN gs = 501 THEN '{"TTL": "3600", "CPUCores": not valid json here'
     WHEN gs = 502 THEN '{"TTL": "1800", "CPUCores": "2", "Executable": "/alice/bin/aliroot"'
     -- Hand-authored core (12 fields incl. the LPM split-casing pair) ||
-    -- the 90 auto-derived fields from hack/jdl_fixture_fields.py (module
-    -- comment above, "JDL field coverage") = 103 total top-level JDL keys,
-    -- matching the dress rehearsal's live production census exactly.
+    -- the 91 auto-derived fields from hack/jdl_fixture_fields.py (module
+    -- comment above, "JDL field coverage") = 103 total top-level JDL keys:
+    -- the 102 of the dress rehearsal's production census, and HardBins.
     ELSE (jsonb_build_object(
       'TTL', (3600 + (gs % 5) * 600)::text,
       'CPUCores', (1 + gs % 8)::text,
