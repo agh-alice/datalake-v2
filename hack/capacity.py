@@ -70,17 +70,21 @@ def load(model: dict, args) -> dict:
     for name, rows, size, updates in args.add_table:
         tables[name] = [rows, size]
         events += updates
-    return {"tables": tables, "events": events, "monalisa": model["monalisa_gb"][column] * times, "fetcher": args.all_details}
+    dropped = {n: (t[column] * times, float(t["bytes"]), t["days"]) for n, t in model["dropped_tables"].items()}
+    return {"tables": tables, "dropped": dropped, "events": events, "monalisa": model["monalisa_gb"][column] * times, "fetcher": args.all_details}
 
 
 def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
     """All results in GB, GB a day, days. Kept apart from the printing for the tests."""
     new = sum(rows * size for rows, size in scenario["tables"].values())  # bytes a second
     per_day = new * DAY / GB
-    wal = (scenario["events"] * model["wal_bytes_per_event"] + new * model["wal_bytes_per_new_byte"]) * DAY / GB
-    room = limit["disk"] - limit["wal"] - scenario["monalisa"]
+    dropped = scenario.get("dropped", {}).values()  # they drop their old days themselves
+    logged = new + sum(rows * size for rows, size, _ in dropped)
+    wal = (scenario["events"] * model["wal_bytes_per_event"] + logged * model["wal_bytes_per_new_byte"]) * DAY / GB
+    constant = scenario["monalisa"] + sum(rows * size * days for rows, size, days in dropped) * DAY / GB
+    room = limit["disk"] - limit["wal"] - constant
     kept = per_day * limit["retention_days"] * model["table_bloat"]
-    size = scenario["monalisa"] + kept
+    size = constant + kept
     # Deleted backup files stay as old versions for another week (bucket rule).
     days = limit["backup_days"] + 7
     backups = (wal + size) * model["gzip_ratio"] * days
@@ -196,6 +200,8 @@ def show(args) -> None:
     print(f"Measured {model['measured']}.\n")
     for name, (rows, size) in scenario["tables"].items():
         print(f"  {name:<14}{rows:>8.1f} rows/s x {size:>6.0f} bytes = {rows * size * DAY / GB:6.2f} GB/day")
+    for name, (rows, size, days) in scenario["dropped"].items():
+        print(f"  {name}: {rows:.0f} rows/s x {size:.0f} bytes, {days} days kept = {rows * size * DAY * days / GB:.1f} GB, constant")
     print(f"  {'change log':<14}{scenario['events']:>8.0f} events/s{'':<16}= {f['wal']:6.1f} GB/day\n")
     rows = report(f, model, limit)
     for state, what, figures, todo in rows:
