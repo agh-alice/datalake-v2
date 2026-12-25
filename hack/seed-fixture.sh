@@ -86,12 +86,12 @@ cd "$(dirname "$0")/.."
 # fixture's JDL blob only ever grew the original 12 fixture-era fields, so
 # most of those columns never existed live -- the subtractive-drift gate
 # doing exactly its job, module docstring's "SUBTRACTIVE" case). Rather than
-# hand-list the other 90 fields here (guaranteed to drift the next time
+# hand-list the other fields here (guaranteed to drift the next time
 # contract_columns.py is regenerated), hack/jdl_fixture_fields.py derives
 # them PROGRAMMATICALLY, straight from that module's own dicts, every seed
 # run -- see that script's docstring for the full derivation (source-key
 # spelling verified against the pinned dlt==1.28.2 normalizer) and why the
-# two HardBins/MasterResubmitThreshold fields are deliberately left out.
+# MasterResubmitThreshold field is deliberately left out.
 EXTRA_JDL_FIELDS=$(python3 hack/jdl_fixture_fields.py)
 COLLECTOR_SCHEMA=$(cat ingest/tests/fixtures/collector_schema.sql)
 
@@ -166,9 +166,9 @@ SELECT
     WHEN gs = 501 THEN '{"TTL": "3600", "CPUCores": not valid json here'
     WHEN gs = 502 THEN '{"TTL": "1800", "CPUCores": "2", "Executable": "/alice/bin/aliroot"'
     -- Hand-authored core (12 fields incl. the LPM split-casing pair) ||
-    -- the 90 auto-derived fields from hack/jdl_fixture_fields.py (module
-    -- comment above, "JDL field coverage") = 102 total top-level JDL keys,
-    -- matching the dress rehearsal's live production census exactly.
+    -- the 91 auto-derived fields from hack/jdl_fixture_fields.py (module
+    -- comment above, "JDL field coverage") = 103 total top-level JDL keys:
+    -- the 102 of the dress rehearsal's production census, and HardBins.
     ELSE (jsonb_build_object(
       'TTL', (3600 + (gs % 5) * 600)::text,
       'CPUCores', (1 + gs % 8)::text,

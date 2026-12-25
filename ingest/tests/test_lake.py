@@ -189,6 +189,24 @@ def test_table_with_files_from_before_it_had_partitions(lake):
     assert content(lake) == {j: "a" for j in range(30)} | {5: "c", 6: "c", 40: "b"}
 
 
+def test_one_partition_is_in_memory_at_a_time(lake, monkeypatch):
+    """A full partition of descriptions is gigabytes; two of them do not fit."""
+    table = make_table(lake, width=1000)
+    lake_tables.replace_rows(table, rows({j: f"{j:05}" * 800 for j in range(4000)}))  # 4 MB a partition
+    held, read_file = [], lake_tables.read_file
+
+    def measured(table, task, columns=("*",)):
+        if columns == (lake_tables.KEY,):  # the first look at a partition's file
+            held.append(pa.total_allocated_bytes())
+        return read_file(table, task, columns)
+
+    monkeypatch.setattr(lake_tables, "read_file", measured)
+    lake_tables.replace_rows(table, rows({j: "new" for j in range(0, 4000, 1000)}))
+
+    assert len(held) == 4
+    assert max(held) - held[0] < 1_000_000, held
+
+
 def test_another_width_for_a_table_that_exists(lake, table):
     lake_tables.replace_rows(table, rows({j: "a" for j in range(60)}))
     with table.update_spec() as update:
