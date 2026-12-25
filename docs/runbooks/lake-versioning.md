@@ -43,6 +43,26 @@ Look again ten minutes later (`kubectl -n datalake-orchestration get cronworkflo
 | a table is gone, `SHOW TABLES FROM lake.alice` does not list it | C |
 | somebody has the S3 key who should not | D, before anything else |
 
+**Not sure whether anything is missing?** These three ask it, in Trino (`AGENTS.md`, "Look at the data"). They go by the clock:
+what the last scheduled load had to bring by now (02:00 UTC, over by 08:00; before 08:00 the one of the day before).
+
+```sql
+-- 1. jobs: missing, with another status, or older than in landing
+WITH due AS (SELECT date_trunc('day', CAST(current_timestamp AT TIME ZONE 'UTC' AS timestamp(6)) - INTERVAL '8' HOUR) + INTERVAL '105' MINUTE AS began)
+SELECT count(*) AS quiet, count_if(l.job_id IS NULL) AS missing, count_if(l.job_id IS NOT NULL AND l.status IS DISTINCT FROM p.status) AS other_status, count_if(l.last_update < p.last_update) AS lake_older
+FROM landing.public.job_info p CROSS JOIN due LEFT JOIN lake.alice.job_info l ON l.job_id = p.job_id WHERE p.last_update < due.began;
+-- 2. traces of jobs that ended a day before that load
+WITH due AS (SELECT date_trunc('day', CAST(current_timestamp AT TIME ZONE 'UTC' AS timestamp(6)) - INTERVAL '8' HOUR) + INTERVAL '105' MINUTE AS began)
+SELECT count(*) AS a_day_old, count_if(l.job_id IS NULL) AS missing FROM landing.public.trace p CROSS JOIN due LEFT JOIN lake.alice.trace l ON l.job_id = p.job_id WHERE p.laststatuschangetimestamp < to_unixtime(with_timezone(due.began, 'UTC') - INTERVAL '1' DAY) * 1000;
+-- 3. descriptions of jobs quiet since a day before that load
+WITH due AS (SELECT date_trunc('day', CAST(current_timestamp AT TIME ZONE 'UTC' AS timestamp(6)) - INTERVAL '8' HOUR) + INTERVAL '105' MINUTE AS began)
+SELECT count(*) AS a_day_old, count_if(l.job_id IS NULL) AS missing FROM landing.public.mon_jdls p JOIN landing.public.job_info j ON j.job_id = p.job_id CROSS JOIN due LEFT JOIN lake.alice.mon_jdls_parsed l ON l.job_id = p.job_id WHERE j.last_update < due.began - INTERVAL '1' DAY;
+```
+
+All is well when `missing` and `lake_older` are 0. A few hundred with `other_status` are ordinary. On 25 December: 0 missing of
+1,968,856 jobs, 1,330,475 traces and 1,326,631 descriptions. (A query that goes by the lake's own last commit would say 0 after
+a restore, too: that commit is then the old one.)
+
 ### A. Files were deleted or written over
 
 1. When did it happen? This lists every deletion and every overwriting that S3 still knows, in the order of time, hour by
@@ -94,14 +114,18 @@ are kept as long: what is older does not come back this way, and the table would
    ```
 
 2. **Now the table has a hole: what was loaded since that time. Nobody will notice by himself.** How far the ingest has read
-   stands in the bucket, not in the table, so the next nightly goes on behind the hole and ends well. This shows it, in Trino
-   (for the other two put `trace` or `mon_jdls_parsed` for the second `job_info`, and leave the third count out):
+   stands in the bucket, not in the table, so the next nightly goes on behind the hole and ends well. This shows the whole of
+   it, in Trino (for the other two put `trace` or `mon_jdls_parsed` for the second `job_info`, and leave the third count out):
 
    ```sql
    SELECT count(*) AS jobs, count_if(l.job_id IS NULL) AS missing, count_if(l.last_update < p.last_update) AS older_in_the_lake
    FROM landing.public.job_info p LEFT JOIN lake.alice.job_info l ON l.job_id = p.job_id
    WHERE p.last_update < localtimestamp - INTERVAL '1' HOUR;
    ```
+
+   **It also counts what merely waits for the next load,** in a lake that is well: 289,532 missing and 42,510 older on 25
+   December at 16:14, ten hours after the last load. So a large number here is no damage by itself. For that question take the
+   three queries at the beginning.
 
 3. Close it. The script has printed this command, with the time you gave less one day:
 
@@ -112,8 +136,8 @@ are kept as long: what is older does not come back this way, and the table would
 
    It takes as long as a nightly that reads those days again (`docs/runbooks/backfill.md`, section 2); for many days add
    `--detach`.
-4. The query of step 2 again: `missing` and `older_in_the_lake` are both 0, or nearly: what changed in the last hour or two may
-   still be on its way.
+4. The query of step 2 again: `missing` and `older_in_the_lake` are both 0, or nearly (what came while step 3 ran), because step 3
+   has also loaded what was waiting. Then the three queries at the beginning.
 
 If only the last few commits were wrong, Trino can do it alone, without this script:
 `ALTER TABLE lake.alice.job_info EXECUTE rollback_to_snapshot(<id>)`, with the ids in `lake.alice."job_info$snapshots"`
