@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "5bdfb45f6bbd81e2920ee6880f655ef5185b70a4",
+  "drySha": "366cd3517d8c57be28f0c0ccb88dda54253df148",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-25T11:31:30Z",
-  "subject": "Merge: the new collector beside MLClient, from its chart (PR #70)",
-  "body": "The new collector runs from the chart\n"
+  "date": "2026-12-25T14:59:50Z",
+  "subject": "Merge: the new collector also records CERN's counts of jobs (PR #75)",
+  "body": "The new collector 0.3.0 keeps CERN's counts of jobs by site\n"
 }
