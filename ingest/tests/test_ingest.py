@@ -460,6 +460,20 @@ class TestSlices:
             assert state["unfinished"]["up_to"] == 4
         engine.dispose()
 
+    def test_the_jdls_are_read_by_a_plan_for_all_of_them(self, landing, lake, monkeypatch):
+        """Not for the first tenth, as PostgreSQL plans a cursor (pipeline.py, `_PLAN_FOR_ALL_ROWS`)."""
+        add_job(landing, 1)
+        begin, sessions = pipeline._Pass.begin, {}
+
+        def noted(self, table, conn, *args):
+            sessions[table] = conn.exec_driver_sql("SHOW cursor_tuple_fraction").scalar()
+            return begin(self, table, conn, *args)
+
+        monkeypatch.setattr(pipeline._Pass, "begin", noted)
+        nightly(landing, lake)
+        assert sessions["mon_jdls"] == "1"
+        assert set(served(lake, "mon_jdls_parsed")) == {1}
+
     def test_a_slice_that_was_never_read_is_not_taken_for_loaded(self):
         with pytest.raises(RuntimeError, match="without reading"):
             pipeline._Pass().loaded()
