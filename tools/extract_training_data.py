@@ -238,7 +238,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--warehouse",
         default="lake-b",
-        help="Lakekeeper warehouse name (default: lake-b; `default` on kind, and the old lake until 2027-01-11)",
+        help="Lakekeeper warehouse name (default: lake-b; on kind `default`, which in production is the lake before 2026-12-28)",
     )
     parser.add_argument(
         "--s3-endpoint",
