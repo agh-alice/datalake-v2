@@ -505,7 +505,8 @@ def _keep_what_the_lake_knows(env: Mapping[str, str], through: _Pass):
     - what the collector has fetched: the submit time and the two flags stay
       when PostgreSQL's row does not have them (yet).
     """
-    empty = {"job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
+    # 0 and not only NULL: what the fetcher writes when CERN gives no submit time.
+    empty = {"job_submit_timestamp": 0, "jdl_set": False, "trace_set": False}
 
     def fill(batch):
         import pyarrow as pa
@@ -523,7 +524,7 @@ def _keep_what_the_lake_knows(env: Mapping[str, str], through: _Pass):
         # one, and with the new rows there every job would look doubtful.
         if through.latest_event is None:
             through.latest_event = lake.latest(table, "last_update")
-        blank = [pc.is_null(batch[name]) if empty[name] is None else pc.equal(batch[name], empty[name]) for name in empty]
+        blank = [pc.equal(batch[name], empty[name]) for name in empty]  # NULL: unknown, so in doubt
         doubts = [pc.not_equal(batch["status"], "DONE"), *blank]
         if through.latest_event is not None:
             doubts.append(pc.less_equal(batch["last_update"], pa.scalar(through.latest_event, batch["last_update"].type)))

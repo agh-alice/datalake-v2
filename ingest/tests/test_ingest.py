@@ -188,6 +188,23 @@ def test_a_bare_row_does_not_erase_what_was_fetched_before(landing, lake, monkey
     assert rows[2] == {"status": "DONE", "job_submit_timestamp": 7, **unchanged}
 
 
+def test_no_submit_time_does_not_replace_a_good_one(landing, lake, monkeypatch):
+    """The fetcher writes 0 when CERN gives no submit time (collector/src/Rows.java). A job that
+    comes back after retention had one in the lake: it stays, and retention takes 0 for unknown."""
+    add_job(landing, 1, status="ERROR_V")
+    nightly(landing, lake)
+    landing.execute("DELETE FROM job_info; DELETE FROM trace; DELETE FROM mon_jdls")
+    landing.execute("INSERT INTO job_info VALUES (1, false, false, 'RUNNING', 0, %s, 'CERN')", (NOW,))
+    nightly(landing, lake)
+    assert served(lake, "job_info", "job_submit_timestamp") == {1: 1790000000}
+
+    later = lambda: (NOW + timedelta(days=15)).replace(tzinfo=timezone.utc)  # noqa: E731
+    monkeypatch.setattr(pipeline, "_now", later)
+    monkeypatch.setattr(retention, "_now", later)
+    assert retention.run(landing.env) == 0
+    assert landing.rows("SELECT job_id FROM job_info") == []
+
+
 def test_no_single_row_stops_the_nightly_or_gets_lost(landing, lake):
     """Values that each aborted the whole load, every night, before; and what
     retention then does with the row."""

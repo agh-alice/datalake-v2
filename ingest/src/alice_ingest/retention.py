@@ -347,8 +347,8 @@ def job_info_differences(landing: Mapping, lake: Mapping) -> list[str]:
     """Every column equal, except where the lake is right to say something else,
     by the rules it was written with (pipeline.py, `_keep_what_the_lake_knows`):
     its status, where that stands; a later last_update; and what the collector
-    has not fetched for this row (NULL, or a false flag)."""
-    empty = {"job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
+    has not fetched for this row (NULL, a submit time of 0, or a false flag)."""
+    empty = {"job_submit_timestamp": 0, "jdl_set": False, "trace_set": False}
     ours, theirs = landing["last_update"], lake.get("last_update")
 
     def covered(name, value) -> bool:
