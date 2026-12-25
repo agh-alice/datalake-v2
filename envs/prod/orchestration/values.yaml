@@ -192,7 +192,7 @@ images:
   fetcher: "ghcr.io/agh-alice/datalake-v2-collector@sha256:f98eed682b2457155892ad5bc1565eadaa16fce19106b117cc9a5aa07d4bcdda"
   # psql: the landing cluster's own PostgreSQL image (client and server cannot
   # drift; hack/tests/test_mlclient.py asserts it equals the storage chart's).
-  psql: "ghcr.io/cloudnative-pg/postgresql:16.16-202612210809-standard-trixie@sha256:d113a4d06ea216c8a52a971f538f73008a94c5ddcc717617c5496b3ea6501264"
+  psql: "ghcr.io/cloudnative-pg/postgresql:19.0-202612210809-standard-trixie@sha256:3cf030e4f55fe5cc8f1ca8b8cd8ae0de8f6a3e532500a6d6e4c13131e99f559c"
   kubectl: "registry.k8s.io/kubectl@sha256:ffa73f706fa1bd37dee6b5300670334b0275a8754ac263f7623b1ff51e219c21"
   # certExporter: enix/x509-certificate-exporter v4.2.7 (released 2026-12-18),
   # the default `scratch` variant (no shell), multi-arch index digest.
