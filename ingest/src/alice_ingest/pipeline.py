@@ -878,10 +878,9 @@ def run_trino_maintenance_command(env: Mapping[str, str] | None = None) -> int:
 
 
 def run_check_freshness(env: Mapping[str, str] | None = None) -> int:
-    """`check-freshness`: the nightly ingest-nightly CronWorkflow's third DAG
-    step (Plan 3 Task 3), after `run-retention` -- the data-layer staleness
-    gate completing design D11 (alice_ingest.maintenance's module docstring,
-    "Data-layer freshness gate")."""
+    """`check-freshness`: the ingest-nightly step that runs beside
+    `run-retention` -- is the data young and complete (alice_ingest.maintenance's
+    module docstring, "Data-layer freshness gate", and completeness.py)."""
     env = env if env is not None else os.environ
     try:
         from alice_ingest.maintenance import run_freshness_check as _run
