@@ -133,8 +133,8 @@ registered. Rows loaded since that moment come again from `landing` (14 days): `
 
 ### A database from a vault, after somebody used our key on it
 
-Barman reads only what is current. Take every file as it was first written into a new directory of the ordinary bucket,
-and recover from there:
+Barman reads only what is current. Take every file as Barman left it (the first version written; of `backup.info`, which
+it writes twice, the first that says `DONE`) into a new directory of the ordinary bucket, and recover from there:
 
 ```bash
 hack/db-backups.sh originals <directory> <directory>-recovered   # run again if it stops before it says it has all

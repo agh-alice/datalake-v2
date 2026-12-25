@@ -26,7 +26,7 @@
 #                                             base backup can be restored
 #   hack/db-backups.sh originals <directory> <new-directory>
 #                                             a vault somebody used our key on: every
-#                                             file as first written, into a new directory
+#                                             file as Barman left it, into a new directory
 #                                             of `backups.bucket` (docs/runbooks/
 #                                             backup-vaults.md)
 #

@@ -104,6 +104,9 @@ class Versions:
 
         return mock.Mock(paginate=paginate)
 
+    def get_object(self, Bucket, Key, VersionId):
+        return {"Body": io.BytesIO(self.vault[Key][int(VersionId)])}
+
     def copy(self, source, bucket, key, Config=None):
         self.bucket[key] = self.vault[source["Key"]][int(source["VersionId"])]
 
@@ -120,6 +123,13 @@ class Originals(unittest.TestCase):
     def test_every_name_comes_back_as_first_written(self):
         self.originals()
         self.assertEqual(self.s3.bucket, {"recovered/base/b1/data.tar.gz": b"base", "recovered/wals/1.gz": b"wal one"})
+
+    def test_of_backup_info_the_first_version_that_says_done(self):
+        # Barman writes it twice: STARTED, then DONE. One that never finished stays as it started.
+        self.s3.vault = {"landing-x/base/b1/backup.info": [b"status=STARTED\n", b"status=DONE\n", b"status=DONE\nransom\n"],
+                         "landing-x/base/b2/backup.info": [b"status=STARTED\n", b"ransom"]}
+        self.originals()
+        self.assertEqual(self.s3.bucket, {"recovered/base/b1/backup.info": b"status=DONE\n", "recovered/base/b2/backup.info": b"status=STARTED\n"})
 
     def test_a_run_that_was_cut_short_is_gone_on_with(self):
         self.s3.bucket["recovered/wals/1.gz"] = b"wal one"

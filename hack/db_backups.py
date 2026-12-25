@@ -15,11 +15,12 @@ make the backups. Commands:
            EnterpriseDB/barman#1245 and #1252, read 2026-12-24). Lists them; deletes them
            only with DELETE set. The bucket keeps deleted files for another week.
   originals
-           every name under DIRECTORY as it was FIRST written, hidden or written over
-           since, into TARGET_BUCKET under INTO. For a vault after somebody used our key
-           on it. Not by time: a lock can be extended without deleting anything, which
-           gives the object a new time, and `rclone --s3-version-at` then leaves it out.
-           Barman writes each of its names once. Can be run again until it says all.
+           every name under DIRECTORY as Barman left it, hidden or written over since,
+           into TARGET_BUCKET under INTO. For a vault after somebody used our key on it.
+           Not by time: a lock can be extended without deleting anything, which gives
+           the object a new time, and `rclone --s3-version-at` then leaves it out.
+           The first version written, except backup.info (STARTED, then DONE): the
+           first that says DONE. Can be run again until it says it has all.
 
 Why `chain` exists: nothing else notices a missing WAL file. PostgreSQL counts what the
 emergency stop throws away as archived, Barman calls a base backup complete whose WAL
@@ -93,13 +94,25 @@ def reach(begin: str, files: set[str]) -> Reach:
     return Reach(last, file_name(timeline, number) if later or not last else "")
 
 
+def as_barman_left_it(client, vault: str, versions: list[dict]) -> dict:
+    """Which of one name's versions, listed newest first, is Barman's: the first written. It writes one name twice,
+    backup.info: STARTED, then DONE. There the first that says DONE, else the first (a backup that never finished)."""
+    if versions[0]["Key"].endswith("/backup.info"):
+        for version in reversed(versions):
+            text = client.get_object(Bucket=vault, Key=version["Key"], VersionId=version["VersionId"])["Body"].read()
+            if b"status=DONE" in text.splitlines():
+                return version
+    return versions[-1]
+
+
 def originals(client, vault: str, directory: str, bucket: str, into: str) -> None:
-    first: dict[str, dict] = {}
+    written: dict[str, list[dict]] = {}
     for page in client.get_paginator("list_object_versions").paginate(Bucket=vault, Prefix=f"{directory}/"):
         for version in page.get("Versions", []):
-            first[into + version["Key"][len(directory):]] = version  # listed newest first: the last one stays
-    if not first:
+            written.setdefault(into + version["Key"][len(directory):], []).append(version)
+    if not written:
         raise Failure(f"s3://{vault}/{directory}/ has nothing")
+    first = {name: as_barman_left_it(client, vault, versions) for name, versions in written.items()}
     there = {o["Key"]: o["Size"] for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=f"{into}/")
              for o in page.get("Contents", [])}
     if foreign := sorted(set(there) - set(first)):
@@ -112,7 +125,7 @@ def originals(client, vault: str, directory: str, bucket: str, into: str) -> Non
 
     with concurrent.futures.ThreadPoolExecutor(16) as pool:
         list(pool.map(one, wanted))  # the first failure is raised: a gap must not look done
-    print(f"s3://{bucket}/{into}/ has all {len(first)} names of s3://{vault}/{directory}/ as they were first written ({len(wanted)} copied now)")
+    print(f"s3://{bucket}/{into}/ has all {len(first)} names of s3://{vault}/{directory}/ as Barman left them ({len(wanted)} copied now)")
 
 
 class Bucket:
