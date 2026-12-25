@@ -179,7 +179,9 @@ Tried on 2026-12-25, on trial buckets (GOVERNANCE, one day) and a `kind` cluster
   on; `undrop`;
 - both kinds of vault after an attack with the full key (every lock extended, objects hidden or overwritten, the default
   removed): the lake by `lake-restore.sh` (294 files; rows and contents equal), a database by `db-backups.sh originals`
-  and Barman (60,000 rows equal).
+  and Barman (60,000 rows equal);
+- junk written over the job's status and over files in the vault: every lock extended first, the run failed, and it
+  passed after the written-over files were hidden.
 
 Not tried: anything on the real buckets and clusters; COMPLIANCE on the two new vaults (the trials used GOVERNANCE, which
 the key can bypass when asked to); that lifecycle rules expire anything here; the shell scripts' own run and their key
