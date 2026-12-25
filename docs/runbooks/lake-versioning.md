@@ -69,47 +69,65 @@ kubectl -n datalake-orchestration get workflows          # is one running? Let i
 4. Check: `hack/lake-restore.sh look 2027-01-03T11:00` says `would be brought back: 0 files`. Then in Trino (`AGENTS.md`,
    "Look at the data"), for each table: `SELECT count(*), count(job_id) FROM lake.alice.job_info`.
 
-**Do not go by Trino alone, neither for the damage nor for the repair:** it keeps small files in its memory for a while and
-went on giving right answers from there when half the files had been deleted or written over (seen on 2026-12-25). Restart it
-to be sure: `kubectl -n datalake-compute rollout restart deployment/trino-coordinator`.
+> **WARNING: right answers from Trino prove nothing about the files.** It keeps small files in its memory for a while, and
+> went on answering rightly from there when half the files of a lake had been deleted or written over (2026-12-25). That
+> goes for the damage as for the repair. What counts is `look`. To have Trino read the files themselves, restart it first:
+> `kubectl -n datalake-compute rollout restart deployment/trino-coordinator`.
+
+Nothing has to be loaded again: the catalog has stayed where it was, and so has the ingest's note of how far it has read
+(dlt takes the one with the highest load number in its name, whatever was deleted or brought back beside it).
 
 Files written after that time stay. If the time was too early, files that a maintenance had removed come back, too: that
 does no harm, the next maintenances remove them again.
 
 ### B. One table back to an earlier time
 
-```bash
-hack/lake-restore.sh table alice.job_info 2027-01-03T11:00
-```
+1. The table back. The script brings back the files that were deleted since, finds the table's metadata file of that time,
+   and lets the catalog point to it. The other tables stay as they are.
 
-It brings back the files that were deleted since, finds the table's metadata file of that time, and lets the catalog point
-to it. The other tables stay as they are.
+   ```bash
+   hack/lake-restore.sh table alice.job_info 2027-01-03T11:00
+   ```
 
-**What was loaded since then is now missing in that table, and the nightly will not notice:** it goes by its own note of
-how far it has read. Load it again, from a day before that time (`docs/runbooks/backfill.md`, section 2):
+2. **Now the table has a hole: what was loaded since that time. Nobody will notice by himself.** How far the ingest has read
+   stands in the bucket, not in the table, so the next nightly goes on behind the hole and ends well. This shows it, in Trino
+   (put `trace` or `mon_jdls_parsed` for `job_info` in the second line for the other two):
 
-```bash
-hack/try-ingest.sh -e INGEST_REREAD_SINCE=2027-01-02 run-nightly
-```
+   ```sql
+   SELECT count(*) AS jobs, count_if(l.job_id IS NULL) AS missing
+   FROM landing.public.job_info p LEFT JOIN lake.alice.job_info l ON l.job_id = p.job_id
+   WHERE p.last_update < localtimestamp - INTERVAL '1' HOUR;
+   ```
 
-Then `hack/try-ingest.sh apply-views`. `landing` holds 14 days, so older rows cannot be loaded again.
+3. Close it. The script has printed this command, with the time you gave less one day:
+
+   ```bash
+   hack/try-ingest.sh -e INGEST_REREAD_SINCE=2027-01-02T11:00 run-nightly
+   hack/try-ingest.sh apply-views
+   ```
+
+   It takes as long as a nightly that reads those days again (`docs/runbooks/backfill.md`, section 2); for many days add
+   `--detach`.
+4. The query of step 2 again: `missing` is 0. **`landing` holds 14 days: rows older than that do not come back this way.** If
+   the damage is older, leave the table as it is and ask for help before step 1.
 
 If only the last few commits were wrong, Trino can do it alone, without this script:
 `ALTER TABLE lake.alice.job_info EXECUTE rollback_to_snapshot(<id>)`, with the ids in `lake.alice."job_info$snapshots"`
-(kept 7 days; [Trino 484, Iceberg connector](https://trino.io/docs/484/connector/iceberg.html)). Rows then have to be
-loaded again in the same way.
+(kept 7 days; [Trino 484, Iceberg connector](https://trino.io/docs/484/connector/iceberg.html)). It leaves the same hole:
+steps 2 to 4.
 
 ### C. A table is gone
 
 - Dropped (the usual case): `hack/lake-warehouse.sh undrop` brings back everything that was dropped in the last 30 days.
-- `undrop` says there is nothing to bring back: it was purged. Then as B, with a time before that. The script finds the
-  files where the ingest puts them and registers the table anew.
+- `undrop` says there is nothing to bring back: it was purged. Then as B, all four steps, with a time before that. The script
+  finds the files where the ingest puts them and registers the table anew.
 
 ### D. Somebody has the S3 key
 
 Versioning does **not** help against that: with the key, old versions can be deleted, too. Change the key first
 (`hack/s3-key.sh put lake-s3`, then `hack/lake-warehouse.sh rotate-keys`), then look what is left, as in A. A table's state
 should then come from a backup of the catalog, not from B: whoever has the key can also have written a newer metadata file.
+**A catalog that goes back leaves the hole of B in every table:** steps 2 to 4 of B, with the time of the backup.
 
 ### At the end
 

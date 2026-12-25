@@ -112,6 +112,23 @@ class Files(unittest.TestCase):
         self.assertIn("brought back: 0 files", said(lr.bring_back, self.s3, "lake", "warehouse/", self.damage))
         self.assertEqual(self.s3.copies, 2)
 
+    def test_a_second_accident_after_a_repair_is_repaired_too(self):
+        # Seen in the rehearsal: written over, repaired, then purged with its table. Only the last damage counts.
+        said(lr.bring_back, self.s3, "lake", "warehouse/", self.damage)
+        self.s3.clock = second = START + 8 * HOUR
+        self.s3.delete(f"{JOBS}/data/b")
+        self.s3.write(f"{JOBS}/data/c", b"ransom again")
+        self.s3.delete(f"{JOBS}/data/e")
+        self.s3.clock = START + 9 * HOUR
+        self.assertIn("brought back: 3 files", said(lr.bring_back, self.s3, "lake", "warehouse/", second))
+        self.assertEqual([self.s3.read(f"{JOBS}/data/{n}") for n in "abcdef"], [b"a", b"b", b"c", b"d", b"e", None])
+        self.assertIn("brought back: 0 files", said(lr.bring_back, self.s3, "lake", "warehouse/", self.damage))
+
+    def test_what_was_gone_before_stays_gone_although_somebody_wrote_there_since(self):
+        self.s3.write(f"{JOBS}/data/f", b"ransom")  # f had been removed by the maintenance
+        said(lr.bring_back, self.s3, "lake", "warehouse/", self.damage)
+        self.assertEqual(self.s3.read(f"{JOBS}/data/f"), b"ransom")
+
     def test_looking_changes_nothing(self):
         before = self.s3.count
         self.assertIn("would be brought back: 4 files", said(lr.bring_back, self.s3, "lake", "warehouse/", self.damage, really=False))
@@ -182,7 +199,9 @@ class Table(unittest.TestCase):
         return said(lr.restore_table, self.s3, self.catalog, name, START + hours * HOUR)
 
     def test_the_metadata_file_of_that_time_even_if_it_was_deleted_since(self):
-        self.restore(3)
+        out = self.restore(3)
+        # 2027-01-03T05:00, less a day: what closes the hole in the table, ready to be copied.
+        self.assertIn("\n  hack/try-ingest.sh -e INGEST_REREAD_SINCE=2027-01-02T05:00 run-nightly\n", out)
         self.assertEqual(self.catalog.registered, [{"name": "job_info", "metadata-location": self.at("00002-b"), "overwrite": True}])
         self.assertEqual(self.catalog.tables["trace"], "s3://lake/warehouse/alice/trace/metadata/1.metadata.json")
 

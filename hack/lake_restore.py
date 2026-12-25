@@ -41,8 +41,8 @@ def moment(text: str) -> dt.datetime:
 
 
 def touched(s3, bucket: str, prefix: str) -> list[dict]:
-    """Every name whose first version is not what a reader gets now: {key, first, size, over: written over or only
-    deleted, markers, when: the first thing that happened to it after it was written}."""
+    """Every name of which a reader does not get the first version's content now: {key, first, size, when: since when,
+    over: written over or only deleted, markers: the marks of deletion that hide the right content}."""
     names: dict[str, dict] = {}
     for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket, Prefix=prefix):
         # S3 lists a name's versions newest first, so the last one of a name is the one first written.
@@ -56,13 +56,15 @@ def touched(s3, bucket: str, prefix: str) -> list[dict]:
         if not name["versions"]:
             continue  # its versions have run out: nothing to bring back
         *later, first = name["versions"]
-        now = next((v for v in name["versions"] if v["IsLatest"]), None)
-        # A copy of the first version that was put on top before is as good as the first.
-        if now and (now["ETag"], now["Size"]) == (first["ETag"], first["Size"]):
-            continue
-        found.append({"key": key, "first": first["VersionId"], "size": first["Size"], "over": bool(later),
-                      "markers": [m["VersionId"] for m in name["markers"]],
-                      "when": min(x["LastModified"] for x in [*later, *name["markers"]])})
+        damage = []  # what happened since the name was last right, newest first
+        for event in sorted([*later, *name["markers"]], key=lambda e: (e["IsLatest"], e["LastModified"]), reverse=True):
+            # A copy of the first version, put on top by an earlier repair, is as good as the first.
+            if (event.get("ETag"), event.get("Size")) == (first["ETag"], first["Size"]):
+                break
+            damage.append(event)
+        if damage:
+            found.append({"key": key, "first": first["VersionId"], "size": first["Size"], "over": any("ETag" in e for e in damage),
+                          "markers": [e["VersionId"] for e in damage if "ETag" not in e], "when": min(e["LastModified"] for e in damage)})
     return found
 
 
@@ -149,7 +151,11 @@ def restore_table(s3, warehouse: lake_warehouse.Warehouse, name: str, at: dt.dat
     if status != 200 or loaded["metadata-location"] != wanted:
         raise Failure(f"read back otherwise than set: {status} {loaded.get('metadata-location') if status == 200 else loaded}")
     print(f"{name} is back at {wanted.rsplit('/', 1)[1]}; before: {now.rsplit('/', 1)[-1] or 'not to be read in the catalog'}")
-    print("Rows loaded since then are no longer in it: load them again (docs/runbooks/lake-versioning.md)")
+    # How far the ingest has read stands in the bucket, not in the table: it believes that it is done. A day earlier than
+    # the time asked for, because `last_update` is the collector's, and details of a job arrive up to a day after it.
+    print(f"""NOT DONE YET. {name} now lacks what was loaded since {at:%Y-%m-%dT%H:%M}, and no nightly will notice. Load it again:
+  hack/try-ingest.sh -e INGEST_REREAD_SINCE={at - dt.timedelta(days=1):%Y-%m-%dT%H:%M} run-nightly
+It brings back what `landing` still has, the last 14 days. Older rows do not come back.""")
 
 
 def main(argv: list[str], env) -> int:
