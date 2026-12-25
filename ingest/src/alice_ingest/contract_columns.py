@@ -228,9 +228,8 @@ TRACE_PASSTHROUGH: tuple[str, ...] = ()
 # exists for this contract field today -- rendered as a typed NULL by
 # views.py, using MON_JDLS_PARSED_NULL_TYPE. Values REGENERATED against the
 # 2026-07-13 production sample (module docstring, source 2): 64 of 66
-# fields live (was 12 fixture-era); only `HardBins` and
-# `MasterResubmitThreshold` remain NULL (absent from all 146,896 sampled
-# production JDLs).
+# fields live (was 12 fixture-era). `HardBins` was not among them and has been
+# in real JDLs since (2026-12-25), so only `MasterResubmitThreshold` remains NULL.
 # --------------------------------------------------------------------------
 MON_JDLS_PARSED_COLUMNS: dict[str, str | None] = {
     "job_id": "job_id",
@@ -246,7 +245,7 @@ MON_JDLS_PARSED_COLUMNS: dict[str, str | None] = {
     "HYJobID": "jdl__hy_job_id",
     "HYRun": "jdl__hy_run",
     "HYTrain": "jdl__hy_train",
-    "HardBins": None,
+    "HardBins": "jdl__hard_bins",
     "InputData": "jdl__input_data",
     "InputDataList": "jdl__input_data_list",
     "InputDataListFormat": "jdl__input_data_list_format",
@@ -304,8 +303,8 @@ MON_JDLS_PARSED_COLUMNS: dict[str, str | None] = {
     "LPMPassName": "jdl__lpm_pass_name",
 }
 
-# Both currently-NULLed fields (`HardBins`, `MasterResubmitThreshold` --
-# absent from the rehearsal window's 146,896 real JDLs) share this type
+# The NULLed field (`MasterResubmitThreshold` -- absent from the rehearsal
+# window's 146,896 real JDLs) has this type
 # (module docstring, "Typed-NULL type choice").
 MON_JDLS_PARSED_NULL_TYPE = "VARCHAR"
 
