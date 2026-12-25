@@ -1,0 +1,203 @@
+{{- /*
+Gives the backups of a database up before its volume is full (values.yaml,
+`backups.<database>.stopBelowGB`). What it does and why: files/wal_guard.py. For people:
+docs/runbooks/volume-full.md.
+
+The stop holds against Argo CD because Git says nothing about the three fields it sets:
+`archiveAdditionalCommandArgs` of the ObjectStore, `suspend` of the ScheduledBackup, and
+`groups` of the PrometheusRule below, which is empty here for that reason. Server-side
+apply leaves alone what it does not own. Do not write any of them out here.
+
+Its rights are three kinds of objects by name, to read and to patch. It has no S3 key,
+no password, and no access to pods or to the Clusters. The metrics of the primary come
+through a Service, because `<cluster>-rw` has only port 5432.
+*/}}
+{{- if .Values.backups.enabled }}
+{{- $databases := list }}
+{{- $stores := list }}
+{{- $schedules := list }}
+{{- $rules := list }}
+{{- range $database, $db := dict "landing" .Values.landingDb "catalog" .Values.lakekeeperDb }}
+{{- $backup := index $.Values.backups $database }}
+{{- $cluster := $db.name }}
+{{- $rules = append $rules (printf "wal-archiving-stopped-%s" $cluster) }}
+---
+# Empty: nothing has stopped. wal-guard and hack/db-backups.sh stop put the alert in,
+# hack/db-backups.sh verify takes it out.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: wal-archiving-stopped-{{ $cluster }}
+  namespace: datalake-storage
+  labels:
+    release: monitoring
+spec: {}
+{{- if $backup.directory }}
+{{- if not (regexMatch "^[1-9][0-9]*Gi$" $db.storageSize) }}
+{{- fail (printf "backups: storageSize of %s must be in Gi, wal-guard calculates with it" $cluster) }}
+{{- end }}
+{{- $size := trimSuffix "Gi" $db.storageSize | int }}
+{{- $mark := int $backup.stopBelowGB }}
+{{- if or (lt $mark 1) (gt (mul $mark 2) $size) }}
+{{- fail (printf "backups: stopBelowGB of %s must be between 1 and half of its volume (%s)" $cluster $db.storageSize) }}
+{{- end }}
+{{- $store := include "datalake.backup.store" (dict "name" $cluster "backup" $backup) }}
+{{- $stores = append $stores $store }}
+{{- $schedules = append $schedules $backup.directory }}
+{{- $databases = append $databases (dict "database" $database "cluster" $cluster "directory" $backup.directory "store" $store
+      "metrics" (printf "http://%s-primary-metrics.datalake-storage.svc:9187/metrics" $cluster)
+      "volumeGi" $size "stopBelowGB" $mark "waitingWal" (int $backup.waitingWal)) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $cluster }}-primary-metrics
+  namespace: datalake-storage
+spec:
+  selector:
+    cnpg.io/cluster: {{ $cluster }}
+    cnpg.io/instanceRole: primary
+  ports:
+    - {name: metrics, port: 9187, targetPort: 9187, protocol: TCP}
+{{- end }}
+{{- end }}
+{{- if $databases }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: wal-guard
+  namespace: datalake-storage
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: wal-guard
+  namespace: datalake-storage
+rules:
+  - apiGroups: [barmancloud.cnpg.io]
+    resources: [objectstores]
+    resourceNames: {{ toJson $stores }}
+    verbs: [get, patch]
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [scheduledbackups]
+    resourceNames: {{ toJson $schedules }}
+    verbs: [get, patch]
+  - apiGroups: [monitoring.coreos.com]
+    resources: [prometheusrules]
+    resourceNames: {{ toJson $rules }}
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: wal-guard
+  namespace: datalake-storage
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: wal-guard
+subjects:
+  - kind: ServiceAccount
+    name: wal-guard
+    namespace: datalake-storage
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wal-guard
+  namespace: datalake-storage
+data:
+  wal_guard.py: |
+    {{- .Files.Get "files/wal_guard.py" | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: wal-guard
+  namespace: datalake-storage
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  # Without it Kubernetes gives a CronJob up for good after 100 missed starts.
+  startingDeadlineSeconds: 200
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0  # the next one comes in five minutes
+      activeDeadlineSeconds: 240
+      ttlSecondsAfterFinished: 10800  # a failed Job left lying would keep KubeJobFailed firing
+      template:
+        metadata:
+          labels:
+            app: wal-guard
+        spec:
+          restartPolicy: Never
+          serviceAccountName: wal-guard
+          automountServiceAccountToken: true
+          enableServiceLinks: false
+          # Where the image is: it has to start while the registry cannot be reached, too.
+          {{- with .Values.placement.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.placement.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: guard
+              image: {{ .Values.backups.toolsImage | quote }}
+              command: [/venv/bin/python3, -B, /script/wal_guard.py]
+              env:
+                - name: DATABASES
+                  value: {{ toJson $databases | quote }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 10m, memory: 32Mi}
+                limits: {memory: 128Mi}
+              volumeMounts:
+                - {name: script, mountPath: /script, readOnly: true}
+          volumes:
+            - name: script
+              configMap: {name: wal-guard}
+---
+# Only a warning: while S3 works nothing depends on it, and when S3 refuses writes
+# WALArchivingFailing (critical, after 15 minutes) does not ask this job.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: wal-guard
+  namespace: datalake-storage
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: wal-guard
+      rules:
+        - alert: WALGuardNotWorking
+          expr: absent(time() - kube_cronjob_status_last_successful_time{namespace="datalake-storage", cronjob="wal-guard"} < 1200)
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Nothing would stop the archiving before a database's volume is full
+            description: >-
+              The CronJob wal-guard has not succeeded for 20 minutes. Why:
+              `kubectl -n datalake-storage logs job/<the newest wal-guard job>`. If
+              WALArchivingFailing or WALArchivingStopped fires as well, look at the disks now:
+              docs/runbooks/volume-full.md.
+            runbook_url: docs/runbooks/volume-full.md
+{{- end }}
+{{- end }}

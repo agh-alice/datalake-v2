@@ -6,6 +6,7 @@ import re
 
 import psycopg2
 import rig
+from as_deployed import PROBE
 
 LOOKS = (rig.REPO / "collector/src/Fetcher.java").read_text()
 
@@ -49,7 +50,7 @@ def test_index_script_can_run_again_and_replaces_a_broken_index(server, landing)
 def test_the_collectors_sign_of_life(server, landing):
     """The probe in mlclient.yaml and the metric for LandingWritesStalled. HOT updates were neither: while anybody holds a
     snapshot, as the nightly does, there are hardly any (98% before, 4% after a minute, on the real table)."""
-    probe = re.search(r'"(select exists \(.*?)"', (rig.REPO / "envs/prod/orchestration/templates/mlclient.yaml").read_text())[1]
+    probe = PROBE
     count = re.search(r"query: (SELECT count.*)", (rig.REPO / "envs/prod/storage/templates/landing-metrics.yaml").read_text())[1]
     admin = server.connect(landing.name, "postgres")
     exporter = admin.cursor()

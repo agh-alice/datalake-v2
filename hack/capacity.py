@@ -50,6 +50,7 @@ def limits() -> dict:
         "connections": int(landing["maxConnections"]),
         "retention_days": int(orchestration["ingest"]["retentionDays"]),
         "backup_days": int(backups["landing"]["retention"].rstrip("d")),
+        "stop_below": backups["landing"]["stopBelowGB"],
         "nightly_hours": orchestration["ingest"]["activeDeadlineSeconds"]["nightly"] / 3600,
     }
 
@@ -115,6 +116,9 @@ def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
         "lake_per_year": lake * 365,
         "years_of_s3": max(0.0, (model["limits"]["s3_gb"] - backups) / (lake * 365)),
         "days_after_s3_refuses_backups": max(0.0, limit["disk"] - limit["max_wal"] - size) / wal,
+        # wal-guard gives the backups up before that, and what is free then has to last one checkpoint.
+        "hours_until_backups_are_given_up": max(0.0, limit["disk"] - limit["max_wal"] - size - limit["stop_below"]) / wal * 24,
+        "hours_left_then": limit["stop_below"] / wal * 24,
         "collectors": collectors,
         "collectors_for_all": needed(scenario["tables"]["job_info"][0]),
         "connections": collectors * model["collector"]["connections"] + 30 + fetcher * model["fetcher"]["connections"],  # Trino 20, ingest and system 10
@@ -140,9 +144,9 @@ def report(f: dict, model: dict, limit: dict) -> list[tuple[str, str, str, str]]
         left = f["days_without_ingest"]
         rows.append(("FULL" if left < 14 else "tight" if left < 60 else "ok", "landing database, disk",
                      f"+{f['per_day']:.1f} GB a day, full in {left:.0f} days", "switch on ingest and retention before that"))
-    left = f["days_after_s3_refuses_backups"]
-    rows.append(("FULL" if left < 0.5 else "tight" if left < 3 else "ok", "... if S3 refuses the backups", f"full {left:.1f} days later",
-                 "WALArchivingFailing (critical) says so after 15 minutes; hack/db-backups.sh stop is the way out"))
+    left = f["hours_until_backups_are_given_up"]
+    rows.append(("FULL" if left < 4 else "tight" if left < 24 else "ok", "... if S3 refuses the backups", f"given up {left:.0f} hours later",
+                 f"wal-guard does it below {limit['stop_below']} GB free, or the disk would be full after {f['days_after_s3_refuses_backups']:.1f} days; repair S3 before that"))
     peak = f["connections"] / limit["connections"]
     rows.append((state(peak, 0.8), "landing database, connections", f"{f['connections']:.0f} of {limit['connections']}",
                  "raise maxConnections together with the memory limit (hack/tests/test_postgres_sizing.py)"))
@@ -210,7 +214,9 @@ def forecast_table() -> list[str]:
     rows = {
         f"`landing`, disk for {limit['retention_days']} days of rows": lambda f: f"{f['tables']:.0f} of {f['room']:.0f} GB",
         "full, after the nightly ingest stops": lambda f: f"{f['days_after_ingest_fails']:.0f} days",
-        "full, after S3 refuses the backups": lambda f: f"{f['days_after_s3_refuses_backups']:.1f} days",
+        "S3 refuses the backups: `wal-guard` gives them up after": lambda f: f"{f['hours_until_backups_are_given_up']:.0f} hours",
+        f"... the {limit['stop_below']} GB that are free then would last": lambda f: f"{f['hours_left_then']:.0f} hours",
+        "... full without `wal-guard`, after": lambda f: f"{f['days_after_s3_refuses_backups']:.1f} days",
         f"`landing`, connections in peaks, of {limit['connections']}": lambda f: f"{f['connections']:.0f}",
         f"`landing`, processors in peaks, of {model['limits']['database_cpus']}": lambda f: f"{f['cpus']:.1f}",
         "change log a day": lambda f: f"{f['wal']:.0f} GB",

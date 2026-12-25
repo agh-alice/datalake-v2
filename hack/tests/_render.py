@@ -52,30 +52,32 @@ ENVIRONMENTS: dict[str, dict[str, list[str]]] = {
         "compute": ["values.yaml"],
         "orchestration": ["values.yaml"],
     },
-    # The MLClient collector's opt-in state: `mlclient.enabled: true` in both
-    # the storage chart (the owner role + its password) and the orchestration
-    # chart (the collector). Production keeps it off until the owner has
-    # renewed the grid certificate (docs/runbooks/mlclient.md); the overlay
-    # exists so the enabled state is rendered, schema-checked and seam-gated
-    # by every test and by hack/lint.sh before anybody switches it on.
+    # MLClient as V1 runs it, with its own loops and without the job details fetcher: the way back
+    # from it, rendered and checked whatever production has.
     "prod+mlclient": {
         "storage": ["values.yaml", "values-mlclient.yaml"],
         "compute": ["values.yaml"],
         "orchestration": ["values.yaml", "values-mlclient.yaml"],
     },
-    # The job details fetcher looking at the database only, beside the collector's own
-    # loops (docs/runbooks/job-details-fetcher.md, stage 1). Off in production.
+    # The job details fetcher looking at the database only, beside MLClient's own loops (stage 1
+    # of its runbook). Not what production has.
     "prod+fetcher-looks": {
         "storage": ["values.yaml", "values-fetcher.yaml"],
         "compute": ["values.yaml"],
         "orchestration": ["values.yaml", "values-fetcher-looks.yaml"],
     },
-    # The job details fetcher asking CERN, and the collector's own loops off
-    # (docs/runbooks/job-details-fetcher.md, stage 2). Off in production.
+    # The job details fetcher asking CERN, and MLClient's own loops off (stage 2). Production is
+    # at stage 5.
     "prod+fetcher": {
         "storage": ["values.yaml", "values-fetcher.yaml"],
         "compute": ["values.yaml"],
         "orchestration": ["values.yaml", "values-fetcher.yaml"],
+    },
+    # The new collector beside MLClient. Off in production.
+    "prod+collector": {
+        "storage": ["values.yaml", "values-collector.yaml"],
+        "compute": ["values.yaml"],
+        "orchestration": ["values.yaml", "values-collector.yaml"],
     },
     "kind": {
         "storage": ["values.yaml", "values-kind.yaml"],

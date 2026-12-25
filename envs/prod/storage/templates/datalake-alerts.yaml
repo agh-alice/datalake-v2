@@ -248,12 +248,13 @@ spec:
             description: >-
               For 15 minutes either every attempt to archive a WAL file has failed
               or more than {{ int $backup.waitingWal }} files have been waiting. PostgreSQL keeps every
-              file it could not archive; when the volume is full the database stops.
-              The emergency stop is in section 8.4 of the runbook.
-            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+              file it could not archive. If it can be repaired in time nothing is lost. Below
+              {{ int $backup.stopBelowGB }} GB of free space wal-guard gives the backups up so that the database
+              goes on; if that fails too, the database stops on a full volume.
+            runbook_url: docs/runbooks/volume-full.md
         {{- if not $backup.directory }}
-        # Fires for as long as it is so. hack/db-backups.sh stop makes the same alert
-        # by hand for the time until Git says it too.
+        # Fires for as long as it is so. After a stop it is WALArchivingStopped, critical
+        # (templates/wal-guard.yaml).
         - alert: WALArchivingOff
           expr: vector(1)
           labels:

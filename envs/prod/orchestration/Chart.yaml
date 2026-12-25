@@ -3,3 +3,14 @@ name: datalake-orchestration
 description: "ALICE datalake v2 -- orchestration tier (Argo Workflows CronWorkflows, pipeline RBAC, pipeline alert rules, kind-only echo receiver). Renders into namespace datalake-orchestration on the platform-managed alice-k8s-datalake cluster (Plan 5 tenant port)."
 type: application
 version: 0.1.0
+# `helm dependency build` first, as in the storage and compute charts: Chart.lock is committed, the fetched package is not.
+dependencies:
+  # MLClient, the job details fetcher, the watch on the Grid certificate, and the new collector: code, image, chart and alerts
+  # are in https://github.com/agh-alice/cern-jobs-collector since 2026-12-25; what runs, and with which settings, is here
+  # (`cern-jobs-collector` in values.yaml). Which repository holds what: docs/runbooks/mlclient.md.
+  #
+  # An exact version, never a range. Chart.lock does not hold the content of the package, so a version there is never
+  # overwritten (its scripts/chart-push.sh refuses that): new content, new number.
+  - name: cern-jobs-collector
+    version: "0.1.0"
+    repository: oci://ghcr.io/agh-alice/charts

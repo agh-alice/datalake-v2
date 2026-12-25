@@ -229,9 +229,10 @@ landingDb:
 # Cluster that names a missing one.
 # `enabled` restarts every instance once (a sidecar comes or goes). Archiving has a
 # hazard of its own: PostgreSQL keeps every WAL file it could not archive, so an S3
-# that refuses writes fills the primary's volume, `landing`'s in about two days. The way
-# out of that is hack/db-backups.sh stop, NOT `enabled: false`. Everything else, too:
-# docs/runbooks/bootstrap-cyfronet.md, section 8.
+# that refuses writes fills the primary's volume, `landing`'s in about two days. Before
+# that happens wal-guard stops the archiving (templates/wal-guard.yaml), or a person
+# does with hack/db-backups.sh stop; NOT `enabled: false`. A volume that is full already:
+# docs/runbooks/volume-full.md. Everything else: docs/runbooks/bootstrap-cyfronet.md, 8.
 #
 # The bucket is a separate one, and so is the remote Secret (`db-backup-s3`, properties
 # `access-key-id` and `secret-access-key`), so that it can have a key of its own: whoever
@@ -259,6 +260,11 @@ backups:
   #   retention   the recovery window in days: any moment in it can be restored.
   #   waitingWal  WALArchivingFailing also fires when more 16 MB files than this
   #               wait for 15 minutes. About 5% of catalog's volume, 1% of landing's.
+  #   stopBelowGB below this much free space, and with more than `waitingWal` files
+  #               waiting, wal-guard gives the backups up so that the database goes on
+  #               (templates/wal-guard.yaml; the hours: docs/capacity/README.md). It has to
+  #               hold what is written until the space is back, at the latest one
+  #               checkpoint after the stop: at five times today's load 8 GB in an hour.
   landing:
     directory: landing-19
     closed:
@@ -269,6 +275,7 @@ backups:
     # after 14 days; a base backup is a full copy. Hence one week, not a month.
     retention: 7d
     waitingWal: 64
+    stopBelowGB: 15
   catalog:
     directory: catalog-b-19
     closed:
@@ -281,6 +288,11 @@ backups:
     # tables keep their files as long (global.lake.softDeleteDays, compute chart).
     retention: 30d
     waitingWal: 16
+    stopBelowGB: 2
+  # wal-guard and bucket-sizes run in the plugin's own sidecar image: it has Python and
+  # boto3, and the database nodes hold it already. The same digest as in
+  # hack/db-backups.sh (a test compares them).
+  toolsImage: ghcr.io/cloudnative-pg/plugin-barman-cloud-sidecar@sha256:c669259e20ed1e11fad821f735c396c19d929985aa05b9544b13ecc8b5a386d0
   # Per sidecar, one in every instance pod. Requests and limits because the
   # platform may set a ResourceQuota (none today), which wants them on every container.
   # Measured with Barman 3.20.1: 78 MiB for a WAL upload, of which four run at once
@@ -298,16 +310,21 @@ backups:
 # and makes the same Secret the cluster's application secret, so CNPG has ONE
 # source for the owner's password. Default FALSE: nothing may run until the
 # owner has provisioned the remote secrets and given the go-ahead. The
-# orchestration chart has its own `mlclient.enabled`; switch both together
+# orchestration chart has `cern-jobs-collector.mlclient.enabled`; switch both together
 # (hack/tests/test_mlclient.py renders the enabled state as `prod+mlclient`).
 mlclient:
   enabled: true
   secret: landing-mon-user
 
 # The job details fetcher's twin switch: true lets its pod connect to the landing
-# database. The program itself is in envs/prod/orchestration (`fetcher` there).
+# database. The program itself is in envs/prod/orchestration (`cern-jobs-collector.fetcher` there).
 fetcher:
   enabled: true
+
+# The new collector's twin switch, the same: `cern-jobs-collector.collector` there. Off with it. The trial that runs since
+# 2026-12-25 has a network policy of its own, `landing-from-jobs-collector`, applied by hand.
+collector:
+  enabled: false
 
 # Lakekeeper's Postgres secret-store encryption key lives in Secret
 # datalake-storage/lakekeeper-pg-encryption -- created by hack/kind-up.sh on

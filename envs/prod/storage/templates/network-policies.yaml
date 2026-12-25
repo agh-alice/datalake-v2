@@ -58,6 +58,9 @@ spec:
       ports: [{port: 5432, protocol: TCP}, {port: 8000, protocol: TCP}]
     - from:
         {{- include "datalake.np.prometheus" $ | nindent 8 }}
+        {{- if $.Values.backups.enabled }}
+        - podSelector: {matchLabels: {app: wal-guard}}
+        {{- end }}
       ports: [{port: 9187, protocol: TCP}]
     # clients
     - from:
@@ -69,6 +72,10 @@ spec:
         {{- if $.Values.fetcher.enabled }}
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
           podSelector: {matchLabels: {app: job-details-fetcher}}
+        {{- end }}
+        {{- if $.Values.collector.enabled }}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
+          podSelector: {matchLabels: {app: jobs-collector}}
         {{- end }}
         {{- include "datalake.np.helpers" $ | nindent 8 }}
         {{- else }}

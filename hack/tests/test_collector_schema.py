@@ -14,7 +14,7 @@ tables uses it, and this test fails when something drifts away:
     of the new one.
 
 Whether the seeded database really ends up with these tables is checked against
-a real PostgreSQL by ingest/tests/test_fixture.py. Stdlib only.
+a real PostgreSQL by ingest/tests/test_fixture.py.
 """
 
 from __future__ import annotations
@@ -23,10 +23,11 @@ import re
 import unittest
 from pathlib import Path
 
+import _render as r
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCHEMA_SQL = REPO_ROOT / "ingest" / "tests" / "fixtures" / "collector_schema.sql"
 SEED_SCRIPT = REPO_ROOT / "hack" / "seed-fixture.sh"
-ORCHESTRATION = REPO_ROOT / "envs" / "prod" / "orchestration"
 
 
 def create_statements(text: str) -> dict[str, str]:
@@ -40,6 +41,13 @@ def create_statements(text: str) -> dict[str, str]:
         columns = re.sub(r"\s*([(),])\s*", r"\1", text[match.end() : end - 1])
         found[match.group(1).lower()] = re.sub(r"\s+", " ", columns).strip().lower()
     return found
+
+
+def statements_of_the_chart() -> str:
+    """What the chart cern-jobs-collector does to the tables before the collector starts."""
+    (deployment,) = [d for d in r.of_kind(r.render_env("prod", "orchestration"), "Deployment") if d["metadata"]["name"] == "mlclient"]
+    (schema,) = deployment["spec"]["template"]["spec"]["initContainers"]
+    return "\n".join(schema["args"])
 
 
 def without_comments(text: str, marker: str) -> str:
@@ -62,8 +70,7 @@ class TestCollectorSchema(unittest.TestCase):
         self.assertNotRegex(script, r"(?i)alter\s+table\s+\w+\s+(add|drop|alter)\b")
 
     def test_chart_creates_mon_jdls_as_the_collector_would(self):
-        template = (ORCHESTRATION / "templates" / "mlclient.yaml").read_text()
-        self.assertEqual(create_statements(template), {"mon_jdls": self.schema["mon_jdls"]})
+        self.assertEqual(create_statements(statements_of_the_chart()), {"mon_jdls": self.schema["mon_jdls"]})
 
     def test_chart_adds_the_seq_that_the_pipeline_was_tested_with(self):
         # ingest orders the JDLs of a job by it and refuses to run without it
@@ -73,11 +80,12 @@ class TestCollectorSchema(unittest.TestCase):
 
         ours = added_columns(without_comments(self.schema_text, "--"))
         self.assertEqual(ours, [("mon_jdls", "seq bigint generated always as identity")])
-        self.assertEqual(added_columns((ORCHESTRATION / "templates" / "mlclient.yaml").read_text()), ours)
+        self.assertEqual(added_columns(statements_of_the_chart()), ours)
 
     def test_definitions_were_read_from_the_pinned_collector_image(self):
         read_from = re.search(r"^-- collector-image: (\S+)$", self.schema_text, re.MULTILINE).group(1)
-        pinned = re.search(r'^  mlclient: "([^"]+)"', (ORCHESTRATION / "values.yaml").read_text(), re.MULTILINE).group(1)
+        image = r.values_of("orchestration", ["values-mlclient.yaml"])["cern-jobs-collector"]["mlclient"]["image"]
+        pinned = f"{image['repository']}@{image['digest']}"
         self.assertEqual(
             read_from,
             pinned,
