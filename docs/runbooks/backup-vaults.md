@@ -183,19 +183,16 @@ Tried on 2026-12-25, on trial buckets (GOVERNANCE, one day) and a `kind` cluster
 (PostgreSQL 19.0, Lakekeeper 0.15.3, rclone 1.76.1, the ingest image, the plugin's sidecar):
 
 - versioning switched on for a lake that already held tables;
-- the copy: a first run and a second (every lock moved forward), a changed file, half of the lake and all of it deleted
-  (refused), the share limit (lowered to 1% for the trial) and `accept`;
+- the copy: a first run and a second (every lock moved forward); a changed file; the share limit (lowered to 1% for the
+  trial), with new files copied while refused, and `accept`; half of the lake gone and all of it; a purged table; a table
+  whose files the vault does not have whole; no catalog, and no dump; files in the vault written over;
 - restores: half the files; everything to an earlier moment, with the catalog; one purged table while the catalog lived
-  on; `undrop`;
-- both kinds of vault after an attack with the full key (every lock extended, objects hidden or overwritten, the default
-  removed): the lake by `lake-restore.sh` (294 files; rows and contents equal), a database by `db-backups.sh originals`
-  and Barman (60,000 rows equal);
-- junk written over the job's status and over files in the vault: every lock extended first, the run failed, and it
-  passed after the written-over files were hidden.
+  on; `undrop`; everything out of a lake vault whose objects had all been hidden or written over, and a database out of
+  such a vault (`db-backups.sh originals` and Barman, 60,000 rows equal).
 
-Not tried: anything on the real buckets and clusters; COMPLIANCE on the two new vaults (the trials used GOVERNANCE, which
-the key can bypass when asked to); that lifecycle rules expire anything here; the shell scripts' own run and their key
-(the Jobs they print were applied in a trial namespace); `hack/lake-copy.sh`; CloudNativePG and its plugin writing into a
-vault or recovering from one (Barman's programs were run directly); what a move does to running clusters; Trino;
-`maintenance.py`, the nightly ingest and `reset-pipeline.sh` beside the versioning and the copy; the copy at the size of
-the real lake; an object over 5 GB.
+Not tried: anything on the real buckets and clusters; COMPLIANCE on the two new vaults (the trials used GOVERNANCE); that
+lifecycle rules expire anything here; the shell scripts' own run and their key (the Jobs they print were applied in a
+trial namespace); `hack/lake-copy.sh`; CloudNativePG and its plugin writing into a vault or recovering from one (Barman's
+programs were run directly); what a move does to running clusters; Trino; `maintenance.py`, the nightly ingest and
+`reset-pipeline.sh` beside the versioning and the copy; the share limit against a real maintenance; the copy at the size
+of the real lake; an object over 5 GB.
