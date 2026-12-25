@@ -1,6 +1,29 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  name: bucket-sizes
+  namespace: datalake-storage
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 9340
+          protocol: TCP
+  podSelector:
+    matchLabels:
+      app: bucket-sizes
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
   name: landing
   namespace: datalake-storage
 spec:
@@ -27,6 +50,9 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: prometheus
+        - podSelector:
+            matchLabels:
+              app: wal-guard
       ports:
         - port: 9187
           protocol: TCP
@@ -105,6 +131,9 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: prometheus
+        - podSelector:
+            matchLabels:
+              app: wal-guard
       ports:
         - port: 9187
           protocol: TCP
@@ -200,6 +229,13 @@ metadata:
   namespace: datalake-storage
 ---
 apiVersion: v1
+automountServiceAccountToken: false
+kind: ServiceAccount
+metadata:
+  name: wal-guard
+  namespace: datalake-storage
+---
+apiVersion: v1
 data:
   LAKEKEEPER__AUTHZ_BACKEND: YWxsb3dhbGw=
   LAKEKEEPER__PG_DATABASE: bGFrZWtlZXBlcg==
@@ -218,6 +254,94 @@ metadata:
     app.kubernetes.io/version: 0.15.1
     helm.sh/chart: lakekeeper-0.16.0
   name: lakekeeper-config-envs
+  namespace: datalake-storage
+---
+apiVersion: v1
+data:
+  bucket_sizes.py: |
+    """How full our S3 is, for Prometheus (templates/bucket-sizes.yaml): one number per
+    bucket and the limit of the grant they share.
+
+    Cyfronet's S3 is a Ceph gateway, which answers HEAD on a bucket with the size it counts
+    against the quota: x-rgw-bytes-used. On 2026-12-24 that was, to the byte, the sum of a
+    listing with all old versions, in three buckets. Newer Ceph gives the numbers only when
+    asked with ?read-stats=true (its release notes for Tentacle), so this always asks.
+
+    Why not an exporter that exists: ribbybibby/s3_exporter adds up ListObjectsV2, so it
+    misses the old versions, which count, and knows no quota; the ones for Ceph's gateway need
+    its admin interface, which belongs to Cyfronet.
+
+    All buckets the key can see, not a list: a new one must not be forgotten.
+    """
+
+    from __future__ import annotations
+
+    import http.server
+    import os
+    import sys
+    import threading
+    import time
+    from pathlib import Path
+
+    EVERY = 600  # seconds between two looks
+
+
+    def read(client) -> str:
+        """The metrics as text. Any bucket that cannot be read is an error: a sum without it would look like space."""
+        lines, limits = [], {}
+        for bucket in sorted(b["Name"] for b in client.list_buckets()["Buckets"]):
+            headers = client.head_bucket(Bucket=bucket)["ResponseMetadata"]["HTTPHeaders"]
+            lines.append(f's3_bucket_bytes{{bucket="{bucket}"}} {int(headers["x-rgw-bytes-used"])}')
+            lines.append(f's3_bucket_objects{{bucket="{bucket}"}} {int(headers["x-rgw-object-count"])}')
+            limits = {"s3_quota_bytes": int(headers["x-rgw-quota-user-size"]), "s3_quota_objects": int(headers["x-rgw-quota-user-objects"])}
+        if not lines:
+            raise ValueError("no bucket")
+        # -1 is Ceph's "no limit": then there is nothing to compare with, and no metric.
+        lines += [f"{name} {value}" for name, value in limits.items() if value > 0]
+        return "\n".join([*lines, f"s3_bucket_sizes_read_timestamp_seconds {int(time.time())}", ""])
+
+
+    def connect(endpoint: str, keys: Path):
+        import boto3
+        from botocore.config import Config
+
+        # Read from the files every time: the key is changed now and then (hack/s3-key.sh).
+        client = boto3.client("s3", endpoint_url=endpoint, config=Config(s3={"addressing_style": "path"}, connect_timeout=10, read_timeout=30),
+                              aws_access_key_id=(keys / "access-key-id").read_text(), aws_secret_access_key=(keys / "secret-access-key").read_text())
+        client.meta.events.register("before-call.s3.HeadBucket", lambda params, **_: params["query_string"].update({"read-stats": "true"}))
+        return client
+
+
+    class Page(http.server.BaseHTTPRequestHandler):
+        text = ""  # the last good answer; its timestamp says how old it is
+
+        def do_GET(self) -> None:
+            body = type(self).text.encode()
+            self.send_response(200 if self.path == "/metrics" else 404)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.end_headers()
+            self.wfile.write(body if self.path == "/metrics" else b"")
+
+        def log_message(self, *_) -> None:
+            pass
+
+
+    def main() -> None:
+        server = http.server.ThreadingHTTPServer(("", 9340), Page)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        while True:
+            try:
+                Page.text = read(connect(os.environ["ENDPOINT"], Path("/keys")))
+            except Exception as exc:  # noqa: BLE001 -- S3BucketSizesUnknown says it when it lasts
+                print(f"FAIL: {type(exc).__name__}", file=sys.stderr, flush=True)  # no text: it could show the key
+            time.sleep(EVERY)
+
+
+    if __name__ == "__main__":
+        main()
+kind: ConfigMap
+metadata:
+  name: bucket-sizes
   namespace: datalake-storage
 ---
 apiVersion: v1
@@ -255,6 +379,212 @@ metadata:
   name: landing-metrics
   namespace: datalake-storage
 ---
+apiVersion: v1
+data:
+  wal_guard.py: |
+    """Stops the archiving of a database before its volume is full (templates/wal-guard.yaml
+    runs this every five minutes; docs/runbooks/volume-full.md is for people).
+
+    PostgreSQL keeps every WAL file it could not archive and stops when the volume is full.
+    pgBackRest has a setting against that, archive-push-queue-max: past the limit it reports
+    the files as archived and drops them, because it is "better to lose the backup than have
+    PostgreSQL go down". The Barman Cloud plugin has none, so this does the same from outside:
+    when free space falls below a mark AND files are really waiting, it does what
+    `hack/db-backups.sh stop` does. From then on nothing written can be restored, until a
+    person starts again in a new directory. It never starts anything again by itself.
+
+    Both conditions, because each alone would be wrong: rows that fill the volume are no
+    reason to give up the backups, and files that wait do no harm while there is room.
+
+    One case it cannot do: a NEW Cluster (created or restored) that has never archived a file
+    asks S3 whether the directory is empty before anything else, and goes on failing there. To
+    skip that takes an annotation on the Cluster, and this may not change Clusters. It says so
+    at once then; `hack/db-backups.sh stop` by hand does it (tried on 2026-12-24).
+
+    It asks the operator's own metrics, not PostgreSQL and not Prometheus, and may change
+    three kinds of objects, by name. Whatever it cannot read is an error, never a zero.
+    """
+
+    from __future__ import annotations
+
+    import datetime
+    import json
+    import os
+    import re
+    import ssl
+    import sys
+    import urllib.request
+
+    ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
+    NAMESPACE = "datalake-storage"
+    # What a file system of these sizes leaves of its volume: measured 0.979 of 100Gi, 0.974 of 10Gi.
+    USABLE = 0.97
+    NOTHING = ["--version"]  # Barman then prints its version and reports success
+    DRAINED_AFTER = 3600  # seconds: 45 GB are 2,700 files, 0.4 s each
+
+
+    class Failure(Exception):
+        pass
+
+
+    def state_of(metrics: str) -> dict:
+        """What counts, from the metrics of the primary."""
+
+        def values(name: str, labels: str = "") -> list[float]:
+            found = re.findall(rf"^{name}{labels} (\S+)$", metrics, re.MULTILINE)
+            if not found or any(v == "NaN" for v in found):
+                raise Failure(f"the metric {name} is missing")
+            return [float(v) for v in found]
+
+        if values("cnpg_pg_replication_in_recovery") != [0]:
+            raise Failure("this is not the primary")
+        return {
+            "waiting": int(values("cnpg_collector_pg_wal_archive_status", r'\{value="ready"\}')[0]),
+            "used": sum(values("cnpg_pg_database_size_bytes", r"\{[^}]*\}")) + values("cnpg_collector_pg_wal", r'\{value="size"\}')[0],
+            "archived": values("cnpg_pg_stat_archiver_last_archived_time")[0],
+        }
+
+
+    def must_stop(state: dict, database: dict) -> bool:
+        return free(state, database) < database["stopBelowGB"] * 1e9 and state["waiting"] > database["waitingWal"]
+
+
+    def free(state: dict, database: dict) -> float:
+        return database["volumeGi"] * 2**30 * USABLE - state["used"]
+
+
+    def moment(seconds: float) -> str:
+        return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+
+
+    def alert(database: dict, directory: str, now: float, good_until: str, free_gb: float) -> dict:
+        """What makes the PrometheusRule of this database fire until `hack/db-backups.sh verify` clears it."""
+        name, cluster = f"wal-archiving-stopped-{database['cluster']}", database["cluster"]
+        return {
+            "metadata": {"annotations": {"directory": directory, "good-until": good_until, "stopped-at": moment(now),
+                                         "why": "S3 did not take the WAL and the volume was filling (wal-guard)"}},
+            "spec": {"groups": [{"name": name, "rules": [{
+                "alert": "WALArchivingStopped",
+                "expr": "vector(1)",
+                "labels": {"severity": "critical", "cluster": cluster, "namespace": NAMESPACE, "stopped": "by-itself"},
+                "annotations": {
+                    "summary": f"Archiving of {cluster} was stopped at {moment(now)}; there is no backup since",
+                    "description": (
+                        f"S3 did not take its WAL and only {free_gb:.1f} GB were free, so the WAL is thrown away and the "
+                        f"database goes on. Nothing written since {good_until} can be restored. When S3 takes files again: "
+                        f"hack/db-backups.sh start {database['database']}. This alert ends when a new base backup is proven."),
+                    "runbook_url": "docs/runbooks/volume-full.md",
+                }}]}]},
+        }
+
+
+    class Api:
+        """The three kinds of objects, over the Kubernetes API."""
+
+        PATHS = {
+            "objectstores": "barmancloud.cnpg.io/v1",
+            "scheduledbackups": "postgresql.cnpg.io/v1",
+            "prometheusrules": "monitoring.coreos.com/v1",
+        }
+
+        def __init__(self) -> None:
+            self.server = f"https://{os.environ['KUBERNETES_SERVICE_HOST']}:{os.environ['KUBERNETES_SERVICE_PORT']}"
+            self.tls = ssl.create_default_context(cafile=f"{ACCOUNT}/ca.crt")
+
+        def call(self, method: str, kind: str, name: str, body: dict | None = None) -> dict:
+            with open(f"{ACCOUNT}/token") as token:
+                headers = {"Authorization": f"Bearer {token.read()}", "Content-Type": "application/merge-patch+json"}
+            url = f"{self.server}/apis/{self.PATHS[kind]}/namespaces/{NAMESPACE}/{kind}/{name}?fieldManager=wal-guard"
+            request = urllib.request.Request(url, json.dumps(body).encode() if body else None, headers, method=method)
+            with urllib.request.urlopen(request, timeout=20, context=self.tls) as answer:
+                return json.load(answer)
+
+        def get(self, kind: str, name: str) -> dict:
+            return self.call("GET", kind, name)
+
+        def patch(self, kind: str, name: str, body: dict) -> dict:
+            return self.call("PATCH", kind, name, body)
+
+
+    def is_stopped(store: dict) -> bool:
+        return store["spec"]["configuration"].get("wal", {}).get("archiveAdditionalCommandArgs") == NOTHING
+
+
+    def stop(api, database: dict, state: dict, now: float) -> list[str]:
+        """The same three steps as `hack/db-backups.sh stop`. The alert comes first, because
+        afterwards the database looks healthy; but nothing may keep the last step, which is
+        the stop itself, from being tried. Returns what went wrong."""
+        name, directory = f"wal-archiving-stopped-{database['cluster']}", database["directory"]
+        good_until = moment(state["archived"]) if state["archived"] > 0 else "the beginning"
+        steps = (
+            ("prometheusrules", name, alert(database, directory, now, good_until, free(state, database) / 1e9)),
+            ("scheduledbackups", directory, {"spec": {"suspend": True}}),
+            ("objectstores", database["store"], {"spec": {"configuration": {"wal": {"archiveAdditionalCommandArgs": NOTHING}}}}),
+        )
+        problems = []
+        for kind, object_name, body in steps:
+            try:
+                api.patch(kind, object_name, body)
+            except Exception as exc:  # noqa: BLE001 -- the next step has to be tried
+                problems.append(f"{kind}/{object_name}: {type(exc).__name__}: {exc}")
+        return problems
+
+
+    def after_the_stop(api, database: dict, state: dict, now: float) -> list[str]:
+        """It is stopped, by this or by a person. Is it complete, and does it help?"""
+        name = f"wal-archiving-stopped-{database['cluster']}"
+        rule = api.get("prometheusrules", name)
+        if not rule["spec"].get("groups") or not api.get("scheduledbackups", database["directory"])["spec"].get("suspend"):
+            return [f"the stop was not complete, done again: {p}" for p in stop(api, database, state, now) or ["now it is"]]
+        at = (rule["metadata"].get("annotations") or {}).get("stopped-at")
+        if state["waiting"] > database["waitingWal"] and state["archived"] <= 0:
+            return [f"stopped, but this database has never archived a file and {state['waiting']} are still waiting. By hand, now: "
+                    f'hack/db-backups.sh stop {database["database"]} "why"']
+        if state["waiting"] > database["waitingWal"] and (not at or now - datetime.datetime.fromisoformat(at).timestamp() > DRAINED_AFTER):
+            return [f"stopped, but {state['waiting']} files are still waiting: docs/runbooks/volume-full.md"]
+        return []
+
+
+    def look_after(api, database: dict, metrics: str, now: float) -> tuple[str, list[str]]:
+        state = state_of(metrics)
+        line = f"{database['cluster']}: {state['waiting']} files waiting, {free(state, database) / 1e9:.1f} GB free, stops below {database['stopBelowGB']}"
+        if must_stop(state, database):
+            # Before the question whether it is stopped already: the answer may not come.
+            try:
+                stopped = is_stopped(api.get("objectstores", database["store"]))
+            except Exception:  # noqa: BLE001
+                stopped = False
+            if not stopped:
+                return f"{line}: STOPPING", stop(api, database, state, now)
+        if is_stopped(api.get("objectstores", database["store"])):
+            return f"{line}: stopped, nothing is backed up", after_the_stop(api, database, state, now)
+        return line, []
+
+
+    def main() -> int:
+        api, failed = Api(), False
+        for database in json.loads(os.environ["DATABASES"]):
+            # One after the other and each for itself: a broken catalog must not keep landing from being looked after.
+            try:
+                with urllib.request.urlopen(database["metrics"], timeout=20) as answer:
+                    metrics = answer.read().decode()
+                line, problems = look_after(api, database, metrics, datetime.datetime.now(datetime.timezone.utc).timestamp())
+                print(line, flush=True)
+            except Exception as exc:  # noqa: BLE001
+                problems = [f"{type(exc).__name__}: {exc}"]
+            for problem in problems:
+                failed = True
+                print(f"FAIL {database['cluster']}: {problem}", file=sys.stderr, flush=True)
+        return 1 if failed else 0
+
+
+    if __name__ == "__main__":
+        sys.exit(main())
+kind: ConfigMap
+metadata:
+  name: wal-guard
+  namespace: datalake-storage
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -279,6 +609,43 @@ rules:
       - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: wal-guard
+  namespace: datalake-storage
+rules:
+  - apiGroups:
+      - barmancloud.cnpg.io
+    resourceNames:
+      - backup-catalog-b-19
+      - backup-landing-19
+    resources:
+      - objectstores
+    verbs:
+      - get
+      - patch
+  - apiGroups:
+      - postgresql.cnpg.io
+    resourceNames:
+      - catalog-b-19
+      - landing-19
+    resources:
+      - scheduledbackups
+    verbs:
+      - get
+      - patch
+  - apiGroups:
+      - monitoring.coreos.com
+    resourceNames:
+      - wal-archiving-stopped-catalog-b
+      - wal-archiving-stopped-landing
+    resources:
+      - prometheusrules
+    verbs:
+      - get
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   labels:
@@ -298,6 +665,20 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: lakekeeper
+    namespace: datalake-storage
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: wal-guard
+  namespace: datalake-storage
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: wal-guard
+subjects:
+  - kind: ServiceAccount
+    name: wal-guard
     namespace: datalake-storage
 ---
 apiVersion: v1
@@ -325,6 +706,52 @@ spec:
     app.kubernetes.io/name: lakekeeper
   sessionAffinity: None
   type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app: bucket-sizes
+  name: bucket-sizes
+  namespace: datalake-storage
+spec:
+  ports:
+    - name: metrics
+      port: 9340
+      protocol: TCP
+      targetPort: metrics
+  selector:
+    app: bucket-sizes
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog-b-primary-metrics
+  namespace: datalake-storage
+spec:
+  ports:
+    - name: metrics
+      port: 9187
+      protocol: TCP
+      targetPort: 9187
+  selector:
+    cnpg.io/cluster: catalog-b
+    cnpg.io/instanceRole: primary
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: landing-primary-metrics
+  namespace: datalake-storage
+spec:
+  ports:
+    - name: metrics
+      port: 9187
+      protocol: TCP
+      targetPort: 9187
+  selector:
+    cnpg.io/cluster: landing
+    cnpg.io/instanceRole: primary
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -472,6 +899,166 @@ spec:
           key: dedicated
           operator: Equal
           value: database
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: bucket-sizes
+  name: bucket-sizes
+  namespace: datalake-storage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bucket-sizes
+  template:
+    metadata:
+      annotations:
+        checksum/script: b81e65daf098ed7e74425bccd5bee1b325faf8fa2ecdd9183225c88209ef577d
+      labels:
+        app: bucket-sizes
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - command:
+            - /venv/bin/python3
+            - -B
+            - /script/bucket_sizes.py
+          env:
+            - name: ENDPOINT
+              value: https://s3p.cloud.cyfronet.pl
+            - name: AWS_DEFAULT_REGION
+              value: us-east-1
+          image: ghcr.io/cloudnative-pg/plugin-barman-cloud-sidecar@sha256:c669259e20ed1e11fad821f735c396c19d929985aa05b9544b13ecc8b5a386d0
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 60
+            timeoutSeconds: 10
+          name: exporter
+          ports:
+            - containerPort: 9340
+              name: metrics
+              protocol: TCP
+          resources:
+            limits:
+              memory: 256Mi
+            requests:
+              cpu: 10m
+              memory: 96Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /script
+              name: script
+              readOnly: true
+            - mountPath: /keys
+              name: keys
+              readOnly: true
+      enableServiceLinks: false
+      nodeSelector:
+        pool: db
+      securityContext:
+        fsGroup: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      tolerations:
+        - effect: NoSchedule
+          key: dedicated
+          operator: Equal
+          value: database
+      volumes:
+        - configMap:
+            name: bucket-sizes
+          name: script
+        - name: keys
+          secret:
+            defaultMode: 288
+            items:
+              - key: access-key-id
+                path: access-key-id
+              - key: secret-access-key
+                path: secret-access-key
+            secretName: db-backup-s3
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: wal-guard
+  namespace: datalake-storage
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 240
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app: wal-guard
+        spec:
+          automountServiceAccountToken: true
+          containers:
+            - command:
+                - /venv/bin/python3
+                - -B
+                - /script/wal_guard.py
+              env:
+                - name: DATABASES
+                  value: '[{"cluster":"catalog-b","database":"catalog","directory":"catalog-b-19","metrics":"http://catalog-b-primary-metrics.datalake-storage.svc:9187/metrics","stopBelowGB":2,"store":"backup-catalog-b-19","volumeGi":10,"waitingWal":16},{"cluster":"landing","database":"landing","directory":"landing-19","metrics":"http://landing-primary-metrics.datalake-storage.svc:9187/metrics","stopBelowGB":15,"store":"backup-landing-19","volumeGi":100,"waitingWal":64}]'
+              image: ghcr.io/cloudnative-pg/plugin-barman-cloud-sidecar@sha256:c669259e20ed1e11fad821f735c396c19d929985aa05b9544b13ecc8b5a386d0
+              name: guard
+              resources:
+                limits:
+                  memory: 128Mi
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+                readOnlyRootFilesystem: true
+              volumeMounts:
+                - mountPath: /script
+                  name: script
+                  readOnly: true
+          enableServiceLinks: false
+          nodeSelector:
+            pool: db
+          restartPolicy: Never
+          securityContext:
+            fsGroup: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            runAsUser: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          serviceAccountName: wal-guard
+          tolerations:
+            - effect: NoSchedule
+              key: dedicated
+              operator: Equal
+              value: database
+          volumes:
+            - configMap:
+                name: wal-guard
+              name: script
+      ttlSecondsAfterFinished: 10800
+  schedule: '*/5 * * * *'
+  startingDeadlineSeconds: 200
+  successfulJobsHistoryLimit: 1
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -866,6 +1453,54 @@ kind: PrometheusRule
 metadata:
   labels:
     release: monitoring
+  name: bucket-sizes
+  namespace: datalake-storage
+spec:
+  groups:
+    - name: bucket-sizes
+      rules:
+        - alert: S3NearlyFull
+          annotations:
+            description: 'At 100% S3 refuses writes, the lake''s, the backups'' and the control plane''s, and the databases give their backups up (WALArchivingStopped). Which bucket: `sort_desc(s3_bucket_bytes)`. What can go: docs/capacity/README.md, "S3".'
+            runbook_url: docs/capacity/README.md
+            summary: S3 is {{ $value | humanizePercentage }} full, all buckets of the grant together
+          expr: max(label_replace(sum(s3_bucket_bytes) / max(s3_quota_bytes), "of", "bytes", "", "") or label_replace(sum(s3_bucket_objects) / max(s3_quota_objects), "of", "files", "", "")) > 0.95
+          for: 1h
+          labels:
+            severity: critical
+        - alert: S3NearlyFull
+          annotations:
+            description: 'At 100% S3 refuses writes, the lake''s, the backups'' and the control plane''s, and the databases give their backups up (WALArchivingStopped). Which bucket: `sort_desc(s3_bucket_bytes)`. What can go: docs/capacity/README.md, "S3".'
+            runbook_url: docs/capacity/README.md
+            summary: S3 is {{ $value | humanizePercentage }} full, all buckets of the grant together
+          expr: max(label_replace(sum(s3_bucket_bytes) / max(s3_quota_bytes), "of", "bytes", "", "") or label_replace(sum(s3_bucket_objects) / max(s3_quota_objects), "of", "files", "", "")) > 0.8
+          for: 1h
+          labels:
+            severity: warning
+        - alert: S3FullInThirtyDays
+          annotations:
+            description: 'Which bucket grows: `deriv(s3_bucket_bytes[3d]) * 86400` in bytes a day. What can be done: docs/capacity/README.md, "S3".'
+            runbook_url: docs/capacity/README.md
+            summary: S3 will be full within thirty days if it goes on growing as in the last three
+          expr: predict_linear(sum(s3_bucket_bytes)[3d:1h], 30 * 86400) > scalar(max(s3_quota_bytes)) and sum(s3_bucket_bytes) > 0.2 * scalar(max(s3_quota_bytes))
+          for: 6h
+          labels:
+            severity: warning
+        - alert: S3BucketSizesUnknown
+          annotations:
+            description: The exporter `bucket-sizes` in datalake-storage has not read the buckets for two hours, or is gone. If S3 refuses its key, it refuses the backups' too.
+            runbook_url: docs/capacity/README.md
+            summary: Nobody knows how full S3 is
+          expr: absent(time() - s3_bucket_sizes_read_timestamp_seconds < 7200)
+          for: 30m
+          labels:
+            severity: warning
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  labels:
+    release: monitoring
   name: datalake-alerts
   namespace: datalake-storage
 spec:
@@ -931,8 +1566,8 @@ spec:
             severity: critical
         - alert: WALArchivingFailing
           annotations:
-            description: For 15 minutes either every attempt to archive a WAL file has failed or more than 64 files have been waiting. PostgreSQL keeps every file it could not archive; when the volume is full the database stops. The emergency stop is in section 8.4 of the runbook.
-            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            description: For 15 minutes either every attempt to archive a WAL file has failed or more than 64 files have been waiting. PostgreSQL keeps every file it could not archive. If it can be repaired in time nothing is lost. Below 15 GB of free space wal-guard gives the backups up so that the database goes on; if that fails too, the database stops on a full volume.
+            runbook_url: docs/runbooks/volume-full.md
             summary: Database landing cannot write its WAL to S3 and is filling its own disk
           expr: max by (namespace, job) (cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage", job="datalake-storage/landing"} - cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage", job="datalake-storage/landing"}) > 0 or max by (namespace, job) (cnpg_collector_pg_wal_archive_status{namespace="datalake-storage", job="datalake-storage/landing", value="ready"} and on (namespace, pod) cnpg_pg_replication_in_recovery{namespace="datalake-storage", job="datalake-storage/landing"} == 0) > 64
           for: 15m
@@ -980,8 +1615,8 @@ spec:
             severity: warning
         - alert: WALArchivingFailing
           annotations:
-            description: For 15 minutes either every attempt to archive a WAL file has failed or more than 16 files have been waiting. PostgreSQL keeps every file it could not archive; when the volume is full the database stops. The emergency stop is in section 8.4 of the runbook.
-            runbook_url: docs/runbooks/bootstrap-cyfronet.md
+            description: For 15 minutes either every attempt to archive a WAL file has failed or more than 16 files have been waiting. PostgreSQL keeps every file it could not archive. If it can be repaired in time nothing is lost. Below 2 GB of free space wal-guard gives the backups up so that the database goes on; if that fails too, the database stops on a full volume.
+            runbook_url: docs/runbooks/volume-full.md
             summary: Database catalog-b cannot write its WAL to S3 and is filling its own disk
           expr: max by (namespace, job) (cnpg_pg_stat_archiver_last_failed_time{namespace="datalake-storage", job="datalake-storage/catalog-b"} - cnpg_pg_stat_archiver_last_archived_time{namespace="datalake-storage", job="datalake-storage/catalog-b"}) > 0 or max by (namespace, job) (cnpg_collector_pg_wal_archive_status{namespace="datalake-storage", job="datalake-storage/catalog-b", value="ready"} and on (namespace, pod) cnpg_pg_replication_in_recovery{namespace="datalake-storage", job="datalake-storage/catalog-b"} == 0) > 16
           for: 15m
@@ -1028,6 +1663,45 @@ spec:
             cluster: catalog-b
             severity: warning
 ---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  labels:
+    release: monitoring
+  name: wal-archiving-stopped-catalog-b
+  namespace: datalake-storage
+spec: {}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  labels:
+    release: monitoring
+  name: wal-archiving-stopped-landing
+  namespace: datalake-storage
+spec: {}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  labels:
+    release: monitoring
+  name: wal-guard
+  namespace: datalake-storage
+spec:
+  groups:
+    - name: wal-guard
+      rules:
+        - alert: WALGuardNotWorking
+          annotations:
+            description: 'The CronJob wal-guard has not succeeded for 20 minutes. Why: `kubectl -n datalake-storage logs job/<the newest wal-guard job>`. If WALArchivingFailing or WALArchivingStopped fires as well, look at the disks now: docs/runbooks/volume-full.md.'
+            runbook_url: docs/runbooks/volume-full.md
+            summary: Nothing would stop the archiving before a database's volume is full
+          expr: absent(time() - kube_cronjob_status_last_successful_time{namespace="datalake-storage", cronjob="wal-guard"} < 1200)
+          for: 10m
+          labels:
+            severity: warning
+---
 apiVersion: postgresql.cnpg.io/v1
 kind: ScheduledBackup
 metadata:
@@ -1061,6 +1735,21 @@ spec:
   pluginConfiguration:
     name: barman-cloud.cloudnative-pg.io
   schedule: 0 15 0 * * *
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  labels:
+    release: monitoring
+  name: bucket-sizes
+  namespace: datalake-storage
+spec:
+  endpoints:
+    - interval: 5m
+      port: metrics
+  selector:
+    matchLabels:
+      app: bucket-sizes
 ---
 apiVersion: v1
 kind: Pod
