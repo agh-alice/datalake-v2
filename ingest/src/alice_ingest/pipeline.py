@@ -694,6 +694,16 @@ def build_trace_source(pg_url: str, env: Mapping[str, str] | None = None, throug
     return source
 
 
+# The JDLs are read through a server-side cursor, and PostgreSQL plans one for a
+# quick start: for its first tenth (`cursor_tuple_fraction`, 0.1 by default). We
+# always read all of it. With 14 days of JDLs the first slice, which has no lower
+# bound, was then read by walking through the whole table in the order of job_id:
+# some 50 minutes (calculated from 7.8 MB/s) instead of 77 s (trial of 2026-12-25,
+# 15 million JDLs). Set here and not in the database, where the ingest shares its
+# role with the collector. The other two tables do not go through a cursor.
+_PLAN_FOR_ALL_ROWS = {"connect_args": {"options": "-c cursor_tuple_fraction=1"}}
+
+
 def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None, through: _Pass | None = None):
     """mon_jdls -> mon_jdls_parsed: MUST use the sqlalchemy backend.
 
@@ -723,6 +733,7 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None, t
         table="mon_jdls",
         backend="sqlalchemy",
         chunk_size=5_000,
+        engine_kwargs=_PLAN_FOR_ALL_ROWS,
         table_adapter_callback=_hide_seq,
         query_adapter_callback=_next_slice(env, through, _last_copy_per_job),
     )
