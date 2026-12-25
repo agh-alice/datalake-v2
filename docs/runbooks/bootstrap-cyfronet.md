@@ -790,25 +790,25 @@ everything `landing` still holds, **not what is older than its 14 days**.
 
 Whether anything is missing: Q1 to Q3 below, each with
 `kubectl -n datalake-compute exec -i deploy/trino-coordinator -- trino <<'SQL' ... SQL`
-(5 to 20 seconds each; they read `landing`). After the run every `missing` has to be 0.
-They measure against the last load the lake has, so right after a recovery they show
-nothing of the hole. To see its size before the run, put the time of the recovery in place
-of `night.began` (Q1) and `night.before` (Q2, Q3), as `TIMESTAMP '2027-01-03 12:00:00'`
-(for Q2 `to_unixtime(TIMESTAMP '...') * 1000`).
+(5 to 20 seconds each; they read `landing`). Ask them **before the run and after it**: they
+go by the clock and not by the lake's last commit, so they see the hole right after the
+recovery. After the run every `missing` has to be 0.
 
 ```sql
--- Q1 jobs quiet since before the last load: missing, or with another status
-WITH night AS (SELECT CAST(max(committed_at) AT TIME ZONE 'UTC' AS timestamp(6)) - INTERVAL '15' MINUTE AS began FROM lake.alice."job_info$snapshots" WHERE operation <> 'replace')
+-- Q1 to Q3 go by the clock: "due" is the scheduled load that has to be over by now (02:00 UTC, deadline 6 h: from 08:00 on
+-- today's, before that yesterday's), less 15 minutes. NOT by the lake's last commit: after a restore that is the old one.
+-- Q1 jobs that load had to bring: missing, with another status, or older than in landing
+WITH due AS (SELECT date_trunc('day', CAST(current_timestamp AT TIME ZONE 'UTC' AS timestamp(6)) - INTERVAL '8' HOUR) + INTERVAL '105' MINUTE AS began)
 SELECT count(*) AS quiet, count_if(l.job_id IS NULL) AS missing, count_if(l.job_id IS NOT NULL AND l.status IS DISTINCT FROM p.status) AS other_status, count_if(l.last_update < p.last_update) AS lake_older
-FROM landing.public.job_info p CROSS JOIN night LEFT JOIN lake.alice.job_info l ON l.job_id = p.job_id WHERE p.last_update < night.began;
+FROM landing.public.job_info p CROSS JOIN due LEFT JOIN lake.alice.job_info l ON l.job_id = p.job_id WHERE p.last_update < due.began;
 
--- Q2 traces of jobs that ended a day before the last load
-WITH night AS (SELECT to_unixtime(max(committed_at) - INTERVAL '1' DAY) * 1000 AS before FROM lake.alice."trace$snapshots" WHERE operation <> 'replace')
-SELECT count(*) AS a_day_old, count_if(l.job_id IS NULL) AS missing FROM landing.public.trace p CROSS JOIN night LEFT JOIN lake.alice.trace l ON l.job_id = p.job_id WHERE p.laststatuschangetimestamp < night.before;
+-- Q2 traces of jobs that ended a day before that load
+WITH due AS (SELECT date_trunc('day', CAST(current_timestamp AT TIME ZONE 'UTC' AS timestamp(6)) - INTERVAL '8' HOUR) + INTERVAL '105' MINUTE AS began)
+SELECT count(*) AS a_day_old, count_if(l.job_id IS NULL) AS missing FROM landing.public.trace p CROSS JOIN due LEFT JOIN lake.alice.trace l ON l.job_id = p.job_id WHERE p.laststatuschangetimestamp < to_unixtime(with_timezone(due.began, 'UTC') - INTERVAL '1' DAY) * 1000;
 
--- Q3 descriptions of jobs quiet since a day before the last load
-WITH night AS (SELECT CAST(max(committed_at) AT TIME ZONE 'UTC' AS timestamp(6)) - INTERVAL '1' DAY AS before FROM lake.alice."mon_jdls_parsed$snapshots" WHERE operation <> 'replace')
-SELECT count(*) AS a_day_old, count_if(l.job_id IS NULL) AS missing FROM landing.public.mon_jdls p JOIN landing.public.job_info j ON j.job_id = p.job_id CROSS JOIN night LEFT JOIN lake.alice.mon_jdls_parsed l ON l.job_id = p.job_id WHERE j.last_update < night.before;
+-- Q3 descriptions of jobs quiet since a day before that load
+WITH due AS (SELECT date_trunc('day', CAST(current_timestamp AT TIME ZONE 'UTC' AS timestamp(6)) - INTERVAL '8' HOUR) + INTERVAL '105' MINUTE AS began)
+SELECT count(*) AS a_day_old, count_if(l.job_id IS NULL) AS missing FROM landing.public.mon_jdls p JOIN landing.public.job_info j ON j.job_id = p.job_id CROSS JOIN due LEFT JOIN lake.alice.mon_jdls_parsed l ON l.job_id = p.job_id WHERE j.last_update < due.began - INTERVAL '1' DAY;
 ```
 
 ### 8.7 Not on S3 day: the ingest
