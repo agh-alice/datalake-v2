@@ -1,0 +1,33 @@
+# The alerts of the database vaults, with both databases moved (templates/bucket-sizes.yaml). The numbers come from the
+# exporter bucket-sizes, every 5 minutes.
+rule_files: [rules.yaml]
+evaluation_interval: 5m
+tests:
+  - name: everything as it should be
+    interval: 5m
+    input_series:
+      - {series: 's3_bucket_default_lock_days{bucket="alice-platform-vault",mode="COMPLIANCE"}', values: '30x100'}
+      - {series: 's3_bucket_default_lock_days{bucket="alice-datalake-v2-vault-landing",mode="COMPLIANCE"}', values: '7x100'}
+      - {series: 's3_newest_object_lock_days{bucket="alice-platform-vault",mode="COMPLIANCE",prefix="catalog-x/base/"}', values: '29.5x100'}
+      - {series: 's3_newest_object_lock_days{bucket="alice-datalake-v2-vault-landing",mode="COMPLIANCE",prefix="landing-x/base/"}', values: '6.5x100'}
+    alert_rule_test:
+      - {eval_time: 4h, alertname: VaultWithoutDefaultLock, exp_alerts: []}
+      - {eval_time: 4h, alertname: VaultBackupNotLocked, exp_alerts: []}
+  - name: one default retention in the other mode and one shorter; one newest backup without a lock and one too old
+    interval: 5m
+    input_series:
+      - {series: 's3_bucket_default_lock_days{bucket="alice-platform-vault",mode="GOVERNANCE"}', values: '30x100'}
+      - {series: 's3_bucket_default_lock_days{bucket="alice-datalake-v2-vault-landing",mode="COMPLIANCE"}', values: '6x100'}
+      - {series: 's3_newest_object_lock_days{bucket="alice-platform-vault",mode="none",prefix="catalog-x/base/"}', values: '0x100'}
+      - {series: 's3_newest_object_lock_days{bucket="alice-datalake-v2-vault-landing",mode="COMPLIANCE",prefix="landing-x/base/"}', values: '4x100'}
+    alert_rule_test:
+      - eval_time: 4h
+        alertname: VaultWithoutDefaultLock
+        exp_alerts:
+          - exp_labels: {severity: critical, bucket: alice-platform-vault}
+          - exp_labels: {severity: critical, bucket: alice-datalake-v2-vault-landing}
+      - eval_time: 4h
+        alertname: VaultBackupNotLocked
+        exp_alerts:
+          - exp_labels: {severity: critical, bucket: alice-platform-vault}
+          - exp_labels: {severity: critical, bucket: alice-datalake-v2-vault-landing}

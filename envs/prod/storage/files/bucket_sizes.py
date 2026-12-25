@@ -11,12 +11,19 @@ misses the old versions, which count, and knows no quota; the ones for Ceph's ga
 its admin interface, which belongs to Cyfronet.
 
 All buckets the key can see, not a list: a new one must not be forgotten.
+
+It also watches the locks of the backup vaults (docs/runbooks/backup-vaults.md): each bucket's default retention, and
+the lock on the newest base backup under the folders in NEWEST_LOCKED. A thing that cannot be read has no number, and the
+alerts look for numbers that are missing.
 """
 
 from __future__ import annotations
 
+import datetime
 import http.server
+import json
 import os
+import re
 import sys
 import threading
 import time
@@ -25,16 +32,52 @@ from pathlib import Path
 EVERY = 600  # seconds between two looks
 
 
-def read(client) -> str:
+def default_lock(client, bucket: str) -> list[str]:
+    try:
+        rule = client.get_object_lock_configuration(Bucket=bucket)["ObjectLockConfiguration"]["Rule"]["DefaultRetention"]
+        days = rule.get("Days") or 365 * rule["Years"]
+        return [f's3_bucket_default_lock_days{{bucket="{bucket}",mode="{rule["Mode"]}"}} {int(days)}']
+    except Exception:  # noqa: BLE001 -- no object lock, or no default: no number
+        return []
+
+
+def newest_lock(client, bucket: str, prefix: str) -> list[str]:
+    """The lock of the newest base backup under `prefix` (`<directory>/base/`), read back from its files: the folder that
+    holds the newest `data*.tar*`, the shortest of them, and their mode ("none" when one has no lock or they differ).
+    `backup.info` alone does not count: it is there while a backup runs and after one that failed. Nothing is said when
+    no folder has a data file."""
+    try:
+        objects = [o for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+                   for o in page.get("Contents", [])]
+        data = [o for o in objects if re.fullmatch(r"data(_\d+)?\.tar(\.\w+)?", o["Key"].rsplit("/", 1)[-1])]
+        if not data:
+            return []
+        folder = max(data, key=lambda o: o["LastModified"])["Key"].rsplit("/", 1)[0] + "/"
+        heads = [client.head_object(Bucket=bucket, Key=o["Key"]) for o in objects if o["Key"].startswith(folder)]
+        modes = {h.get("ObjectLockMode") for h in heads}
+        mode = (modes.pop() if len(modes) == 1 else None) or "none"
+        now = datetime.datetime.now(datetime.timezone.utc)
+        days = min((h["ObjectLockRetainUntilDate"] - now).total_seconds() / 86400 if h.get("ObjectLockRetainUntilDate") else 0.0
+                   for h in heads)
+        return [f's3_newest_object_lock_days{{bucket="{bucket}",mode="{mode}",prefix="{prefix}"}} {max(0.0, days):.2f}']
+    except Exception as exc:  # noqa: BLE001
+        print(f"FAIL: newest under {bucket}/{prefix}: {type(exc).__name__}", file=sys.stderr, flush=True)
+        return []
+
+
+def read(client, newest: tuple[str, ...] = ()) -> str:
     """The metrics as text. Any bucket that cannot be read is an error: a sum without it would look like space."""
     lines, limits = [], {}
     for bucket in sorted(b["Name"] for b in client.list_buckets()["Buckets"]):
         headers = client.head_bucket(Bucket=bucket)["ResponseMetadata"]["HTTPHeaders"]
         lines.append(f's3_bucket_bytes{{bucket="{bucket}"}} {int(headers["x-rgw-bytes-used"])}')
         lines.append(f's3_bucket_objects{{bucket="{bucket}"}} {int(headers["x-rgw-object-count"])}')
+        lines += default_lock(client, bucket)
         limits = {"s3_quota_bytes": int(headers["x-rgw-quota-user-size"]), "s3_quota_objects": int(headers["x-rgw-quota-user-objects"])}
     if not lines:
         raise ValueError("no bucket")
+    for folder in newest:
+        lines += newest_lock(client, *folder.split("/", 1))
     # -1 is Ceph's "no limit": then there is nothing to compare with, and no metric.
     lines += [f"{name} {value}" for name, value in limits.items() if value > 0]
     return "\n".join([*lines, f"s3_bucket_sizes_read_timestamp_seconds {int(time.time())}", ""])
@@ -70,7 +113,8 @@ def main() -> None:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     while True:
         try:
-            Page.text = read(connect(os.environ["ENDPOINT"], Path("/keys")))
+            Page.text = read(connect(os.environ["ENDPOINT"], Path("/keys")),
+                             tuple(f for f in os.environ.get("NEWEST_LOCKED", "").split(",") if f))
         except Exception as exc:  # noqa: BLE001 -- S3BucketSizesUnknown says it when it lasts
             print(f"FAIL: {type(exc).__name__}", file=sys.stderr, flush=True)  # no text: it could show the key
         time.sleep(EVERY)

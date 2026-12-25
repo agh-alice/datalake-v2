@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import sys
 import unittest
 
@@ -41,6 +42,55 @@ class Read(unittest.TestCase):
             bucket_sizes.read(S3({"lake": 5}, leave_out="x-rgw-bytes-used"))
         with self.assertRaises(ValueError):
             bucket_sizes.read(S3({}))
+
+
+class Vaults(unittest.TestCase):
+    """The locks: each bucket's default, and the newest base backup under a folder."""
+
+    class S3(S3):
+        def __init__(self):
+            super().__init__({"a-vault": 5, "plain": 5})
+            now = datetime.datetime.now(datetime.timezone.utc)
+            day = datetime.timedelta(days=1)
+            # key: written, locked until, mode
+            self.objects = {"db/base/20261223T0000/data.tar.gz": (now - 2 * day, now + 5 * day, "COMPLIANCE"),
+                            "db/base/20261224T0000/data.tar.gz": (now - day, now + 6 * day, "COMPLIANCE"),
+                            "db/base/20261224T0000/backup.info": (now - day, now + 6 * day, "COMPLIANCE"),
+                            "db/base/20261225T0000/backup.info": (now, now + 7 * day, "COMPLIANCE"),  # still running
+                            "bare/base/x/data.tar.gz": (now, None, None),
+                            "weak/base/x/data_0000.tar.gz": (now, now + 6 * day, "GOVERNANCE"),
+                            "weak/base/x/backup.info": (now, now + 6 * day, "GOVERNANCE"),
+                            "half/base/x/data.tar.gz": (now, None, None),
+                            "half/base/x/backup.info": (now, now + 6 * day, "COMPLIANCE")}
+
+        def get_object_lock_configuration(self, Bucket):
+            if Bucket == "plain":
+                raise RuntimeError("ObjectLockConfigurationNotFoundError")
+            return {"ObjectLockConfiguration": {"Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": 30}}}}
+
+        def get_paginator(self, name):
+            objects = self.objects
+
+            class Pages:
+                def paginate(self, Bucket, Prefix):
+                    yield {"Contents": [{"Key": k, "LastModified": v[0]} for k, v in objects.items() if k.startswith(Prefix)]}
+
+            return Pages()
+
+        def head_object(self, Bucket, Key):
+            _, until, mode = self.objects[Key]
+            return {"ObjectLockRetainUntilDate": until, "ObjectLockMode": mode} if until else {}
+
+    def test_the_default_and_the_newest_object(self):
+        text = bucket_sizes.read(self.S3(), newest=tuple(f"a-vault/{d}/base/" for d in ("db", "bare", "weak", "half")) + ("a-vault/nothing/",))
+        self.assertIn('s3_bucket_default_lock_days{bucket="a-vault",mode="COMPLIANCE"} 30\n', text)
+        self.assertNotIn('s3_bucket_default_lock_days{bucket="plain"', text)
+        # The newest folder with data, not the running one with only its backup.info.
+        self.assertRegex(text, r'mode="COMPLIANCE",prefix="db/base/"\} (5\.99|6\.00)\n')
+        self.assertIn('mode="none",prefix="bare/base/"} 0.00\n', text)
+        self.assertRegex(text, r'mode="GOVERNANCE",prefix="weak/base/"\} (5\.99|6\.00)\n')
+        self.assertIn('mode="none",prefix="half/base/"} 0.00\n', text)  # the data itself is not locked
+        self.assertNotIn('prefix="nothing/"', text)
 
 
 if __name__ == "__main__":

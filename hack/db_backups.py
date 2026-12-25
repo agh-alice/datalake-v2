@@ -14,6 +14,13 @@ make the backups. Commands:
            deletion leaves those of older timelines after a failover (open bugs
            EnterpriseDB/barman#1245 and #1252, read 2026-12-24). Lists them; deletes them
            only with DELETE set. The bucket keeps deleted files for another week.
+  originals
+           every name under DIRECTORY as Barman left it, hidden or written over since,
+           into TARGET_BUCKET under INTO: for a vault whose current objects cannot be
+           used. By the versions, never by their times (the platform repository's
+           docs/BACKUP-VAULT.md says why). The first version written, except backup.info
+           (STARTED, then DONE): the first that says DONE. Can be run again until it
+           says it has all.
 
 Why `chain` exists: nothing else notices a missing WAL file. PostgreSQL counts what the
 emergency stop throws away as archived, Barman calls a base backup complete whose WAL
@@ -23,6 +30,7 @@ database there and reports success.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import os
@@ -84,6 +92,40 @@ def reach(begin: str, files: set[str]) -> Reach:
         number += 1
     later = [n for n in timelines if n > number]
     return Reach(last, file_name(timeline, number) if later or not last else "")
+
+
+def as_barman_left_it(client, vault: str, versions: list[dict]) -> dict:
+    """Which of one name's versions, listed newest first, is Barman's: the first written. It writes one name twice,
+    backup.info: STARTED, then DONE. There the first that says DONE, else the first (a backup that never finished)."""
+    if versions[0]["Key"].endswith("/backup.info"):
+        for version in reversed(versions):
+            text = client.get_object(Bucket=vault, Key=version["Key"], VersionId=version["VersionId"])["Body"].read()
+            if b"status=DONE" in text.splitlines():
+                return version
+    return versions[-1]
+
+
+def originals(client, vault: str, directory: str, bucket: str, into: str) -> None:
+    written: dict[str, list[dict]] = {}
+    for page in client.get_paginator("list_object_versions").paginate(Bucket=vault, Prefix=f"{directory}/"):
+        for version in page.get("Versions", []):
+            written.setdefault(into + version["Key"][len(directory):], []).append(version)
+    if not written:
+        raise Failure(f"s3://{vault}/{directory}/ has nothing")
+    first = {name: as_barman_left_it(client, vault, versions) for name, versions in written.items()}
+    there = {o["Key"]: o["Size"] for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=f"{into}/")
+             for o in page.get("Contents", [])}
+    if foreign := sorted(set(there) - set(first)):
+        raise Failure(f"s3://{bucket}/{into}/ holds {len(foreign)} other things, the first {foreign[0]}: nothing was copied")
+    wanted = [(name, v) for name, v in sorted(first.items()) if there.get(name) != v["Size"]]
+
+    def one(item) -> None:
+        name, version = item  # `copy` goes in parts when an object is large
+        client.copy({"Bucket": vault, "Key": version["Key"], "VersionId": version["VersionId"]}, bucket, name)
+
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:
+        list(pool.map(one, wanted))  # the first failure is raised: a gap must not look done
+    print(f"s3://{bucket}/{into}/ has all {len(first)} names of s3://{vault}/{directory}/ as Barman left them ({len(wanted)} copied now)")
 
 
 class Bucket:
@@ -178,8 +220,8 @@ class Bucket:
 
 
 def main(argv: list[str], env) -> int:
-    if len(argv) != 1 or argv[0] not in ("try", "chain", "old-wal"):
-        print("usage: db_backups.py {try,chain,old-wal}", file=sys.stderr)
+    if len(argv) != 1 or argv[0] not in ("try", "chain", "old-wal", "originals"):
+        print("usage: db_backups.py {try,chain,old-wal,originals}", file=sys.stderr)
         return 2
     try:
         keys = Keys.read(env["BACKUP_KEYS_DIR"])
@@ -191,6 +233,13 @@ def main(argv: list[str], env) -> int:
 
     def program() -> None:
         logging.basicConfig(level=logging.WARNING, format="barman: %(message)s", force=True)
+        if argv[0] == "originals":  # plain S3: no Barman needed
+            import boto3
+            from botocore.config import Config
+
+            client = boto3.client("s3", endpoint_url=env["BACKUP_ENDPOINT"], config=Config(s3={"addressing_style": "path"}, max_pool_connections=64))
+            originals(client, env["BACKUP_BUCKET"], env["DIRECTORY"], env["TARGET_BUCKET"], env["INTO"])
+            return
         bucket = Bucket(env["BACKUP_ENDPOINT"], env["BACKUP_BUCKET"])
         if argv[0] == "try":
             bucket.try_out()
