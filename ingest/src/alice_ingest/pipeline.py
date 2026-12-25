@@ -164,6 +164,12 @@ REREAD_GRACE_DAYS = 2
 # 50,000 JDLs of 3.9 KB are 200 MB, 500,000 rows of the other two far less.
 SLICE_ROWS = {"job_info": 500_000, "trace": 500_000, "mon_jdls": 50_000}
 
+# (connect, read) in seconds for every request to the catalogue. pyiceberg 0.12.0 sends
+# them without any, and a catalogue that takes a request and says nothing held a step
+# until its deadline. Its own setting for this, `connection.timeout` (apache/
+# iceberg-python#3418), is in no release yet: once it is, use that instead.
+CATALOG_TIMEOUT = (10, 60)
+
 # How long dlt's record of each load is kept, for looking things up.
 LOAD_RECORDS_DAYS = 30
 
@@ -207,6 +213,21 @@ def lake_status_stands(status, lake_status) -> bool:
     2026-12-22: 0.24 s).
     """
     return status is None or lake_status == "DONE"
+
+
+def done_stands_over(status, lake_status) -> bool:
+    """Where `lake_status_stands` keeps the lake's DONE over another status that
+    PostgreSQL has. Counted and printed by the load and by retention: on a night without
+    a failover there is no such job, and if there is one, the rule no longer fits."""
+    return lake_status == "DONE" and status not in (None, "DONE")
+
+
+def done_kept_line(jobs: int) -> str:
+    return f"STATUS: DONE of the lake kept over another status for {jobs} job(s)"
+
+
+# The jobs of the load under way for which `done_stands_over` held.
+_done_kept: set[int] = set()
 
 
 def _now() -> datetime:
@@ -255,6 +276,32 @@ def _reread_since(env: Mapping[str, str]) -> datetime | None:
     return parsed
 
 
+def _time_out_catalog_requests() -> None:
+    """A transport adapter of requests on every session that pyiceberg's REST catalogue
+    makes, the one for its first request included. On the class, because dlt and
+    retention each make a catalogue of their own."""
+    from pyiceberg.catalog.rest import RestCatalog
+    from requests.adapters import HTTPAdapter
+
+    create = RestCatalog._create_session
+    if getattr(create, "times_out", False):
+        return
+
+    class Adapter(HTTPAdapter):
+        def send(self, request, **kwargs):
+            kwargs["timeout"] = kwargs.get("timeout") or CATALOG_TIMEOUT
+            return super().send(request, **kwargs)
+
+    def create_session(catalog):
+        session = create(catalog)
+        for scheme in ("http://", "https://"):
+            session.mount(scheme, Adapter())
+        return session
+
+    create_session.times_out = True
+    RestCatalog._create_session = create_session
+
+
 def iceberg_catalog_properties(env: Mapping[str, str]) -> dict[str, str]:
     """Flat dotted-key pyiceberg REST catalog properties -- the same shape
     `pyiceberg.catalog.load_catalog(warehouse, **properties)` expects
@@ -281,6 +328,8 @@ def iceberg_catalog_properties(env: Mapping[str, str]) -> dict[str, str]:
     s3_region = env.get("S3_REGION", DEFAULT_S3_REGION)
     warehouse = _require_env(env, "LAKEKEEPER_WAREHOUSE")
     catalog_uri = _require_env(env, "LAKEKEEPER_URI").rstrip("/") + "/catalog"
+    # Here, because whoever makes a catalogue asks for these first.
+    _time_out_catalog_requests()
     return {
         "uri": catalog_uri,
         "type": "rest",
@@ -505,7 +554,8 @@ def _keep_what_the_lake_knows(env: Mapping[str, str], through: _Pass):
     - what the collector has fetched: the submit time and the two flags stay
       when PostgreSQL's row does not have them (yet).
     """
-    empty = {"job_submit_timestamp": None, "jdl_set": False, "trace_set": False}
+    # 0 and not only NULL: what the fetcher writes when CERN gives no submit time.
+    empty = {"job_submit_timestamp": 0, "jdl_set": False, "trace_set": False}
 
     def fill(batch):
         import pyarrow as pa
@@ -523,7 +573,7 @@ def _keep_what_the_lake_knows(env: Mapping[str, str], through: _Pass):
         # one, and with the new rows there every job would look doubtful.
         if through.latest_event is None:
             through.latest_event = lake.latest(table, "last_update")
-        blank = [pc.is_null(batch[name]) if empty[name] is None else pc.equal(batch[name], empty[name]) for name in empty]
+        blank = [pc.equal(batch[name], empty[name]) for name in empty]  # NULL: unknown, so in doubt
         doubts = [pc.not_equal(batch["status"], "DONE"), *blank]
         if through.latest_event is not None:
             doubts.append(pc.less_equal(batch["last_update"], pa.scalar(through.latest_event, batch["last_update"].type)))
@@ -541,6 +591,8 @@ def _keep_what_the_lake_knows(env: Mapping[str, str], through: _Pass):
             if row is None:
                 continue
             ours, theirs = columns["last_update"][i], row["last_update"]
+            if done_stands_over(columns["status"][i], row["status"]):
+                _done_kept.add(job_id)
             if lake_status_stands(columns["status"][i], row["status"]):
                 columns["status"][i] = row["status"]
             if theirs is not None and (ours is None or ours < theirs):
@@ -696,6 +748,10 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None, t
     return resource
 
 
+# The lake tables that `lake.replace_rows` has written in the load under way.
+_replaced: set[str] = set()
+
+
 def _load_job_tables_in_one_commit() -> None:
     """Make dlt load our tables with `lake.replace_rows`. Its own merge hands
     1,000 rows at a time to pyiceberg's `Table.upsert`, which reads every file
@@ -716,6 +772,7 @@ def _load_job_tables_in_one_commit() -> None:
         with table.update_schema() as update:
             update.union_by_name(data.schema)
         lake.replace_rows(table, data)
+        _replaced.add(load_table_name)
 
     merge_iceberg_table.in_one_commit = True
     dlt_pyiceberg.merge_iceberg_table = merge_iceberg_table
@@ -754,7 +811,10 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
     configure_dlt(env)
     _load_job_tables_in_one_commit()
     with exclusive_run(env["PG_URL"]):
-        return _load_all_tables(env)
+        _done_kept.clear()
+        code = _load_all_tables(env)
+        print(done_kept_line(len(_done_kept)))
+        return code
 
 
 def _load_all_tables(env: Mapping[str, str]) -> int:
@@ -787,12 +847,23 @@ def _remove_old_load_records(pipeline) -> None:
                 client.fs_client.rm_file(path)
 
 
+def _check_the_merge_was_ours(info) -> None:
+    """`_load_job_tables_in_one_commit` replaces a function of dlt's by its name. Should dlt
+    call another one day, the load would go on with dlt's own: slow, and without an error."""
+    loaded = {job.job_file_info.table_name for package in info.load_packages for job in package.jobs["completed_jobs"]}
+    if missed := sorted((loaded & lake.PARTITION_WIDTH.keys()) - _replaced):
+        raise RuntimeError(f"alice-ingest: dlt has loaded {', '.join(missed)} without lake.replace_rows")
+
+
 def _load_table(pipeline, build, pg_url: str, env: Mapping[str, str]) -> None:
     """One pass, or two: what a killed run has left, then this one's own."""
     while True:
         through = _Pass()
         while not through.done:
-            print(pipeline.run(build(pg_url, env, through)))
+            _replaced.clear()
+            info = pipeline.run(build(pg_url, env, through))
+            print(info)
+            _check_the_merge_was_ours(info)
             through.loaded()
         if not through.resumed:
             return
