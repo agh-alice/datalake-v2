@@ -182,12 +182,12 @@ def replace_rows(table, data) -> None:
                 # Piece by piece: a partition can be a gigabyte, and this copies.
                 pieces = read_file(table, task).to_batches()
                 while pieces:
-                    piece = pa.Table.from_batches([pieces.pop(0)])
-                    rows.append(_plain(piece.filter(pc.invert(_is_one_of(piece, given)))))
+                    rows.append(_without(pieces.pop(0), given))
         if rows:
             merged = pa.concat_tables(rows, promote_options="default")
             rows.clear()
             new_files += _write_files(table, part, merged, commit, numbers)
+            del merged  # or it is still held while the next partition is read
 
     with table.transaction() as transaction:
         with _snapshot(transaction, table.io, replaces=bool(old_files)) as snapshot:
@@ -195,6 +195,16 @@ def replace_rows(table, data) -> None:
                 snapshot.delete_data_file(file)
             for file in new_files:
                 snapshot.append_data_file(file)
+
+
+def _without(batch, job_ids):
+    """The rows of one batch that stay. In a function, so that the batch itself is
+    let go with it."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    piece = pa.Table.from_batches([batch])
+    return _plain(piece.filter(pc.invert(_is_one_of(piece, job_ids))))
 
 
 def _plain(rows):
