@@ -335,6 +335,67 @@ spec:
     app: job-details-fetcher
 ---
 apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  annotations:
+    argocd.argoproj.io/ignore-healthcheck: "true"
+    argocd.argoproj.io/sync-wave: "2"
+  name: images-in-advance
+  namespace: datalake-orchestration
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: images-in-advance
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: images-in-advance
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - command:
+            - sh
+            - -c
+            - echo 'This pod only holds images on the node.'; exec tail -f /dev/null
+          image: busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+          name: hold
+          resources:
+            limits:
+              memory: 16Mi
+            requests:
+              cpu: 1m
+              memory: 4Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /images/ingest
+              name: ingest
+              readOnly: true
+      enableServiceLinks: false
+      nodeSelector:
+        pool: workers
+      priorityClassName: images-in-advance
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65535
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 0
+      volumes:
+        - image:
+            pullPolicy: IfNotPresent
+            reference: ghcr.io/agh-alice/datalake-v2-ingest@sha256:5235a3f61daf72a39dacf40333f43e301903f735ad3a669fc37d36d8738a13fd
+          name: ingest
+  updateStrategy:
+    rollingUpdate:
+      maxUnavailable: 1
+    type: RollingUpdate
+---
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   labels:

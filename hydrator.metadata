@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "ca521ae661110892cefd0465337a74447dcdd277",
+  "drySha": "25cfeaeea7f9d9c204a384c9f52a2c8ba8e88596",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-25T07:14:15Z",
-  "subject": "Merge: Lakekeeper's own metrics (PR #64)",
-  "body": "feat: collect Lakekeeper's metrics\n"
+  "date": "2026-12-25T07:25:39Z",
+  "subject": "Merge: large images held on every node where their pod may land (PR #65)",
+  "body": "Lakekeeper's and the ingest's images lie on the nodes in advance\n"
 }
