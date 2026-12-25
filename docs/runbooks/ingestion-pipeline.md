@@ -46,7 +46,8 @@ flowchart LR
     PG -->|connectorx / sqlalchemy\nvia dlt sql_database| RN
     PG -->|read-only, landing_ro role| TR
     SS -->|HTTP, dlt resource| RS
-    CW1 --> RN --> RR --> CF
+    CW1 --> RN --> RR
+    RN --> CF
     CW2 --> RS
     CW3 --> RM --> RTM
     RN -->|dlt destination=filesystem\ntable_format=iceberg| LK
@@ -137,7 +138,8 @@ Optional, with defaults:
 | `MAINTENANCE_OLDER_THAN_DAYS` | `7` | `maintenance.py` (snapshot-expiry cutoff, distinct from `RETENTION_DAYS`) |
 | `TRINO_MAINTENANCE_RETENTION_THRESHOLD` | `7d` | `maintenance.py`'s `run_trino()` (Trino `expire_snapshots`/`remove_orphan_files` retention arg -- `7d` sits exactly at Trino's connector-enforced minimum, see `maintenance.py`'s module docstring, "Retention floor") |
 | `MAINTENANCE_FORCE` | unset | `maintenance.py`'s `run_trino()` -- set to `1` to skip the P3T3 review Important 1 nightly-vs-maintenance overlap guard (`check_nightly_overlap_guard()`) and proceed with Trino maintenance regardless of whether `ingest-nightly` is currently Running. An operator's explicit "I know what I'm doing" override for a manual trigger (e.g. after confirming nightly is idle, or accepting the Iceberg-OCC-mediated conflict risk for a one-off run); the guard itself already fails open (proceeds with a warning) if the Kubernetes API is unreachable, so this var is for a KNOWN-running nightly, not a broken guard. |
-| `FRESHNESS_MAX_AGE_HOURS` | `26` | `maintenance.py`'s `run_freshness_check()` (`check-freshness`, `ingest-nightly`'s third DAG step, after `run-retention` -- design D11 completion, "Data-layer freshness gate" in `maintenance.py`'s module docstring). Per-table `max(committed_at)` from `lake.alice."<table>$snapshots"` (job_info, trace, mon_jdls_parsed) is compared against `now() - FRESHNESS_MAX_AGE_HOURS`; any table older than that (or missing entirely) fails the step non-zero, which fails the owning Workflow and surfaces through the existing `WorkflowFailed` alert. Default `26` = the 24h nightly cadence plus a 2h buffer, matching `IcebergIngestStale`'s window in `envs/prod/orchestration/templates/datalake-alerts.yaml`. |
+| `FRESHNESS_MAX_AGE_HOURS` | `26` | `maintenance.py`'s `run_freshness_check()` (`check-freshness`): how old the latest commit of each table, and the newest row of `job_info` and `trace`, may be. Default `26` = the 24h nightly cadence plus a 2h buffer, matching `IcebergIngestStale`'s window in `envs/prod/orchestration/templates/datalake-alerts.yaml`. |
+| `NIGHT_BEGAN` | unset | `check-freshness`: when this night began, RFC 3339. The `ingest-nightly` workflow sets it to its own creation time. Jobs quiet since 15 minutes before have to be in the lake. Unset (a run by hand): the clock says which scheduled night is over, 8 hours after its 02:00 start (`completeness.py`). |
 
 For a run by hand only (`docs/runbooks/backfill.md`):
 
@@ -193,11 +195,11 @@ Commands:
   file-level high-water mark to skip already-processed archives).
 - `run-retention` -- landing-row retention against `RETENTION_DAYS`, gated on
   the lake holding the same content (section 5b below).
-- `check-freshness` -- data-layer staleness gate (design D11 completion,
-  Plan 3 Task 3): fails (exit 1) if any of `job_info`/`trace`/
-  `mon_jdls_parsed`'s latest Iceberg snapshot (`max(committed_at)` from
-  Trino's `"<table>$snapshots"` metadata table) is missing or older than
-  `FRESHNESS_MAX_AGE_HOURS` (section 2). Requires `TRINO_URI`.
+- `check-freshness` -- is the data young, and is all of it there? Requires
+  `TRINO_URI`. Exit 1 when something is stale or missing (section 5d):
+  a table without a commit, or `job_info` or `trace` without a row, younger than
+  `FRESHNESS_MAX_AGE_HOURS`; or `landing` has rows that the lake lacks. Exit 3
+  when it could not ask (Trino or `landing` away), so nothing is known.
 - `run-maintenance` -- weekly Iceberg snapshot expiry
   (`table.maintenance.expire_snapshots().older_than(...)` for every table
   currently registered under `alice`).
@@ -223,9 +225,11 @@ The scheduled `CronWorkflow`s (`envs/prod/orchestration/templates/ingest-cronwor
 run `run-nightly`/`run-sitesonar`/`run-maintenance` on
 `.Values.ingest.schedules.{nightly,sitesonar,maintenance}` (kind/default:
 `02:00`, `03:00`, Sunday `12:00`: maintenance gives way to a running nightly, silently, and
-waits another week). `ingest-nightly` is a 4-step DAG:
-`run-nightly` -> `run-retention` -> `check-freshness` -> `apply-views`, each gated on the
-previous step's success (hard dependencies, not a race).
+waits another week). `ingest-nightly` is a 4-step DAG: `run-nightly` first, then
+`run-retention`, `check-freshness` and `apply-views` beside each other, each once the load
+has succeeded. A red step does not stop the others and turns the workflow red. A load that
+fails is tried twice more, after 5 and 10 minutes, unless it was killed for memory; all
+tries share the workflow's 6 hours.
 `ingest-maintenance` is a 2-step DAG: `run-maintenance` (pyiceberg) ->
 `run-trino-maintenance` (Trino physical GC), same hard-dependency shape.
 
@@ -363,8 +367,8 @@ What to do:
    `decimal(38, 10)`), or the trace has a timestamp that cannot be one (0, for
    example; it is never deleted), or ingest has a bug. Look at one job on both
    sides. **Until somebody decides about such a job, retention exits 1 every
-   night and `check-freshness`, the next step, does not run.** It does not stop
-   the other jobs from being deleted.
+   night and the workflow is red.** The check and the views run all the same,
+   and the other jobs are still deleted.
 4. **Never delete the held-back rows by hand.** They are the only correct copy.
 
 A warning `older, different JDL, superseded by the last one` is not an error: the
@@ -390,6 +394,29 @@ unit are held back one by one, so nothing is deleted on a wrong age.
 
 Find out what changed at the source (the collector, or a fixture or migration
 that writes seconds) and fix it there. Do not "fix" this by widening the window.
+
+### 5d. `check-freshness`: stale, missing, or not asked
+
+It prints what it found. `COMPLETENESS` compares `landing` with the lake for the
+jobs that were quiet before the night began, and for traces and JDLs of jobs
+quiet a day longer:
+
+| In the line | Meaning |
+|---|---|
+| `jobs_missing`, `traces_missing`, `jdls_missing` | rows of `landing` that the lake does not have |
+| `jobs_older_in_lake` | the lake has an earlier `last_update` of the job than `landing` |
+
+The usual cause of either is a lake that has gone back: a restored catalogue, or a
+table rolled back to an earlier snapshot. The ingest reads on from where it was,
+so no night repairs it by itself. Run a nightly with `INGEST_REREAD_SINCE` set to
+before that moment (`backfill.md`, section 2), then the check again. Retention
+keeps what the lake lacks, so nothing is lost while `landing` has the rows.
+
+`data=STALE` with a fresh commit: the nights go on, but nothing new arrives. Look
+at the collector (`job_info`'s newest `last_update` in `landing`).
+
+`COULD NOT BE MADE` (exit 3): Trino or `landing` did not answer, or `landing` has
+no job old enough to compare. It says nothing about the lake.
 
 ## 6. Reset procedure
 
