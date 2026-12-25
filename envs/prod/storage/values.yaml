@@ -302,6 +302,30 @@ backups:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {memory: 2Gi}
 
+# A second copy of the lake in a bucket the S3 key cannot empty (templates/lake-copy.yaml,
+# docs/runbooks/backup-vaults.md). OFF. Before it: the vault (`make s3-vault VAULT=...` in the platform repository).
+# From its first run on, what it wrote is locked for `lockDays` and nobody can remove it.
+lakeCopy:
+  enabled: false
+  schedule: "0 9 * * *"
+  vault: alice-datalake-v2-vault-lake
+  # The lake, its prefix and warehouse: as `global.lake` of the compute chart (a test compares them).
+  lake: alice-datalake-v2-lake
+  prefix: warehouse
+  warehouse: default
+  catalogUri: http://lakekeeper.datalake-storage.svc:8181/catalog
+  lockMode: COMPLIANCE
+  lockDays: 30
+  # A run that would hide a larger share of the files in the vault is refused. A weekly maintenance hides the files
+  # superseded more than 7 days earlier: on 2026-12-25 three quarters of all files were superseded after three days,
+  # so a normal week may come near a half. To be measured again after 2027-01-03, the first maintenance that expires.
+  maxHiddenPercent: 75
+  nodeSelector: {pool: workers} # where the ingest's image already is
+  # The ingest's image, for pyiceberg; the catalog's own, for pg_dump of the same version (a test compares them).
+  image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:5235a3f61daf72a39dacf40333f43e301903f735ad3a669fc37d36d8738a13fd
+  pgImage: ghcr.io/cloudnative-pg/postgresql:19.0-202612210809-standard-trixie@sha256:3cf030e4f55fe5cc8f1ca8b8cd8ae0de8f6a3e532500a6d6e4c13131e99f559c
+  rcloneImage: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+
 # MLClient collector (docs/runbooks/mlclient.md): the database half. The
 # collector (envs/prod/orchestration) writes the landing tables as the
 # database owner `landingDb.owner`; this gate puts that bootstrap-created role

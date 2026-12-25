@@ -81,6 +81,9 @@ spec:
         {{- else }}
         # Lakekeeper and its migration hook carry the same name label
         - podSelector: {matchLabels: {app.kubernetes.io/name: lakekeeper}}
+        {{- if $.Values.lakeCopy.enabled }}
+        - podSelector: {matchLabels: {app: lake-copy}} # its pg_dump (templates/lake-copy.yaml)
+        {{- end }}
         {{- end }}
       ports: [{port: 5432, protocol: TCP}]
 {{- end }}

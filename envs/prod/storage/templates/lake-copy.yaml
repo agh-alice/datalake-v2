@@ -1,0 +1,175 @@
+{{- /*
+A second copy of the lake in a bucket the S3 key cannot empty (files/lake_copy.py, which says what one run does;
+docs/runbooks/backup-vaults.md). Daily at 09:00 UTC: after the nightly ingest (02:00, at most 6 hours) and before the
+weekly maintenance (Sunday 12:00), the one job that removes files of the lake, so the dump and the files agree.
+It has the key of the backups (`db-backup-s3`), as everything has today: with one key per bucket it will need one that
+may read the lake and write the vault.
+*/}}
+{{- if .Values.lakeCopy.enabled }}
+{{- if not .Values.backups.enabled }}{{- fail "lakeCopy needs backups.enabled: its S3 key is the backups' (db-backup-s3)" }}{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lake-copy
+  namespace: datalake-storage
+data:
+  lake_copy.py: |
+    {{- .Files.Get "files/lake_copy.py" | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: lake-copy
+  namespace: datalake-storage
+spec:
+  schedule: {{ .Values.lakeCopy.schedule | quote }}
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  # Not later than an hour: a late run could meet the Sunday maintenance.
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0 # a refusal is final until somebody has looked
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels:
+            app: lake-copy
+            datalake.agh.edu.pl/lake-client: "true"
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          {{- with .Values.lakeCopy.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile: {type: RuntimeDefault}
+          initContainers:
+            - name: rclone
+              image: {{ .Values.lakeCopy.rcloneImage | quote }}
+              command: [cp, /usr/local/bin/rclone, /tools/rclone]
+              securityContext: &locked
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 10m, memory: 16Mi}
+                limits: {memory: 128Mi}
+              volumeMounts:
+                - {name: tools, mountPath: /tools}
+            - name: dump
+              image: {{ .Values.lakeCopy.pgImage | quote }}
+              command: [pg_dump, --host, {{ printf "%s-rw" .Values.lakekeeperDb.name | quote }}, --format=custom, --file=/work/catalog.dump]
+              env:
+                {{- range $env, $key := dict "PGUSER" "username" "PGPASSWORD" "password" "PGDATABASE" "dbname" }}
+                - name: {{ $env }}
+                  valueFrom:
+                    secretKeyRef: {name: {{ printf "%s-app" $.Values.lakekeeperDb.name }}, key: {{ $key }}}
+                {{- end }}
+              securityContext: *locked
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {memory: 512Mi}
+              volumeMounts:
+                - {name: work, mountPath: /work}
+          containers:
+            - name: copy
+              image: {{ .Values.lakeCopy.image | quote }}
+              command: [python3, -B, /script/lake_copy.py]
+              env:
+                - {name: ENDPOINT, value: {{ .Values.backups.endpoint | quote }}}
+                - {name: AWS_DEFAULT_REGION, value: {{ .Values.backups.region | quote }}}
+                - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
+                - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
+                - {name: LAKE_BUCKET, value: {{ .Values.lakeCopy.lake | quote }}}
+                - {name: LAKE_PREFIX, value: {{ .Values.lakeCopy.prefix | quote }}}
+                - {name: VAULT_BUCKET, value: {{ .Values.lakeCopy.vault | quote }}}
+                - {name: LOCK_MODE, value: {{ .Values.lakeCopy.lockMode | quote }}}
+                - {name: LOCK_DAYS, value: {{ .Values.lakeCopy.lockDays | quote }}}
+                - {name: MAX_HIDDEN_PERCENT, value: {{ .Values.lakeCopy.maxHiddenPercent | quote }}}
+                - {name: CATALOG_URI, value: {{ .Values.lakeCopy.catalogUri | quote }}}
+                - {name: WAREHOUSE, value: {{ .Values.lakeCopy.warehouse | quote }}}
+                - {name: ACCEPT, value: ""} # set for one run by hack/lake-copy.sh accept <number>
+                - {name: DUMP, value: /work/catalog.dump}
+                - {name: KEYS_DIR, value: /keys}
+                - {name: RCLONE, value: /tools/rclone}
+                - {name: HOME, value: /tmp}
+              securityContext: *locked
+              resources:
+                requests: {cpu: 100m, memory: 512Mi}
+                limits: {memory: 2Gi}
+              volumeMounts:
+                - {name: script, mountPath: /script, readOnly: true}
+                - {name: keys, mountPath: /keys, readOnly: true}
+                - {name: tools, mountPath: /tools, readOnly: true}
+                - {name: work, mountPath: /work, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - name: script
+              configMap: {name: lake-copy}
+            - name: keys
+              secret:
+                secretName: db-backup-s3
+                defaultMode: 0440
+                items:
+                  - {key: access-key-id, path: access-key-id}
+                  - {key: secret-access-key, path: secret-access-key}
+            - name: tools
+              emptyDir: {sizeLimit: 200Mi}
+            - name: work
+              emptyDir: {sizeLimit: 1Gi}
+            - name: tmp
+              emptyDir: {sizeLimit: 200Mi}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: lake-copy
+  namespace: datalake-storage
+  labels: {release: monitoring}
+spec:
+  groups:
+    - name: lake-copy
+      rules:
+        - alert: LakeCopyNotDone
+          expr: absent(time() - s3_lake_copy_last_ok_timestamp_seconds < 30 * 3600)
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: No run of the lake's copy has succeeded for more than a day
+            description: >-
+              The locks in the vault are only extended by a run, so what is there runs out 30 days after the last one.
+              `kubectl -n datalake-storage logs job/<the newest lake-copy job> -c copy`.
+            runbook_url: docs/runbooks/backup-vaults.md
+        - alert: LakeCopyRefused
+          expr: s3_lake_copy_refused == 1
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: The lake's copy was refused; something is missing in the lake
+            description: >-
+              It would have hidden {{ "{{ with query \"s3_lake_copy_would_hide_files\" }}{{ . | first | value }}{{ end }}" }}
+              files of the vault. Nothing was hidden and the locks go on. Read the job's log before anything else:
+              docs/runbooks/backup-vaults.md, "The copy was refused".
+            runbook_url: docs/runbooks/backup-vaults.md
+        # What the last run read back, less the days since.
+        - alert: LakeCopyLocksShort
+          expr: s3_lake_copy_min_lock_days - (time() - s3_lake_copy_time_seconds) / 86400 < 25
+          for: 1h
+          labels:
+            severity: critical
+          annotations:
+            summary: A lock in the lake's vault ends in less than 25 days
+            runbook_url: docs/runbooks/backup-vaults.md
+{{- end }}
