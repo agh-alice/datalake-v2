@@ -918,6 +918,8 @@ the change. So the backup directory changes in the same merge.
 1. `kubectl -n datalake-storage exec $P -c postgres -- psql -Atc 'select version()'`.
 2. The clones wait for a checkpoint, on `landing` up to an hour:
    `kubectl -n datalake-storage exec $P -c postgres -- psql -c checkpoint`.
+   A base backup waits for one too, **on the replica it is taken from** (`.status.instanceID`): one on the primary
+   does not help it. `immediateCheckpoint` in the ObjectStore does, since 2026-12-25.
 3. `hack/db-backups.sh verify $DB`. If there is no ScheduledBackup of the new name, Argo CD
    gave up the sync during the restart: sync `datalake-storage` once more on the hub (8.6).
    Until `verify` is content there is no backup.
@@ -934,6 +936,11 @@ version again (seen to begin; a volume that could not be attached kept it from f
 without a database once it had stopped; every table equal; the new directory restored into
 another Cluster, equal. `landing` with `pg_upgrade` by hand (2.6 GB, 8 seconds), its three
 tables equal row by row, then the ingest, Trino and the collector's driver on it.
+
+**`landing` for real, 2026-12-25** (8.5 GB): asked to stop at 05:15:17.867 UTC, first answer about 80 seconds later;
+72.2 seconds between two writes of a program that tries again by itself, 2 min 40 s for the collector, which restarts.
+All three instances at 05:19:51. 2,024,288 quiet jobs compared before and after: none missing. The first base backup
+took until 05:48:13, 23 minutes of it waiting for the checkpoint of point 2.
 
 ## Trino sizing note (resolved, kept for history)
 

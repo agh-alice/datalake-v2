@@ -105,6 +105,7 @@ class On(unittest.TestCase):
             for reference in configuration["s3Credentials"].values():
                 self.assertEqual(reference["name"], "db-backup-s3", name)
             self.assertNotIn("serverName", configuration, "the plugin wants it empty")
+            self.assertIs(configuration["data"].get("immediateCheckpoint"), True, f"{name}: a base backup would wait half an hour")
         (secret,) = [e for e in r.of_kind(self.docs, "ExternalSecret") if e["metadata"]["name"] == "db-backup-s3"]
         self.assertEqual({d["remoteRef"]["key"] for d in secret["spec"]["data"]}, {"db-backup-s3"})
 

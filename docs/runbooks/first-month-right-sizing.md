@@ -108,10 +108,10 @@ window (it is allocated per sort per connection, 60 connections).
 Share of checkpoints forced by WAL volume rather than by the timer, per day:
 
 ```promql
-sum by (pod) (increase(cnpg_pg_stat_bgwriter_checkpoints_req{job="datalake-storage/landing"}[1d]))
+sum by (pod) (increase(cnpg_pg_stat_checkpointer_checkpoints_req{job="datalake-storage/landing"}[1d]))
   /
-(sum by (pod) (increase(cnpg_pg_stat_bgwriter_checkpoints_req{job="datalake-storage/landing"}[1d]))
- + sum by (pod) (increase(cnpg_pg_stat_bgwriter_checkpoints_timed{job="datalake-storage/landing"}[1d])))
+(sum by (pod) (increase(cnpg_pg_stat_checkpointer_checkpoints_req{job="datalake-storage/landing"}[1d]))
+ + sum by (pod) (increase(cnpg_pg_stat_checkpointer_checkpoints_timed{job="datalake-storage/landing"}[1d])))
 ```
 
 Above about 0.1 on most days means `max_wal_size` (4GB) is being hit before

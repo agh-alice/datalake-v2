@@ -268,7 +268,7 @@ backups:
   landing:
     directory: landing-19
     closed:
-      - {directory: landing, until: "the merge that added this line", why: "PostgreSQL 16: only an image of 16 can start from it"}
+      - {directory: landing, until: "2026-12-25T05:14Z", why: "PostgreSQL 16: only an image of 16 can start from it"}
     restoreFrom: ""
     schedule: "0 30 0 * * *"
     # Everything in it can be fetched from JAliEn again and is moved to the lake
