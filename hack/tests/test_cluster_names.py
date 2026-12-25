@@ -79,13 +79,30 @@ class MonitoringFollowsTheName(unittest.TestCase):
         for env in r.ENVIRONMENTS:
             docs = r.render_env(env, "storage")
             clusters = {c["metadata"]["name"] for c in r.of_kind(docs, "Cluster")}
-            pms = {p["metadata"]["name"]: p for p in r.of_kind(docs, "PodMonitor")}
+            pms = {p["metadata"]["name"]: p for p in r.of_kind(docs, "PodMonitor")
+                   if p["metadata"]["name"] != "lakekeeper"}  # the program's, not a database's: below
             # the Prometheus `job` label is <namespace>/<podmonitor-name>; the
             # alert selectors rely on it equalling the Cluster name.
             self.assertEqual(set(pms), clusters, env)
             for name, pm in pms.items():
                 self.assertEqual(pm["spec"]["selector"]["matchLabels"], {"cnpg.io/cluster": name}, f"{env}/{name}")
                 self.assertEqual(pm["metadata"]["labels"].get("release"), "monitoring")
+
+    def test_lakekeeper_podmonitor_finds_lakekeeper(self):
+        # a selector or port name that matches nothing fails silently: Prometheus just has no target
+        for env in r.ENVIRONMENTS:
+            docs = r.render_env(env, "storage")
+            pm = {p["metadata"]["name"]: p for p in r.of_kind(docs, "PodMonitor")}["lakekeeper"]
+            self.assertEqual(pm["metadata"]["labels"].get("release"), "monitoring")
+            wanted = pm["spec"]["selector"]["matchLabels"]
+            [endpoint] = pm["spec"]["podMetricsEndpoints"]
+            # the program's own `endpoint` label (the route) must win over the target's
+            self.assertIs(endpoint.get("honorLabels"), True, env)
+            found = [d["metadata"]["name"] for d in r.of_kind(docs, "Deployment")
+                     if wanted.items() <= d["spec"]["template"]["metadata"]["labels"].items()
+                     for c in d["spec"]["template"]["spec"]["containers"]
+                     if endpoint["port"] in [p.get("name") for p in c.get("ports", [])]]
+            self.assertEqual(found, ["lakekeeper"], env)
 
     def test_alert_selectors_and_labels_follow_the_cluster_names(self):
         for env in r.ENVIRONMENTS:
