@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "25cfeaeea7f9d9c204a384c9f52a2c8ba8e88596",
+  "drySha": "f90631eed72f16fd6556cf1e4d159e3a3ff91083",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-25T07:25:39Z",
-  "subject": "Merge: large images held on every node where their pod may land (PR #65)",
-  "body": "Lakekeeper's and the ingest's images lie on the nodes in advance\n"
+  "date": "2026-12-25T07:29:31Z",
+  "subject": "Merge: a base backup no longer waits for a slow checkpoint (PR #66)",
+  "body": "fix: a base backup no longer waits for a slow checkpoint\n"
 }

@@ -1412,6 +1412,7 @@ spec:
   configuration:
     data:
       compression: gzip
+      immediateCheckpoint: true
     destinationPath: s3://alice-datalake-v2-db-backups/
     endpointURL: https://s3p.cloud.cyfronet.pl
     s3AddressingStyle: path
@@ -1455,6 +1456,7 @@ spec:
   configuration:
     data:
       compression: gzip
+      immediateCheckpoint: true
     destinationPath: s3://alice-datalake-v2-db-backups/
     endpointURL: https://s3p.cloud.cyfronet.pl
     s3AddressingStyle: path
