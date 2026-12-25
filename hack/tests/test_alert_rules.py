@@ -34,7 +34,7 @@ FIRST_NAMES = {"storage": ("landingDb.name=landing", "lakekeeperDb.name=catalog"
 def production_rule_groups(chart: str, env: str = "prod", keep_annotations: bool = False, sets: tuple[str, ...] = ()) -> list[dict]:
     groups = []
     for rule_obj in of_kind(render(chart, tuple(ENVIRONMENTS[env][chart]), FIRST_NAMES.get(chart, ()) + sets), "PrometheusRule"):
-        for group in rule_obj["spec"]["groups"]:
+        for group in rule_obj["spec"].get("groups", []):
             rules = []
             for rule in group["rules"]:
                 kept = {k: v for k, v in rule.items() if keep_annotations or k != "annotations"}

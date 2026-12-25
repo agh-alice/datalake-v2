@@ -25,11 +25,13 @@ class Capacity(unittest.TestCase):
         """One table of 1 MB a second, no events."""
         model = {**MODEL, "tables": {"mon_jdls": {"now": 1000, "v1": 1, "bytes": 1000}}, "events_per_s": {"now": 0, "v1": 0},
                  "monalisa_gb": {"now": 0, "v1": 0}}
-        limit = {"disk": 1000, "wal": 136, "max_wal": 4, "slot": 20, "connections": 100, "retention_days": 5, "backup_days": 7, "nightly_hours": 6}
+        limit = {"disk": 1000, "wal": 136, "max_wal": 4, "slot": 20, "connections": 100, "retention_days": 5, "backup_days": 7, "stop_below": 15, "nightly_hours": 6}
         f = capacity.forecast(model, limit, {"tables": {"mon_jdls": [1000, 1000.0], "job_info": [0, 0.0]}, "events": 0, "monalisa": 0}, True)
         self.assertAlmostEqual(f["per_day"], 86.4)
         self.assertAlmostEqual(f["days_without_ingest"], 10)
         self.assertAlmostEqual(f["days_after_ingest_fails"], 10 - 5 * MODEL["table_bloat"])
+        # The guard's mark is what lies between giving the backups up and a full disk.
+        self.assertAlmostEqual(f["hours_until_backups_are_given_up"] + f["hours_left_then"], 24 * f["days_after_s3_refuses_backups"])
 
     def test_more_data_never_looks_better(self):
         steps = [forecast(v1x=n) for n in (1, 2, 3, 5, 8)]

@@ -91,7 +91,7 @@ class MonitoringFollowsTheName(unittest.TestCase):
         for env in r.ENVIRONMENTS:
             docs = r.render_env(env, "storage")
             clusters = {c["metadata"]["name"] for c in r.of_kind(docs, "Cluster")}
-            rule = r.of_kind(docs, "PrometheusRule")[0]
+            (rule,) = [d for d in r.of_kind(docs, "PrometheusRule") if d["metadata"]["name"] == "datalake-alerts"]
             jobs, cluster_labels = set(), set()
             for group in rule["spec"]["groups"]:
                 for alert in group["rules"]:
