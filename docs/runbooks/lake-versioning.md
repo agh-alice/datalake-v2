@@ -32,7 +32,7 @@ kubectl -n datalake-orchestration patch cronworkflow ingest-nightly ingest-maint
 kubectl -n datalake-orchestration get workflows          # is one running? Let it end, unless it is the cause
 ```
 
-(If Argo CD switches them on again within minutes, that is expected: be done before 02:00, or repeat it.)
+Look again ten minutes later (`kubectl -n datalake-orchestration get cronworkflows`): Argo CD may have set them back.
 
 **Which case is it?**
 
@@ -53,7 +53,8 @@ kubectl -n datalake-orchestration get workflows          # is one running? Let i
    ```
 
    Ordinary are: a few files at 02:00 to 04:00 (the nightly) and many on Sundays from 12:00 (the weekly maintenance).
-   Ordinary work never writes over a file: `written over` is always damage.
+   Ordinary work writes no file a second time (none in the trials with the ingest, Trino and Lakekeeper), so take `written
+   over` for damage.
 2. Take a time just **before** the damage, and see what would come back. This changes nothing:
 
    ```bash
@@ -82,6 +83,9 @@ does no harm, the next maintenances remove them again.
 
 ### B. One table back to an earlier time
 
+**Is the time you want less than 14 days ago? If not, stop here and ask for help.** `landing` holds 14 days and old versions
+are kept as long: what is older does not come back this way, and the table would lack it afterwards.
+
 1. The table back. The script brings back the files that were deleted since, finds the table's metadata file of that time,
    and lets the catalog point to it. The other tables stay as they are.
 
@@ -91,10 +95,10 @@ does no harm, the next maintenances remove them again.
 
 2. **Now the table has a hole: what was loaded since that time. Nobody will notice by himself.** How far the ingest has read
    stands in the bucket, not in the table, so the next nightly goes on behind the hole and ends well. This shows it, in Trino
-   (put `trace` or `mon_jdls_parsed` for `job_info` in the second line for the other two):
+   (for the other two put `trace` or `mon_jdls_parsed` for the second `job_info`, and leave the third count out):
 
    ```sql
-   SELECT count(*) AS jobs, count_if(l.job_id IS NULL) AS missing
+   SELECT count(*) AS jobs, count_if(l.job_id IS NULL) AS missing, count_if(l.last_update < p.last_update) AS older_in_the_lake
    FROM landing.public.job_info p LEFT JOIN lake.alice.job_info l ON l.job_id = p.job_id
    WHERE p.last_update < localtimestamp - INTERVAL '1' HOUR;
    ```
@@ -108,8 +112,8 @@ does no harm, the next maintenances remove them again.
 
    It takes as long as a nightly that reads those days again (`docs/runbooks/backfill.md`, section 2); for many days add
    `--detach`.
-4. The query of step 2 again: `missing` is 0. **`landing` holds 14 days: rows older than that do not come back this way.** If
-   the damage is older, leave the table as it is and ask for help before step 1.
+4. The query of step 2 again: `missing` and `older_in_the_lake` are both 0, or nearly: what changed in the last hour or two may
+   still be on its way.
 
 If only the last few commits were wrong, Trino can do it alone, without this script:
 `ALTER TABLE lake.alice.job_info EXECUTE rollback_to_snapshot(<id>)`, with the ids in `lake.alice."job_info$snapshots"`
@@ -178,6 +182,11 @@ removes is held 14 days longer.
 - the same way back after an attack on every file of a trial lake with Trino 484, pyiceberg, dlt and Lakekeeper 0.15.3 in
   a bucket with object lock: all tables equal, also at an earlier time; one table alone after a wrong DELETE and a full
   maintenance. 2,744 small files took 24 seconds;
-- `cleanup-hidden` removed old versions and deletion marks and kept the current files.
+- `cleanup-hidden` removed old versions and deletion marks and kept the current files;
+- the steps above, cases A, B and C, word for word in a `kind` cluster with production's versions of Lakekeeper, PostgreSQL
+  and the ingest: files; a table after a wrong DELETE; a dropped and a purged table;
+- the hole of case B: a table that went back lacked 500 of 2,500 jobs and had 200 at an earlier state. An ordinary nightly
+  after it ended well and closed neither; the printed command closed both.
 
-Not tried: any of it on the real bucket (run `look` first, it changes nothing); that the rule expires anything on this S3.
+Not tried: any of it on the real bucket (run `look` first, it changes nothing); case D; a repair while something still writes;
+that the rule expires anything on this S3.
