@@ -60,6 +60,9 @@ days. From 2027-01-05 on, older jobs would be gone from V2 for good. Tables that
 dropped can be brought back for 30 days (`docs/runbooks/backfill.md`, section 5); after a
 reset they cannot.
 
+**A file of the lake deleted or written over by mistake** can be brought back for 14 days, once
+versioning is on: `docs/runbooks/lake-versioning.md`.
+
 Locally: `pytest ingest/tests` (a simulated collector and a lake on disk, no cluster),
 `make lint` for the charts, `make kind-up-no-s3` for the rest on one machine (without a
 lake: the images of its S3 stand-in are gone upstream).
