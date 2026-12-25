@@ -131,6 +131,11 @@ spec:
       {{- end }}
     data:
       compression: gzip
+      # A base backup begins with a checkpoint on the instance it is taken from, a replica if there is one. By default
+      # PostgreSQL spreads that over checkpoint_timeout x checkpoint_completion_target, 27 minutes for `landing`: on
+      # 2026-12-25 the first backup after an upgrade waited 23 minutes for it, and until it was there nothing was
+      # protected. Price: the replica writes its changed pages at once instead of slowly.
+      immediateCheckpoint: true
   instanceSidecarConfiguration:
     # Defaults, written out (they would show as OutOfSync).
     logLevel: info
