@@ -61,8 +61,8 @@ hack/lake-versioning.sh on
 3. `hack/lake-copy.sh run`. The log ends with `"ok": true`, how many files the vault holds and `min_lock_days` near 30.
 4. Proof, on the real vault, before anybody calls the lake protected:
    - lock read back from the newest object of each kind (the job does it; its `min_lock_days` covers all);
-   - a restore: delete one data file of a table on purpose, `hack/lake-restore.sh table <moment> alice.<table>` copies it
-     back, and Trino reads the table.
+   - a restore, on a small table made for it, never on a table that matters: delete one of its data files,
+     `hack/lake-restore.sh table <moment> alice.<table>` copies it back, and Trino reads the table.
 
 It runs every day at 09:00 UTC, after the nightly and before the Sunday maintenance.
 
@@ -160,12 +160,21 @@ in the vault, locked, for up to 30 days, and the restore still finds it.
 
 ## What has been tried, and what has not
 
-Tried on 2026-12-25 on trial buckets (GOVERNANCE, one day) and a `kind` cluster with Lakekeeper 0.15.3: the job's runs;
-an emptied and a half-deleted lake (refused, locks extended); a changed file (run fails, nothing hidden); versioning
-switched on for a lake that already held tables; a restore of everything to an earlier moment, and of one purged table
-while the catalog lived on; `undrop`; a Barman base backup and change log restored after the vault's objects had been
-overwritten and hidden (90,000 rows equal).
+Tried on 2026-12-25, on trial buckets (GOVERNANCE, one day) and a `kind` cluster with the images production pins
+(PostgreSQL 19.0, Lakekeeper 0.15.3, rclone 1.76.1, the ingest image, the plugin's sidecar):
 
-Not tried: any of it on the real buckets and clusters; COMPLIANCE on the two new vaults; that lifecycle rules really
-expire anything here; the CloudNativePG plugin writing into a vault and a recovery through it; a move's effect on a
-running cluster (the render changes `externalClusters`).
+- versioning switched on for a lake that already held tables;
+- the copy: a first run and a second (every lock moved forward), a changed file, half of the lake and all of it deleted
+  (refused), the share limit (lowered to 1% for the trial) and `accept`;
+- restores: half the files; everything to an earlier moment, with the catalog; one purged table while the catalog lived
+  on; `undrop`;
+- both kinds of vault after an attack with the full key (every lock extended, objects hidden or overwritten, the default
+  removed): the lake by `lake-restore.sh` (294 files; rows and contents equal), a database by `db-backups.sh originals`
+  and Barman (60,000 rows equal).
+
+Not tried: anything on the real buckets and clusters; COMPLIANCE on the two new vaults (the trials used GOVERNANCE, which
+the key can bypass when asked to); that lifecycle rules expire anything here; the shell scripts' own run and their key
+(the Jobs they print were applied in a trial namespace); `hack/lake-copy.sh`; CloudNativePG and its plugin writing into a
+vault or recovering from one (Barman's programs were run directly); what a move does to running clusters; Trino;
+`maintenance.py`, the nightly ingest and `reset-pipeline.sh` beside the versioning and the copy; the copy at the size of
+the real lake; an object over 5 GB.
