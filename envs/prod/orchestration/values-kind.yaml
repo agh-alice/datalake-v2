@@ -51,3 +51,7 @@ mlclient:
 # Lives on what the collector records, and on its Secrets.
 fetcher:
   enabled: false
+
+# One worker, and no PriorityClass of the platform's: there is nothing to prepare here.
+imagesInAdvance:
+  enabled: false

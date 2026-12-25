@@ -153,3 +153,7 @@ backups:
 # (hack/lakekeeper-warehouse.sh).
 networkPolicies:
   clientNamespaces: [datalake-storage, datalake-compute, datalake-orchestration, minio]
+
+# One worker, and no PriorityClass of the platform's: there is nothing to prepare here.
+imagesInAdvance:
+  enabled: false
