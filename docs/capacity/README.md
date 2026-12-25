@@ -1,15 +1,21 @@
 # Scaling: what happens when more data comes
 
 For whoever plans to collect more, perhaps in half a year. **[M]** measured, **[C]** calculated from measurements, **[G]** guessed; dates are
-2026-12-23 unless given. Two yardsticks, side by side:
+2026-12-23 unless given. Three yardsticks, side by side:
 
 | | new jobs a second | events a second |
 |---|---|---|
 | today, average (peaks) | 10.7 (15) [M] | 750 (1,050) [M] |
+| **what ALICE has really had, plus 20%:** the busiest week since 2018 (19.5 in February 2020) | 23.4, the column "3x V1" below (24.3) | 1,650 [C] |
 | **5x V1**, five times generation 1 | 40.5 (57) | 2,750 (3,850) |
 | **5x today** | 53.5 (75) | 3,750 (5,250) |
 
-**In one paragraph.** Neither yardstick fits today without changes; most of them are settings. **The nightly's memory comes first, and not because of growth:** rewriting one JDL partition that Trino has
+**Which one counts for what.** ALICE's own statistics (alimonitor.cern.ch, jobs that ended, every year since 2018, read by the collector's agent on 2026-12-25) [M]: mean of the last year 9.5 a second,
+busiest week 19.5, busiest day 25.6 (9 April 2026), busiest hour 41.9 (10 June 2026). December 2026 so far has 10.1, so "today" is an ordinary month. **A disk fills over weeks: it has to hold the busiest week plus 20%,
+the column "3x V1".** Connections, processors and questions to CERN have to stand the busiest hour plus 20%: 50 a second, between the last two columns, for an hour. Five times V1 as a mean, all day
+long, would be 1.6 times the busiest day of nine years: that is room for MORE DATA PER JOB (new fields, new tables), not for more jobs. The mean has grown by 16% a year since 2023, the lowest year.
+
+**In one paragraph.** Neither of the two large yardsticks fits today without changes; most of them are settings. **The nightly's memory comes first, and not because of growth:** rewriting one JDL partition that Trino has
 compacted takes most of the old limit, and compacted partitions exist from the first Sunday on, at today's rate. Then, as the load grows: the disk of `landing` at about 1.6 times today's rate, once every job gets its
 details [C]; its 100 connections, when a second collector is needed (2.2 times today [C]); the time of a nightly after a failover (3.5 times today [C]); our own ceiling for questions to CERN (55 jobs a second: enough for 5x V1, just the
 average of 5x today, not its peaks [C]); the space for backups on S3 (5x today does not fit without step 2 [C]). The database itself took 5x V1 and the peaks of 5x today without
@@ -94,7 +100,8 @@ pick a table up by itself: loading, retention and view need code.
 
 1. **Now, at today's rate: the nightly's memory.** Its limit is 12 GiB since 2026-12-23, against being killed. The cure is `PARTITION_WIDTH["mon_jdls_parsed"]` (next section). A nightly that is killed for memory is killed again every
    night, and retention does not run either.
-2. **Before the load doubles: `ingest.retentionDays` from `"14"` to `"5"`, and the new collector's list (`job_status_changes`) from 7 days to 2 (`KEEP_DAYS` in `cern-jobs-collector.collector.settings`).** Today 14 days fit (39 of 70 GB [C]), and while V2 is in development they are the second copy of what the lake has. 5x V1 needs `"4"` (43 of 51 GB [C]), 5x today `"3"` (42 of 49).
+2. **Before the next busy weeks (in 2026 they were in April and June): `ingest.retentionDays` from `"14"` to `"7"`.** At the busiest week plus 20%, 14 days need 86 of 59 GB; 7 days need 43, a broken nightly may then stand for 3.4 days, and S3 may refuse for 7 hours [C].
+   **Before the load doubles for good: to `"5"`, and the new collector's list (`job_status_changes`) from 7 days to 2 (`KEEP_DAYS` in `cern-jobs-collector.collector.settings`).** Today 14 days fit (39 of 70 GB [C]), and while V2 is in development they are the second copy of what the lake has. 5x V1 needs `"4"` (43 of 51 GB [C]), 5x today `"3"` (42 of 49).
    The price: a nightly that fails may stay unnoticed for 1.0 day (5x V1) or 0.6 days (5x today), and an S3 that refuses the change log for 2.7 or 1.8 hours before the backups are given up [C]. **So an alert has to reach a person first**; today none does.
    **What the `monitor_*` tables cost:** the CPU use of every job, written and dropped within hours, read by nobody. At five times the load they need 24 GB at their largest [C, if they grow with the jobs], as much as two days of rows. Without them 5x V1 has room for 5 days and 5x today for 4, and a broken nightly may stand for 2.6 and 1.5 days. Whether they are wanted is the owner's decision (open, 2026-12-25).
 3. **Done on `landing`, 2026-12-23.** Settings against dead sessions (`tcp_keepalives_*` 60/15/4, `tcp_user_timeout: "180000"`, `idle_in_transaction_session_timeout: 10min`; "Lessons").
