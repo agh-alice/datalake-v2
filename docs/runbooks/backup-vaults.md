@@ -133,6 +133,9 @@ registered. Rows loaded since that moment come again from `landing` (14 days): `
 
 ### A database from a vault, after somebody used our key on it
 
+**Do this at once.** A version that was written over or hidden goes when its lock ends, and in `vault-landing` that is 7
+days after it was WRITTEN, not after the attack: the oldest base backup may have a day left, the newest about six.
+
 Barman reads only what is current. Take every file as Barman left it (the first version written; of `backup.info`, which
 it writes twice, the first that says `DONE`) into a new directory of the ordinary bucket, and recover from there:
 
@@ -154,6 +157,12 @@ Alert `LakeCopyRefused`. Nothing was hidden, and the locks in the vault went on 
 - `... files would be hidden, more than 75%`: more went than a weekly maintenance removes. Find out what removed it.
 - `the lake lists nothing`: never accepted.
 - After `hack/reset-pipeline.sh` the reason is that: once the next ingest has filled the lake again, accept.
+
+**Somebody wrote into the vault itself** (the log: `immutable file modified`, or the last status cannot be read). Nothing
+is lost, and the locks of what is current go on. What was written over stays locked but is no longer extended: at least
+29 days to restore or to copy out. Restore first if the lake needs it. Then hide what was written over, so that the next
+run writes the lake's files anew: `rclone delete s3:alice-datalake-v2-vault-lake/warehouse` (a delete without a version:
+the versions stay). Nothing notices a vault whose files were only hidden: the next run copies them again and says `ok`.
 
 `hack/lake-copy.sh accept <number>` runs once and hides what is gone, when you know why it is gone. What it hides stays
 in the vault, locked, for up to 30 days, and the restore still finds it.

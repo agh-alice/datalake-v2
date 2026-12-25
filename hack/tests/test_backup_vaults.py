@@ -271,6 +271,17 @@ class Copy(unittest.TestCase):
         self.assertFalse(self.status()["ok"])
         self.assertEqual(len(self.calls), 1)
 
+    def test_junk_written_over_the_status_does_not_stop_the_locks(self):
+        self.assertEqual(self.run_copy(), 0)
+        for junk in (b"ransom", b'"ransom"', b"[]", gzip.compress(b"x")):
+            with self.subTest(junk=junk):
+                self.s3.add("vault", "status/lake-copy.json", junk)
+                self.s3.log.clear()
+                self.assertEqual(self.run_copy(), 1, "somebody wrote into the vault: said loudly")
+                locked = {line for line in self.s3.log if line.startswith("lock vault/")}
+                self.assertIn("lock vault/warehouse/jobs/data/j0", locked)
+                self.assertEqual(self.run_copy(), 0, "that run wrote a status of its own")
+
     def test_old_dumps_go_by_the_time_in_their_name(self):
         self.s3.add("vault", "catalog/20200101T000000Z.dump", b"old")
         self.assertEqual(self.run_copy(), 0)

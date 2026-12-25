@@ -173,9 +173,8 @@ def run(env: dict, s3, catalog) -> int:
     lake, prefix, vault = env["LAKE_BUCKET"], env["LAKE_PREFIX"].strip("/") + "/", env["VAULT_BUCKET"]
     mode, days = env.get("LOCK_MODE", "COMPLIANCE"), int(env["LOCK_DAYS"])
     started = now()
-    last = read_json(s3, vault, STATUS, {})
     status = {"time": started.isoformat(), "ok": False, "refused": "", "hidden": 0, "would_hide": 0, "objects": 0,
-              "min_lock_days": 0.0, "last_ok": last.get("last_ok", "")}
+              "min_lock_days": 0.0, "last_ok": ""}
     problems: list[str] = []
 
     def finish() -> int:
@@ -188,11 +187,15 @@ def run(env: dict, s3, catalog) -> int:
         print(json.dumps(status))
         return 0 if status["ok"] else 1
 
-    # 1. the locks first
+    # 1. the locks first: before anything is READ from the vault, so that nothing written into it can stop them
     count, failed = extend(s3, vault, mode, days)
     print(f"locks extended to {days} days from now on {count - len(failed)} of {count} current objects")
     if failed:
         problems.append(f"{len(failed)} locks could not be extended")
+    try:
+        status["last_ok"] = str(read_json(s3, vault, STATUS, {}).get("last_ok", ""))
+    except Exception as exc:  # noqa: BLE001 - somebody with the key can write anything there
+        problems.append(f"the last status in the vault cannot be read ({type(exc).__name__}): was the vault written into?")
 
     try:
         # 2. the stops. The listing first: an empty one needs no catalog to be refused.
