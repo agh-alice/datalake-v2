@@ -143,6 +143,7 @@ Alert `LakeCopyRefused`. Nothing was hidden, and the locks in the vault went on 
 - `table ... is gone from the catalog, and its files from the lake`: it was purged. On purpose? Then accept.
 - `... files would be hidden, more than 75%`: more went than a weekly maintenance removes. Find out what removed it.
 - `the lake lists nothing`: never accepted.
+- After `hack/reset-pipeline.sh` the reason is that: once the next ingest has filled the lake again, accept.
 
 `hack/lake-copy.sh accept <number>` runs once and hides what is gone, when you know why it is gone. What it hides stays
 in the vault, locked, for up to 30 days, and the restore still finds it.

@@ -56,7 +56,8 @@ this, not only new packages; until then the nightly runs the old code.
 `main` shows that as a warning.
 
 **Starting over:** after a reset the next run loads what is still in `landing`, the last 14
-days. From 2027-01-05 on, older jobs would be gone from V2 for good. Tables that were only
+days. Once the lake has a second copy (`docs/runbooks/backup-vaults.md`), that copy refuses
+after a reset until somebody accepts it: `hack/lake-copy.sh accept <number it printed>`. From 2027-01-05 on, older jobs would be gone from V2 for good. Tables that were only
 dropped can be brought back for 30 days (`docs/runbooks/backfill.md`, section 5); after a
 reset they cannot.
 

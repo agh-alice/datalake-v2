@@ -57,7 +57,7 @@ spec:
             - name: rclone
               image: {{ .Values.lakeCopy.rcloneImage | quote }}
               command: [cp, /usr/local/bin/rclone, /tools/rclone]
-              securityContext: &locked
+              securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
                 capabilities: {drop: [ALL]}
@@ -75,7 +75,10 @@ spec:
                   valueFrom:
                     secretKeyRef: {name: {{ printf "%s-app" $.Values.lakekeeperDb.name }}, key: {{ $key }}}
                 {{- end }}
-              securityContext: *locked
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
               resources:
                 requests: {cpu: 50m, memory: 64Mi}
                 limits: {memory: 512Mi}
@@ -103,7 +106,10 @@ spec:
                 - {name: KEYS_DIR, value: /keys}
                 - {name: RCLONE, value: /tools/rclone}
                 - {name: HOME, value: /tmp}
-              securityContext: *locked
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
               resources:
                 requests: {cpu: 100m, memory: 512Mi}
                 limits: {memory: 2Gi}
