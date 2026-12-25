@@ -1,0 +1,58 @@
+{{- /*
+Lakekeeper's image on every node where its pod may land, before it does: a pod that has to move waits for no download
+(2026-12-25: an image of 366 MB took up to 17 minutes). The established ways to do that are listed in the pull request.
+
+It only mounts the image, as an image volume (GA since Kubernetes 1.36). The kubelet fetches it for that, and its clean-up
+leaves it alone while this pod is there. The image and the nodes are the ones Lakekeeper itself has, from the same values:
+nothing here has to be kept equal by hand.
+*/}}
+{{- if .Values.imagesInAdvance.enabled }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: images-in-advance
+  namespace: datalake-storage
+  annotations:
+    # Nobody waits for it. In the last wave Argo CD does not wait until a resource is healthy, and the second line keeps a
+    # slow download out of the application's health.
+    argocd.argoproj.io/sync-wave: "2"
+    argocd.argoproj.io/ignore-healthcheck: "true"
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: images-in-advance}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 1} # a new version: one node after the other, over a slow line
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: images-in-advance}
+    spec:
+      # Below everything else: on a full disk it is the first to go, and then the kubelet removes its images.
+      priorityClassName: {{ .Values.imagesInAdvance.priorityClassName }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 0
+      {{- with .Values.lakekeeper.catalog.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.lakekeeper.catalog.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext: {runAsNonRoot: true, runAsUser: 65535, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: hold
+          image: {{ .Values.imagesInAdvance.busybox }}
+          # THE LINE IT WRITES IS NEEDED. On a full disk the kubelet first evicts pods that use more than they asked for, and
+          # only among those the ones of lowest priority. One that writes nothing would be the last to go, after every
+          # database that has a log (tried, 2026-12-25).
+          command: [sh, -c, "echo 'This pod only holds images on the node.'; exec tail -f /dev/null"]
+          resources:
+            requests: {cpu: 1m, memory: 4Mi}
+            limits: {memory: 16Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: lakekeeper, mountPath: /images/lakekeeper, readOnly: true}
+      volumes:
+        - name: lakekeeper
+          image: {reference: {{ include "lakekeeper.image-name" .Subcharts.lakekeeper | quote }}, pullPolicy: IfNotPresent}
+{{- end }}

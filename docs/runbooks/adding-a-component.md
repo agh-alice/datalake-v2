@@ -62,7 +62,16 @@ namespace.
    this label, confirmed against cloudnative-pg/cloudnative-pg discussion
    #1617 — write the `PodMonitor` by hand if wrapping an operator-managed
    CR that has the same limitation).
-5. **Push and let the hydrator do the rest** (once the platform's
+5. **If its image is large and somebody waits for the pod:** the line to the
+   registries is slow at times (366 MB took 17 minutes on 2026-12-25), and a
+   pod that has to move is away that long. Hold the image on every node where
+   the pod may land: a DaemonSet that only mounts it, rendered from the same
+   value as the pod's own image and nodes, see
+   `envs/prod/storage/templates/images-in-advance.yaml`. Not worth it below
+   about 50 MB, for a pod that can run on one node only (Trino), or on nodes
+   where the image is in use anyway (the databases). Each image takes about
+   three to four times its download size on the disk, on every such node.
+6. **Push and let the hydrator do the rest** (once the platform's
    ApplicationSet is switched to `sourceHydrator` —
    `docs/runbooks/bootstrap-cyfronet.md` §2 for current status). `git push`
    to `main`; the hub's commit-server renders each tier's chart + its
