@@ -106,19 +106,6 @@ def bucket_of_database(text: Text, database: str) -> str:
     return text.get("backups", database, "bucket") or text.get("backups", "bucket")
 
 
-def bucket_of_directory(text: Text, directory: str) -> str:
-    """Where a directory lies: with its database now, or where its `closed` entry says."""
-    for database in ("landing", "catalog"):
-        if text.get("backups", database, "directory") == directory:
-            return bucket_of_database(text, database)
-        first, last = text.find("backups", database, "closed"), text.find("backups", database, "restoreFrom")
-        for line in text.lines[first:last]:
-            if re.match(rf"\s+- \{{?\s*directory: {re.escape(directory)}[,}}\s]", line + " "):
-                noted = re.search(r"\bbucket: ([a-z0-9.-]+)", line)
-                return noted.group(1) if noted else text.get("backups", "bucket")
-    return text.get("backups", "bucket")
-
-
 def closed_entry(text: Text, database: str, directory: str, until: str, why: str) -> str:
     """What `closed` gets for the directory a database leaves: with its bucket, when that is not backups.bucket."""
     bucket = bucket_of_database(text, database)

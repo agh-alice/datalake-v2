@@ -8,6 +8,9 @@ import gzip
 import hashlib
 import io
 import json
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -364,20 +367,47 @@ class Gates(unittest.TestCase):
 
 
 class Tools(unittest.TestCase):
-    def test_a_move_notes_where_the_old_directory_lies(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            values = Path(tmp, "values.yaml")
-            values.write_text((r.chart_dir("storage") / "values.yaml").read_text())
-            with mock.patch.dict(recover_database.VALUES, {"storage": values}), mock.patch.dict(next_directory.VALUES, {"storage": values}):
-                text = lambda: recover_database.Text(values)
-                first = text().get("backups", "catalog", "directory")
-                next_directory.next_directory("catalog", first, "2027-01-02T00:00Z", "to the vault", "catalog-v", bucket="alice-platform-vault")
-                self.assertEqual(recover_database.bucket_of_directory(text(), "catalog-v"), "alice-platform-vault")
-                self.assertEqual(recover_database.bucket_of_directory(text(), first), "alice-datalake-v2-db-backups")
-                next_directory.next_directory("catalog", "catalog-v", "2027-02-02T00:00Z", "S3 refused", "catalog-w")
-                self.assertEqual(recover_database.bucket_of_directory(text(), "catalog-v"), "alice-platform-vault", "noted when closed")
-                self.assertEqual(recover_database.bucket_of_directory(text(), "catalog-w"), "alice-platform-vault", "a database stays where it is")
-                self.assertEqual(recover_database.bucket_of_database(text(), "landing"), "alice-datalake-v2-db-backups")
+    """The values as next_directory.py writes them, read by hack/db-backups.sh: which bucket it looks into."""
+
+    def setUp(self):
+        self.tree = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tree)
+        shutil.copytree(r.REPO_ROOT / "hack" / "lib", self.tree / "hack" / "lib")
+        for name in ("db-backups.sh", "db_backups.py", "s3_keys.py"):
+            shutil.copy(r.REPO_ROOT / "hack" / name, self.tree / "hack" / name)
+        (self.tree / "envs/prod/storage").mkdir(parents=True)
+        self.values = self.tree / "envs/prod/storage/values.yaml"
+        shutil.copy(r.chart_dir("storage") / "values.yaml", self.values)
+        for module in (recover_database, next_directory):
+            patcher = mock.patch.dict(module.VALUES, {"storage": self.values})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def move(self, database, new, **more):
+        now = recover_database.Text(self.values).get("backups", database, "directory")
+        next_directory.next_directory(database, now, "2027-01-02T00:00Z", "a test", new, **more)
+
+    def buckets(self, *args):
+        run = subprocess.run([str(self.tree / "hack/db-backups.sh"), *args, "--print"], capture_output=True, text=True, check=True)
+        return re.findall(r'name: BACKUP_BUCKET, value: "([^"]*)"', run.stdout)
+
+    def test_each_directory_is_looked_for_where_it_lies(self):
+        old = recover_database.Text(self.values).get("backups", "catalog", "directory")
+        self.move("catalog", "catalog-v", bucket="alice-platform-vault")
+        self.assertEqual(self.buckets("chain", "catalog-v"), ["alice-platform-vault"])
+        self.assertEqual(self.buckets("chain", old), ["alice-datalake-v2-db-backups"])
+        self.move("catalog", "catalog-w")  # after a stop: the database stays where it is
+        self.assertEqual(self.buckets("chain", "catalog-w"), ["alice-platform-vault"])
+        self.assertEqual(self.buckets("chain", "catalog-v"), ["alice-platform-vault"], "noted when it was closed")
+
+    def test_try_asks_every_bucket_a_database_writes_to(self):
+        self.assertEqual(self.buckets("try"), ["alice-datalake-v2-db-backups"])
+        self.move("catalog", "catalog-v", bucket="alice-platform-vault")
+        self.assertEqual(self.buckets("try"), ["alice-datalake-v2-db-backups", "alice-platform-vault"])
+
+    def test_chain_without_a_directory_looks_into_a_vault_too(self):
+        self.move("landing", "landing-v", bucket="alice-datalake-v2-vault-landing")
+        self.assertEqual(self.buckets("chain"), ["alice-datalake-v2-db-backups", "alice-datalake-v2-vault-landing"])
 
 
 if __name__ == "__main__":
