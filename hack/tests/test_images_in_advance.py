@@ -39,9 +39,33 @@ class ImagesInAdvance(unittest.TestCase):
         runs = [w["spec"]["workflowSpec"] for w in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow")
                 if w["metadata"]["name"].startswith("ingest-")]
         self.assertTrue(runs)
-        self.assertLessEqual(held(daemonset), {t["container"]["image"] for run in runs for t in run["templates"] if "container" in t})
+        self.assertTrue(held(daemonset) & {t["container"]["image"] for run in runs for t in run["templates"] if "container" in t})
         for run in runs:
             self.assertEqual(pod(daemonset)["nodeSelector"], run["nodeSelector"])
+
+    def test_new_collector(self):
+        (daemonset,) = holder("prod", "orchestration")
+        (collector,) = [d["spec"]["template"]["spec"] for d in r.of_kind(r.render_env("prod", "orchestration"), "Deployment")
+                        if d["metadata"]["name"] == "jobs-collector"]
+        self.assertLessEqual({c["image"] for c in collector["containers"]}, held(daemonset))
+        # it may land on every node of the DaemonSet, and on some more: there it has to wait
+        (term,) = collector["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+        self.assertEqual(term["matchExpressions"], [{"key": "pool", "operator": "NotIn", "values": ["db"]}])
+        self.assertEqual(pod(daemonset)["nodeSelector"], {"pool": "workers"})
+
+    def test_nothing_is_held_that_no_pod_uses(self):
+        used = {"storage": set(), "orchestration": set()}
+        for tier, images in used.items():
+            for d in r.render_env("prod", tier):
+                if d["metadata"]["name"] == "images-in-advance":
+                    continue
+                spec = d.get("spec") or {}
+                if d["kind"] == "Deployment":
+                    images |= {c["image"] for c in spec["template"]["spec"]["containers"]}
+                elif d["kind"] == "CronWorkflow":
+                    images |= {t["container"]["image"] for t in spec["workflowSpec"]["templates"] if "container" in t}
+            (daemonset,) = holder("prod", tier)
+            self.assertLessEqual(held(daemonset), images, tier)
 
     def test_nobody_waits_for_them(self):
         # Argo CD waits for the health of every wave but the last, and of all of them where a PostSync hook follows

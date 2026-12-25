@@ -1,7 +1,12 @@
 {{- /*
-The ingest's image on every worker before a run needs it. How and why: the same file in the storage chart.
+The ingest's image on every worker before a run needs it, and the new collector's before a pod of it has to move: until it
+has its image (111 MB, 6 minutes a node on 2026-12-25) only the other one hears. How and why: the same file in the storage
+chart.
+
+The collector may also land outside the workers, on every node but those of the databases. There it has to wait.
 */}}
-{{- if and .Values.imagesInAdvance.enabled .Values.ingest.enabled }}
+{{- $collector := (index .Values "cern-jobs-collector").collector }}
+{{- if and .Values.imagesInAdvance.enabled (or .Values.ingest.enabled $collector.enabled) }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -43,8 +48,19 @@ spec:
             limits: {memory: 16Mi}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           volumeMounts:
+            {{- if .Values.ingest.enabled }}
             - {name: ingest, mountPath: /images/ingest, readOnly: true}
+            {{- end }}
+            {{- if $collector.enabled }}
+            - {name: collector, mountPath: /images/collector, readOnly: true}
+            {{- end }}
       volumes:
+        {{- if .Values.ingest.enabled }}
         - name: ingest
           image: {reference: {{ .Values.images.ingest | quote }}, pullPolicy: IfNotPresent}
+        {{- end }}
+        {{- if $collector.enabled }}
+        - name: collector
+          image: {reference: {{ include "cern-jobs-collector.image" (dict "image" $collector.image "tag" "") | quote }}, pullPolicy: IfNotPresent}
+        {{- end }}
 {{- end }}

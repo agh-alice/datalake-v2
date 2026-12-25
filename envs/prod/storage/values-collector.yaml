@@ -1,3 +1,0 @@
-# The storage half of `prod+collector`: see the file of the same name in envs/prod/orchestration.
-collector:
-  enabled: true

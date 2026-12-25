@@ -51,15 +51,15 @@ class Stage(unittest.TestCase):
 
 
 class NewCollector(unittest.TestCase):
-    """Off, while a trial of the same name runs that was applied by hand (docs/runbooks/mlclient.md)."""
+    """Beside MLClient since 2026-12-25 (docs/runbooks/mlclient.md)."""
 
-    def test_production_has_it_off_and_the_two_charts_agree(self):
-        self.assertEqual(switches("prod", "collector"), (False, False))
+    def test_production_has_it_on_kind_has_not_and_the_two_charts_agree(self):
         for env in r.ENVIRONMENTS:
-            self.assertEqual(*switches(env, "collector"), env)
+            on = env.startswith("prod")
+            self.assertEqual(switches(env, "collector"), (on, on), env)
 
-    def test_switched_on_it_keeps_the_name_of_the_trial_and_stays_off_the_databases_nodes(self):
-        (deployment,) = [d for d in r.of_kind(r.render_env("prod+collector", "orchestration"), "Deployment") if d["metadata"]["name"] == "jobs-collector"]
+    def test_it_keeps_the_name_of_the_trial_and_stays_off_the_databases_nodes(self):
+        (deployment,) = [d for d in r.of_kind(r.render_env("prod", "orchestration"), "Deployment") if d["metadata"]["name"] == "jobs-collector"]
         self.assertEqual(deployment["spec"]["selector"], {"matchLabels": {"app": "jobs-collector"}}, "or Argo CD could not take the trial over")
         affinity = deployment["spec"]["template"]["spec"]["affinity"]
         (term,) = affinity["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
