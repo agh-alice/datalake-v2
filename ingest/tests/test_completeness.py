@@ -5,6 +5,7 @@ of the catalogues are changed; the Trino dialect itself is not tried here)."""
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -23,7 +24,7 @@ COLUMNS = {"job_info": ("last_update", "timestamp"), "trace": ("laststatuschange
 
 class Trino:
     def __init__(self, landing, lake):
-        self.landing, self.lake = landing, lake
+        self.landing, self.lake, self.copied = landing, lake, None
         landing.execute(
             "CREATE OR REPLACE FUNCTION count_if_step(bigint, boolean) RETURNS bigint LANGUAGE sql IMMUTABLE "
             "AS 'SELECT $1 + CASE WHEN $2 THEN 1 ELSE 0 END'"
@@ -31,6 +32,10 @@ class Trino:
         landing.execute("CREATE OR REPLACE AGGREGATE count_if(boolean) (SFUNC = count_if_step, STYPE = bigint, INITCOND = '0')")
 
     def copy_the_lake(self):
+        state = [self.lake.catalog().load_table(f"alice.{t}").current_snapshot().snapshot_id for t in COLUMNS]
+        if state == self.copied:
+            return
+        self.copied = state
         self.landing.execute("DROP SCHEMA IF EXISTS lake_alice CASCADE; CREATE SCHEMA lake_alice")
         for table, column in COLUMNS.items():
             names = ["job_id", *([column[0]] if column else [])]
@@ -125,7 +130,10 @@ def test_a_table_that_went_back_is_found_at_once_and_a_night_later(landing, lake
     earlier_state(lake, "job_info")
     assert missing(answer(trino)) == (1, 1, 0, 0)  # job 2 is gone, job 1 is as it was before
     assert check(trino, monkeypatch) == 1
-    assert "jobs_missing=1 jobs_older_in_lake=1" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "jobs_missing=1 jobs_older_in_lake=1" in out
+    assert out.count("first_missing_job=2 first_older_job=1") == 1
+    assert "first_missing_trace" not in out
 
     job(landing, 3)
     nightly(landing, lake)  # an ordinary night: it goes on from where the last one was
@@ -180,16 +188,17 @@ def test_rows_that_retention_takes_away_between_the_questions_are_not_missing(la
     class Retention(Trino):
         def run(self, sql):
             rows = super().run(sql)
-            job_id = self.gone.pop()
-            for table in ("job_info", "trace", "mon_jdls"):
-                self.landing.execute(f"DELETE FROM {table} WHERE job_id = %s", (job_id,))
+            if self.gone:
+                job_id = self.gone.pop()
+                for table in ("job_info", "trace", "mon_jdls"):
+                    self.landing.execute(f"DELETE FROM {table} WHERE job_id = %s", (job_id,))
             return rows
 
     retention = Retention(landing, lake)
     retention.gone = [1, 2, 3]
     found = answer(retention)
     assert missing(found) == (0, 0, 0, 0)
-    assert (found.jobs, found.traces, found.jdls) == (3, 2, 1)
+    assert not retention.gone and found.jobs
 
 
 def test_a_commit_without_new_data_is_not_fresh(landing, lake, trino, monkeypatch, capsys):
@@ -268,6 +277,33 @@ def test_a_workflow_tells_when_its_night_began():
         completeness.quiet_before({"NIGHT_BEGAN": "{{workflow.creationTimestamp}}"}, later)
 
 
+def test_jobs_far_apart_are_asked_about_in_portions_and_added_up(landing, lake, trino):
+    """Trino holds the lake's side of a join in memory. With bounds on job_id in every
+    statement that side is a portion of the table, however large the lake grows."""
+    near, far = 7, 5_000_000_007
+    for job_id in (near, near + 1, far, far + 1):
+        old_job(landing, job_id)
+    nightly(landing, lake)
+    for job_id in (near + 1, far + 1):
+        drop_from_lake(lake, job_id)
+    statements, run = [], trino.run
+
+    def recorded(sql):
+        statements.append(sql)
+        return run(sql)
+
+    trino.run = recorded
+    found = answer(trino)
+
+    assert (found.jobs, found.jobs_missing, found.traces_missing, found.jdls_missing) == (4, 2, 2, 2)
+    assert (found.first_missing_job, found.first_missing_trace, found.first_missing_jdl) == (near + 1,) * 3
+    joins = [sql for sql in statements if " JOIN " in sql]
+    assert len(joins) == 6  # two portions of each of the three tables
+    for sql in joins:  # plain numbers: a product of two integers overflows in Trino
+        assert re.search(r"AND p\.job_id >= \d+ AND p\.job_id < \d+$", sql), sql
+
+
 def test_the_reference_is_never_taken_from_the_lake():
-    statements = " ".join(completeness.questions(QUIET_BEFORE).values())
+    statements = " ".join(completeness.questions(QUIET_BEFORE, 0).values())
+    statements += " ".join(completeness.portions_query(table, QUIET_BEFORE) for table in completeness.TABLES)
     assert "$snapshots" not in statements and "committed_at" not in statements and "max(" not in statements

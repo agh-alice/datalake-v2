@@ -405,6 +405,7 @@ quiet a day longer:
 |---|---|
 | `jobs_missing`, `traces_missing`, `jdls_missing` | rows of `landing` that the lake does not have |
 | `jobs_older_in_lake` | the lake has an earlier `last_update` of the job than `landing` |
+| `first_missing_job`, `first_older_job`, ... | the smallest `job_id` of each thing found, to look at |
 
 The usual cause of either is a lake that has gone back: a restored catalogue, or a
 table rolled back to an earlier snapshot. The ingest reads on from where it was,

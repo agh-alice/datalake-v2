@@ -7,9 +7,10 @@ moment comes from the workflow or from the clock, never from the lake: a lake
 that has gone back to an earlier state tells an earlier time, and would be found
 complete.
 
-Each question is one statement. Retention deletes beside it, and only rows the
-lake holds: a row that goes away can lower what was asked, never raise what is
-missing. The rows that retention holds back are old, so they are asked about.
+Each question is asked in portions of job_id, one statement each. Retention
+deletes beside them, and only rows the lake holds: a row that goes away can lower
+what was asked, never raise what is missing. The rows that retention holds back
+are old, so they are asked about.
 """
 
 from __future__ import annotations
@@ -33,6 +34,14 @@ DETAILS = timedelta(days=1)
 LANDING = "landing.public"
 LAKE = f"{CATALOG}.{SOURCE_SCHEMA}"
 
+# job_ids asked about at a time. Trino holds the lake's side of each join in memory
+# (query.max-memory-per-node is 1 GB, and the lake grows for good); with bounds in the
+# statement that side is this many ids.
+PORTION = 2_000_000
+# The landing tables, and how many of a statement's first columns are counts; the
+# others are the smallest job_id of each thing found, after the number of rows.
+TABLES = {"job_info": 3, "trace": 2, "mon_jdls": 2}
+
 
 def quiet_before(env: Mapping[str, str], now: datetime) -> datetime:
     """A job whose last event is before this has to be in the lake. Naive UTC, as
@@ -50,35 +59,50 @@ def timestamp(moment: datetime) -> str:
     return f"TIMESTAMP '{moment.isoformat(sep=' ', timespec='microseconds')}'"
 
 
-def questions(before: datetime) -> dict[str, str]:
-    """One statement per landing table. Each answers with how many rows were
-    asked about and how many are not in the lake; job_info also with how many the
-    lake has older than `landing`, which an earlier state of the table does."""
+def portions_query(table: str, before: datetime) -> str:
+    """Which portions of the landing table have something to ask about. For job_info
+    only the quiet jobs count, so that a few old ones do not cost hundreds of empty
+    portions; traces and JDLs are old or young by their job, which the statement asks."""
+    where = f" WHERE last_update < {timestamp(before)}" if table == "job_info" else ""
+    return f"SELECT job_id / {PORTION} FROM {LANDING}.{table}{where} GROUP BY 1"
+
+
+def questions(before: datetime, portion: int) -> dict[str, str]:
+    """One statement per landing table for the jobs of one portion. Each answers with
+    how many rows were asked about and how many are not in the lake; job_info also with
+    how many the lake has older than `landing`, which an earlier state of the table does.
+    Then the smallest job_id of each of these, to look at."""
     settled = before - DETAILS
     quiet_since_long = f"j.last_update < {timestamp(settled)}"
     settled_ms = int(settled.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    # Numbers and no arithmetic: in Trino the product of two integers overflows. The
+    # bounds reach the other side of the joins, too.
+    of_portion = f" AND p.job_id >= {portion * PORTION} AND p.job_id < {(portion + 1) * PORTION}"
+    missing = "count_if(l.job_id IS NULL)"
+    first_missing = "min(p.job_id) FILTER (WHERE l.job_id IS NULL)"
+    older = "l.last_update < p.last_update"
     return {
         "job_info": (
-            "SELECT count(*), count_if(l.job_id IS NULL), count_if(l.last_update < p.last_update) "
+            f"SELECT count(*), {missing}, count_if({older}), {first_missing}, min(p.job_id) FILTER (WHERE {older}) "
             f"FROM {LANDING}.job_info p LEFT JOIN {LAKE}.job_info l ON l.job_id = p.job_id "
-            f"WHERE p.last_update < {timestamp(before)}"
+            f"WHERE p.last_update < {timestamp(before)}{of_portion}"
         ),
         # Dated by the job, not by the trace's own time: a trace can arrive today with an
         # old time. Without a job (retention keeps such rows, too) there is nothing else.
         "trace": (
-            "SELECT count(*), count_if(l.job_id IS NULL) "
+            f"SELECT count(*), {missing}, {first_missing} "
             f"FROM {LANDING}.trace p LEFT JOIN {LANDING}.job_info j ON j.job_id = p.job_id "
             f"LEFT JOIN {LAKE}.trace l ON l.job_id = p.job_id "
-            f"WHERE coalesce({quiet_since_long}, p.laststatuschangetimestamp < {settled_ms})"
+            f"WHERE coalesce({quiet_since_long}, p.laststatuschangetimestamp < {settled_ms}){of_portion}"
         ),
         # A JDL has no time of its own: without a job it counts as retention counts it,
         # old when its job_id is below that of every job that is not.
         "mon_jdls": (
-            "SELECT count(*), count_if(l.job_id IS NULL) "
+            f"SELECT count(*), {missing}, {first_missing} "
             f"FROM {LANDING}.mon_jdls p LEFT JOIN {LANDING}.job_info j ON j.job_id = p.job_id "
             f"LEFT JOIN {LAKE}.mon_jdls_parsed l ON l.job_id = p.job_id "
             f"WHERE coalesce({quiet_since_long}, p.job_id < "
-            f"(SELECT min(job_id) FROM {LANDING}.job_info WHERE last_update >= {timestamp(settled)}))"
+            f"(SELECT min(job_id) FROM {LANDING}.job_info WHERE last_update >= {timestamp(settled)})){of_portion}"
         ),
     }
 
@@ -93,6 +117,11 @@ class Answer:
     traces_missing: int
     jdls: int
     jdls_missing: int
+    # The smallest job_id of each thing found, for whoever has to look.
+    first_missing_job: int | None = None
+    first_older_job: int | None = None
+    first_missing_trace: int | None = None
+    first_missing_jdl: int | None = None
 
     @property
     def lacking(self) -> bool:
@@ -100,14 +129,27 @@ class Answer:
 
     def summary(self) -> str:
         """One line."""
-        return (
-            f"COMPLETENESS quiet_before={self.before.isoformat()} "
-            f"jobs={self.jobs} jobs_missing={self.jobs_missing} jobs_older_in_lake={self.jobs_older} "
-            f"traces={self.traces} traces_missing={self.traces_missing} "
-            f"jdls={self.jdls} jdls_missing={self.jdls_missing}"
+        examples = ("first_missing_job", "first_older_job", "first_missing_trace", "first_missing_jdl")
+        return " ".join(
+            [
+                f"COMPLETENESS quiet_before={self.before.isoformat()} "
+                f"jobs={self.jobs} jobs_missing={self.jobs_missing} jobs_older_in_lake={self.jobs_older} "
+                f"traces={self.traces} traces_missing={self.traces_missing} "
+                f"jdls={self.jdls} jdls_missing={self.jdls_missing}",
+                *(f"{name}={found}" for name in examples if (found := getattr(self, name)) is not None),
+            ]
         )
 
 
 def ask(client, before: datetime) -> Answer:
-    (jobs,), (traces,), (jdls,) = (client.run(statement) for statement in questions(before).values())
-    return Answer(before, *jobs, *traces, *jdls)
+    totals = {}
+    for table, counts in TABLES.items():
+        portions = sorted(row[0] for row in client.run(portions_query(table, before)))
+        rows = [client.run(questions(before, portion)[table])[0] for portion in portions]
+        columns = list(zip(*rows)) or [()] * (2 * counts - 1)  # no portion: nothing asked, nothing found
+        totals[table] = (
+            [sum(column) for column in columns[:counts]],
+            [min((job_id for job_id in column if job_id is not None), default=None) for column in columns[counts:]],
+        )
+    (jobs, first_jobs), (traces, first_trace), (jdls, first_jdl) = totals.values()
+    return Answer(before, *jobs, *traces, *jdls, *first_jobs, *first_trace, *first_jdl)
