@@ -1,22 +1,9 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "description": "Only what must not be mistaken. Helm templates read the text \"500 \" as 0, and \"false\" as true. The maxima are what CERN has been told of: ask first, then change them here, in collector/src/Brake.java and in Jalien.java.",
+  "description": "These settings moved under cern-jobs-collector on 2026-12-25, whose chart has a schema of its own. At the old place they would do nothing, without a word.",
   "properties": {
-    "mlclient": {
-      "properties": {
-        "detailLoops": {"type": "boolean"}
-      }
-    },
-    "fetcher": {
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {"type": "boolean"},
-        "nobodyAsks": {"type": "boolean"},
-        "maxRequestsPerSecond": {"type": "number", "minimum": 0, "maximum": 120},
-        "maxConnections": {"type": "integer", "minimum": 0, "maximum": 8},
-        "server": {"type": "string"},
-        "resources": {"type": "object"}
-      }
-    }
+    "mlclient": false,
+    "fetcher": false,
+    "landingDbCluster": false
   }
 }

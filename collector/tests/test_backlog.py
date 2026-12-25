@@ -4,19 +4,16 @@ questions have to go on: they stopped for up to a second each time. And they hav
 
 from __future__ import annotations
 
-import re
 import time
 
 import pytest
 import rig
 import world
+from as_deployed import HEAP, LIMIT_MB, TRACES_MB
 
 RATE, CONNECTIONS = 120, 8
 FASTER = 4  # the jobs are passed every 1.25 seconds
-POD = (rig.REPO / "envs/prod/orchestration/templates/job-details-fetcher.yaml").read_text()
-HEAP = re.search(r"-Xmx\d+g", POD)[0]
-LIMIT_MB = 1024 * int(re.search(r"^fetcher:.*?limits: \{memory: (\d+)Gi\}", (rig.REPO / "envs/prod/orchestration/values.yaml").read_text(), re.S | re.M)[1])
-TRACES_MB = int(re.search(r"sizeLimit: (\d+)Mi", POD)[1])
+
 
 
 @pytest.mark.parametrize("millions, lacks", [(1, "i % 2 = 0, i % 2 = 1"), (4.6, "false, false")], ids=["a-million", "a-day-without-cern"])

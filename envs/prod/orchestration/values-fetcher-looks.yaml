@@ -1,11 +1,14 @@
-# The job details fetcher as in stage 1 of docs/runbooks/job-details-fetcher.md: it looks at the
-# database and asks nothing, and the collector's own loops stay on. Not deployed by anything: the
-# environment `prod+fetcher-looks` of hack/tests/_render.py. The digest is made up.
-mlclient:
-  detailLoops: true
-fetcher:
-  enabled: true
-  maxRequestsPerSecond: 0
-  maxConnections: 0
-images:
-  fetcher: "ghcr.io/agh-alice/datalake-v2-collector@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+# The job details fetcher as in stage 1 of its runbook: it looks at the database and asks nothing, and MLClient's own loops
+# stay on. Not deployed by anything: the environment `prod+fetcher-looks` of hack/tests/_render.py. The first digest is made up.
+cern-jobs-collector:
+  image:
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  mlclient:
+    detailLoops: true
+    image:
+      repository: groundnuty/mlclient
+      digest: sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d
+  fetcher:
+    enabled: true
+    maxRequestsPerSecond: 0
+    maxConnections: 0

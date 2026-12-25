@@ -43,11 +43,12 @@ ingest:
 # MLClient collector: never on kind -- there is no grid certificate here, and
 # hack/kind-up.sh provisions neither the remote secret `mlclient-grid` nor
 # `landing-mon-user`. Stated explicitly, so flipping the base gate on for
-# production (docs/runbooks/mlclient.md section 5) cannot switch it on here:
+# production cannot switch it on here:
 # kind's Cluster would otherwise reference a Secret nothing creates.
 # (hack/tests/test_mlclient.py asserts both kind states stay off.)
-mlclient:
-  enabled: false
-# Lives on what the collector records, and on its Secrets.
-fetcher:
-  enabled: false
+# Nor what lives on MLClient's jobs and Secrets.
+cern-jobs-collector:
+  mlclient: {enabled: false}
+  fetcher: {enabled: false}
+  collector: {enabled: false}
+  certificateWatch: {enabled: false}

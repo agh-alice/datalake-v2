@@ -131,7 +131,10 @@ def recover(database: str, name: str, until: str, why: str, source: str = "") ->
             storage.set(new + suffix, "lakekeeper", "externalDatabase", item)
     else:
         texts["compute"].set(new, "global", "landingDbCluster")
-        texts["orchestration"].set(new, "landingDbCluster")
+        host = ("cern-jobs-collector", "database", "host")
+        if texts["orchestration"].get(*host) != old + "-rw.datalake-storage.svc":
+            raise Refused(f"{'.'.join(host)} is not {old}-rw.datalake-storage.svc")
+        texts["orchestration"].set(new + "-rw.datalake-storage.svc", *host)
         texts["orchestration"].replace(f"@{old}-rw.datalake-storage", f"@{new}-rw.datalake-storage")
     for text in texts.values():
         text.write()

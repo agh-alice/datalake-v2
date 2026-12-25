@@ -1,0 +1,5 @@
+# The new collector switched on beside MLClient. Not deployed by anything: the environment `prod+collector` of
+# hack/tests/_render.py, so that `make lint` renders and checks that state before anybody switches it on.
+cern-jobs-collector:
+  collector:
+    enabled: true

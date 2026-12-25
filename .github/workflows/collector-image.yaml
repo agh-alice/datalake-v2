@@ -33,7 +33,7 @@ jobs:
           {
             echo "## collector image, with the job details fetcher"
             echo
-            echo "Until this is \`images.fetcher\` in \`envs/prod/orchestration/values.yaml\`, nothing runs it:"
+            echo "Until this is \`cern-jobs-collector.image\` in \`envs/prod/orchestration/values.yaml\`, nothing runs it. The source has moved: collector/README.md"
             echo '```'
             echo "ghcr.io/agh-alice/datalake-v2-collector@${{ steps.build.outputs.digest }}"
             echo '```'

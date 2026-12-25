@@ -1,39 +1,20 @@
-"""The generation-1 MLClient collector, ported unchanged in behaviour into the
-orchestration tier (envs/prod/orchestration/templates/mlclient*.yaml) with its
-database role and password plumbing in the storage tier.
+"""MLClient, the collector, as this repository runs it: its two switches, its database role and password, its Secrets, and the
+settings that are only true here.
 
-Everything is gated by ONE value per chart, `mlclient.enabled`, default false:
-the owner has to provision the remote secrets (the grid certificate gen-1 runs
-with, and the database password) and accept the doubled JAliEn load before the
-collector runs; the certificate's expiry is watched once it does. With the gate off, production renders
-exactly what it rendered before this feature existed (the PR carries the
-byte-for-byte before/after proof); the overlay `values-mlclient.yaml` (one
-line, `mlclient.enabled: true`, in both charts) is the `prod+mlclient`
-environment of hack/tests/_render.py, so the enabled state goes through the
-same render tests, kubeconform and seam gate as every deployed state.
+The program, its image and its chart come from https://github.com/agh-alice/cern-jobs-collector, a dependency of the
+orchestration chart, and have their tests there: the command line, the watch script and the probe, the restarter, the
+certificate watch, the alerts.
 
-The reference is the Deployment that RUNS on gen-1 (mlclient-site-all, read live
-2026-12-22), not the Helm chart in agh-alice/MLClient_postgres, which is stale:
-a first port built from that chart had the wrong sites, a quarter of the memory
-the JVM is told to use, and a start script the live collector bypasses. The
-constants below were read off the live object. Gen-1 has the database password
-as a literal in the Deployment; here it and the passphrase come from
-Secrets that ExternalSecrets materialise, and no secret value exists anywhere
-in this repository.
+No secret value exists anywhere in this repository: the password, the certificate and the passphrase are Secrets that
+ExternalSecrets materialise.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
-import tempfile
-import time
 import unittest
-from pathlib import Path
 
-import yaml
 
 import _render as r
 
@@ -41,24 +22,7 @@ ON = "prod+mlclient"
 NS_ORCH = "datalake-orchestration"
 NS_STORAGE = "datalake-storage"
 
-# groundnuty/mlclient:66ff27d (Docker Hub, pushed 2025-10-29, linux/amd64),
-# the build gen-1 ran in production; digest resolved from the registry API.
-MLCLIENT_DIGEST = "sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d"
-SITES = "*"
-# Lines of the live command that decide what the collector does. `-Xmx16G` is
-# also what the memory limit has to leave room for.
-LIVE_COMMAND_LINES = [
-    "cp /root/certs/..data/userkey.pem /root/.globus/",
-    "cp -r /root/certs/..data/usercert.pem /root/.globus/",
-    'echo "$PEM_PASSPHRASE" | java',
-    '-Dsites="${SITES}"',
-    "-Xmx16G",
-    # Ours, not gen-1's: without it the collector stands still 40% of the time.
-    "-XX:+DisableExplicitGC",
-    "-Xms16G",
-    "-XX:ActiveProcessorCount=32",
-    "SimpleClient",
-]
+CHART = "cern-jobs-collector"
 # CPUs a worker node can allocate in total (live, 2026-12-22): a request at or
 # above this can never be scheduled.
 WORKER_ALLOCATABLE_CPU = 16
@@ -91,22 +55,20 @@ def env_of(c):
 
 
 def enabled(env, chart):
-    """The merged `mlclient.enabled` of one chart in one environment."""
-    return r.values_of(chart, r.ENVIRONMENTS[env][chart])["mlclient"]["enabled"]
+    """The merged switch of one chart in one environment."""
+    values = r.values_of(chart, r.ENVIRONMENTS[env][chart])
+    return (values[CHART] if chart == "orchestration" else values)["mlclient"]["enabled"]
 
 
 class Gate(unittest.TestCase):
-    """One gate per chart, default off. Everything below keys on the MERGED
-    value of each environment, not on the environment's name: the switch-on
-    commit is a flip of `mlclient.enabled` in the two values.yaml files
-    (docs/runbooks/mlclient.md section 5), and that commit must leave lint
-    green except for the one deliberate pin below."""
+    """One switch per chart. Everything below keys on the MERGED value of each
+    environment, not on the environment's name."""
 
     def test_production_is_on_in_both_charts(self):
         # Switched on 2026-12-22, on the owner's word. Both gates or neither:
         # the collector without its database half cannot log in.
         for chart in ("storage", "orchestration"):
-            self.assertIs(r.values_of(chart, ["values.yaml"])["mlclient"]["enabled"], True, chart)
+            self.assertIs(enabled("prod", chart), True, chart)
 
     def test_kind_states_are_always_off(self):
         # no grid certificate on kind, and hack/kind-up.sh provisions neither
@@ -148,314 +110,79 @@ class Gate(unittest.TestCase):
     def test_enabled_without_external_secrets_fails_the_render(self):
         # a Deployment whose Secrets nothing materialises would crash-loop
         with self.assertRaises(AssertionError):
-            r.render("orchestration", ("values.yaml", "values-mlclient.yaml"), ("externalSecrets.enabled=false",))
+            r.render("orchestration", ("values.yaml",), ("externalSecrets.enabled=false",))
 
 
 class Collector(unittest.TestCase):
-    def test_one_replica_recreate_in_the_orchestration_namespace(self):
-        dep = deployment()
-        self.assertEqual(dep["metadata"]["namespace"], NS_ORCH)
-        self.assertEqual(dep["spec"]["replicas"], 1)
-        # a rolling update would run two collectors on the same grid identity
-        # and database for a while; gen-1's restart was delete-then-recreate
-        self.assertEqual(dep["spec"]["strategy"], {"type": "Recreate"})
-        self.assertEqual(dep["spec"]["selector"]["matchLabels"], dep["spec"]["template"]["metadata"]["labels"])
+    """What the chart is told, against what is only true here."""
 
-    def test_image_is_the_gen1_build_pinned_by_digest(self):
-        img = container(deployment())["image"]
-        self.assertRegex(img, DIGEST_PINNED)
-        self.assertEqual(img, f"groundnuty/mlclient@{MLCLIENT_DIGEST}")
-
-    def test_command_is_the_live_collectors(self):
-        c = container(deployment())
-        self.assertEqual(c["command"][:2], ["/bin/sh", "-c"])
-        self.assertNotIn("args", c)
-        for line in LIVE_COMMAND_LINES:
-            self.assertIn(line, c["command"][2])
-        self.assertNotIn("run.sh", c["command"][2], "the live collector bypasses run.sh")
-
-    def test_sites_and_apmon_are_the_live_collectors(self):
+    def test_the_database_is_the_landing_cluster_and_the_user_its_owner(self):
+        # the chart cannot know these names; hack/recover_database.py changes both together
+        storage = r.values_of("storage", ["values.yaml"])
+        database = r.values_of("orchestration", ["values.yaml"])[CHART]["database"]
+        self.assertEqual(database["host"], f"{storage['landingDb']['name']}-rw.{NS_STORAGE}.svc")
+        self.assertEqual(database["user"], storage["landingDb"]["owner"])
+        self.assertEqual(database["name"], "mon_data")
         e = env_of(container(deployment()))
-        self.assertEqual(e["SITES"]["value"], SITES)
-        self.assertEqual(e["APMON_CONFIG"]["value"], "alice-box.grid.cyfronet.pl")
+        self.assertEqual((e["POSTGRES_HOST"]["value"], e["POSTGRES_PORT"]["value"], e["POSTGRES_DB"]["value"], e["POSTGRES_USER"]["value"]),
+                         (database["host"], "5432", "mon_data", database["user"]))
 
-    def test_schema_step_gives_mon_jdls_the_index_retention_needs(self):
+    def test_the_secrets_are_the_ones_that_external_secrets_make(self):
+        docs = r.render_env(ON, "orchestration")
+        made = {(name, d["secretKey"]) for name, es in by_name(docs, "ExternalSecret").items() for d in es["spec"].get("data", [])}
+        used = set()
+        for name in ("mlclient", "mlclient-cert-exporter"):
+            pod = by_name(docs, "Deployment")[name]["spec"]["template"]["spec"]
+            for c in pod["containers"] + pod.get("initContainers", []):
+                used |= {(e["valueFrom"]["secretKeyRef"]["name"], e["valueFrom"]["secretKeyRef"]["key"]) for e in c.get("env", []) if "valueFrom" in e}
+            used |= {(v["secret"]["secretName"], i["key"]) for v in pod["volumes"] if "secret" in v for i in v["secret"]["items"]}
+        self.assertEqual(used, {("landing-mon-user", "password")} | {("mlclient-grid", k) for k in ("usercert.pem", "userkey.pem", "pem-passphrase")})
+        self.assertLessEqual(used, made)
+
+    def test_psql_is_that_of_the_database(self):
         (init,) = deployment()["spec"]["template"]["spec"]["initContainers"]
-        sql = " ".join(init["args"])
-        self.assertIn("CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)", sql)
-        self.assertIn("IS NULL THEN CREATE INDEX mon_jdls_job_id_idx ON mon_jdls (job_id)", sql)
-        self.assertIn("ALTER TABLE mon_jdls ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY", sql, "the ingest orders duplicate JDLs by it")
-        self.assertNotIn("CREATE INDEX IF NOT EXISTS", sql, "takes a lock on the table even when the index is there")
-        self.assertNotIn("$", sql, "Kubernetes expands $ in args")
-        self.assertNotIn("last_update", sql, "indexing job_info.last_update would disable HOT updates on the ~530/s upsert path")
-        e = env_of(init)
-        collector = env_of(container(deployment()))
-        for init_key, key in (("PGHOST", "POSTGRES_HOST"), ("PGPORT", "POSTGRES_PORT"), ("PGUSER", "POSTGRES_USER"),
-                              ("PGDATABASE", "POSTGRES_DB")):
-            self.assertEqual(e[init_key]["value"], collector[key]["value"], init_key)
-        self.assertEqual(e["PGPASSWORD"], {"name": "PGPASSWORD", "valueFrom": collector["POSTGRES_PASSWORD"]["valueFrom"]})
         self.assertEqual(init["image"], landing_cluster(r.render_env(ON, "storage"))["spec"]["imageName"])
 
-    def test_database_target_is_derived_from_the_landing_cluster_name(self):
-        landing = landing_cluster(r.render_env(ON, "storage"))["metadata"]["name"]
-        e = env_of(container(deployment()))
-        self.assertEqual(e["POSTGRES_HOST"]["value"], f"{landing}-rw.{NS_STORAGE}.svc")
-        self.assertEqual(e["POSTGRES_PORT"]["value"], "5432")
-        self.assertEqual(e["POSTGRES_DB"]["value"], "mon_data")
-        self.assertEqual(e["POSTGRES_USER"]["value"], "mon_user")
+    def test_every_image_is_pinned_by_digest(self):
+        for env in ("prod", "prod+mlclient", "prod+collector"):
+            for d in r.of_kind(r.render_env(env, "orchestration"), "Deployment") + r.of_kind(r.render_env(env, "orchestration"), "CronJob"):
+                spec = d["spec"]["template"]["spec"] if d["kind"] == "Deployment" else d["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+                for c in spec["containers"] + spec.get("initContainers", []):
+                    if (env, d["metadata"]["name"]) == ("prod+collector", "jobs-collector"):
+                        continue  # the image that contains it comes with the change that switches it on
+                    self.assertRegex(c["image"], r"@sha256:[0-9a-f]{64}$", d["metadata"]["name"])
 
-    def test_host_follows_the_landing_name_value(self):
-        docs = r.render("orchestration", ("values.yaml", "values-mlclient.yaml"), ("landingDbCluster=elsewhere",))
-        dep = by_name(docs, "Deployment")["mlclient"]
-        self.assertEqual(env_of(container(dep))["POSTGRES_HOST"]["value"], f"elsewhere-rw.{NS_STORAGE}.svc")
+    def test_resources_fit_a_worker_node(self):
+        resources = container(deployment())["resources"]
+        self.assertLess(int(resources["limits"]["cpu"]), WORKER_ALLOCATABLE_CPU, "must not be able to take a whole node")
+        # Not V1's 8.1: with -XX:+DisableExplicitGC, 99% of two hours were below 2.1 CPUs here (2026-12-23).
+        self.assertGreater(float(resources["requests"]["cpu"]), 2.1, "below what the collector was measured to use")
+        self.assertLess(float(resources["requests"]["cpu"]), WORKER_ALLOCATABLE_CPU - 1, "would never schedule on a worker node")
 
-    def test_the_two_charts_agree_on_the_landing_name_and_user(self):
-        storage = r.values_of("storage", ["values.yaml"])
-        orch = r.values_of("orchestration", ["values.yaml"])
-        self.assertEqual(orch["landingDbCluster"], storage["landingDb"]["name"])
-        self.assertEqual(orch["mlclient"]["postgres"]["user"], storage["landingDb"]["owner"])
-        self.assertEqual(orch["mlclient"]["postgres"]["database"], "mon_data")
-
-    def test_secrets_come_from_secretkeyrefs_never_literals(self):
-        e = env_of(container(deployment()))
-        self.assertEqual(e["POSTGRES_PASSWORD"]["valueFrom"]["secretKeyRef"], {"name": "landing-mon-user", "key": "password"})
-        self.assertEqual(e["PEM_PASSPHRASE"]["valueFrom"]["secretKeyRef"], {"name": "mlclient-grid", "key": "pem-passphrase"})
-        for name in ("POSTGRES_PASSWORD", "PEM_PASSPHRASE"):
-            self.assertNotIn("value", e[name], name)
-
-    def test_certificate_volume_is_gen1s_mount_path_and_file_names(self):
-        dep = deployment()
-        c = container(dep)
-        (mount,) = [m for m in c["volumeMounts"] if m["mountPath"] == "/root/certs"]
-        (vol,) = [v for v in dep["spec"]["template"]["spec"]["volumes"] if v["name"] == mount["name"]]
-        self.assertEqual(vol["secret"]["secretName"], "mlclient-grid")
-        # only the two PEMs are projected: the passphrase has no business as a file
-        # in a container that gets it through its environment
-        self.assertEqual(vol["secret"]["items"], [{"key": "usercert.pem", "path": "usercert.pem"},
-                                                  {"key": "userkey.pem", "path": "userkey.pem"}])
-
-    def test_resources_fit_the_heap_and_a_worker_node(self):
-        c = container(deployment())
-        heap = r.k8s_bytes(re.search(r"-Xmx(\d+)G", c["command"][2]).group(1) + "Gi")
-        self.assertEqual(c["resources"]["limits"]["memory"], "26Gi")  # gen-1's, live
-        self.assertLess(int(c["resources"]["limits"]["cpu"]), WORKER_ALLOCATABLE_CPU, "must not be able to take a whole node")
-        self.assertGreater(r.k8s_bytes(c["resources"]["limits"]["memory"]), heap * 1.25, "no room beside the Java heap")
-        self.assertGreaterEqual(r.k8s_bytes(c["resources"]["requests"]["memory"]), heap)
-        cpu = float(c["resources"]["requests"]["cpu"])
-        # Not gen-1's 8.1 any more: with -XX:+DisableExplicitGC, 99% of two hours
-        # were below 2.1 CPUs here (2026-12-23).
-        self.assertGreater(cpu, 2.1, "below what the collector was measured to use")
-        self.assertLess(cpu, WORKER_ALLOCATABLE_CPU - 1, "would never schedule on a worker node")
-
-    def test_opening_a_connection_is_cheap(self):
-        """With TLS on this link the collector cannot keep up."""
-        docs = r.render_env(ON, "orchestration")
-        dep = by_name(docs, "Deployment")["mlclient"]["spec"]["template"]["spec"]
-        (mount,) = [m for m in dep["containers"][0]["volumeMounts"] if m["mountPath"].endswith(".properties")]
-        # where the driver looks: org/postgresql/ on the class path "bin:lib/*", from /app
-        self.assertEqual(mount["mountPath"], "/app/bin/org/postgresql/driverconfig.properties")
-        (vol,) = [v for v in dep["volumes"] if v["name"] == mount["name"]]
-        self.assertEqual(by_name(docs, "ConfigMap")[vol["configMap"]["name"]]["data"][mount["subPath"]].strip(), "sslmode=disable")
-
-    def test_a_collector_that_stops_writing_is_restarted(self):
-        """The probe and the script, run for real with a fake psql."""
-        spec = deployment()["spec"]["template"]["spec"]
-        (main,) = [c for c in spec["containers"] if c["name"] == "client"]
-        (watch,) = [c for c in spec["containers"] if c["name"] == "watch"]
-        self.assertEqual({m["name"] for m in main["volumeMounts"]} & {m["name"] for m in watch["volumeMounts"]}, {"watch-state"})
-        script = by_name(r.render_env(ON, "orchestration"), "ConfigMap")["mlclient-watch"]["data"]["watch.sh"]
-        probe = main["livenessProbe"]["exec"]["command"][2]
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp, "rows-arriving")
-            Path(tmp, "psql").write_text(f"#!/bin/sh\ncat {tmp}/answer 2>/dev/null\n")
-            Path(tmp, "psql").chmod(0o755)
-            run = script.replace("/watch/", f"{tmp}/").replace("sleep 10", "sleep 0.05")
-            alive = lambda: subprocess.run(["sh", "-c", probe.replace("/watch/", f"{tmp}/")]).returncode == 0  # noqa: E731
-            def touched(answer, change=False):
-                """Is the file kept fresh while the database gives this answer?"""
-                answers = Path(tmp, "answer")
-                answers.write_text(answer) if answer is not None else answers.unlink(missing_ok=True)
-                time.sleep(0.4)  # the first new answer counts as movement
-                os.utime(state, (0, 0))
-                for n in range(8):
-                    if change:
-                        answers.write_text(str(n))
-                    time.sleep(0.06)
-                return alive()
-            proc = subprocess.Popen(["bash", "-c", run], env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"})
-            try:
-                time.sleep(0.3)
-                self.assertTrue(touched("1", change=True), "rows arrive")
-                self.assertFalse(touched("77"), "the counter stands still")
-                self.assertTrue(touched(None), "no answer from the database")
-                self.assertTrue(touched("1", change=True), "rows arrive again")
-            finally:
-                proc.terminate()
-                proc.wait(5)
-
-    def test_general_purpose_placement_no_selector_no_tolerations(self):
-        spec = deployment()["spec"]["template"]["spec"]
-        self.assertNotIn("nodeSelector", spec)
-        self.assertNotIn("tolerations", spec)
-        self.assertNotIn("affinity", spec)
+    def test_it_keeps_the_names_it_had_before_the_chart(self):
+        """The labels by which the Deployments find their pods, which cannot be changed, and by which the storage chart lets them in."""
+        deployments = by_name(r.render_env("prod", "orchestration"), "Deployment")
+        for name in ("mlclient", "job-details-fetcher", "mlclient-cert-exporter"):
+            self.assertEqual(deployments[name]["spec"]["selector"], {"matchLabels": {"app": name}})
+            self.assertEqual(deployments[name]["spec"]["template"]["metadata"]["labels"], {"app": name})
+        self.assertIn("mlclient-restarter", by_name(r.render_env("prod", "orchestration"), "CronJob"))
 
 
-class Restarter(unittest.TestCase):
-    def objs(self):
-        docs = r.render_env(ON, "orchestration")
-        return {k: by_name(docs, k).get("mlclient-restarter") for k in ("CronJob", "ServiceAccount", "Role", "RoleBinding")}
+class Alerts(unittest.TestCase):
+    """The chart's own, tested there. Here: that the platform's Prometheus adopts them, and what only we know."""
 
-    def test_all_four_objects_exist_in_the_tenant_namespace(self):
-        for kind, obj in self.objs().items():
-            self.assertIsNotNone(obj, kind)
-            self.assertEqual(obj["metadata"]["namespace"], NS_ORCH, kind)
+    def test_the_platforms_prometheus_adopts_them(self):
+        docs = r.render_env("prod", "orchestration")
+        for kind in ("ServiceMonitor", "PrometheusRule"):
+            for name in ("job-details-fetcher", "mlclient-cert-exporter"):
+                self.assertEqual(by_name(docs, kind)[name]["metadata"]["labels"]["release"], "monitoring", f"{kind}/{name}")
 
-    def test_role_can_only_get_and_patch_the_one_deployment(self):
-        (rule,) = self.objs()["Role"]["rules"]
-        self.assertEqual(rule["apiGroups"], ["apps"])
-        self.assertEqual(rule["resources"], ["deployments"])
-        self.assertEqual(rule["resourceNames"], ["mlclient"])
-        self.assertEqual(sorted(rule["verbs"]), ["get", "patch"])
-
-    def test_binding_ties_the_role_to_the_service_account(self):
-        rb = self.objs()["RoleBinding"]
-        self.assertEqual(rb["roleRef"]["kind"], "Role")
-        self.assertEqual(rb["roleRef"]["name"], "mlclient-restarter")
-        self.assertEqual(rb["subjects"], [{"kind": "ServiceAccount", "name": "mlclient-restarter", "namespace": NS_ORCH}])
-
-    def test_daily_midnight_restart_of_the_deployment(self):
-        cj = self.objs()["CronJob"]
-        self.assertEqual(cj["spec"]["schedule"], "0 0 * * *")  # gen-1's
-        self.assertEqual(cj["spec"]["concurrencyPolicy"], "Forbid")
-        pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
-        self.assertEqual(pod["serviceAccountName"], "mlclient-restarter")
-        (c,) = pod["containers"]
-        self.assertRegex(c["image"], DIGEST_PINNED)
-        self.assertEqual(c["args"], ["rollout", "restart", "deployment/mlclient", "-n", NS_ORCH])
-        self.assertIn("requests", c["resources"])
-        self.assertIn("memory", c["resources"]["limits"])
-
-    def test_restart_target_is_the_collector_deployment(self):
-        self.assertIn("mlclient", by_name(r.render_env(ON, "orchestration"), "Deployment"))
-
-
-class CertificateWatch(unittest.TestCase):
-    """Expiry watch on the grid certificate: the owner rotates it by hand and
-    wants a month's warning. A tiny exporter reads the PEM through a read-only
-    Secret volume; it has no Kubernetes API access of any kind. The alert
-    expressions are unit-tested with promtool (test_alert_rules.py,
-    hack/tests/alert-rules/grid-certificate.test.yaml)."""
-
-    NAME = "mlclient-cert-exporter"
-
-    def docs(self):
-        return r.render_env(ON, "orchestration")
-
-    def dep(self):
-        return by_name(self.docs(), "Deployment")[self.NAME]
-
-    def test_image_is_pinned_by_digest_to_the_verified_release(self):
-        (c,) = self.dep()["spec"]["template"]["spec"]["containers"]
-        self.assertRegex(c["image"], DIGEST_PINNED)
-        self.assertEqual(c["image"], "quay.io/enix/x509-certificate-exporter@sha256:2b00f1cc16a0e942a91ca7e6683c796b7fcb0f599a6a5c86b585aa5557ebb92e")
-
-    def test_zero_kubernetes_api_permissions(self):
-        docs = self.docs()
-        pod = self.dep()["spec"]["template"]["spec"]
-        self.assertEqual(pod["serviceAccountName"], self.NAME)
-        self.assertIs(pod["automountServiceAccountToken"], False)
-        self.assertIs(by_name(docs, "ServiceAccount")[self.NAME]["automountServiceAccountToken"], False)
-        # nothing binds a Role to it, and the exporter has no Role of its own
-        for kind in ("RoleBinding", "ClusterRoleBinding"):
-            for rb in r.of_kind(docs, kind):
-                self.assertNotIn(self.NAME, [x.get("name") for x in rb.get("subjects", [])], rb["metadata"]["name"])
-        self.assertNotIn(self.NAME, by_name(docs, "Role"))
-        # the only Roles in the namespace are the pre-existing pipeline one and the restarter's
-        self.assertEqual(set(by_name(docs, "Role")), {"pipeline-runner", "mlclient-restarter"})
-
-    def test_locked_down_pod(self):
-        pod = self.dep()["spec"]["template"]["spec"]
-        self.assertIs(pod["securityContext"]["runAsNonRoot"], True)
-        self.assertEqual(pod["securityContext"]["runAsUser"], 65534)
-        (c,) = pod["containers"]
-        sc = c["securityContext"]
-        self.assertIs(sc["readOnlyRootFilesystem"], True)
-        self.assertIs(sc["allowPrivilegeEscalation"], False)
-        self.assertEqual(sc["capabilities"], {"drop": ["ALL"]})
-        self.assertIn("requests", c["resources"])
-        self.assertIn("memory", c["resources"]["limits"])
-        self.assertNotIn("env", c, "the exporter takes no secret through the environment")
-
-    def test_it_sees_the_certificate_only_through_a_read_only_volume_without_the_key(self):
-        pod = self.dep()["spec"]["template"]["spec"]
-        (c,) = pod["containers"]
-        vols = {v["name"]: v for v in pod["volumes"]}
-        mounts = {m["name"]: m for m in c["volumeMounts"]}
-        self.assertEqual(set(vols), {"config", "grid"})
-        self.assertEqual(vols["grid"]["secret"]["secretName"], "mlclient-grid")
-        # usercert.pem only: not userkey.pem, not the passphrase
-        self.assertEqual(vols["grid"]["secret"]["items"], [{"key": "usercert.pem", "path": "usercert.pem"}])
-        for m in mounts.values():
-            self.assertIs(m["readOnly"], True, m["name"])
-        self.assertNotIn("subPath", mounts["grid"], "a subPath mount never receives the renewed Secret")
-
-    def test_config_watches_exactly_the_mounted_pem(self):
-        cm = by_name(self.docs(), "ConfigMap")[self.NAME]
-        conf = yaml.safe_load(cm["data"]["config.yaml"])
-        (src,) = conf["sources"]
-        self.assertEqual((src["kind"], src["name"], src["formats"]), ("file", "grid-certificate", ["pem"]))
-        pod = self.dep()["spec"]["template"]["spec"]
-        (c,) = pod["containers"]
-        mount = {m["name"]: m["mountPath"] for m in c["volumeMounts"]}
-        self.assertEqual(src["paths"], [mount["grid"] + "/usercert.pem"])
-        self.assertEqual(c["args"], [f"--config={mount['config']}/config.yaml"])
-        # no personal name in an alert: subject cut to O, issuer to CN
-        self.assertEqual(conf["metrics"], {"exposeSubjectFields": ["O"], "exposeIssuerFields": ["CN"]})
-
-    def test_service_and_servicemonitor_are_adopted_by_the_platform_prometheus(self):
-        docs = self.docs()
-        svc = by_name(docs, "Service")[self.NAME]
-        sm = by_name(docs, "ServiceMonitor")[self.NAME]
-        self.assertEqual(sm["metadata"]["labels"]["release"], "monitoring")
-        self.assertLessEqual(sm["spec"]["selector"]["matchLabels"].items(), svc["metadata"]["labels"].items())
-        self.assertEqual([e["port"] for e in sm["spec"]["endpoints"]], [p["name"] for p in svc["spec"]["ports"]])
-        self.assertEqual(svc["spec"]["selector"], self.dep()["spec"]["template"]["metadata"]["labels"])
-        (cport,) = self.dep()["spec"]["template"]["spec"]["containers"][0]["ports"]
-        self.assertEqual(svc["spec"]["ports"][0]["targetPort"], cport["name"])
-
-    def test_rules_are_labelled_and_thresholded_as_the_owner_asked(self):
-        rule = by_name(self.docs(), "PrometheusRule")[self.NAME]
-        self.assertEqual(rule["metadata"]["labels"]["release"], "monitoring")
-        alerts = {a["alert"]: a for g in rule["spec"]["groups"] for a in g["rules"]}
-        self.assertEqual(set(alerts), {"GridCertificateExpiresInAMonth", "GridCertificateExpiresInAWeek",
-                                       "GridCertificateReadErrors", "GridCertificateNotMonitored"})
-        self.assertIn(f"< {30 * 86400}", alerts["GridCertificateExpiresInAMonth"]["expr"])
-        self.assertEqual(alerts["GridCertificateExpiresInAMonth"]["labels"]["severity"], "warning")
-        self.assertIn(f"< {7 * 86400}", alerts["GridCertificateExpiresInAWeek"]["expr"])
-        self.assertEqual(alerts["GridCertificateExpiresInAWeek"]["labels"]["severity"], "critical")
-        self.assertIn("absent(", alerts["GridCertificateNotMonitored"]["expr"])
-        self.assertTrue(alerts["GridCertificateNotMonitored"]["for"])
-        self.assertIn("x509_source_errors_total", alerts["GridCertificateReadErrors"]["expr"])
-        for name, a in alerts.items():
-            # every selector is scoped to this exporter, not to any certificate in the cluster
-            self.assertIn(f'job="{self.NAME}"', a["expr"], name)
-            self.assertIn('namespace="datalake-orchestration"', a["expr"], name)
-            d = a["annotations"]["description"]
-            self.assertIn("docs/runbooks/mlclient.md", d, name)
+    def test_the_alerts_on_the_certificate_say_where_it_is_replaced_here(self):
+        rule = by_name(r.render_env("prod", "orchestration"), "PrometheusRule")["mlclient-cert-exporter"]
+        alerts = {a["alert"]: a["annotations"]["description"] for g in rule["spec"]["groups"] for a in g["rules"]}
         for name in ("GridCertificateExpiresInAMonth", "GridCertificateExpiresInAWeek"):
-            d = alerts[name]["annotations"]["description"]
-            self.assertIn("CERN CA portal", d, name)
-            self.assertIn("same DN", d, name)
-            self.assertIn("mlclient-grid", d, name)
-            self.assertIn("eso-secret-source-datalake", d, name)
-
-    def test_thresholds_follow_the_values(self):
-        docs = r.render("orchestration", ("values.yaml", "values-mlclient.yaml"),
-                        ("mlclient.certWatch.warnDays=45", "mlclient.certWatch.criticalDays=10"))
-        rule = by_name(docs, "PrometheusRule")[self.NAME]
-        alerts = {a["alert"]: a for g in rule["spec"]["groups"] for a in g["rules"]}
-        self.assertIn(f"< {45 * 86400}", alerts["GridCertificateExpiresInAMonth"]["expr"])
-        self.assertIn(f"< {10 * 86400}", alerts["GridCertificateExpiresInAWeek"]["expr"])
+            for word in ("CERN CA portal", "same DN", "mlclient-grid", "eso-secret-source-datalake", "Generation 1"):
+                self.assertIn(word, alerts[name], name)
 
 
 class ExternalSecrets(unittest.TestCase):
@@ -574,7 +301,7 @@ class NoSecretMaterial(unittest.TestCase):
                     self.assertIsNone(pat.search(text), f"{chart}: {d['kind']}/{d['metadata']['name']} matches {pat.pattern}")
 
     def test_no_secret_object_is_rendered_by_the_new_templates(self):
-        off = {(d["kind"], d["metadata"]["name"]) for d in r.render("orchestration", ("values.yaml",), ("mlclient.enabled=false", "fetcher.enabled=false"))}
+        off = {(d["kind"], d["metadata"]["name"]) for d in r.render("orchestration", ("values.yaml",), tuple(f"{CHART}.{part}.enabled=false" for part in ("mlclient", "fetcher", "certificateWatch")))}
         on = {(d["kind"], d["metadata"]["name"]) for d in r.render_env(ON, "orchestration")}
         self.assertEqual([k for k, _ in on - off if k == "Secret"], [])
         self.assertNotIn("Secret", {k for k, _ in on})

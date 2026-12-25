@@ -1,11 +1,11 @@
-# The job details fetcher switched on, as in stage 2 of docs/runbooks/job-details-fetcher.md.
-# Not deployed by anything: this is the environment `prod+fetcher` of hack/tests/_render.py, so
-# that `make lint` renders and checks that state before anybody switches it on. The digest is made up.
-mlclient:
-  detailLoops: false
-fetcher:
-  enabled: true
-  maxRequestsPerSecond: 15
-  maxConnections: 1
-images:
-  fetcher: "ghcr.io/agh-alice/datalake-v2-collector@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+# The job details fetcher as in stage 2 of its runbook. Not deployed by anything: this is the environment `prod+fetcher` of
+# hack/tests/_render.py, so that `make lint` renders and checks that state, too. The digest is made up.
+cern-jobs-collector:
+  image:
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  mlclient:
+    detailLoops: false
+  fetcher:
+    enabled: true
+    maxRequestsPerSecond: 15
+    maxConnections: 1
