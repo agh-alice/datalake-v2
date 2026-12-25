@@ -101,8 +101,8 @@ cern-jobs-collector:
   psql:
     image:
       repository: ghcr.io/cloudnative-pg/postgresql
-      tag: 16.16-202612210809-standard-trixie
-      digest: sha256:d113a4d06ea216c8a52a971f538f73008a94c5ddcc717617c5496b3ea6501264
+      tag: 19.0-202612210809-standard-trixie
+      digest: sha256:3cf030e4f55fe5cc8f1ca8b8cd8ae0de8f6a3e532500a6d6e4c13131e99f559c
   # The landing database. `host` is <landingDb.name>-rw.datalake-storage.svc and `user` landingDb.owner, both of
   # envs/prod/storage/values.yaml: hack/tests/test_mlclient.py compares them, hack/recover_database.py changes the host.
   # The password is never a value here.
