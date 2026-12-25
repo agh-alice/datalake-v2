@@ -39,11 +39,17 @@ def alerts(documents):
     return [rule for d in r.of_kind(documents, "PrometheusRule") for g in d["spec"].get("groups") or [] for rule in g["rules"]]
 
 
+# No database in a vault and no recovery under way, whatever production is doing: a move or a recovery is merged in a
+# hurry, and must not find the tests red (values-backups.yaml says the same of itself).
+AT_HOME = tuple(f"backups.{database}.{key}=" for database in ("landing", "catalog") for key in ("bucket", "restoreFrom", "restoreUntil"))
+
+
 class Gates(unittest.TestCase):
-    MOVED = ("backups.catalog.bucket=alice-platform-vault", "backups.catalog.directory=catalog-x")
+    MOVED = (*AT_HOME, "backups.catalog.bucket=alice-platform-vault", "backups.catalog.directory=catalog-x",
+             "backups.catalog.restoreFrom=catalog")  # a closed directory that lies in the ordinary bucket
 
     def test_with_no_database_in_a_vault_nothing_of_it_is_there(self):
-        prod = docs()
+        prod = docs("storage", *AT_HOME)
         self.assertNotIn("NEWEST_LOCKED", exporter_env(prod))
         self.assertFalse([a["alert"] for a in alerts(prod) if a["alert"].startswith("Vault")])
         self.assertFalse([name for name in named(prod, "ObjectStore") if name.startswith("restore-")])
@@ -72,7 +78,7 @@ class Gates(unittest.TestCase):
         for database, cluster in (("catalog", "lakekeeperDb"), ("landing", "landingDb")):
             values = yaml.safe_load((r.chart_dir("storage") / "values.yaml").read_text())
             name, before = values[cluster]["name"], values["backups"][database]["closed"][-1]["directory"]
-            recovery = lambda *sets: next(c for c in r.of_kind(docs("storage", f"backups.{database}.restoreFrom={before}", *sets), "Cluster")
+            recovery = lambda *sets: next(c for c in r.of_kind(docs("storage", *AT_HOME, f"backups.{database}.restoreFrom={before}", *sets), "Cluster")
                                           if c["metadata"]["name"] == name)["spec"]["bootstrap"]["recovery"]
             self.assertNotIn("recoveryTarget", recovery(), database)
             # A string: unquoted, YAML would make a timestamp of it.
@@ -82,7 +88,7 @@ class Gates(unittest.TestCase):
 
     def test_a_vault_nobody_knows_the_lock_of_fails_the_render(self):
         with self.assertRaises(Exception):
-            docs("storage", "backups.catalog.bucket=somewhere", "backups.catalog.directory=catalog-x")
+            docs("storage", *AT_HOME, "backups.catalog.bucket=somewhere", "backups.catalog.directory=catalog-x")
 
 
 class Tools(unittest.TestCase):
@@ -101,6 +107,10 @@ class Tools(unittest.TestCase):
             patcher = mock.patch.dict(module.VALUES, {"storage": self.values})
             patcher.start()
             self.addCleanup(patcher.stop)
+        text = recover_database.Text(self.values)  # both databases in the ordinary bucket, whatever production is doing
+        for database in ("landing", "catalog"):
+            text.set('""', "backups", database, "bucket")
+        text.write()
 
     def move(self, database, new, **more):
         now = recover_database.Text(self.values).get("backups", database, "directory")
