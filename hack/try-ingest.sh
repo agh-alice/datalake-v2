@@ -4,6 +4,10 @@
 #
 #   hack/try-ingest.sh run-nightly              any command of alice-ingest, with its options
 #   hack/try-ingest.sh -e RETENTION_DAYS=1 run-retention
+#   hack/try-ingest.sh --detach run-nightly     for hours: it goes on when this terminal is gone
+#   hack/try-ingest.sh status                   the detached runs, each with the end of its log
+#   hack/try-ingest.sh follow <name>            look on until it ends; may be stopped and started again
+#   hack/try-ingest.sh remove <name>            its pod and its ConfigMap (stops it if it still runs)
 #
 # How: a pod with the pinned ingest image, the nightly's settings as this checkout
 # has them (values.yaml, `ingest.settings`), its keys (Secret ingest-env), and
@@ -19,15 +23,52 @@
 # To start over with an empty lake: hack/reset-pipeline.sh --yes --force-context. The
 # next nightly then loads everything that is still in landing.
 #
-# Uses the current kubectl context. The pod and its ConfigMap are deleted at the end.
+# Uses the current kubectl context. The pod and its ConfigMap are deleted at the end, also when this script is
+# stopped; with --detach they stay until `remove`, so that the log can be read.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 NS=datalake-orchestration
-usage() { sed -n '2,8p' "$0" | cut -c3- >&2; exit 2; }
-extra=""
+usage() { sed -n '2,12p' "$0" | cut -c3- >&2; exit 2; }
+
+field() { kubectl -n "$NS" get pod "$1" -o jsonpath="$2"; }
+remove() { kubectl -n "$NS" delete pod,configmap -l "app=$1" --ignore-not-found --wait=false; }
+follow() { # follow <name>: its log until it ends, and its exit code as ours. A lost connection is taken up again
+  local phase="" since=""
+  while phase="$(field "$1" '{.status.phase}')"; do
+    case "$phase" in
+      Succeeded) [ -n "$since" ] || kubectl -n "$NS" logs "$1"; return 0 ;;
+      Failed)
+        [ -n "$since" ] || kubectl -n "$NS" logs "$1" || true
+        echo "FAIL: $(field "$1" '{.status.containerStatuses[0].state.terminated.reason}, exit code {.status.containerStatuses[0].state.terminated.exitCode}')" >&2
+        return 1 ;;
+      Running) kubectl -n "$NS" logs -f $since "$1" || true; since=--since=5s; sleep 2 ;; # a few lines may come twice
+      *) sleep 2 ;;
+    esac
+  done
+  echo "FAIL: cannot ask about the pod $1. If only the connection is gone, the run goes on: hack/try-ingest.sh status" >&2
+  return 1
+}
+case "${1:-}" in
+  status)
+    [ "$#" = 1 ] || usage
+    names="$(kubectl -n "$NS" get pod -l app.kubernetes.io/name=try-ingest -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')"
+    [ -n "$names" ] || echo "no run of hack/try-ingest.sh is there"
+    for one in $names; do
+      echo "== $one: $(field "$one" '{.status.phase}, started {.status.startTime}, ended {.status.containerStatuses[0].state.terminated.finishedAt}')"
+      kubectl -n "$NS" logs --tail=5 "$one" 2>&1 || true
+    done
+    exit 0 ;;
+  follow | remove)
+    { [ "$#" = 2 ] && [[ "$2" =~ ^try-ingest-[0-9]+$ ]]; } || usage
+    "$1" "$2"
+    exit ;;
+esac
+
+extra="" detach=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --detach) detach=1; shift ;;
     -e) [[ "${2:-}" =~ ^[A-Z_][A-Z0-9_]*=[A-Za-z0-9_:.,/-]*$ ]] || { echo "-e wants NAME=value, without spaces or quotes" >&2; exit 2; }
       extra+="        - {name: ${2%%=*}, value: \"${2#*=}\"}"$'\n'; shift 2 ;;
     -*) usage ;;
@@ -53,7 +94,7 @@ name="try-ingest-$(date +%H%M%S)"
 run='import sys, alice_ingest.pipeline as p; sys.exit(p.main(sys.argv[1:]))'
 quote() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
 
-cleanup() { kubectl -n "$NS" delete pod,configmap -l "app=$name" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
+cleanup() { remove "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -69,7 +110,7 @@ kind: Pod
 metadata:
   name: $name
   namespace: $NS
-  labels: {app: $name, datalake.agh.edu.pl/lake-client: "true"}
+  labels: {app: $name, app.kubernetes.io/name: try-ingest, datalake.agh.edu.pl/lake-client: "true"}
 spec:
   restartPolicy: Never
   automountServiceAccountToken: false
@@ -91,14 +132,14 @@ $extra
       volumeMounts: [{name: source, mountPath: /checkout/alice_ingest}]
   volumes: [{name: source, configMap: {name: $name}}]
 YAML
-  local phase=""
-  until [ "$phase" = Running ] || [ "$phase" = Succeeded ] || [ "$phase" = Failed ]; do
-    sleep 2; phase="$(kubectl -n "$NS" get pod "$name" -o jsonpath='{.status.phase}')"
-  done
-  kubectl -n "$NS" logs -f "$name" || true
-  while phase="$(kubectl -n "$NS" get pod "$name" -o jsonpath='{.status.phase}')"; [ "$phase" = Running ]; do sleep 2; done
-  [ "$phase" = Succeeded ] || { echo "FAIL: $(kubectl -n "$NS" get pod "$name" -o jsonpath='{.status.containerStatuses[0].state.terminated.reason}, exit code {.status.containerStatuses[0].state.terminated.exitCode}')" >&2; return 1; }
 }
 
 echo "context $(kubectl config current-context), image ${image##*@}, source $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- ingest/src || echo ' with changes')"
+echo "into s3://$(yq -r .ingest.settings.S3_BUCKET envs/prod/orchestration/values.yaml), warehouse $(yq -r .ingest.settings.LAKEKEEPER_WAREHOUSE envs/prod/orchestration/values.yaml)"
 pod "$(quote python -c "$run" "$@")"
+if [ -n "$detach" ]; then
+  trap - EXIT INT TERM
+  echo "$name runs in the cluster by itself: hack/try-ingest.sh status, follow $name, and at the end remove $name"
+  exit 0
+fi
+follow "$name"

@@ -19,54 +19,109 @@ hack/lake-versioning.sh on
 - Back: `hack/lake-versioning.sh suspend`. Versioning cannot be taken off again, only suspended; old versions stay until
   the rule removes them.
 
-## Where a table's files are
+## Something is wrong with the lake: what to do
 
-`SHOW CREATE TABLE lake.alice.job_info` in Trino shows the table's `location`. Today: `warehouse/alice/<table>/`
-(`job_info`, `mon_jdls_parsed`, `trace`), and the ingest's state in `warehouse/alice/_dlt_pipeline_state/`.
+You need a checkout of `main` and `kubectl` on the cluster. No S3 key: the scripts fetch it inside the cluster. Every
+command prints what it did and ends with `OK` or with `FAIL` and the reason. All times are **UTC**.
 
-## Bringing back files that were deleted or written over
-
-Within 14 days, with the S3 key (from whoever holds it):
+**First, stop what may still be doing damage**, and note the time.
 
 ```bash
-export RCLONE_CONFIG_S3_TYPE=s3 RCLONE_CONFIG_S3_PROVIDER=Ceph RCLONE_CONFIG_S3_ENDPOINT=https://s3p.cloud.cyfronet.pl
-export RCLONE_CONFIG_S3_ACCESS_KEY_ID=... RCLONE_CONFIG_S3_SECRET_ACCESS_KEY=...
-dir=alice-datalake-v2-lake/warehouse/alice/job_info/
+date -u
+kubectl -n datalake-orchestration patch cronworkflow ingest-nightly ingest-maintenance --type merge -p '{"spec":{"suspend":true}}'
+kubectl -n datalake-orchestration get workflows          # is one running? Let it end, unless it is the cause
 ```
 
-1. **Find when it happened.** Every line is something that was written, with when it was written; the newest are at the
-   end.
+(If Argo CD switches them on again within minutes, that is expected: be done before 02:00, or repeat it.)
+
+**Which case is it?**
+
+| What you see | Do |
+|---|---|
+| Trino says a file does not exist, or cannot be read (`404`, `NoSuchKey`, `not a Parquet file`) | A |
+| a table reads well, but its contents are wrong since some time (a wrong DELETE, a bad load) | B |
+| a table is gone, `SHOW TABLES FROM lake.alice` does not list it | C |
+| somebody has the S3 key who should not | D, before anything else |
+
+### A. Files were deleted or written over
+
+1. When did it happen? This lists every deletion and every overwriting that S3 still knows, by hour:
 
    ```bash
-   rclone lsf -R --files-only --s3-versions --s3-version-deleted --use-server-modtime --format tsp "s3:$dir" | sort | tail -30
+   hack/lake-restore.sh look
    ```
 
-   A line of size 0 with `-v<time>` in its name is a deletion. A line with a size and `-v<time>` is an earlier version,
-   no longer current; the time is when it was written, not when it was replaced. A file written over has a newer line
-   without `-v`. Take a time just **before** the deletions, or the newer lines, that did the damage. (The listing prints
-   the local time, the `-v` in a name is UTC.)
-
-2. **Copy the files as they were just before, onto the same place.** Look first, then copy. Leave no `/` out.
+   Ordinary are: a few files at 02:00 to 04:00 (the nightly) and many on Sundays from 12:00 (the weekly maintenance).
+   Ordinary work never writes over a file: `written over` is always damage.
+2. Take a time just **before** the damage, and see what would come back. This changes nothing:
 
    ```bash
-   at=2027-01-03T11:00:00Z
-   rclone copy --checksum --dry-run "s3,version_at='$at':$dir" "s3:$dir"
-   rclone copy --checksum -v "s3,version_at='$at':$dir" "s3:$dir"
+   hack/lake-restore.sh look 2027-01-03T11:00
    ```
 
-   What was deleted or changed since `at` comes back. Files written after `at` stay. Files that the weekly maintenance
-   removed since `at` come back too; a later maintenance removes them again.
+3. Bring it back. It can be repeated: what is right already is left alone.
 
-3. Check: Trino reads the table.
+   ```bash
+   hack/lake-restore.sh files 2027-01-03T11:00
+   ```
 
-**This brings files back, it does not roll a table back:** the catalog points where it pointed. A wrong load is undone
-with the table's Iceberg snapshots instead ([Trino's Iceberg connector](https://trino.io/docs/current/connector/iceberg.html),
-`rollback_to_snapshot`).
+4. Check, in Trino (`AGENTS.md`, "Look at the data"), for each table: `SELECT count(*), max(last_update) FROM lake.alice.job_info`.
 
-**A table that was dropped** keeps its files for 30 days: `hack/lake-warehouse.sh undrop` (brings back everything that
-was dropped; `docs/runbooks/backfill.md`, section 5). **A purged table** has lost its
-files and its place in the catalog: the files can be brought back as above within 14 days, but it then has to be
-registered again with its newest metadata file (the catalog's REST call `register`), for which there is no command here.
+Files written after that time stay. If the time was too early, files that a maintenance had removed come back, too: that
+does no harm, the next maintenances remove them again.
+
+### B. One table back to an earlier time
+
+```bash
+hack/lake-restore.sh table alice.job_info 2027-01-03T11:00
+```
+
+It brings back the files that were deleted since, finds the table's metadata file of that time, and lets the catalog point
+to it. The other tables stay as they are.
+
+**What was loaded since then is now missing in that table, and the nightly will not notice:** it goes by its own note of
+how far it has read. Load it again, from a day before that time (`docs/runbooks/backfill.md`, section 2):
+
+```bash
+hack/try-ingest.sh -e INGEST_REREAD_SINCE=2027-01-02 run-nightly
+```
+
+Then `hack/try-ingest.sh apply-views`. `landing` holds 14 days, so older rows cannot be loaded again.
+
+If only the last few commits were wrong, Trino can do it alone, without this script:
+`ALTER TABLE lake.alice.job_info EXECUTE rollback_to_snapshot(<id>)`, with the ids in `lake.alice."job_info$snapshots"`
+(kept 7 days; [Trino 484, Iceberg connector](https://trino.io/docs/484/connector/iceberg.html)). Rows then have to be
+loaded again in the same way.
+
+### C. A table is gone
+
+- Dropped (the usual case): `hack/lake-warehouse.sh undrop` brings back everything that was dropped in the last 30 days.
+- `undrop` says there is nothing to bring back: it was purged. Then as B, with a time before that. The script finds the
+  files where the ingest puts them and registers the table anew.
+
+### D. Somebody has the S3 key
+
+Versioning does **not** help against that: with the key, old versions can be deleted, too. Change the key first
+(`hack/s3-key.sh put lake-s3`, then `hack/lake-warehouse.sh rotate-keys`), then look what is left, as in A. A table's state
+should then come from a backup of the catalog, not from B: whoever has the key can also have written a newer metadata file.
+
+### At the end
+
+```bash
+kubectl -n datalake-orchestration patch cronworkflow ingest-nightly ingest-maintenance --type merge -p '{"spec":{"suspend":null}}'
+```
+
+Write down what happened, with the output of `look`.
+
+## How it works
+
+A file of the lake is written once and never changed, so the version first written under a name is the right one.
+`hack/lake_restore.py` takes the oldest version S3 lists, whatever its time says: on this S3 the time of a version moves
+when the lock of a locked object is extended (measured 2026-12-25), so tools that go by time, such as
+`rclone --s3-version-at`, can miss files in a bucket with locks. In today's lake nothing is locked.
+
+Where a table's files are: `SHOW CREATE TABLE lake.alice.job_info` shows its `location`. The ingest's state is in
+`warehouse/alice/_dlt_pipeline_state/`.
 
 ## If old versions are not removed
 
@@ -89,14 +144,16 @@ removes is held 14 days longer.
 
 ## What has been tried, and what has not
 
-2026-12-25, on trial buckets with files laid out like the lake's:
+2026-12-25, on trial buckets:
 
-- the Jobs the script prints ran `status`, `on`, `status` in a trial namespace with the sidecar image; the bucket had the
-  lake's rule `abort-uploads-7d`, which stayed;
-- files written **before** versioning was switched on, as all of the lake's: one deleted and one written over afterwards,
-  both brought back byte for byte by the commands above (rclone 1.76.0);
-- with versioning on from the start: the same, and a file written after `at` stayed;
+- the Jobs of `hack/lake-versioning.sh` ran `status`, `on`, `status` in a trial namespace with the sidecar image; the
+  bucket had the lake's rule `abort-uploads-7d`, which stayed. Since 14:28 UTC versioning is on for the real lake;
+- `hack/lake_restore.py` on a bucket that got versioning later, like the lake: 61 files deleted, written over, or both,
+  half of them written before versioning was on, one of them in parts: all back byte for byte, what had been deleted
+  before stayed away, a second run found nothing to do;
+- the same way back after an attack on every file of a trial lake with Trino 484, pyiceberg, dlt and Lakekeeper 0.15.3 in
+  a bucket with object lock: all tables equal, also at an earlier time; one table alone after a wrong DELETE and a full
+  maintenance. 2,744 small files took 24 seconds;
 - `cleanup-hidden` removed old versions and deletion marks and kept the current files.
 
-Not tried: the real bucket; the script's own run in the cluster with the key `lake-s3` of the `datalake` store (so run
-`status` first); that the rule expires anything on this S3.
+Not tried: any of it on the real bucket (run `look` first, it changes nothing); that the rule expires anything on this S3.

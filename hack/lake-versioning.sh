@@ -4,6 +4,7 @@
 #   hack/lake-versioning.sh status
 #   hack/lake-versioning.sh on          hidden and replaced versions are then kept 14 days
 #   hack/lake-versioning.sh suspend
+#   hack/lake-versioning.sh create      a NEW bucket for the lake; refuses one that exists
 #   add --print to see the manifests instead of applying them
 #
 # Uses the current kubectl context. Bucket and endpoint are `global.lake` of envs/prod/compute/values.yaml, the key is
@@ -12,23 +13,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 OLD_VERSION_DAYS=14
-usage() { echo "usage: $0 {status|on|suspend} [--print]" >&2; exit 2; }
+usage() { echo "usage: $0 {status|on|suspend|create} [--print]" >&2; exit 2; }
 [ "$#" -ge 1 ] || usage
 command="$1"; shift
-case "$command" in status|on|suspend) ;; *) usage ;; esac
+case "$command" in status|on|suspend|create) ;; *) usage ;; esac
 print=""
 for arg in "$@"; do case "$arg" in --print) print=1 ;; *) usage ;; esac; done
 
-setting() { # setting <name> <allowed characters>
-  local value
-  value="$(yq -r ".global.lake.$1" envs/prod/compute/values.yaml)"
-  case "$value" in ""|null) echo "FAIL: global.lake.$1 is not set in envs/prod/compute/values.yaml" >&2; exit 1 ;; esac
-  [[ "$value" =~ ^[$2]+$ ]] || { echo "FAIL: global.lake.$1 has unexpected characters: $value" >&2; exit 1; }
-  printf '%s' "$value"
-}
-endpoint="$(setting endpoint 'a-z0-9:/.-')"
-region="$(setting region 'a-z0-9-')"
-bucket="$(setting bucket 'a-z0-9.-')"
+# shellcheck source=lib/lake-settings.sh
+. hack/lib/lake-settings.sh
 # the image of the backups' sidecar: it has boto3, and hack/db-backups.sh pins the same one (a test compares them)
 image="$(yq -r .backups.toolsImage envs/prod/storage/values.yaml)"
 
@@ -37,7 +30,7 @@ S3_POD_TITLE=lake-versioning S3_POD_KEY=lake-s3
 # shellcheck source=lib/s3-pod.sh
 . hack/lib/s3-pod.sh
 
-s3_pod_files() { echo hack/lake_versioning.py hack/s3_keys.py; }
+s3_pod_files() { echo hack/lake_versioning.py hack/s3_keys.py hack/lake-bucket.README.md; }
 
 s3_pod_container() {
   cat <<YAML
