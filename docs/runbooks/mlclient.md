@@ -1,6 +1,6 @@
 # Collecting the job data from CERN: what is where
 
-Three programs write what CERN knows about the jobs into the database `landing`: **MLClient** (that a job exists), the **job details fetcher** (its description, status and trace), and, as a trial, the **new collector**. Since 2026-12-25 they live in a repository of their own.
+Three programs write what CERN knows about the jobs into the database `landing`: **MLClient** (that a job exists), the **job details fetcher** (its description, status and trace), and, beside MLClient until it has shown that it misses nothing, the **new collector**. Since 2026-12-25 they live in a repository of their own.
 
 **At night:**
 
@@ -27,31 +27,31 @@ make fetcher-stop NAMESPACE=datalake-orchestration KUBECONFIG=<yours> CONFIRM=ye
 - **Another version of the chart:** the number in `envs/prod/orchestration/Chart.yaml`, then `helm dependency update envs/prod/orchestration`, and commit `Chart.lock`. An exact version, never a range. If the package cannot be fetched without a login, **nothing of the orchestration tier renders**, the nightly included: `make chart-public VERSION=...` in cern-jobs-collector says so beforehand.
 - **Another image:** `cern-jobs-collector.image`. It restarts MLClient and the fetcher.
 
-## Taking over the trial of the new collector
+## The new collector, and what is left of its trial
 
-A Deployment `jobs-collector` runs since 2026-12-25, applied by hand (label `trial-of`). It becomes the chart's without a gap, because it keeps its name and its selector `app: jobs-collector`:
+It ran as a trial from 2026-12-25 on, applied by hand, and is the chart's since this change. The Deployment kept its name and its selector `app: jobs-collector`, so Argo CD takes it over without a gap.
 
-1. An image that contains the program: `cern-jobs-collector.collector.image`, with `repository: ghcr.io/agh-alice/cern-jobs-collector` and the digest of its release. Set there, it does not touch the other two programs.
-2. In the same change `cern-jobs-collector.collector.enabled: true`, and `collector.enabled: true` in `envs/prod/storage/values.yaml`.
-3. Argo CD takes the Deployment over and replaces its pods one after the other; one is always there (`maxUnavailable: 0`). It first takes over the fields that `kubectl apply` has set and then removes those that the chart does not have ([client-side apply migration](https://argo-cd.readthedocs.io/en/stable/user-guide/sync-options/), on by default). See that it did: this has to print `tmp` alone,
+- **If the trial ran the released image with the chart's own template, nothing restarts:** the `spec` of the Deployment, the Service, the budget and the network policy is the same as here. Otherwise the pods are replaced one after the other; one is always there (`maxUnavailable: 0`).
+- Argo CD first takes over the fields that `kubectl apply` has set and then removes those that the chart does not have ([client-side apply migration](https://argo-cd.readthedocs.io/en/stable/user-guide/sync-options/), on by default).
+- The policy `landing` in `envs/prod/storage` lets it in from now on. The one of the trial does so until it is deleted, so it does not matter which of the two tiers is synced first.
+
+**After the merge,** in this order:
+
+1. This has to print `tmp` alone:
 
    ```bash
    kubectl -n datalake-orchestration get deployment jobs-collector -o jsonpath='{.spec.template.spec.volumes[*].name}{"\n"}'
    ```
 
-   and `make status` has to show both pods.
-4. Only then remove what is left of the trial: `kubectl -n datalake-storage delete networkpolicy landing-from-jobs-collector` and `kubectl -n datalake-orchestration delete configmap jobs-collector-classes`. While a pod still has the ConfigMap as a volume it could not start again without it.
+2. `make status` in cern-jobs-collector shows both pods, and both hear.
+3. Only then remove what is left of the trial. A pod that still had the ConfigMap as a volume could not start again without it.
 
-What differs in the pods, and so restarts them once:
+   ```bash
+   kubectl -n datalake-orchestration delete configmap jobs-collector-classes
+   kubectl -n datalake-orchestration label deployment jobs-collector trial-of-
+   kubectl -n datalake-storage delete networkpolicy landing-from-jobs-collector
+   ```
 
-| | Trial | Chart |
-|---|---|---|
-| Classes | from the ConfigMap `jobs-collector-classes` | in the image |
-| `SILENCE_SECONDS` | 60 | 30 |
-| Java heap | 768 MiB | 70% of the memory limit: 717 MiB |
-| CPU limit | 2 | none |
-| Where it may write | `/run/collector`, 50 MiB | `/tmp`, 64 MiB |
-| Probes | alive every 20 s, from 30 s on; ready every 5 s | every 30 s, from 60 s on; every 10 s |
-| Label `trial-of`, annotation `classes` | yes | no |
+4. `make status` once more: without its own policy it still reaches the database.
 
-The same: name, selector, two pods, the user, the rights, never on the nodes of the databases, the other settings, requests and memory limit. To keep a value of the trial, set it under `cern-jobs-collector.collector`.
+**The way back:** revert the change. Argo CD then deletes the Deployment, and nothing hears for the new table any more; `job_status_changes` stays. MLClient and the fetcher do not notice.

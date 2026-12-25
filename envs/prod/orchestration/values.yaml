@@ -68,11 +68,15 @@ cern-jobs-collector:
     # Only if CERN wants us to stop altogether: allows MLClient's loops to be off while the limits are 0. Job details are
     # lost after a day of that.
     nobodyAsks: false
-  # The new collector, which is to take MLClient's place. Off: a trial of the same name runs, applied by hand (Deployment
-  # `jobs-collector`, label `trial-of`). Before it is switched on, here and in envs/prod/storage/values.yaml: an image that
-  # contains it (`image` below does not), and then docs/runbooks/mlclient.md, "Taking over the trial".
+  # The new collector, which is to take MLClient's place, beside it until it has shown that it misses nothing. It writes a
+  # table of its own, job_status_changes, two pods side by side. How it took over from its trial: docs/runbooks/mlclient.md.
   collector:
-    enabled: false
+    enabled: true  # since 2026-12-25, on trial
+    # 0.2.0-collector: the small image of the chart's version. Not `image` below, which does not contain the program, and is
+    # what MLClient and the fetcher run from: named here, a new one does not restart those two.
+    image:
+      repository: ghcr.io/agh-alice/cern-jobs-collector
+      digest: sha256:660856241230676f57f633b5ebccd3adc559b86cef6910aea53576f007e36697
     # The chart's own (rather not two on one node), and never on the nodes of the databases.
     affinity:
       nodeAffinity:

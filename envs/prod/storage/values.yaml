@@ -308,10 +308,9 @@ mlclient:
 fetcher:
   enabled: true
 
-# The new collector's twin switch, the same: `cern-jobs-collector.collector` there. Off with it. The trial that runs since
-# 2026-12-25 has a network policy of its own, `landing-from-jobs-collector`, applied by hand.
+# The new collector's twin switch, the same: `cern-jobs-collector.collector` there.
 collector:
-  enabled: false
+  enabled: true
 
 # Lakekeeper's Postgres secret-store encryption key lives in Secret
 # datalake-storage/lakekeeper-pg-encryption -- created by hack/kind-up.sh on
