@@ -114,9 +114,10 @@ sum by (pod) (increase(cnpg_pg_stat_database_temp_bytes{job="datalake-storage/la
 ```
 
 With `work_mem` at 16MB the nightlies of 25 and 26 December 2026 wrote 0.6 and 0.8 GB,
-between 02:00 and 03:00 UTC; with 1GB that should go to 0. About 11 GB more came
-on the 25th in single minutes of the day: 7 of them while somebody worked in
-`psql`, the rest from Trino and `mon_user`. **Above 1 GB on most days:** find out who.
+between 02:00 and 03:00 UTC; once the ingest asks for 1GB in its own connection,
+that should go to 0. About 11 GB more came on the 25th in single minutes of the
+day: 7 of them while somebody worked in `psql`, the rest from Trino and
+`mon_user`. **Above 1 GB on most days:** find out who.
 `log_temp_files: "100MB"` in `landingDb.parameters` (a reload) writes the statement
 into the log. Slow queries, no danger.
 
@@ -128,9 +129,9 @@ max by (pod) (max_over_time(container_memory_rss{namespace="datalake-storage", c
 ```
 
 The ingest takes up to 1.7 for a moment, 20 of Trino's joins at once 2.2. **Above 5:**
-several programs sort at the same time with 1GB each. Give the one that does not
-need it less, in its own connection, as Trino has it (`envs/prod/compute/values.yaml`).
-At about 11, with `shared_buffers` full, the pod is killed.
+more than one program asks for a large `work_mem` in its own connection, or the
+server's value was raised for everybody. It stays at 64MB. At about 11, with
+`shared_buffers` full, the pod is killed.
 
 **Connections in use,** the most in a day, of 250:
 

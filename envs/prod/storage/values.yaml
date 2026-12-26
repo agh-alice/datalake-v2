@@ -159,14 +159,12 @@ landingDb:
   #                           load 361 instead of 391; right after a restart 301 instead of 296, no gain while
   #                           it is empty. Writes equally fast (14 days of rows, three rounds, 2026-12-25)
   #   effective_cache_size    75% of the limit (brief: 60-75%); planner hint only, allocates nothing
-  #   work_mem                1GB, CERN's value on generation 1. For the ingest: with the next line, a
-  #                           nightly's queries take 246 instead of 261 s, beside five times today's load
-  #                           329 instead of 361, and it writes no temporary files instead of 4.2 GB.
-  #                           Retention gains nothing beside that load. The largest process takes 1.7 GB.
-  #                           Allowed per sort and connection, twice that for a hash, so NOT for Trino:
-  #                           20 joins at once were 14 GB beside shared_buffers, the pod was killed and
-  #                           the database gone for 29 s. Trino's connection has a limit of its own, in
-  #                           envs/prod/compute/values.yaml (all on a copy, 2026-12-25 and 26)
+  #   work_mem                64MB, NOT CERN's 1GB: allowed per sort and connection, twice that for a hash,
+  #                           and nothing limits how many sort at once. 20 joins from Trino, which CERN did
+  #                           not have, with 1GB each: the pod was killed for memory, the database gone for
+  #                           29 s. With 64MB they take 2.2 GB in all, and one alone is as fast. Only the
+  #                           nightly gains from 1GB (329 instead of 361 s beside five times today's load), so
+  #                           the ingest is to ask for it in its own connection (on a copy, 2026-12-26)
   #   effective_io_concurrency  20, CERN's value. The same as the default of 16; 64 reads a large table
   #                           12% faster beside five times today's load, and writes are 5% slower
   #   max_wal_size            4GB, NOT CERN's 1GB: that writes 10% more change log at five times today's
@@ -192,7 +190,7 @@ landingDb:
   parameters:
     shared_buffers: "8GB"
     effective_cache_size: "15GB"
-    work_mem: "1GB"
+    work_mem: "64MB"
     effective_io_concurrency: "20"
     max_wal_size: "4GB"
     wal_compression: "lz4"

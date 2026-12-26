@@ -96,7 +96,7 @@ lakekeeper:
 # same code path -- synchronous_commit off, the autovacuum and checkpoint
 # settings, the managed read-only role), with every memory-derived value
 # re-derived from kind's own 1Gi limit: shared_buffers 25% (256MB),
-# effective_cache_size 62.5% (640MB), work_mem 16MB (production's 1GB is all of kind's limit),
+# effective_cache_size 62.5% (640MB), work_mem 16MB (the brief's floor),
 # max_wal_size 512MB (kind's volume lives on a shared host disk, so keep
 # WAL headroom small). Helm deep-merges, so every memory-derived key MUST
 # be overridden here together with `resources` -- a key left out silently
