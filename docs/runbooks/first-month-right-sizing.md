@@ -114,9 +114,9 @@ sum by (pod) (increase(cnpg_pg_stat_database_temp_bytes{job="datalake-storage/la
 ```
 
 With `work_mem` at 16MB the nightlies of 25 and 26 December 2026 wrote 0.6 and 0.8 GB,
-between 02:00 and 03:00 UTC; with 1GB that should go to 0. About 8 GB more came
-on the 25th in single minutes of the day: most of it from a person's `psql`, the
-rest from Trino and `mon_user`. **Above 1 GB on most days:** find out who.
+between 02:00 and 03:00 UTC; with 1GB that should go to 0. About 11 GB more came
+on the 25th in single minutes of the day: 7 of them while somebody worked in
+`psql`, the rest from Trino and `mon_user`. **Above 1 GB on most days:** find out who.
 `log_temp_files: "100MB"` in `landingDb.parameters` (a reload) writes the statement
 into the log. Slow queries, no danger.
 
