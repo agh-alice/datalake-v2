@@ -72,10 +72,30 @@ request is a guaranteed reservation for the whole 6 h
 backfill, because the 9.9 M-row backlog drain is a one-off that does not
 represent steady state.
 
-## 2. PostgreSQL buffer hit ratio (landing)
+## 2. PostgreSQL memory and connections (landing)
 
-Fraction of block reads served from `shared_buffers` (primary only; replicas
-are read-mostly and report their own):
+What to change when one of these thresholds is passed, with the price of it:
+`docs/capacity/README.md`, "`landing`'s PostgreSQL settings". No alert hangs on
+them; they are questions for this review and for the weeks after the load has
+grown. The numbers behind them are from a copy of the database on a machine of
+its own (2026-12-24 to 26, 14 days of rows, up to five times that week's load).
+
+**Is the memory too small?** What was read from disk although it had been in
+memory before, in a day, as a share of the database's size:
+
+```promql
+sum by (pod) (increase(container_memory_workingset_refault_file_total{namespace="datalake-storage", container="postgres", pod=~"landing-.*"}[1d])) * 4096
+  / on () group_left ()
+max(cnpg_pg_database_size_bytes{job="datalake-storage/landing", datname="mon_data"})
+```
+
+**Above 1 on the primary on most days: the next memory step.** On 2026-12-26, with a
+limit of 8Gi and 10 GB of data, it was 1.02, and practically all reading from
+disk was such reading. On the copy, with 41 GB, one nightly made 1.3 with 8Gi
+and 0.7 with 20Gi. The replicas stay near 0.
+
+**The buffer hit ratio does not show this:** it was 99.5% on the same day. It is
+the share of reads served from `shared_buffers`, primary only:
 
 ```promql
 sum by (pod) (rate(cnpg_pg_stat_database_blks_hit{job="datalake-storage/landing", datname="mon_data"}[1h]))
@@ -84,24 +104,43 @@ sum by (pod) (rate(cnpg_pg_stat_database_blks_hit{job="datalake-storage/landing"
  + sum by (pod) (rate(cnpg_pg_stat_database_blks_read{job="datalake-storage/landing", datname="mon_data"}[1h])))
 ```
 
-Healthy is above 0.99 on the primary at steady state. `blks_read` also counts
-reads served by the OS page cache, so a ratio of 0.95 to 0.99 is not alarming
-by itself. Below 0.95 with the memory limit not close to its peak: raise
-`landingDb.parameters.shared_buffers` (keep it at about 25 percent of the
-limit; `hack/tests/test_postgres_sizing.py` refuses more than 40 percent) and
-`effective_cache_size` together with the memory limit. Above 0.999 with
-`shared_buffers` at 2GB and a working set well below it: the memory is
-over-provisioned, see section 1.
+It falls during the nightly, which reads whole tables. Below 0.95 outside the
+nightly: look at the first query, then at the memory step.
 
-Temporary-file spill (a `work_mem` that is too small for the sorts the
-workload really runs):
+**Files written by sorts and hashes that did not fit in `work_mem`,** bytes a day:
 
 ```promql
-rate(cnpg_pg_stat_database_temp_bytes{job="datalake-storage/landing", datname="mon_data"}[1h])
+sum by (pod) (increase(cnpg_pg_stat_database_temp_bytes{job="datalake-storage/landing", datname="mon_data"}[1d]))
 ```
 
-Sustained non-zero spill: raise `work_mem` within the brief's 16 to 64MB
-window (it is allocated per sort per connection, 60 connections).
+With `work_mem` at 16MB the nightlies of 25 and 26 December 2026 wrote 0.6 and 0.8 GB,
+between 02:00 and 03:00 UTC; once the ingest asks for 1GB in its own connection,
+that should go to 0. About 11 GB more came on the 25th in single minutes of the
+day: 7 of them while somebody worked in `psql`, the rest from Trino and
+`mon_user`. **Above 1 GB on most days:** find out who.
+`log_temp_files: "100MB"` in `landingDb.parameters` (a reload) writes the statement
+into the log. Slow queries, no danger.
+
+**Memory of the processes themselves,** the most in a day, in GiB. This is where
+too much `work_mem` shows, and it is the one that can end the database:
+
+```promql
+max by (pod) (max_over_time(container_memory_rss{namespace="datalake-storage", container="postgres", pod=~"landing-.*"}[1d])) / 2^30
+```
+
+The ingest takes up to 1.7 for a moment, 20 of Trino's joins at once 2.2. **Above 5:**
+more than one program asks for a large `work_mem` in its own connection, or the
+server's value was raised for everybody. It stays at 64MB. At about 11, with
+`shared_buffers` full, the pod is killed.
+
+**Connections in use,** the most in a day, of 250:
+
+```promql
+max by (pod) (max_over_time(sum by (pod) (cnpg_backends_total{job="datalake-storage/landing"})[1d:5m]))
+```
+
+52 on 2026-12-26. **Above 200:** find out who holds them before allowing more. A
+higher `max_connections` restarts every instance, and a restore then needs as many.
 
 ## 3. Checkpoint and WAL pressure (landing)
 
@@ -114,10 +153,12 @@ sum by (pod) (increase(cnpg_pg_stat_checkpointer_checkpoints_req{job="datalake-s
  + sum by (pod) (increase(cnpg_pg_stat_checkpointer_checkpoints_timed{job="datalake-storage/landing"}[1d])))
 ```
 
-Above about 0.1 on most days means `max_wal_size` (4GB) is being hit before
-`checkpoint_timeout` (30min): raise it (the brief allows 2 to 4GB; going beyond means
-a conscious decision about volume headroom, the WAL lives on the same 100Gi
-volume as the data). Near 0 all month: it is generous, leave it.
+**Above 0.1 on most days: `max_wal_size` from 4GB to 8GB,** a reload. It is then
+reached before `checkpoint_timeout` (30min) has passed. With 1GB, which forces
+nearly every one, the change log was 10% larger and checkpoints wrote two to
+four times the pages; the collector's writes were as fast. So this is about
+change log and backups, not urgent. 0 forced ones on 2026-12-25, against 48 by the
+timer; at five times that load one about every 23 minutes.
 
 WAL generation rate and the live WAL directory size:
 
@@ -134,8 +175,19 @@ sizing: check `cnpg_pg_replication_lag` and `cnpg_pg_replication_streaming_repli
 ## 4. Autovacuum lag (landing)
 
 The tables are update-heavy, so this is the review that matters most for the
-landing DB. The CNPG exporter has no per-table dead-tuple metric, so the
-Prometheus half is freeze-horizon and the dead-tuple half is SQL.
+landing DB.
+
+Dead rows as a share of the live ones, tables of more than 100,000 rows:
+
+```promql
+cnpg_landing_tables_n_dead_tup{job="datalake-storage/landing"}
+  / (cnpg_landing_tables_n_live_tup{job="datalake-storage/landing"} > 100000)
+```
+
+**Above 0.1 for a day:** first look for a transaction left open
+(`docs/runbooks/xid-wraparound.md`), it stops the clean-up whatever the settings
+say; then the cost budget below. `job_info` had 0.03 on 2026-12-26, and 0.03 to
+0.04 on the copy at five times that load.
 
 Transaction-ID age against the freeze limit (1.0 is forced anti-wraparound
 vacuum; the `LandingDBXidAgeHigh` alert fires at an age of 1e9):
@@ -177,6 +229,39 @@ A per-table `autovacuum_vacuum_scale_factor` override on `job_info` and
 `trace` (`ALTER TABLE ... SET (autovacuum_vacuum_scale_factor = 0.02)`) is
 the surgical option; it is a table property created by the ingest path, not
 a chart value, so record it here if used.
+
+### From 6 January 2027: the first nights that delete
+
+`ingest.retentionDays` is 14, so retention deletes for the first time that night,
+about 0.76 million jobs. What to expect, from the same command on the copy
+(2026-12-26, 1.47 million jobs in 24 minutes, nobody else writing):
+
+| | Expected each night | On the copy |
+|---|---|---|
+| autovacuum | one for each of `job_info`, `trace`, `mon_jdls` and its TOAST table, minutes each, beginning while retention still deletes | the same, each under 10 minutes |
+| dead rows left | up to 5% of the table, until the next night brings it over the trigger again | 3 to 4% |
+| change log | 1.4 GB, 1,900 bytes a job | 2.8 GB |
+| the tables' files | **hardly growing from about 8 January:** new rows take the space of deleted ones. They do not get smaller | not seen, no rows came afterwards |
+
+```promql
+sum by (pod) (delta(cnpg_landing_tables_total_bytes{job="datalake-storage/landing", relname=~"job_info|trace|mon_jdls"}[1d])) / 1e9
+```
+
+GB a day, 1.8 on 2026-12-26. Each vacuum is a line in the primary's log ("automatic
+vacuum of table") with its duration, the rows it removed, and those that are "dead
+but not yet removable".
+
+**Still growing after 8 January, or many rows "not yet removable":** somebody holds
+a transaction open, and no autovacuum setting helps against that. The oldest one is
+the first line:
+
+```sql
+SELECT pid, usename, application_name, state, age(backend_xmin) AS xmin_age, xact_start
+FROM pg_stat_activity WHERE backend_xmin IS NOT NULL ORDER BY age(backend_xmin) DESC LIMIT 5;
+```
+
+What to do about it: `docs/runbooks/xid-wraparound.md`. If nobody does, and the
+vacuums are missing or take hours, it is the cost budget above.
 
 ## 5. Trino JVM heap
 
