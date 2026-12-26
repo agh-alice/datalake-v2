@@ -536,15 +536,16 @@ within the first half year.
    both kinds work side by side (`test_lake.py`); the next `optimize` rewrites
    all of them, once.
 
-**The weekly `optimize` goes in portions.** It takes memory for what it joins:
-under 1 GB a query and node (`query.max-memory-per-node`) 10 partitions of
-`mon_jdls_parsed` (5 million rows) took 0.8 GB and 16 failed, 3 of `trace` (6
-million) took 0.78 GB and 8 failed (2026-12-26). So each statement gets a range
-of `job_id` with at most 10 partitions or 5 million rows to join
-(`maintenance.py`, `PER_STATEMENT`), and the log a line for each. A range that
-fails is named in the last line, leaves nothing in the bucket, and the others go
-on. A run that is killed goes on the next week: a joined partition has one file
-and is left alone.
+**The weekly `optimize` goes in portions.** Trino's memory goes with the
+partitions a statement writes at once (28 to 45 MB each) and the rewritten files
+it reads (about 75 MB each), not with the rows: 10 partitions of
+`mon_jdls_parsed` took 0.8 to 1.1 GB, 40 took 1.6, 81 failed at 2.4
+(2026-12-26). So each statement covers 2,000,000 `job_id`s on a fixed grid
+(`maintenance.py`, `OPTIMIZE_STRETCH`): 10 partitions of descriptions, one of
+`job_info` or `trace`. A stretch with nothing to join gets none, and the log has
+a line for each statement. One that fails is named in the last line, leaves
+nothing in the bucket, and the others go on. A run that is killed goes on the
+next week: a joined partition has one file and is left alone.
 
 A table from before the partitions keeps working, slowly: on kind, reset the
 pipeline (section 6).

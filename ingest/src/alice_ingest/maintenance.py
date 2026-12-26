@@ -314,10 +314,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAINTENANCE_OLDER_THAN_DAYS = "7"
 DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD = "7d"
-# What one `optimize` may take on, whichever is reached first: it is not yet known whether Trino's
-# memory goes with the rows or with the partitions open at once. Under 1 GB a query and node
-# (2026-12-26): 10 partitions of 5 million rows of descriptions 0.80 GB, 3 of 6 million of trace 0.78.
-PER_STATEMENT = {"partitions": 10, "rows": 5_000_000}
+# job_ids one `optimize` covers: 10 partitions of the descriptions, 1 of job_info or trace. Trino's
+# memory goes with the partitions written at once (28 to 45 MB each) and the rewritten files read
+# (75 MB each), not with rows: 10 partitions took 0.8 to 1.1 GB, 40 took 1.6, 81 failed at 2.4 (2026-12-26).
+OPTIMIZE_STRETCH = 2_000_000
 CORE_FRESHNESS_TABLES = ("job_info", "trace", "mon_jdls_parsed")
 DEFAULT_FRESHNESS_MAX_AGE_HOURS = "26"
 
@@ -485,38 +485,31 @@ def _width(table, spec) -> int | None:
     return next((cut.width for cut in cuts), None)
 
 
-def _ranges(files: list[tuple], current: int, width: int) -> list[tuple[int, int, int, int]]:
-    """The ranges of job_id that get an `optimize` each, as (low, high, partitions written,
-    rows rewritten). The one place where the edges are computed.
+def _ranges(files: list[tuple], current: int, width: int) -> list[tuple[int, int, int]]:
+    """The ranges of job_id that get an `optimize` each, as (low, high, partitions written).
+    The one place where the edges are computed.
 
-    `files`: (spec_id, lowest job_id, width, number of files, rows) of each partition; `current`
-    is the spec the table writes now, `width` its width. Trino takes a WHERE only if its bounds
-    are edges of every width that has files (`canEnforceColumnConstraintInSpecs`), so both are
-    multiples of all of them. Partitions of the current width with more than one file fill a
-    range up to PER_STATEMENT, one at least. A stretch with files of an older width gets a range
-    of its own, whatever its size: Trino then rewrites every file it reads there, a lone one too."""
-    step = math.lcm(width, *(w for _, _, w, _, _ in files))
+    `files`: (spec_id, lowest job_id, width, number of files) of each partition; `current` is
+    the spec the table writes now, `width` its width. The ranges lie on a fixed grid of
+    OPTIMIZE_STRETCH, widened to the edges of every width that has files: Trino takes a WHERE
+    only there (`canEnforceColumnConstraintInSpecs`). A stretch gets a statement when it has a
+    partition with more than one file or a file of an older width. In the second case Trino
+    rewrites every file it reads there, the lone ones too."""
+    step = math.lcm(OPTIMIZE_STRETCH, width, *(w for _, _, w, _ in files))
     stretches: dict[int, list] = {}
     for file in files:
         stretches.setdefault(file[1] // step * step, []).append(file)
-    ranges: list[tuple[int, int, int, int]] = []
-    filling = False  # whether the last range can take more
+    ranges = []
     for low, found in sorted(stretches.items()):
-        if any(spec != current for spec, *_ in found):
-            written = {p for _, start, w, _, _ in found for p in range(start // width, (start + w - 1) // width + 1)}
-            ranges.append((low, low + step, len(written), sum(rows for *_, rows in found)))
-            filling = False
-            continue
-        to_join = [rows for *_, count, rows in found if count > 1]
-        if not to_join:
-            continue
-        if filling:
-            load = {"partitions": ranges[-1][2] + len(to_join), "rows": ranges[-1][3] + sum(to_join)}
-            if all(load[measure] <= most for measure, most in PER_STATEMENT.items()):
-                ranges[-1] = (ranges[-1][0], low + step, load["partitions"], load["rows"])
-                continue
-        ranges.append((low, low + step, len(to_join), sum(to_join)))
-        filling = True
+        old = any(spec != current for spec, *_ in found)
+        written = {
+            partition
+            for _, start, w, count in found
+            if old or count > 1
+            for partition in range(start // width, (start + w - 1) // width + 1)
+        }
+        if written:
+            ranges.append((low, low + step, len(written)))
     return ranges
 
 
@@ -530,9 +523,8 @@ def _optimize(client, catalog, table: str, failed: list[str]) -> None:
     files = []
     if width is not None:
         # "$files" and not "$partitions": only it says which spec, and so which width, a partition has.
-        for spec_id, partition, count, rows in client.run(
-            "SELECT spec_id, partition, count(*), sum(record_count) "
-            f'FROM {CATALOG}.{SOURCE_SCHEMA}."{table}$files" GROUP BY 1, 2'
+        for spec_id, partition, count in client.run(
+            f'SELECT spec_id, partition, count(*) FROM {CATALOG}.{SOURCE_SCHEMA}."{table}$files" GROUP BY 1, 2'
         ):
             of_spec = _width(iceberg, iceberg.specs()[spec_id])
             if of_spec is None:
@@ -541,12 +533,12 @@ def _optimize(client, catalog, table: str, failed: list[str]) -> None:
                 break
             # one field of the partition for each width the table has had; this spec's is set
             start = next(value for value in partition if value is not None)
-            files.append((spec_id, start, of_spec, count, rows))
+            files.append((spec_id, start, of_spec, count))
     if width is None:
         _go_on(failed, "TRINO MAINTENANCE", f"{table} optimize", client.run, f"ALTER TABLE {qualified} EXECUTE optimize")
         return
-    for low, high, partitions, rows in _ranges(files, iceberg.spec().spec_id, width):
-        before = sum(count for _, start, _, count, _ in files if low <= start < high)
+    for low, high, partitions in _ranges(files, iceberg.spec().spec_id, width):
+        before = sum(count for _, start, _, count in files if low <= start < high)
         statement = f"ALTER TABLE {qualified} EXECUTE optimize WHERE job_id >= {low} AND job_id < {high}"
         began = time.monotonic()
         answer = _go_on(failed, "TRINO MAINTENANCE", f"{table} optimize job_id {low}..{high}", client.run, statement)
@@ -559,7 +551,7 @@ def _optimize(client, catalog, table: str, failed: list[str]) -> None:
         else:
             after = "unknown"
         print(
-            f"TRINO MAINTENANCE table={table} job_id={low}..{high} partitions={partitions} rows={rows} "
+            f"TRINO MAINTENANCE table={table} job_id={low}..{high} partitions={partitions} "
             f"files_before={before} files_after={after} seconds={took:.0f}"
         )
 
