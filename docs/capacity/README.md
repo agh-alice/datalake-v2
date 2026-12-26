@@ -117,6 +117,21 @@ pick a table up by itself: loading, retention and view need code.
    86 GB of its volume quota left (2026-12-23). Ask months ahead.
 8. **Beyond 7 times today:** parse JDLs in several processes, and events in batches (a change in the collector): 100 rows per statement took 0.6 instead of 2.7 CPUs at 5x V1, and 88,000 events a second for three minutes [M].
 
+### `landing`'s PostgreSQL settings
+
+Measured on a copy on a machine of its own, 14 days of rows, up to five times the load of December 2026 (2026-12-24 to 26). The collector's writes were as fast under every setting tried: median 1.8 ms at that
+load, 6.5 ms at five times [M]. So none of this is urgent for the collector; it decides how long the nightly takes and how much change log is written. The signs, as queries with thresholds: `docs/runbooks/first-month-right-sizing.md`, sections 2 to 4.
+
+| Sign, on most days | Change | What restarts | What is known |
+|---|---|---|---|
+| read again from disk > 1 x the database's size a day | memory limit 20 to 24 GiB, `effective_cache_size` to 18GB with it | nothing, it changes in place | 8 to 20 GiB made the nightly's queries a third shorter after a restart: 438 to 296 s [M]. 24: not tried. A node has 31 GiB, so that is the last step; then fewer days (step 2), or larger nodes |
+| forced checkpoints > 0.1 of all | `max_wal_size` 4GB to 8GB | nothing, a reload | 1 to 4 GB saved 10% of the change log at five times the load, and half to three quarters of the pages checkpoints write [M]. 8: not tried. Price: 4 GB of the volume, and up to 4 instead of 2 GB to replay after a crash [C] |
+| dead rows > 0.1 of the live ones | `autovacuum_vacuum_cost_limit` to 1000 | nothing, a reload | not tried; `job_info` stayed at 0.03 to 0.04 at five times the load [M] |
+| temporary files > 1 GB a day | who writes them, first: the ingest (`work_mem`, 1GB) or Trino (64MB, in its connection URL) | nothing for the ingest; Trino's coordinator for Trino's | with 1 GB the nightly's went from 4.2 GB to 0 [M]. Do not give Trino more without counting: 20 joins at 1 GB each got the database killed, 29 s without it [M]; at 64 MB they take 2.2 GB together [M] |
+| connections > 200 of 250 | who holds them, first; then `max_connections` | **every instance**, the primary by hand while `primaryUpdateStrategy` is `supervised` | allowing 250 instead of 100 costs nothing [M]; 250 in use were not tried. A restore needs as many as the change log says, or it hangs |
+
+`shared_buffers` is not on the list: 8 instead of 2 GB brought 9% once it was full and nothing right after a restart [M], and it restarts every instance.
+
 ### Three changes in the ingest, for whoever owns it
 
 | Change | Where | Why [M] | What to watch |
@@ -132,7 +147,7 @@ Later, for speed: parsing in four processes that also build the columns took 19 
 | What | Signal that exists | Missing |
 |---|---|---|
 | `landing`'s disk | `DiskFullInThreeWeeks`; `cnpg_landing_tables_total_bytes` | |
-| connections | `cnpg_backends_total` | an alert at 80 |
+| connections | `cnpg_backends_total` | an alert at 200 |
 | dead or stuck session | `cnpg_backends_max_tx_duration_seconds` | an alert at 15 minutes |
 | updates in place | `cnpg_landing_tables_n_dead_tup` shows the damage | the share itself: `n_tup_hot_upd` is not exported |
 | change log | `cnpg_collector_wal_bytes`, `cnpg_collector_wal_fpi`; `WALArchivingFailing` | |

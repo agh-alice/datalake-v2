@@ -202,9 +202,18 @@ trino:
     # syntax (see above), resolved from the
     # envFrom-injected LANDING_RO_USER/LANDING_RO_PASSWORD env vars at
     # property-load time -- no plaintext password in this file.
+    #
+    # `options`: at most 64MB of work_mem for each connection of Trino's, not the
+    # server's 1GB (envs/prod/storage/values.yaml, `work_mem`): with that, 20 joins
+    # at once got landing killed for memory. With 64MB they take 2 instead of 14 GB;
+    # one alone is as fast, 20 at once take 83 instead of 73 s (2026-12-26).
+    # PostgreSQL's usual place would be the role (ALTER ROLE landing_ro SET work_mem).
+    # CloudNativePG's managed roles have no field for it, so it would be done by
+    # hand, be in no file, and be gone in a cluster filled by an import, which
+    # brings no roles. `options` is a documented property of the JDBC driver.
     landing: |
       connector.name=postgresql
-      connection-url=jdbc:postgresql://{{ .Values.global.landingDbCluster }}-rw.datalake-storage.svc:5432/mon_data
+      connection-url=jdbc:postgresql://{{ .Values.global.landingDbCluster }}-rw.datalake-storage.svc:5432/mon_data?options=-c%20work_mem=64MB
       connection-user=${ENV:LANDING_RO_USER}
       connection-password=${ENV:LANDING_RO_PASSWORD}
     # Intent: remove the chart's default demo catalogs (tpch, tpcds). Works

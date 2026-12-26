@@ -16,7 +16,9 @@ Run with: python3 -m unittest discover -s hack/tests
 
 from __future__ import annotations
 
+import re
 import unittest
+import urllib.parse
 
 import _render as r
 
@@ -42,6 +44,14 @@ def catalog(env: str) -> dict:
     found = [c for c in clusters(env).values() if r.bootstrap(c)["database"] == "lakekeeper"]
     assert len(found) == 1, f"{env}: expected exactly one catalog (lakekeeper) Cluster, got {len(found)}"
     return found[0]
+
+
+def trino_work_mem(env: str) -> int:
+    """What Trino's connection to landing asks for, from the URL in its catalog file."""
+    (cm,) = [d for d in r.of_kind(r.render_env(env, "compute"), "ConfigMap") if d["metadata"]["name"].endswith("catalog")]
+    (url,) = re.findall(r"^connection-url=(.*)$", cm["data"]["landing.properties"], re.M)
+    options = urllib.parse.parse_qs(urllib.parse.urlsplit(url.removeprefix("jdbc:")).query)["options"][0]
+    return r.pg_bytes(re.fullmatch(r"-c work_mem=(\w+)", options)[1])
 
 
 def limit_bytes(cluster: dict) -> int:
@@ -198,8 +208,9 @@ class LandingMatchesJulyDesign(unittest.TestCase):
     def test_prod_parameters(self):
         p = landing("prod")["spec"]["postgresql"]["parameters"]
         self.assertEqual(p["shared_buffers"], "8GB")  # CERN's, on generation 1
-        self.assertTrue(16 * 1024**2 <= r.pg_bytes(p["work_mem"]) <= 64 * 1024**2, p["work_mem"])
-        self.assertTrue(2 * 1024**3 <= r.pg_bytes(p["max_wal_size"]) <= 4 * 1024**3, p["max_wal_size"])
+        self.assertEqual(p["work_mem"], "1GB")  # CERN's; not for Trino, see LandingHeadroom
+        self.assertEqual(p["effective_io_concurrency"], "20")  # CERN's
+        self.assertEqual(p["max_wal_size"], "4GB")  # NOT CERN's 1GB: that writes 10% more change log
         self.assertEqual(p["checkpoint_completion_target"], "0.9")
         # Against the change log's full page images (2026-12-23).
         self.assertEqual(p["wal_compression"], "lz4")
@@ -240,16 +251,23 @@ class LandingHeadroom(unittest.TestCase):
         c = self.landing()["spec"]
         conns = int(c["postgresql"]["parameters"]["max_connections"])
         self.assertGreaterEqual(conns, 43 * 2, "collector peak measured on gen-1: 43")
-        # Worst case: a process takes 12MB (measured: 6, page tables included, 95 connections
-        # at five times today's load, 2026-12-25), and everybody who sorts runs one hash node at
-        # hash_mem_multiplier 2 at once: Trino's role with all its connections, and ten of the
-        # ingest and of people. The collector's upserts and the fetcher's inserts sort nothing.
-        # Plus autovacuum workers at the 64MB maintenance_work_mem default.
+        # Worst case: every allowed connection has touched all of shared_buffers, then its page
+        # table is 1/512 of them (8 bytes for each 4kB), and 6MB of its own (measured
+        # 2026-12-25). Trino's role runs one hash node at hash_mem_multiplier 2 in every
+        # connection; the ingest, which works in one, does so with the server's work_mem
+        # (measured: 1.7GB). The collector's upserts and the fetcher's inserts sort nothing.
+        # Autovacuum workers at the 64MB maintenance_work_mem default, 1GB left for files.
         params, mb = c["postgresql"]["parameters"], 1024**2
-        sorting = 10 + next(x for x in c["managed"]["roles"] if x["name"] == "landing_ro")["connectionLimit"]
-        worst = (r.pg_bytes(params["shared_buffers"]) + conns * 12 * mb + sorting * 2 * r.pg_bytes(params["work_mem"])
-                 + int(params["autovacuum_max_workers"]) * 64 * mb)
-        self.assertLess(worst, r.k8s_bytes(c["resources"]["limits"]["memory"]) * 0.9)
+        buffers = r.pg_bytes(params["shared_buffers"])
+        trino = next(x for x in c["managed"]["roles"] if x["name"] == "landing_ro")["connectionLimit"]
+        worst = (buffers + conns * (buffers // 512 + 6 * mb) + trino * 2 * trino_work_mem("prod")
+                 + 2 * r.pg_bytes(params["work_mem"]) + int(params["autovacuum_max_workers"]) * 64 * mb + 1024 * mb)
+        self.assertLess(worst, r.k8s_bytes(c["resources"]["limits"]["memory"]))
+
+    def test_trino_does_not_get_the_servers_work_mem(self):
+        # 20 joins at once, each with 1GB allowed, are 14GB beside shared_buffers.
+        for env in r.ENVIRONMENTS:
+            self.assertLessEqual(trino_work_mem(env), 64 * 1024**2, env)
 
     def test_trino_cannot_starve_the_collector(self):
         c = self.landing()["spec"]

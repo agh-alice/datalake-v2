@@ -159,11 +159,18 @@ landingDb:
   #                           load 361 instead of 391; right after a restart 301 instead of 296, no gain while
   #                           it is empty. Writes equally fast (14 days of rows, three rounds, 2026-12-25)
   #   effective_cache_size    75% of the limit (brief: 60-75%); planner hint only, allocates nothing
-  #   work_mem                16MB (brief: 16-64MB), CERN had 1GB on generation 1. Per sort and per
-  #                           connection, twice that for a hash; who sorts here is the ingest and Trino,
-  #                           not the collector. Under trial, a change needs no restart
-  #   max_wal_size            4GB (brief: 2-4GB), with checkpoint_completion_target 0.9: fewer,
-  #                           smoother checkpoints under the sustained update load
+  #   work_mem                1GB, CERN's value on generation 1. For the ingest: retention's selection
+  #                           takes 28 instead of 35 s and a nightly writes no temporary files instead of
+  #                           4.2 GB; 64MB and 256MB brought nothing. Its largest process takes 1.7 GB.
+  #                           Allowed per sort and connection, twice that for a hash, so NOT for Trino:
+  #                           20 joins at once were 14 GB beside shared_buffers, the pod was killed and
+  #                           the database gone for 29 s. Trino's connection has a limit of its own, in
+  #                           envs/prod/compute/values.yaml (all on a copy, 2026-12-25 and 26)
+  #   effective_io_concurrency  20, CERN's value. The same as the default of 16; 64 reads a large table
+  #                           12% faster beside five times today's load, and writes are 5% slower
+  #   max_wal_size            4GB, NOT CERN's 1GB: that writes 10% more change log at five times today's
+  #                           load, 23% more with a nightly in it, and checkpoints write two to four times
+  #                           the pages. The collector's writes are equally fast (2026-12-25 and 26)
   #   wal_compression         lz4, for the full page images: the change log was 40 to 48
   #                           GB a day, about half of it full page images (2026-12-23)
   #   checkpoint_timeout      30min, not 5: a page is logged whole once after each
@@ -184,7 +191,8 @@ landingDb:
   parameters:
     shared_buffers: "8GB"
     effective_cache_size: "15GB"
-    work_mem: "16MB"
+    work_mem: "1GB"
+    effective_io_concurrency: "20"
     max_wal_size: "4GB"
     wal_compression: "lz4"
     checkpoint_timeout: "30min"
