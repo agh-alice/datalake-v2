@@ -536,11 +536,16 @@ within the first half year.
    both kinds work side by side (`test_lake.py`); the next `optimize` rewrites
    all of them, once.
 
-**The weekly `optimize` has a limit of its own.** It joins files within each
-partition, and Trino lets one writer have 100 partitions open. If it fails with
-`Exceeded limit of 100 open writers for partitions` (most likely after a first
-run of many weeks, or a new width), raise `iceberg.max-partitions-per-writer` in
-the `lake` catalog. Nothing is lost meanwhile, but files pile up.
+**The weekly `optimize` goes in portions.** Trino's memory goes with the
+partitions a statement writes at once (28 to 45 MB each) and the rewritten files
+it reads (about 75 MB each), not with the rows: 10 partitions of
+`mon_jdls_parsed` took 0.8 to 1.1 GB, 40 took 1.6, 81 failed at 2.4
+(2026-12-26). So each statement covers 2,000,000 `job_id`s on a fixed grid
+(`maintenance.py`, `OPTIMIZE_STRETCH`): 10 partitions of descriptions, one of
+`job_info` or `trace`. A stretch with nothing to join gets none, and the log has
+a line for each statement. One that fails is named in the last line, leaves
+nothing in the bucket, and the others go on. A run that is killed goes on the
+next week: a joined partition has one file and is left alone.
 
 A table from before the partitions keeps working, slowly: on kind, reset the
 pipeline (section 6).
