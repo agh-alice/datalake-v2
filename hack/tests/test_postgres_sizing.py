@@ -102,7 +102,7 @@ class SharedBuffersFitInThePod(unittest.TestCase):
         oversized = [c for c in r.of_kind(docs, "Cluster") if r.bootstrap(c)["database"] == "mon_data"][0]
         with self.assertRaises(AssertionError):
             assert_shared_buffers_fit(self, "negative-control", oversized)
-        docs = r.render("storage", ("values.yaml",), sets=("landingDb.resources.limits.memory=3Gi",))
+        docs = r.render("storage", ("values.yaml",), sets=("landingDb.resources.limits.memory=9Gi",))
         shrunk = [c for c in r.of_kind(docs, "Cluster") if r.bootstrap(c)["database"] == "mon_data"][0]
         with self.assertRaises(AssertionError):
             assert_shared_buffers_fit(self, "negative-control", shrunk)
@@ -197,7 +197,7 @@ class LandingMatchesJulyDesign(unittest.TestCase):
 
     def test_prod_parameters(self):
         p = landing("prod")["spec"]["postgresql"]["parameters"]
-        self.assertEqual(p["shared_buffers"], "2GB")
+        self.assertEqual(p["shared_buffers"], "8GB")  # CERN's, on generation 1
         self.assertTrue(16 * 1024**2 <= r.pg_bytes(p["work_mem"]) <= 64 * 1024**2, p["work_mem"])
         self.assertTrue(2 * 1024**3 <= r.pg_bytes(p["max_wal_size"]) <= 4 * 1024**3, p["max_wal_size"])
         self.assertEqual(p["checkpoint_completion_target"], "0.9")
@@ -210,8 +210,9 @@ class LandingMatchesJulyDesign(unittest.TestCase):
         self.assertEqual(p["idle_in_transaction_session_timeout"], "10min")
         self.assertGreater(int(p["autovacuum_max_workers"]), 3, "autovacuum_max_workers must exceed PostgreSQL's default of 3")
         self.assertLess(float(p["autovacuum_vacuum_scale_factor"]), 0.2, "autovacuum_vacuum_scale_factor must be below the 0.2 default")
-        # July said 60; raised 2026-12-22 after measuring the collector at 43.
-        self.assertEqual(p["max_connections"], "100")
+        # CERN's, on generation 1. Never lower it without reading values.yaml: a restore
+        # needs as many as the change log it replays.
+        self.assertEqual(p["max_connections"], "250")
 
     def test_catalog_keeps_its_small_sizing(self):
         c = catalog("prod")
@@ -239,11 +240,14 @@ class LandingHeadroom(unittest.TestCase):
         c = self.landing()["spec"]
         conns = int(c["postgresql"]["parameters"]["max_connections"])
         self.assertGreaterEqual(conns, 43 * 2, "collector peak measured on gen-1: 43")
-        # Worst case: every connection runs one hash node at PostgreSQL 16's
-        # hash_mem_multiplier of 2, plus ~12MB per backend process, plus
-        # autovacuum workers at the 64MB maintenance_work_mem default.
+        # Worst case: a process takes 12MB (measured: 6, page tables included, 95 connections
+        # at five times today's load, 2026-12-25), and everybody who sorts runs one hash node at
+        # hash_mem_multiplier 2 at once: Trino's role with all its connections, and ten of the
+        # ingest and of people. The collector's upserts and the fetcher's inserts sort nothing.
+        # Plus autovacuum workers at the 64MB maintenance_work_mem default.
         params, mb = c["postgresql"]["parameters"], 1024**2
-        worst = (r.pg_bytes(params["shared_buffers"]) + conns * (2 * r.pg_bytes(params["work_mem"]) + 12 * mb)
+        sorting = 10 + next(x for x in c["managed"]["roles"] if x["name"] == "landing_ro")["connectionLimit"]
+        worst = (r.pg_bytes(params["shared_buffers"]) + conns * 12 * mb + sorting * 2 * r.pg_bytes(params["work_mem"])
                  + int(params["autovacuum_max_workers"]) * 64 * mb)
         self.assertLess(worst, r.k8s_bytes(c["resources"]["limits"]["memory"]) * 0.9)
 
