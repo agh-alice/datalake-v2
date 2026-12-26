@@ -314,9 +314,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAINTENANCE_OLDER_THAN_DAYS = "7"
 DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD = "7d"
-# Partitions one `optimize` writes: mon_jdls_parsed against Trino's query.max-memory-per-node of 1 GB
-# (2026-12-25) took 0.65 GB for 5, 0.80 for 10, and failed with 16 and with 31.
-OPTIMIZE_PARTITIONS = 10
+# What one `optimize` may take on, whichever is reached first: it is not yet known whether Trino's
+# memory goes with the rows or with the partitions open at once. Under 1 GB a query and node
+# (2026-12-26): 10 partitions of 5 million rows of descriptions 0.80 GB, 3 of 6 million of trace 0.78.
+PER_STATEMENT = {"partitions": 10, "rows": 5_000_000}
 CORE_FRESHNESS_TABLES = ("job_info", "trace", "mon_jdls_parsed")
 DEFAULT_FRESHNESS_MAX_AGE_HOURS = "26"
 
@@ -484,48 +485,54 @@ def _width(table, spec) -> int | None:
     return next((cut.width for cut in cuts), None)
 
 
-def _ranges(files: list[tuple[int, int, int, int]], current: int, width: int) -> list[tuple[int, int, int]]:
-    """The ranges of job_id that get an `optimize` each, as (low, high, partitions written).
-    The one place where the edges are computed.
+def _ranges(files: list[tuple], current: int, width: int) -> list[tuple[int, int, int, int]]:
+    """The ranges of job_id that get an `optimize` each, as (low, high, partitions written,
+    rows rewritten). The one place where the edges are computed.
 
-    `files`: (spec_id, lowest job_id, width, number of files) of each partition; `current` is
-    the spec the table writes now, `width` its width. Trino takes a WHERE only if its bounds
-    are edges of every width that has files (`canEnforceColumnConstraintInSpecs`), so both
-    are multiples of all of them. Partitions of the current width with more than one file go
-    OPTIMIZE_PARTITIONS to a range. A stretch with files of an older width gets a range of
-    its own: Trino then rewrites every file it reads there, a lone old one too."""
-    step = math.lcm(width, *(w for _, _, w, _ in files))
+    `files`: (spec_id, lowest job_id, width, number of files, rows) of each partition; `current`
+    is the spec the table writes now, `width` its width. Trino takes a WHERE only if its bounds
+    are edges of every width that has files (`canEnforceColumnConstraintInSpecs`), so both are
+    multiples of all of them. Partitions of the current width with more than one file fill a
+    range up to PER_STATEMENT, one at least. A stretch with files of an older width gets a range
+    of its own, whatever its size: Trino then rewrites every file it reads there, a lone one too."""
+    step = math.lcm(width, *(w for _, _, w, _, _ in files))
     stretches: dict[int, list] = {}
-    for spec, start, w, count in files:
-        stretches.setdefault(start // step * step, []).append((spec, start, w, count))
-    ranges: list[tuple[int, int, int]] = []
+    for file in files:
+        stretches.setdefault(file[1] // step * step, []).append(file)
+    ranges: list[tuple[int, int, int, int]] = []
     filling = False  # whether the last range can take more
     for low, found in sorted(stretches.items()):
-        if any(spec != current for spec, _, _, _ in found):
-            written = {p for _, start, w, _ in found for p in range(start // width, (start + w - 1) // width + 1)}
-            ranges.append((low, low + step, len(written)))
+        if any(spec != current for spec, *_ in found):
+            written = {p for _, start, w, _, _ in found for p in range(start // width, (start + w - 1) // width + 1)}
+            ranges.append((low, low + step, len(written), sum(rows for *_, rows in found)))
             filling = False
-        elif to_join := sum(count > 1 for _, _, _, count in found):
-            if filling and ranges[-1][2] + to_join <= OPTIMIZE_PARTITIONS:
-                ranges[-1] = (ranges[-1][0], low + step, ranges[-1][2] + to_join)
-            else:
-                ranges.append((low, low + step, to_join))
-                filling = True
+            continue
+        to_join = [rows for *_, count, rows in found if count > 1]
+        if not to_join:
+            continue
+        if filling:
+            load = {"partitions": ranges[-1][2] + len(to_join), "rows": ranges[-1][3] + sum(to_join)}
+            if all(load[measure] <= most for measure, most in PER_STATEMENT.items()):
+                ranges[-1] = (ranges[-1][0], low + step, load["partitions"], load["rows"])
+                continue
+        ranges.append((low, low + step, len(to_join), sum(to_join)))
+        filling = True
     return ranges
 
 
 def _optimize(client, catalog, table: str, failed: list[str]) -> None:
-    """Trino's `optimize` of one table, in ranges of job_id so that no statement writes more
-    partitions than a node's memory allows. A table that is not cut by job_id (and any
-    table, without a catalogue to ask) gets one statement for all of it."""
+    """Trino's `optimize` of one table, in ranges of job_id so that no statement takes on more
+    than a node's memory allows. A table that is not cut by job_id (and any table, without a
+    catalogue to ask) gets one statement for all of it."""
     qualified = f"{CATALOG}.{SOURCE_SCHEMA}.{table}"
     iceberg = catalog.load_table(f"{DATASET_NAME}.{table}") if catalog is not None else None
     width = None if iceberg is None else _width(iceberg, iceberg.spec())
     files = []
     if width is not None:
         # "$files" and not "$partitions": only it says which spec, and so which width, a partition has.
-        for spec_id, partition, count in client.run(
-            f'SELECT spec_id, partition, count(*) FROM {CATALOG}.{SOURCE_SCHEMA}."{table}$files" GROUP BY 1, 2'
+        for spec_id, partition, count, rows in client.run(
+            "SELECT spec_id, partition, count(*), sum(record_count) "
+            f'FROM {CATALOG}.{SOURCE_SCHEMA}."{table}$files" GROUP BY 1, 2'
         ):
             of_spec = _width(iceberg, iceberg.specs()[spec_id])
             if of_spec is None:
@@ -533,25 +540,26 @@ def _optimize(client, catalog, table: str, failed: list[str]) -> None:
                 width = None
                 break
             # one field of the partition for each width the table has had; this spec's is set
-            files.append((spec_id, next(value for value in partition if value is not None), of_spec, count))
+            start = next(value for value in partition if value is not None)
+            files.append((spec_id, start, of_spec, count, rows))
     if width is None:
         _go_on(failed, "TRINO MAINTENANCE", f"{table} optimize", client.run, f"ALTER TABLE {qualified} EXECUTE optimize")
         return
-    for low, high, partitions in _ranges(files, iceberg.spec().spec_id, width):
-        before = sum(count for _, start, _, count in files if low <= start < high)
+    for low, high, partitions, rows in _ranges(files, iceberg.spec().spec_id, width):
+        before = sum(count for _, start, _, count, _ in files if low <= start < high)
         statement = f"ALTER TABLE {qualified} EXECUTE optimize WHERE job_id >= {low} AND job_id < {high}"
         began = time.monotonic()
-        rows = _go_on(failed, "TRINO MAINTENANCE", f"{table} optimize job_id {low}..{high}", client.run, statement)
+        answer = _go_on(failed, "TRINO MAINTENANCE", f"{table} optimize job_id {low}..{high}", client.run, statement)
         took = time.monotonic() - began
-        done = dict(rows or [])  # the statement's own metrics
-        if rows is None:
+        metrics = dict(answer or [])
+        if answer is None:
             after = "failed"
-        elif done:
-            after = before - done["rewritten_data_files_count"] + done["added_data_files_count"]
+        elif metrics:
+            after = before - metrics["rewritten_data_files_count"] + metrics["added_data_files_count"]
         else:
             after = "unknown"
         print(
-            f"TRINO MAINTENANCE table={table} job_id={low}..{high} partitions={partitions} "
+            f"TRINO MAINTENANCE table={table} job_id={low}..{high} partitions={partitions} rows={rows} "
             f"files_before={before} files_after={after} seconds={took:.0f}"
         )
 

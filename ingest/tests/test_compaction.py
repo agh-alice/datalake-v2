@@ -38,10 +38,10 @@ def make(lake, name=TABLE, widths=(W,), key="job_id"):
     return catalog
 
 
-def part(start, files=2, spec=0, specs=1):
+def part(start, files=2, spec=0, specs=1, rows=100_000):
     """A row of `$files` grouped by spec and partition: the partition has a field per width the
     table has had, and only the one of its own spec is not NULL."""
-    return [spec, [start if i == spec else None for i in range(specs)], files]
+    return [spec, [start if i == spec else None for i in range(specs)], files, rows]
 
 
 class Trino:
@@ -52,10 +52,10 @@ class Trino:
         self.statements.append(sql)
         if sql.startswith("SHOW TABLES"):
             return [[table] for table in self.tables]
-        if sql.startswith("SELECT spec_id, partition, count(*)"):
+        if sql.startswith("SELECT spec_id, partition, count(*), sum(record_count)"):
             return self.files
         if sql.startswith("SELECT count(*)"):
-            return [[sum(files for _, _, files in self.files)]]
+            return [[sum(files for _, _, files, _ in self.files)]]
         if "EXECUTE optimize" in sql:
             if any(text in sql for text in self.fails):
                 raise TrinoQueryError("Query exceeded per-node memory limit of 1GB")
@@ -86,9 +86,27 @@ def test_ten_partitions_to_a_statement_from_edge_to_edge(lake, capsys):
     out = capsys.readouterr().out
     assert re.search(
         rf"TRINO MAINTENANCE table={TABLE} job_id={FIRST}\.\.{FIRST + 10 * W} partitions=10 "
-        r"files_before=20 files_after=10 seconds=\d+",
+        r"rows=1000000 files_before=20 files_after=10 seconds=\d+",
         out,
     ), out
+
+
+@pytest.mark.parametrize(
+    "rows, to_a_statement",
+    [(2_000_000, [2, 2, 1]), (5_000_000, [1, 1, 1, 1, 1]), (7_000_000, [1, 1, 1, 1, 1]), (100_000, [5])],
+)
+def test_rows_bound_a_statement_as_partitions_do(lake, rows, to_a_statement):
+    """Partitions of trace hold 2 million rows: 2 at once took 0.52 GB of Trino's 1, 8 failed."""
+    trino = Trino(part(FIRST + i * W, rows=rows) for i in range(5))
+    assert maintain(make(lake), trino) == []
+    assert [(high - low) // W for low, high in trino.ranges()] == to_a_statement
+
+
+def test_the_measure_of_a_statement_is_one_line(lake, monkeypatch):
+    monkeypatch.setattr(maintenance, "PER_STATEMENT", {"partitions": 10})
+    trino = Trino(part(FIRST + i * W, rows=2_000_000) for i in range(12))
+    assert maintain(make(lake), trino) == []
+    assert [(high - low) // W for low, high in trino.ranges()] == [10, 2]
 
 
 def test_partitions_of_one_file_are_not_counted_and_nothing_to_join_is_no_statement(lake):
@@ -120,7 +138,7 @@ def test_a_portion_that_fails_is_named_and_the_others_go_on(lake, monkeypatch, c
     out = capsys.readouterr().out
     name = f"{TABLE} optimize job_id {FIRST + 10 * W}..{FIRST + 20 * W}"
     assert out.strip().splitlines()[-1] == f"TRINO MAINTENANCE FAILED: {name}"
-    assert f"job_id={FIRST + 10 * W}..{FIRST + 20 * W} partitions=10 files_before=20 files_after=failed" in out
+    assert f"job_id={FIRST + 10 * W}..{FIRST + 20 * W} partitions=10 rows=1000000 files_before=20 files_after=failed" in out
 
 
 @pytest.mark.parametrize("key", ["job_id", "hostname"])
@@ -156,7 +174,7 @@ def test_once_no_old_files_are_left_the_current_width_alone_counts(lake):
 
 def test_files_that_no_range_can_hold_get_the_whole_table_and_a_line(lake, capsys):
     """Files from before the table had partitions cannot be bounded by job_id."""
-    trino = Trino([[0, [None], 3], [1, [FIRST], 2]])
+    trino = Trino([[0, [None], 3, 100], [1, [FIRST], 2, 100]])
     assert maintain(make(lake, widths=(None, W)), trino) == []
     assert trino.optimizes() == [f"ALTER TABLE lake.alice.{TABLE} EXECUTE optimize"]
     assert f"table={TABLE} has files that are not cut by job_id" in capsys.readouterr().out
