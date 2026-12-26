@@ -15,7 +15,8 @@
 # goes on where it was. pg_checksums must never run beside PostgreSQL or twice at once
 # (its documentation: "data loss may occur"), and it does not notice by itself.
 #
-# <database>: landing or catalog. Uses the current kubectl context.
+# <database>: landing or catalog. Uses the current kubectl context. With EXPECT_SERVER set
+# (https://address:6443) it refuses any other before it asks that one anything.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -24,7 +25,7 @@ NS=datalake-storage
 DATA=/var/lib/postgresql/data/pgdata
 STOP_SECONDS="${STOP_SECONDS:-180}" START_SECONDS="${START_SECONDS:-90}"
 
-usage() { sed -n '5,19s/^# \{0,3\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '5,20s/^# \{0,3\}//p' "$0" >&2; exit 2; }
 k() { kubectl -n "$NS" "$@"; }
 [ "$#" -eq 3 ] || usage
 command="$1" expected="$3"
@@ -74,6 +75,7 @@ TEXT
 # a question: whoever runs it reads it, or finds it in the log.
 server="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
 [ -n "$server" ] || fail "the current kubectl context names no server"
+[ -z "${EXPECT_SERVER:-}" ] || [ "$server" = "$EXPECT_SERVER" ] || fail "the current kubectl context is $server, not $EXPECT_SERVER. Nothing was asked or done"
 say "$command: Cluster $cluster in $NS, primary $expected, on $server"
 
 instances="$(field '{.spec.instances}')" primary="$(field '{.status.currentPrimary}')" fence="$(fence_is)"
