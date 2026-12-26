@@ -944,9 +944,12 @@ took until 05:48:13, 23 minutes of it waiting for the checkpoint of point 2.
 
 ### 8.11 Settings that need a restart, and checksums, in one interruption
 
-`landing` on 2026-12-27: `shared_buffers` 8 GB, `max_connections` 250, checksums. **About one minute
-without a database** (56.6 s at 6.8 GB, tried word for word on three instances of the same size on
-2026-12-25), 4 s more for every GB, and the collector's own restart. Then a new base backup.
+`landing` on 2026-12-27: `shared_buffers` 8 GB, `max_connections` 250, checksums. **Between one and two
+minutes without a database.** Tried on 2026-12-26 with 46 connections open, on three instances of 7 GB:
+68 s, of which stopping 9 (a fence does not wait for `smartShutdownTimeout`), `pg_checksums` 47 with all
+three on one volume, starting 11. Alone on its volume it takes 3.6 s for every GB, so 15 GB are about 75 s
+in all [calculated], two minutes if the volumes are as slow as that one. The collector's own restart comes
+on top.
 
 **Checksums:** a damaged page is noticed when it is read, instead of being served and copied into
 every backup. New databases have them since PostgreSQL 18, ours began on 16, and an upgrade keeps the
@@ -962,9 +965,10 @@ collector.
 
 **Do not begin** if one of these is true:
 
-- the Cluster has not 3 of 3 ready instances, or a copy is not `streaming` (`pg_stat_replication`)
 - `hack/db-backups.sh verify landing` is not content, or WAL files are waiting (`hack/db-backups.sh status`)
-- a nightly, retention or maintenance is running, or a base backup or `verify` of the night before
+- `hack/db-checksums.sh look landing <primary>` refuses: it wants all instances ready and streaming,
+  no pod that waits for memory, no base backup and no Workflow running
+- `verify` of the night before is still running
 - somebody still reads `landing` for an evaluation: on the 27th the collector's owner, from 01:00 UTC on
 - a node with `pool=db` is not Ready or is to be replaced, or a volume is between two states
 - a node with `pool=db` has less than 6 GiB of memory left to promise (`kubectl describe node`, Allocated resources)
@@ -972,10 +976,10 @@ collector.
 
 | | Do | Look before going on | Back |
 |---|---|---|---|
-| 1 | Merge: more memory, `resourcesUpdateStrategy: inPlace`, `primaryUpdateStrategy: supervised`. Nothing restarts | in each instance `cat /sys/fs/cgroup/memory.max` says 21474836480; no pod is new | revert the memory only, not `supervised`: the copies are made anew, the primary keeps its memory and waits |
-| 2 | Merge: the parameters. The copies restart one after the other, about 40 s | phase "Waiting for user action", 3 ready; `show shared_buffers` is 8GB on the copies, 2GB on the primary | revert: the copies restart once more, the primary has never changed |
-| 3 | **The interruption,** below | every instance: `show data_checksums` is `on`, `show shared_buffers` 8GB; both copies `streaming`; the collector writes | the same commands with `--disable` instead of `--enable`: 5 s |
-| 4 | A base backup, below, about 6 minutes, then `hack/db-backups.sh verify landing`. Merge: `primaryUpdateStrategy: unsupervised`; `resourcesUpdateStrategy: inPlace` stays | the backup is `completed`; the Application is Synced and Healthy; nothing restarts | |
+| 1 | **Write down the primary.** Merge: more memory, `effective_cache_size`, `resourcesUpdateStrategy: inPlace`, `primaryUpdateStrategy: supervised`. Nothing restarts | in each instance `cat /sys/fs/cgroup/memory.max` says 21474836480; no pod is new; no pod has the condition `PodResizePending` (`kubectl describe pod`): **if one has, stop here,** with step 2 it would be killed for memory | revert everything but `supervised`: the copies are made anew, the primary keeps its memory and waits |
+| 2 | Merge: the parameters, **directly before step 3.** The copies restart one after the other, about 40 s | `look`: the primary is the one you wrote down and still has 2GB and 100, the copies 8GB and 250. **Another primary: stop,** it runs with the new values already, on a new timeline and without checksums | revert: the copies restart once more, the primary has never changed |
+| 3 | **`hack/db-checksums.sh enable landing <primary>`** | what it prints at the end: `on`, 8GB, 250 on every instance, 2 of 2 streaming. Then all who write: `job_info`, `trace`, `mon_jdls`, `job_status_changes`, `job_counts` | `hack/db-checksums.sh disable landing <primary>`. It takes back the checksums only |
+| 4 | A base backup, below, about 6 minutes, then `hack/db-backups.sh verify landing`. Merge: `primaryUpdateStrategy: unsupervised`; `resourcesUpdateStrategy: inPlace` stays | in `verify`'s list the NEWEST backup says "usable, without a gap to the newest WAL file" (`verify` alone is content with an older one); the Application is Synced and Healthy; nothing restarts | |
 
 - **From 2 to 3 the Application is Degraded,** and its sync may be reported as failed: that is how Argo
   CD reads "Waiting for user action". Do not leave it like that for long, and merge nothing else.
@@ -988,39 +992,24 @@ collector.
   another interruption (18 s; the operator takes the primary first), and a restore to a moment in
   between needs 250 in its Cluster or stops for good with "recovery has paused" (all three tried).
 
-```bash
-C=landing; N=datalake-storage; D=/var/lib/postgresql/data/pgdata
-PODS=$(kubectl -n $N get pods -l cnpg.io/cluster=$C,cnpg.io/podRole=instance -o jsonpath='{.items[*].metadata.name}')
-P=$(kubectl -n $N get cluster.postgresql.cnpg.io $C -o jsonpath='{.status.currentPrimary}')
-kubectl -n $N exec $P -c postgres -- psql -c checkpoint
-kubectl -n $N annotate cluster.postgresql.cnpg.io $C 'cnpg.io/fencedInstances=["*"]' --overwrite   # it stops here
-kubectl -n $N get cluster.postgresql.cnpg.io $C -o jsonpath='{.metadata.annotations.cnpg\.io/fencedInstances}{"\n"}'   # must say ["*"]
-for pod in $PODS; do     # each must say "shut down" or "shut down in recovery"
-  kubectl -n $N exec $pod -c postgres -- bash -c "while pgrep -x postgres >/dev/null; do sleep 0.5; done; pg_controldata -D $D | grep 'cluster state'"
-done
-for pod in $PODS; do     # each must end with "Checksums enabled in cluster"
-  kubectl -n $N exec $pod -c postgres -- pg_checksums --enable -D $D 2>&1 | sed "s/^/$pod: /" &
-done; wait
-```
-
-If one of them did not finish, repeat the last loop: an interrupted `pg_checksums` has changed
-nothing that counts, and one that is done says "already enabled". Only when all have them:
-
-```bash
-kubectl -n $N annotate cluster.postgresql.cnpg.io $C cnpg.io/fencedInstances-
-```
+**What the script does:** a checkpoint; the annotation `cnpg.io/fencedInstances=["*"]`, which stops all
+instances and keeps their pods and volumes; `pg_checksums` on each; the annotation away. It lifts the
+fence only if every instance is still down, no `pg_checksums` runs any more and each says checksum
+version 1. Otherwise it leaves the database down and fenced, which is the safe state, and says why;
+**start it again with the same words,** it goes on where it was. If the connection breaks, `pg_checksums`
+goes on in the pod: the script sees that and waits for you to start it again later.
 
 **THE PHASE SAYS "Cluster in healthy state" ALL THE TIME, ALSO WITH NO DATABASE RUNNING. LOOK AT THE
 READY INSTANCES:**
 
 ```bash
-kubectl -n $N get cluster.postgresql.cnpg.io $C -o jsonpath='{.status.readyInstances} ready, primary {.status.currentPrimary}{"\n"}'
+kubectl -n datalake-storage get cluster.postgresql.cnpg.io landing -o jsonpath='{.status.readyInstances} ready, primary {.status.currentPrimary}{"\n"}'
 ```
 
-3 again after about 10 s. **IF NOT AFTER A MINUTE, NOTHING WILL HAPPEN BY ITSELF:** an instance whose
-PostgreSQL fails to start after a fence waits for up to an hour (`startDelay`) and hears nothing
+3 again after about 10 s. **IF NOT AFTER A MINUTE, NOTHING WILL HAPPEN BY ITSELF** (the script says so
+after 90 s): an instance whose PostgreSQL fails to start after a fence waits for up to an hour (`startDelay`) and hears nothing
 meanwhile, neither that the cause is gone nor another fence. There is no failover either. Why it
-fails: `kubectl -n $N logs <pod> -c postgres --tail=50`. Remove the cause, then delete its pod.
+fails: `kubectl -n datalake-storage logs <pod> -c postgres --tail=50`. Remove the cause, then delete its pod.
 
 - A copy: back 20 s later, nobody notices.
 - The primary: a copy takes over at once. That is a new timeline: the next nightly reads three days
@@ -1028,31 +1017,38 @@ fails: `kubectl -n $N logs <pod> -c postgres --tail=50`. Remove the cause, then 
 
 **If the fence disappears while `pg_checksums` runs:** PostgreSQL starts under it (tried: both ran for
 24 s), and "data loss may occur" (its documentation). `pg_checksums` still says "Checksums enabled in
-cluster"; the server says `off`, and it has been running since before that message
-(`pg_postmaster_start_time()`). Until the next checkpoint the control file also says "shut down", so
-that a crash would skip recovery. So at once `psql -c checkpoint` on the primary. Then trust none of
-the three volumes: the change log is right, so restore from it beside the old one (8.6). This last
-advice follows from the documentation; whether rows were really lost was not looked at.
+cluster"; the server says `off`. The script notices and says "THE FENCE IS GONE". Until the next
+checkpoint the control file also says "shut down", so that a crash would skip recovery: at once
+`psql -c checkpoint` on the primary. Then trust none of the volumes, and restore into a new Cluster
+(8.6; one instance at first, the volume quota has no room for three) **to the moment before the
+interruption began,** not to the end of the change log: a damaged
+page that was changed afterwards is in the log as well. This follows from the documentation, the
+restore was not tried.
 
-**The base backup of step 4.** `verify` alone is content with an older one:
+**The base backup of step 4,** with a fixed name, so that a second try cannot make a second one:
 
 ```bash
-kubectl create -f - <<'Y'
+kubectl apply -f - <<'Y'
 apiVersion: postgresql.cnpg.io/v1
 kind: Backup
-metadata: {generateName: landing-with-checksums-, namespace: datalake-storage}
+metadata: {name: landing-with-checksums, namespace: datalake-storage}
 spec: {method: plugin, cluster: {name: landing}, pluginConfiguration: {name: barman-cloud.cloudnative-pg.io}}
 Y
-kubectl -n datalake-storage get backup.postgresql.cnpg.io   # until the new one is "completed"
+kubectl -n datalake-storage get backup.postgresql.cnpg.io landing-with-checksums   # until it is "completed"
 ```
 
 **Restores** need nothing new: same directory, same identifier, same timeline, and the ingest reads
 nothing twice. From a base backup made before the interruption the restored database has no checksums,
-from one made after it it has.
+from one made after it it has. Both were restored up to the newest row.
 
-**`catalog`** (its Cluster is `catalog-b`) needs step 3 alone, with `C=catalog-b`: two instances, no
-changed setting, about 5 s (tried on a copy: 71 MB, 0.8 s for the checksums). Lakekeeper stays up if it
-gets its answer within 25 s, else it restarts by itself.
+**`catalog`** (its Cluster is `catalog-b`) needs no merge, only step 3 and a base backup:
+`hack/db-checksums.sh enable catalog <primary>`, then the Backup above with `catalog-b` in both places
+where it says `landing`, and `hack/db-backups.sh verify catalog`. 7.4 s without a database, tried on a
+restored copy with a real Lakekeeper beside it, which stayed up and answered all the time. It is restarted
+after 25 s without an answer.
+
+**Cost of the checksums,** beside five times today's load, on and off in turns: nothing measurable on
+writes; reading 23 GB from disk took 47.1 instead of 45.9 s.
 
 **What was tried and rejected, 2026-12-25.** One copy after the other, then a switchover: 14 s, but if
 the primary dies while only the copies have checksums, `pg_rewind` gives it the new primary's control
