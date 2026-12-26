@@ -67,8 +67,8 @@ class Checksums(unittest.TestCase):
         for name, text in files.items():
             (self.stub / name.replace("_", "-")).write_text(text + "\n")
 
-    def run_it(self, command="enable", primary="db-1"):
-        env = {**os.environ, "STUB": str(self.stub), "PATH": f"{self.stub}:{os.environ['PATH']}", "STOP_SECONDS": "1", "START_SECONDS": "1"}
+    def run_it(self, command="enable", primary="db-1", **more):
+        env = {**os.environ, **more, "STUB": str(self.stub), "PATH": f"{self.stub}:{os.environ['PATH']}", "STOP_SECONDS": "1", "START_SECONDS": "1"}
         done = subprocess.run([str(r.REPO_ROOT / "hack/db-checksums.sh"), command, "landing", primary], env=env, capture_output=True, text=True, timeout=60)
         calls = self.stub / "calls"
         self.calls = calls.read_text().splitlines() if calls.exists() else []
@@ -101,6 +101,14 @@ class Checksums(unittest.TestCase):
                 self.facts(**{fact: text})
                 self.assertNotEqual(self.run_it().returncode, 0)
                 self.assertEqual(self.at("annotate"), [])
+
+    def test_asks_no_other_server(self):
+        self.assertEqual(self.run_it(EXPECT_SERVER="https://example:6443").returncode, 0)
+        self.setUp()
+        done = self.run_it(EXPECT_SERVER="https://somewhere-else:6443")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("not https://somewhere-else:6443", done.stderr)
+        self.assertEqual([c for c in self.calls if not c.startswith("config view")], [])
 
     def test_does_not_lift(self):
         for fact in ("runs-db-2", "left-db-3", "breaks-db-1", "lies-db-2", "state-db-3"):
