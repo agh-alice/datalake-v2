@@ -230,6 +230,39 @@ A per-table `autovacuum_vacuum_scale_factor` override on `job_info` and
 the surgical option; it is a table property created by the ingest path, not
 a chart value, so record it here if used.
 
+### From 6 January 2027: the first nights that delete
+
+`ingest.retentionDays` is 14, so retention deletes for the first time that night,
+about 0.76 million jobs. What to expect, from the same command on the copy
+(2026-12-26, 1.47 million jobs in 24 minutes, nobody else writing):
+
+| | Expected each night | On the copy |
+|---|---|---|
+| autovacuum | one for each of `job_info`, `trace`, `mon_jdls` and its TOAST table, minutes each, beginning while retention still deletes | the same, each under 10 minutes |
+| dead rows left | up to 5% of the table, until the next night brings it over the trigger again | 3 to 4% |
+| change log | 1.4 GB, 1,900 bytes a job | 2.8 GB |
+| the tables' files | **hardly growing from about 8 January:** new rows take the space of deleted ones. They do not get smaller | not seen, no rows came afterwards |
+
+```promql
+sum by (pod) (delta(cnpg_landing_tables_total_bytes{job="datalake-storage/landing", relname=~"job_info|trace|mon_jdls"}[1d])) / 1e9
+```
+
+GB a day, 1.8 on 2026-12-26. Each vacuum is a line in the primary's log ("automatic
+vacuum of table") with its duration, the rows it removed, and those that are "dead
+but not yet removable".
+
+**Still growing after 8 January, or many rows "not yet removable":** somebody holds
+a transaction open, and no autovacuum setting helps against that. The oldest one is
+the first line:
+
+```sql
+SELECT pid, usename, application_name, state, age(backend_xmin) AS xmin_age, xact_start
+FROM pg_stat_activity WHERE backend_xmin IS NOT NULL ORDER BY age(backend_xmin) DESC LIMIT 5;
+```
+
+What to do about it: `docs/runbooks/xid-wraparound.md`. If nobody does, and the
+vacuums are missing or take hours, it is the cost budget above.
+
 ## 5. Trino JVM heap
 
 **No Prometheus metric exists for JVM heap in this deployment**: Trino is not

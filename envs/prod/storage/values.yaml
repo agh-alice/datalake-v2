@@ -209,6 +209,9 @@ landingDb:
     synchronous_commit: "off"
     autovacuum_max_workers: "6"
     autovacuum_vacuum_scale_factor: "0.05"
+    # Each vacuum from 10 seconds on is a line in the log: with the default of 10 minutes there
+    # was none after 1.47 million jobs were deleted on a copy (2026-12-26).
+    log_autovacuum_min_duration: "10s"
     # Caps the WAL a replication slot may pin. Unlimited by default: a replica
     # that stays down would make the primary keep WAL until its 100Gi volume is
     # full, and cinder-perf cannot expand. Past the cap the primary keeps
