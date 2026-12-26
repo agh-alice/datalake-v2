@@ -123,10 +123,11 @@ landingDb:
   storageClass: cinder-perf
   # 250, as the people from CERN set it on generation 1. The collector was measured holding up
   # to 43 at once, a second one comes at twice today's rate, and at 100 the trial of 2026-12-25
-  # ran out ("remaining connection slots are reserved") as soon as two loads overlapped. One in
-  # use takes about 6 MB. ONE WAY: every restore and every replica needs at least as many as the
-  # change log says, or it stops for good with "recovery has paused". Going back takes the primary
-  # first (the operator does that), and a restore to a moment before that still needs 250.
+  # ran out ("remaining connection slots are reserved") as soon as two loads overlapped. Allowing
+  # 250 costs nothing measurable (with 95 in use, at five times today's load, in turns with 100).
+  # ONE WAY: every restore and every replica needs at least as many as the change log says, or it
+  # stops for good with "recovery has paused". Going back takes the primary first (the operator
+  # does that), and a restore to a moment before that still needs 250.
   maxConnections: "250"
   # Memory per instance: 20Gi of a node's 31. PostgreSQL's processes need well under 1 GiB,
   # the rest is `shared_buffers` and the page cache, which counts against the limit: with 8Gi
