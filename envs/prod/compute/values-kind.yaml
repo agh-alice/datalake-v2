@@ -57,6 +57,9 @@ trino:
     config:
       nodeScheduler:
         includeCoordinator: true
+      # The chart's own default: production's 2.4GB does not fit into the 2G heap here.
+      query:
+        maxMemoryPerNode: "1GB"
     # Kind-sized (resource-frugality, not the prod 2 CPU / 4-10Gi figures
     # sized against cyfronet-cluster-requirements.md's real-workload
     # estimate) -- restored from the pre-split chart/values-kind.yaml
