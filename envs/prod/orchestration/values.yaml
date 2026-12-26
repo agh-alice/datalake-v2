@@ -262,12 +262,16 @@ ingest:
   # first weekly maintenance on; real JDLs have more fields than the test's; and a
   # run that is killed for memory is killed again every night, and retention never
   # runs. Lower it again once PARTITION_WIDTH is smaller (docs/capacity/README.md).
+  # 16 instead of 12 since 2026-12-27, for the first nightly after the first weekly
+  # maintenance (28 December) and the load of the new lake. Measured on 14 days of real
+  # rows, compacted by Trino: 7.1 GiB with two full partitions in one slice; production's
+  # nights reach four, so about 8. Back to 12 with partitions of 200,000 ids (#78).
   # Disk: a run writes what it loads to its node first. Without a limit it could
   # fill the node and take the collector down with it. A nightly uses about 0.2 GB.
   resources:
     nightly:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
-      limits: {memory: 12Gi, ephemeral-storage: 20Gi}
+      limits: {memory: 16Gi, ephemeral-storage: 20Gi}
     retention:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
       limits: {memory: 8Gi, ephemeral-storage: 5Gi}

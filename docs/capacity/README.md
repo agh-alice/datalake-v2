@@ -70,7 +70,7 @@ pick a table up by itself: loading, retention and view need code.
 
 | Part | Limit | 5x V1 | 5x today | For the second yardstick | How known |
 |---|---|---|---|---|---|
-| Nightly, memory | 12 GiB, until 2026-12-23 8 | 1.0 GiB without compacted partitions, 3.7 for a slice in one, 5.0 in a whole nightly, **5.9 for a slice spread over seven** (6.6 with file cache). With partitions of 100,000 ids 2.2 | same | step 1 | [M] |
+| Nightly, memory | 16 GiB for the days around 2026-12-28 (`values.yaml`), otherwise 12, until 2026-12-23 8 | 1.0 GiB without compacted partitions, 3.7 for a slice in one, 5.0 in a whole nightly, **5.9 for a slice spread over seven** (6.6 with file cache). With partitions of 100,000 ids 2.2 | same | step 1 | [M] |
 | `landing`, disk | 51 or 49 GB for rows; the rest holds the change log, the new collector's list (2 days of it) and the `monitor_*` tables at their largest | 4 days, not 14 | 3 days, not 14; 4 without the `monitor_*` tables | step 2; larger volumes, step 7 | [C] |
 | ... when S3 refuses the change log | what is free then, less 15 GB: then `wal-guard` gives the backups up and the database goes on | **2.7 hours** with 4 days of rows | **1.8 hours** with 3 days | an alert that reaches a person; fewer days, larger volumes; `docs/runbooks/volume-full.md` | [C]; the stop itself [M] |
 | `landing`, connections | 100 | no, 119 | no, 162 | step 4; the fetcher needs 3 at any rate | [C] |
