@@ -159,9 +159,10 @@ landingDb:
   #                           load 361 instead of 391; right after a restart 301 instead of 296, no gain while
   #                           it is empty. Writes equally fast (14 days of rows, three rounds, 2026-12-25)
   #   effective_cache_size    75% of the limit (brief: 60-75%); planner hint only, allocates nothing
-  #   work_mem                1GB, CERN's value on generation 1. For the ingest: retention's selection
-  #                           takes 28 instead of 35 s and a nightly writes no temporary files instead of
-  #                           4.2 GB; 64MB and 256MB brought nothing. Its largest process takes 1.7 GB.
+  #   work_mem                1GB, CERN's value on generation 1. For the ingest: with the next line, a
+  #                           nightly's queries take 246 instead of 261 s, beside five times today's load
+  #                           329 instead of 361, and it writes no temporary files instead of 4.2 GB.
+  #                           Retention gains nothing beside that load. The largest process takes 1.7 GB.
   #                           Allowed per sort and connection, twice that for a hash, so NOT for Trino:
   #                           20 joins at once were 14 GB beside shared_buffers, the pod was killed and
   #                           the database gone for 29 s. Trino's connection has a limit of its own, in
