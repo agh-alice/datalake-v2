@@ -67,12 +67,20 @@ class TestContractColumnsInvariants:
         # 64 of 66 JDL fields live (was 12 fixture-era).
         mapped = [v for v in MON_JDLS_PARSED_COLUMNS.values() if v is not None]
         nulled = [v for v in MON_JDLS_PARSED_COLUMNS.values() if v is None]
-        assert len(mapped) == 65  # job_id + 64 live jdl__* columns
-        assert len(nulled) == 2
+        assert len(mapped) == 66  # job_id + 65 live jdl__* columns
+        assert len(nulled) == 1
 
-    def test_still_nulled_fields_are_exactly_the_two_absent_from_production(self):
+    def test_the_only_nulled_field_is_the_one_no_job_has_had(self):
         nulled = {k for k, v in MON_JDLS_PARSED_COLUMNS.items() if v is None}
-        assert nulled == {"HardBins", "MasterResubmitThreshold"}
+        assert nulled == {"MasterResubmitThreshold"}
+
+    def test_hard_bins_of_a_new_lake_is_null_until_a_job_has_it(self):
+        from alice_ingest.views import TABLE_SPECS, DriftResult, plan_table
+
+        drift = DriftResult("mon_jdls_parsed", (), (), missing_mapped_columns=("jdl__hard_bins",))
+        # The view in place, from the days when the field was served as NULL.
+        plan = plan_table(TABLE_SPECS["mon_jdls_parsed"], drift, 'SELECT CAST(NULL AS VARCHAR) AS "HardBins"')
+        assert (plan.unseen, plan.broken) == (("HardBins",), ())
 
     def test_lpm_pass_name_maps_from_the_merged_canonical_column(self):
         assert MON_JDLS_PARSED_COLUMNS["LPMPassName"] == "jdl__lpm_pass_name"
@@ -235,7 +243,7 @@ class TestBuildViewDdl:
         # regeneration; the two fields absent from the production sample
         # are the ones still rendered as typed NULLs.
         assert '"jdl__activity" AS "Activity"' in ddl
-        assert 'CAST(NULL AS VARCHAR) AS "HardBins"' in ddl
+        assert '"jdl__hard_bins" AS "HardBins"' in ddl
         assert 'CAST(NULL AS VARCHAR) AS "MasterResubmitThreshold"' in ddl
         assert '"_dlt_id"' in ddl
 

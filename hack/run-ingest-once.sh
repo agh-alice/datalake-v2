@@ -50,6 +50,7 @@ cd "$(dirname "$0")/.."
 IMAGE=$(yq -r '.images.ingest' envs/prod/orchestration/values.yaml)
 NAMESPACE=datalake-orchestration
 INGEST_ENV=$(ingest_env)
+same_lake "$INGEST_ENV"
 
 run_workflow() {
   local generate_name=$1

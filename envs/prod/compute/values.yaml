@@ -136,6 +136,12 @@ trino:
       # same property name as 1.40.0.
       nodeScheduler:
         includeCoordinator: true
+      # What one query may hold in memory: 30% of the 8G heap, Trino's own default, where the
+      # chart says 1GB, too little to join the files of 10 partitions. Change it with
+      # `jvm.maxHeapSize`: with 30% of headroom it has to stay below the heap
+      # (https://trino.io/docs/484/admin/properties-resource-management.html).
+      query:
+        maxMemoryPerNode: "2.4GB"
     # Plan 5 Task 3 Step 3: sized against cyfronet-cluster-requirements.md's
     # measured/projected coordinator figure ("coordinator 8 GiB") and the
     # kind-measured baseline ("Trino coordinator ~= 1.2 GiB on kind") --

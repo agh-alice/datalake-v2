@@ -242,6 +242,14 @@ ingest-nightly Workflow, surfacing through the existing WorkflowFailed alert
 (same no-new-components pattern as retention.py's unverified>0 guard,
 RetentionUnverifiedRows' annotation in datalake-alerts.yaml).
 
+A commit is not enough. A night writes its last rows anew even when nothing has
+arrived (pipeline.py, XID_SAFETY_MARGIN), so the newest ROW of job_info and trace
+has to be that young, too. And a table can be fresh with a hole in it: the step
+then asks `landing` whether the lake has what it has to have (completeness.py).
+
+Exit codes: 1, something is stale or missing; 3, a question could not be asked
+(Trino or `landing` away), so nothing is known.
+
 Final review R2: OPTIMIZE masks the freshness gate -- fixed, live-verified
 --------------------------------------------------------------------------
 The freshness query above originally had no `WHERE` clause at all:
@@ -304,6 +312,7 @@ from typing import Mapping
 
 import requests
 
+from alice_ingest import completeness
 from alice_ingest.pipeline import DATASET_NAME
 from alice_ingest.retention import load_iceberg_catalog
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoClient, TrinoQueryError
@@ -314,6 +323,9 @@ DEFAULT_MAINTENANCE_OLDER_THAN_DAYS = "7"
 DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD = "7d"
 CORE_FRESHNESS_TABLES = ("job_info", "trace", "mon_jdls_parsed")
 DEFAULT_FRESHNESS_MAX_AGE_HOURS = "26"
+# The column that says how old the data of a table is; a JDL has none.
+NEWEST_ROW = {"job_info": "last_update", "trace": "laststatuschangetimestamp"}
+EXIT_BAD, EXIT_NOT_ASKED = 1, 3
 
 # P3T3 review Important 1: nightly-vs-maintenance overlap guard (module
 # docstring, "P3T3 review Important 1" section).
@@ -402,13 +414,32 @@ def run(env: Mapping[str, str] | None = None) -> int:
         print(f"MAINTENANCE SKIPPED: no tables found in namespace {DATASET_NAME}")
         return 0
 
-    total_expired = 0
+    total_expired, failed = 0, []
     for table_identifier in sorted(identifiers):
-        result = expire_table_snapshots(catalog, table_identifier, cutoff)
-        print(format_table_summary(result))
-        total_expired += result.expired
+        result = _go_on(failed, "MAINTENANCE", table_identifier, expire_table_snapshots, catalog, table_identifier, cutoff)
+        if result is not None:
+            print(format_table_summary(result))
+            total_expired += result.expired
 
     print(f"MAINTENANCE tables={len(identifiers)} total_expired={total_expired}")
+    return _end("MAINTENANCE", failed)
+
+
+def _go_on(failed: list[str], prefix: str, what: str, step, *args):
+    """`step(*args)`, or None and a line in `failed`: one table or one statement that fails
+    must not keep the others from being maintained, week after week."""
+    try:
+        return step(*args)
+    except Exception as exc:  # whatever it is, it is reported and ends the run with 1
+        failed.append(what)
+        print(f"{prefix} ERROR {what}: {type(exc).__name__}: {str(exc)[:500]}")
+        return None
+
+
+def _end(prefix: str, failed: list[str]) -> int:
+    if failed:
+        print(f"{prefix} FAILED: {', '.join(failed)}")
+        return 1
     return 0
 
 
@@ -428,11 +459,13 @@ class TrinoMaintenanceResult:
     table's CURRENT snapshot (module docstring)."""
 
     table: str
-    files_before: int
-    files_after: int
+    files_before: int | None  # None: could not be counted
+    files_after: int | None
 
     @property
     def files_removed(self) -> int:
+        if self.files_before is None or self.files_after is None:
+            return 0
         return self.files_before - self.files_after
 
 
@@ -452,23 +485,24 @@ def run_trino_table_maintenance(
     client,
     table: str,
     retention_threshold: str = DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD,
+    failed: list[str] | None = None,
 ) -> TrinoMaintenanceResult:
     """Runs the verified `optimize` -> `expire_snapshots` -> `remove_orphan_
     files` sequence on ONE table (module docstring, "Trino 476 procedure
     syntax"), counting `"<table>$files"` before and after as the physical-GC
-    proof (before/after file counts -- brief's acceptance line)."""
+    proof (before/after file counts -- brief's acceptance line). Each of them
+    is tried whatever became of the one before; what failed is added to `failed`."""
+    failed = [] if failed is None else failed
     qualified = f"{CATALOG}.{SOURCE_SCHEMA}.{table}"
-    files_before = _trino_files_count(client, table)
-    client.run(f"ALTER TABLE {qualified} EXECUTE optimize")
-    client.run(
-        f"ALTER TABLE {qualified} EXECUTE "
-        f"expire_snapshots(retention_threshold => '{retention_threshold}')"
-    )
-    client.run(
-        f"ALTER TABLE {qualified} EXECUTE "
-        f"remove_orphan_files(retention_threshold => '{retention_threshold}')"
-    )
-    files_after = _trino_files_count(client, table)
+    keep = f"retention_threshold => '{retention_threshold}'"
+    files_before = _go_on(failed, "TRINO MAINTENANCE", f"{table} count", _trino_files_count, client, table)
+    for name, call in (
+        ("optimize", "optimize"),
+        ("expire_snapshots", f"expire_snapshots({keep})"),
+        ("remove_orphan_files", f"remove_orphan_files({keep})"),
+    ):
+        _go_on(failed, "TRINO MAINTENANCE", f"{table} {name}", client.run, f"ALTER TABLE {qualified} EXECUTE {call}")
+    files_after = _go_on(failed, "TRINO MAINTENANCE", f"{table} count", _trino_files_count, client, table)
     return TrinoMaintenanceResult(table=table, files_before=files_before, files_after=files_after)
 
 
@@ -486,13 +520,14 @@ def run_trino_maintenance(
     client,
     tables: list[str],
     retention_threshold: str = DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD,
+    failed: list[str] | None = None,
 ) -> list[TrinoMaintenanceResult]:
     """Runs `run_trino_table_maintenance()` over every table, in sorted
     order, printing a per-table summary line as it goes (brief, Step 2:
     "with per-table summary lines")."""
     results = []
     for table in sorted(tables):
-        result = run_trino_table_maintenance(client, table, retention_threshold=retention_threshold)
+        result = run_trino_table_maintenance(client, table, retention_threshold=retention_threshold, failed=failed)
         print(format_trino_maintenance_summary(result))
         results.append(result)
     return results
@@ -647,10 +682,11 @@ def run_trino(env: Mapping[str, str] | None = None) -> int:
         print(f"TRINO MAINTENANCE SKIPPED: no tables found in {CATALOG}.{SOURCE_SCHEMA}")
         return 0
 
-    results = run_trino_maintenance(client, tables, retention_threshold=retention_threshold)
+    failed: list[str] = []
+    results = run_trino_maintenance(client, tables, retention_threshold=retention_threshold, failed=failed)
     total_removed = sum(result.files_removed for result in results)
     print(f"TRINO MAINTENANCE tables={len(results)} total_files_removed={total_removed}")
-    return 0
+    return _end("TRINO MAINTENANCE", list(dict.fromkeys(failed)))
 
 
 # --------------------------------------------------------------------------
@@ -748,13 +784,30 @@ def format_freshness_summary(result: FreshnessResult, now: datetime, max_age: ti
     )
 
 
+def newest_row_query(table: str, now: datetime) -> str:
+    """The newest time in the lake's table, up to a day from `now`: one impossible value
+    further ahead would keep the table young for ever."""
+    column, ceiling = NEWEST_ROW[table], now + timedelta(days=1)
+    if table == "trace":  # epoch milliseconds
+        limit = str(int(ceiling.timestamp() * 1000))
+    else:
+        limit = completeness.timestamp(ceiling.astimezone(timezone.utc).replace(tzinfo=None))
+    return f"SELECT max({column}) FROM {CATALOG}.{SOURCE_SCHEMA}.{table} WHERE {column} < {limit}"
+
+
+def newest_row(client, table: str, now: datetime) -> datetime | None:
+    ((value,),) = client.run(newest_row_query(table, now))
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return datetime.fromtimestamp(value / 1000, timezone.utc)
+    return datetime.fromisoformat(value.removesuffix(" UTC")).replace(tzinfo=timezone.utc)
+
+
 def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> int:
-    """Entry point wired from pipeline.py's `check-freshness` CLI command --
-    the nightly ingest-nightly CronWorkflow's third DAG step, after
-    run-retention (brief, Step 3: "check-freshness AFTER run-retention").
-    `now`: injected-clock seam for tests; falls back to the same `_now()`
-    seam pyiceberg maintenance above uses when not given (module docstring:
-    "Injected clock")."""
+    """Entry point wired from pipeline.py's `check-freshness` CLI command, the nightly
+    ingest-nightly CronWorkflow's step after run-nightly: are the tables fresh, and is
+    everything there? `now`: injected-clock seam for tests."""
     trino_uri = env.get("TRINO_URI")
     if not trino_uri:
         raise SystemExit("alice-ingest: required env var TRINO_URI is not set")
@@ -763,20 +816,45 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
     now = now if now is not None else _now()
 
     client = TrinoClient(base_uri=trino_uri.rstrip("/"))
-    results = check_freshness(client, now)
+    bad: list[str] = []
+    not_asked: list[str] = []
+    away = (requests.exceptions.RequestException, TrinoQueryError)
 
-    any_stale = False
-    for result in results:
-        print(format_freshness_summary(result, now, max_age))
-        if result.is_stale(now, max_age):
-            any_stale = True
+    try:
+        for result in check_freshness(client, now):
+            print(format_freshness_summary(result, now, max_age))
+            if result.is_stale(now, max_age):
+                bad.append(f"no commit for {result.table} within {max_age_hours} h")
+            if result.missing or result.table not in NEWEST_ROW:
+                continue
+            newest = newest_row(client, result.table, now)
+            stale = newest is None or now - newest > max_age
+            print(
+                f"FRESHNESS table={result.table} data={'STALE' if stale else 'FRESH'} "
+                f"newest_row={newest.isoformat() if newest else 'none'}"
+            )
+            if stale:
+                bad.append(f"no row of {result.table} is younger than {max_age_hours} h")
+    except away as exc:
+        not_asked.append(f"freshness: {str(exc)[:500]}")
 
-    if any_stale:
-        print(
-            f"FRESHNESS CHECK FAILED: one or more core tables stale "
-            f"(max_age_hours={max_age_hours})"
-        )
-        return 1
+    try:
+        answer = completeness.ask(client, completeness.quiet_before(env, now))
+        print(answer.summary())
+        if answer.lacking:
+            bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
+        elif not answer.jobs:
+            not_asked.append("completeness: landing has no job old enough to be asked about, nothing was compared")
+    except (*away, ValueError) as exc:
+        not_asked.append(f"completeness: {str(exc)[:500]}")
 
+    for line in not_asked:
+        print(f"CHECK NOT MADE, {line}")
+    if bad:
+        print(f"FRESHNESS CHECK FAILED: {'; '.join(bad)}")
+        return EXIT_BAD
+    if not_asked:
+        print("FRESHNESS CHECK COULD NOT BE MADE: is Trino or landing away? Nothing is known about the lake.")
+        return EXIT_NOT_ASKED
     print("FRESHNESS CHECK OK")
     return 0

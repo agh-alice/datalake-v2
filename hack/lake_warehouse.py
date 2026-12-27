@@ -16,6 +16,13 @@ pod; the runbook is docs/runbooks/bootstrap-cyfronet.md. Commands:
                check whether Trino's key can write.
   undrop       bring back every table and view that was dropped and is still
                kept (LAKE_SOFT_DELETE_DAYS), with its contents.
+  tables       the tables of the ingest in this warehouse: partitions, rows, files.
+               Reads only, and does not need Trino to know the warehouse.
+  compare <other warehouse>
+               every table that the other warehouse has in the namespace `alice`:
+               rows, jobs that are there twice, and a checksum of the job_ids both
+               should have. Fails when a job of the other one is missing here, or
+               is here twice. Reads only.
 
 Three different S3 clients take part, and one of them working says nothing about
 the others: `ensure` and `rotate-keys` use Lakekeeper's (Rust), `verify` adds
@@ -29,12 +36,14 @@ Settings come from environment variables. The keys are read from two FILES in
 LAKE_KEYS_DIR (a mounted Secret), so they are in no command line and no
 environment, and nothing that this process prints shows them (s3_keys.py).
 
-`ensure`, `rotate-keys` and `undrop` need only the standard library; `verify` uses
-pyiceberg, which the ingest image has.
+`ensure`, `rotate-keys` and `undrop` need only the standard library; `verify` and
+`compare` use pyiceberg, which the ingest image has.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 import os
 import sys
@@ -456,23 +465,102 @@ class Warehouse:
         self.say(f"Trino's key {'can' if can_write else 'cannot'} write, as configured")
 
 
+    # -- tables and compare ----------------------------------------------------
+
+    def tables(self) -> None:
+        self.wait()
+        self.existing()
+        namespace = f"{self.catalog_url()}/namespaces/alice"
+        status, listed = self.http("GET", f"{namespace}/tables")
+        if status not in (200, 404):
+            raise Failure(f"listing the tables answered {status}: {listed}")
+        names = sorted(one["name"] for one in listed["identifiers"]) if status == 200 else []
+        if not names:
+            self.say(f"warehouse {self.s.warehouse!r} has no table of the ingest yet")
+        for name in names:
+            status, loaded = self.http("GET", f"{namespace}/tables/{name}")
+            if status != 200:
+                raise Failure(f"loading {name} answered {status}: {loaded}")
+            self.say(f"{name}: {described(loaded['metadata'])}")
+
+
+    def compare(self, other: str) -> None:
+        self.wait()
+        if other == self.s.warehouse:
+            raise Failure(f"{other!r} is the warehouse itself: name the other one")
+        theirs = Warehouse(dataclasses.replace(self.s, warehouse=other), self.say, self.http, self.sleep)
+        if theirs.find() is None:
+            raise Failure(f"there is no warehouse {other!r}")
+        old, new, wrong = theirs.pyiceberg_catalog(), self.pyiceberg_catalog(), []
+        have = {name[-1] for name in new.list_tables("alice")}
+        for name in sorted(name[-1] for name in old.list_tables("alice")):
+            before = job_ids(old, name)
+            if before is None:
+                self.say(f"{name}: has no job_id, not compared")
+                continue
+            if name not in have:
+                wrong.append(f"{name} is not in {self.s.warehouse!r}")
+                continue
+            line, faults = difference(before, job_ids(new, name) or [])
+            self.say(f"{name}: {line}")
+            wrong += [f"{name}: {fault}" for fault in faults]
+        if wrong:
+            raise Failure("; ".join(wrong))
+
+
+def described(metadata: dict) -> str:
+    """A table in one line, from its Iceberg metadata; partitions as Trino's SHOW CREATE TABLE writes them."""
+    columns = {f["id"]: f["name"] for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"] for f in s["fields"]}
+    (spec,) = [s for s in metadata["partition-specs"] if s["spec-id"] == metadata["default-spec-id"]]
+    parts = []
+    for part in spec["fields"]:
+        name, _, width = part["transform"].rstrip("]").partition("[")
+        parts.append(f"{name}({columns[part['source-id']]}{', ' + width if width else ''})")
+    now = [s for s in metadata.get("snapshots") or [] if s["snapshot-id"] == metadata.get("current-snapshot-id")]
+    summary = now[0]["summary"] if now else {}
+    return (f"partitions {', '.join(parts) or 'none'}; {summary.get('total-records', '0')} rows in "
+            f"{summary.get('total-data-files', '0')} files; {metadata['location']}")
+
+
+def job_ids(catalog, table: str) -> list[int] | None:
+    loaded = catalog.load_table(f"alice.{table}")
+    if "job_id" not in loaded.schema().column_names:
+        return None
+    return loaded.scan(selected_fields=("job_id",)).to_arrow()["job_id"].to_pylist()
+
+
+def difference(before: list[int], after: list[int]) -> tuple[str, list[str]]:
+    """One line about two lists of job_ids, and what is wrong with the second one."""
+
+    def checksum(ids: set[int]) -> str:
+        return hashlib.sha256(",".join(map(str, sorted(ids))).encode()).hexdigest()[:16]
+
+    old, new = set(before), set(after)
+    missing, twice = old - new, len(after) - len(new)
+    line = (f"rows {len(before)} -> {len(after)}, jobs only here {len(new - old)}, missing {len(missing)}, twice {twice}, "
+            f"checksum of the other one's jobs {checksum(old)} -> {checksum(old & new)}")
+    faults = [f"{len(missing)} jobs are missing, like {min(missing)}"] if missing else []
+    return line, faults + ([f"{twice} rows too many: jobs that are there twice"] if twice else [])
+
+
 class TrinoError(Exception):
     pass
 
 
-COMMANDS = {"ensure": Warehouse.ensure, "rotate-keys": Warehouse.rotate_keys, "undrop": Warehouse.undrop, "verify": Warehouse.verify}
+COMMANDS = {"ensure": Warehouse.ensure, "rotate-keys": Warehouse.rotate_keys, "undrop": Warehouse.undrop, "verify": Warehouse.verify,
+            "tables": Warehouse.tables, "compare": Warehouse.compare}
 
 
 def main(argv: list[str], env: Mapping[str, str]) -> int:
-    if len(argv) != 1 or argv[0] not in COMMANDS:
-        print(f"usage: lake_warehouse.py {{{','.join(COMMANDS)}}}", file=sys.stderr)
+    if not argv or argv[0] not in COMMANDS or len(argv) != (2 if argv[0] == "compare" else 1):
+        print(f"usage: lake_warehouse.py {{{','.join(COMMANDS)} <other warehouse>}}", file=sys.stderr)  # compare is the last
         return 2
     try:
         settings = Settings.from_env(env)
     except Failure as exc:  # names what is missing, has seen no key
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
-    return settings.keys.guard(lambda: COMMANDS[argv[0]](Warehouse(settings, print)), f"lake_warehouse {argv[0]}")
+    return settings.keys.guard(lambda: COMMANDS[argv[0]](Warehouse(settings, print), *argv[1:]), f"lake_warehouse {argv[0]}")
 
 
 if __name__ == "__main__":

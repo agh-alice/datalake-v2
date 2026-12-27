@@ -23,9 +23,9 @@ ABORT = {"ID": "abort-uploads-7d", "Prefix": "", "Status": "Enabled", "AbortInco
 
 
 class ClientError(Exception):
-    def __init__(self, code):
+    def __init__(self, code, status=400):
         super().__init__(code)
-        self.response = {"Error": {"Code": code}}
+        self.response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
 
 
 class Bucket:
@@ -54,6 +54,30 @@ class Bucket:
         self.calls.append("versioning")
         if self.keeps:
             self.versioning = VersioningConfiguration["Status"]
+
+    # A bucket that is made: `asked` is what HEAD answers before, `spoils` a setting this S3 does not take.
+    asked, spoils, lock = 200, None, None
+
+    def head_bucket(self, Bucket):
+        if self.asked != 200:
+            raise ClientError(str(self.asked), self.asked)
+
+    def create_bucket(self, Bucket, ObjectLockEnabledForBucket):
+        self.calls.append("create")
+        self.versioning = "Enabled"
+        self.lock = {"ObjectLockEnabled": "Enabled" if ObjectLockEnabledForBucket and self.spoils != "lock" else "Disabled"}
+        if self.spoils == "default":
+            self.lock["Rule"] = {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": 30}}
+
+    def get_object_lock_configuration(self, Bucket):
+        return {"ObjectLockConfiguration": self.lock}
+
+    def put_object(self, Bucket, Key, Body):
+        self.calls.append(Key)
+        self.readme = Body
+
+    def head_object(self, Bucket, Key):
+        return {"ContentLength": len(self.readme)}
 
     def get_paginator(self, name):
         return mock.Mock(paginate=lambda Bucket: [{"Versions": self.versions, "DeleteMarkers": self.markers}])
@@ -100,7 +124,30 @@ class Versioning(unittest.TestCase):
         self.assertIn("old versions: 1 objects", out)
         self.assertIn("delete markers: 3, the oldest from 2027-01-03", out)
 
-    def test_anything_but_the_three_commands_does_nothing(self):
+    def test_create_makes_a_bucket_that_can_lock_but_locks_nothing(self):
+        bucket = Bucket()
+        bucket.asked = 404
+        out = said(lv.create, bucket, "lake-b", 14, b"what it is")
+        self.assertEqual(bucket.calls, ["create", "rules", "README.md"])
+        self.assertEqual({x["ID"] for x in bucket.rules}, {"abort-uploads-7d", "old-versions"})
+        self.assertIn("no default retention", out)
+
+    def test_create_does_not_touch_what_is_there_or_cannot_be_asked_about(self):
+        for asked in (200, 403, 500):
+            bucket = Bucket([ABORT])
+            bucket.asked = asked
+            with self.assertRaises(lv.Failure):
+                said(lv.create, bucket, "lake", 14, b"")
+            self.assertEqual((bucket.calls, bucket.rules), ([], [ABORT]), asked)
+
+    def test_create_says_what_was_not_taken(self):
+        for spoils, named in (("lock", "object lock"), ("default", "NO default retention")):
+            bucket = Bucket()
+            bucket.asked, bucket.spoils = 404, spoils
+            with self.assertRaisesRegex(lv.Failure, named):
+                said(lv.create, bucket, "lake-b", 14, b"")
+
+    def test_anything_but_the_four_commands_does_nothing(self):
         with mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(lv.main(["off"], {}), 2)
 
@@ -109,7 +156,7 @@ class Pods(unittest.TestCase):
     """The Job the script prints, read as the API server reads it: in YAML 1.1 an unquoted `on` is true."""
 
     def test_every_command_word_and_env_value_is_a_string(self):
-        for command in ("status", "on", "suspend"):
+        for command in ("status", "on", "suspend", "create"):
             with self.subTest(command=command):
                 printed = subprocess.run([str(r.REPO_ROOT / "hack/lake-versioning.sh"), command, "--print"], capture_output=True,
                                          text=True, check=True).stdout
@@ -118,6 +165,8 @@ class Pods(unittest.TestCase):
                 words = container["command"] + [e["value"] for e in container["env"]]
                 self.assertEqual([w for w in words if not isinstance(w, str)], [])
                 self.assertEqual(container["command"][-1], command)
+                files = next(d for d in yaml.safe_load_all(printed) if d and d["kind"] == "ConfigMap")["data"]
+                self.assertEqual(files[lv.README], (r.REPO_ROOT / "hack" / lv.README).read_text())
 
 
 if __name__ == "__main__":
