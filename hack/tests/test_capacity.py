@@ -59,7 +59,7 @@ class Capacity(unittest.TestCase):
         self.assertAlmostEqual(a_year(MODEL) - a_year(shared), more * MODEL["lake_overhead"] * 86400 * 365 / 1e9)
 
     def test_a_table_that_drops_its_days_takes_space_but_no_night(self):
-        """About 43 rows a second for 7 days: some 5 GB for good."""
+        """About 43 rows a second for 14 days: some 10 GB for good."""
         none = capacity.forecast({**MODEL, "dropped_tables": {}}, LIMIT, capacity.load({**MODEL, "dropped_tables": {}}, argparse.Namespace(
             v1x=None, today=None, add_field=[], add_table=[], all_details=False)), True)
         with_it = forecast()
