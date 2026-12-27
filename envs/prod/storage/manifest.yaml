@@ -1259,7 +1259,7 @@ spec:
       autovacuum_vacuum_scale_factor: "0.05"
       checkpoint_completion_target: "0.9"
       checkpoint_timeout: 30min
-      effective_cache_size: 5GB
+      effective_cache_size: 15GB
       idle_in_transaction_session_timeout: 10min
       max_connections: "100"
       max_slot_wal_keep_size: 20GB
@@ -1272,12 +1272,14 @@ spec:
       tcp_user_timeout: "180000"
       wal_compression: lz4
       work_mem: 16MB
+  primaryUpdateStrategy: supervised
   resources:
     limits:
-      memory: 8Gi
+      memory: 20Gi
     requests:
       cpu: 500m
-      memory: 4Gi
+      memory: 9Gi
+  resourcesUpdateStrategy: inPlace
   smartShutdownTimeout: 15
   storage:
     size: 100Gi

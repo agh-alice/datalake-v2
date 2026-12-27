@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "3002427480297fb010d881ca7ed2dbf89b678034",
+  "drySha": "84614921b2d9a0af6500bc6453fd1a9814d36e83",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T02:37:58Z",
-  "subject": "Merge: a query of Trino's may take 2.4 GB (PR #93)",
-  "body": "chore: 2.4 GB of memory for a Trino query (merge 29 December)\n"
+  "date": "2026-12-27T02:40:37Z",
+  "subject": "Merge: landing gets 20 GiB, and the way to switch on checksums (PR #87)",
+  "body": "feat: landing gets 20 GiB of memory while it runs\n"
 }
