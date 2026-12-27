@@ -10,7 +10,6 @@ from decimal import Decimal
 import local_stack
 import pytest
 import requests
-from dlt.extract.resource import DltResource
 from dlt.sources.sql_database.helpers import engine_from_credentials
 from hostile import hostile_jdls
 from pyiceberg.expressions import EqualTo
@@ -390,6 +389,8 @@ class TestSiteMayBeUnknown:
     @pytest.fixture
     def from_before(self, landing, lake, monkeypatch):
         """A lake that was loaded by the program of then."""
+        from dlt.extract.resource import DltResource
+
         hints = DltResource.apply_hints
         with monkeypatch.context() as then:
             then.setattr(pipeline, "_let_site_be_unknown", lambda _: None)
