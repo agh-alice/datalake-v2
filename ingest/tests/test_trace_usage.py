@@ -11,14 +11,14 @@ from ctypes import c_float
 from datetime import timedelta
 
 import pytest
-from test_completeness import NIGHT, Trino, check, job, old_job
+from test_completeness import Trino, check, job, old_job
 from test_ingest import NOW, add_job, clock, nightly  # noqa: F401  (clock: autouse)
 from test_retention import CUTOFFS, FakeLake
 
 from alice_ingest import pipeline, retention
 from alice_ingest.views import TrinoQueryError
 
-# As the collector's chart makes it (cern-jobs-collector, files/job-tables.sql).
+# As the collector makes it (cern-jobs-collector, files/job-tables.sql).
 DDL = """CREATE TABLE trace_usage (
   job_id bigint PRIMARY KEY,
   run_seconds integer[] NOT NULL,
@@ -277,6 +277,20 @@ class TestCheckFreshness:
         out = capsys.readouterr().out
         assert "COMPLETENESS table=trace_usage rows=3 rows_missing=2 first_missing=2\n" in out
         assert "FRESHNESS CHECK FAILED: the lake does not have what landing has" in out
+
+    def test_a_lake_without_the_table_lacks_every_row(self, landing, lake, trino, monkeypatch, capsys):
+        """A nightly killed before its fourth table, or a table that appeared after the load."""
+        old_job(landing, 1)
+        old_job(landing, 2)
+        job(landing, 3)
+        nightly(landing, lake)
+        landing.execute(DDL)
+        for job_id in (1, 2, 3):
+            add_usage(landing, job_id)
+        assert check(trino, monkeypatch) == 1
+        out = capsys.readouterr().out
+        assert "COMPLETENESS table=trace_usage rows=2 rows_missing=2 first_missing=1\n" in out
+        assert "FRESHNESS CHECK FAILED" in out
 
     def test_without_the_table_nothing_is_asked_and_nothing_is_wrong(self, landing, lake, trino, monkeypatch, capsys):
         old_job(landing, 1)

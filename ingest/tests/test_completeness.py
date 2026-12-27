@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
+import psycopg2
 import pytest
 import requests
 from pyiceberg.expressions import EqualTo
@@ -66,7 +67,10 @@ class Trino:
     def run(self, sql):
         self.copy_the_lake()
         sql = sql.replace("landing.public.", "public.").replace("landing.information_schema.", "information_schema.")
-        rows = self.landing.rows(sql.replace("lake.alice.", "lake_alice."))
+        try:
+            rows = self.landing.rows(sql.replace("lake.alice.", "lake_alice."))
+        except psycopg2.errors.UndefinedTable as exc:
+            raise TrinoQueryError(f"TABLE_NOT_FOUND: {exc}") from exc
         return [[_as_trino_says_it(value) for value in row] for row in rows]
 
 
