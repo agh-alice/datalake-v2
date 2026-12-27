@@ -686,7 +686,7 @@ _WORK_MEM = "work_mem=1GB"
 
 
 def _with_work_mem(pg_url: str) -> str:
-    """The address for the two tables that connectorx reads. Both connectorx and
+    """The address for the tables that connectorx reads. Both connectorx and
     the engine that cuts the slices take `options` from it. Written as one word:
     a space would be rendered as `+`, which connectorx does not read as a space."""
     address = sa.make_url(pg_url).update_query_dict({"options": f"--{_WORK_MEM}"})
@@ -899,14 +899,16 @@ def _load_all_tables(env: Mapping[str, str]) -> int:
     build_mon_jdls_resource(pg_url, env)
     _let_site_be_unknown(pipeline)
 
-    builds = [build_job_info_source, build_trace_source, build_mon_jdls_resource]
-    with contextlib.closing(psycopg2.connect(pg_url)) as conn:
-        if has_table(conn, USAGE_TABLE):
-            builds.append(build_trace_usage_source)
-        else:
-            print(f"{USAGE_TABLE}: landing has no such table (yet), nothing to load")
-    for build in builds:
+    for build in (build_job_info_source, build_trace_source, build_mon_jdls_resource):
         _load_table(pipeline, build, pg_url, env)
+    # Asked only now: the three take long, and a table that appears meanwhile has to be in
+    # the lake tonight, or the check that follows finds rows in landing that the lake lacks.
+    with contextlib.closing(psycopg2.connect(pg_url)) as conn:
+        usage_there = has_table(conn, USAGE_TABLE)
+    if usage_there:
+        _load_table(pipeline, build_trace_usage_source, pg_url, env)
+    else:
+        print(f"{USAGE_TABLE}: landing has no such table (yet), nothing to load")
     _remove_old_load_records(pipeline)
     return 0
 
