@@ -367,7 +367,7 @@ What to do:
    datalake-orchestration get workflow -l workflows.argoproj.io/cron-workflow=
    ingest-nightly`)? If not, that is the cause. Fix it; the rows wait.
 2. If it has, the nightly missed these rows. It reads them again by itself once
-   retention has refused them for two days, and the alert then clears. To repair
+   retention has refused them for two days. To repair
    them at once, run a nightly with `INGEST_REREAD_SINCE` (`backfill.md`).
 3. If they are still held back after that, nothing repairs them by itself. Either
    the lake cannot hold them as they are (a `trace` number outside

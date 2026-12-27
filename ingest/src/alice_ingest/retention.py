@@ -597,7 +597,7 @@ def format_summary(total: TableResult) -> str:
     return f"RETENTION kept={total.kept} deleted={total.deleted} unverified={total.unverified}"
 
 
-# A few odd jobs can stay held back for good, and a night that is red every time tells nothing.
+# 100: odd jobs come one at a time and may stay for good; a real fault holds back a night's worth, far more.
 HELD_BACK_ALLOWED = 100
 
 
