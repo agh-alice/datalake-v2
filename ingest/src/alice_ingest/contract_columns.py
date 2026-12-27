@@ -232,7 +232,7 @@ TRACE_PASSTHROUGH: tuple[str, ...] = ()
 # trace_usage: how a job used CPU, memory and disk in its last run, from the lines its agent at CERN
 # writes into the trace. One row a job, written with its `trace` row. The lists of a row have one length
 # and order, a value for each line; they are empty where a trace has no such line. A trace without a
-# row was written before the fetcher kept this. Identity mapping.
+# row was written before the fetcher kept this, or while it could not write the table. Identity mapping.
 # --------------------------------------------------------------------------
 TRACE_USAGE_COLUMNS: dict[str, str | None] = {
     "job_id": "job_id",

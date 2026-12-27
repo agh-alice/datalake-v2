@@ -284,7 +284,7 @@ here and in `tools/tests/`:
 `lake.alice.trace` has one row a job with its totals, and `lake.alice.trace_usage` how the job got there: from the lines its
 agent at CERN writes into the trace, at the start, every 10 minutes, at changes of state and at the end, for the job's last
 run. The lists of a row have one length and order, a value for each line; they are empty where a trace has no such line, and
-a trace without a row was written before the fetcher kept them. Extract it with
+a trace without a row was written before the fetcher kept them, or while it could not write the table. Extract it with
 `--tables job_info,trace,mon_jdls_parsed,trace_usage`, once the lake has it.
 
 | `trace_usage` | what one value is |
