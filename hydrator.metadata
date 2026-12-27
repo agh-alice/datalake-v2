@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "ce597e4d3da53efdacf5f596995aab37901c9ae8",
+  "drySha": "c79aea04ad9811878faf3ce654fed3868fea92e1",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T04:12:51Z",
-  "subject": "Merge: collector 0.5.0: peaks of 200 requests a second, bounded memory (PR #96)",
-  "body": "cern-jobs-collector 0.5.0: peaks for the fetcher, bounded memory for the collector\n"
+  "date": "2026-12-27T09:48:57Z",
+  "subject": "Merge: the ingest image with a job's site optional (PR #103)",
+  "body": "chore: the ingest image that takes jobs without a site\n"
 }
