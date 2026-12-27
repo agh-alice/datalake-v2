@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "597d84180a01de044a3898448e8511964d6caf98",
+  "drySha": "3002427480297fb010d881ca7ed2dbf89b678034",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T02:36:14Z",
-  "subject": "Merge: every night asks whether the lake is complete (PR #84)",
-  "body": "fix: check that the lake is complete, not only that it was written\n"
+  "date": "2026-12-27T02:37:58Z",
+  "subject": "Merge: a query of Trino's may take 2.4 GB (PR #93)",
+  "body": "chore: 2.4 GB of memory for a Trino query (merge 29 December)\n"
 }

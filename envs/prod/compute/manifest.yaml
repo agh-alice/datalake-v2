@@ -88,7 +88,7 @@ data:
     node-scheduler.include-coordinator=true
     http-server.http.port=8080
     query.max-memory=4GB
-    query.max-memory-per-node=1GB
+    query.max-memory-per-node=2.4GB
     discovery.uri=http://localhost:8080
   jvm.config: |
     -server
@@ -213,7 +213,7 @@ spec:
     metadata:
       annotations:
         checksum/catalog-config: 52e63189baf79093012fedeba6ea32787bd738f8d24e24af2c4ead26a0d807ca
-        checksum/coordinator-config: e6d14103979d48b1022176c7fce1db47e3dc71c29afbe5dc1b6abab01a6d8407
+        checksum/coordinator-config: 2421ebc6719f381ce07cf4cdab96dc689646a08660a9a161be24c4611efb07e0
       labels:
         app.kubernetes.io/component: coordinator
         app.kubernetes.io/instance: datalake-compute
