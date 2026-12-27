@@ -103,4 +103,5 @@ EOF
 }
 
 run_workflow "ingest-manual" '["run-nightly"]'
+run_workflow "events-manual" '["run-events"]'
 run_workflow "apply-views-manual" '["apply-views", "--strict"]'
