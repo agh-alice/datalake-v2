@@ -59,13 +59,15 @@ cern-jobs-collector:
     restart:
       fullnameOverride: mlclient-restarter
   fetcher:
-    enabled: true  # since 2026-12-23, on trial: stage 5
+    enabled: true  # since 2026-12-23, on trial: stage 7 since 2026-12-27
     fullnameOverride: job-details-fetcher
-    # The most in a second, and the most the chart and the program take. The mean over a day stays at the 120 that CERN has
-    # been told of: that is what it is when it is not named here (decision 8 of cern-jobs-collector). With 8 connections some
-    # 165 a second are reached. If answers get slower, go back a stage (the fetcher's runbook, sections 4 and 9). 0 in
-    # either: it asks CERN nothing.
+    # The most in a second, for peaks, and the mean over a day: 200 and 120, by the owner's word of 2026-12-25 ("below 120 is
+    # on average [...] If in peak hours we will go to 200, it's also okay"); CERN has been told of 120 and 8 connections. The
+    # chart and the program take no more (decision 8 of cern-jobs-collector), and hack/tests/test_job_details_fetcher.py holds
+    # all three. With 8 connections some 165 a second are reached. If answers get slower, go back a stage (the fetcher's
+    # runbook, sections 4 and 9). 0 in any of them: it asks CERN nothing.
     maxRequestsPerSecond: 200
+    meanRequestsPerSecond: 120
     maxConnections: 8
     # Only if CERN wants us to stop altogether: allows MLClient's loops to be off while the limits are 0. Job details are
     # lost after a day of that.
