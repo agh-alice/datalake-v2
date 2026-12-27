@@ -216,6 +216,12 @@ class TestRetention:
         assert left(landing) == everywhere(1)
         assert f"1 differs in {change.split()[0]}" in caplog.text
 
+    def test_odd_values_are_equal_to_themselves(self, usage_table, landing, lake):
+        add_odd_jobs(landing)
+        nightly(landing, lake)
+        assert retention.run(landing.env) == 0
+        assert left(landing) == everywhere()
+
     def test_a_table_that_the_lake_has_not_loaded_holds_back(self, landing, lake, caplog):
         self.old_jobs(landing, 1, 2)
         nightly(landing, lake)
