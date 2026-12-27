@@ -4,9 +4,9 @@
 # shipped with argo-workflows chart 1.0.19 / app v4.0.7 -- verified via
 # `kubectl explain cronworkflow.spec.schedules`), same pipeline-runner
 # ServiceAccount + RBAC (templates/workflows-rbac.yaml), same
-# ttlStrategy cleanup pattern -- but a day after a success and a week after a
-# failure: the pod's log is the only place that says why, and it has to outlive a
-# weekend.
+# ttlStrategy cleanup pattern -- but a week after a failure: the pod's log is the
+# only place that says why, and it has to outlive a weekend. A good run goes after
+# a day, the nightly's after a week: what retention deleted or put off is in the log.
 #
 # Plan 5 Task 1: retargeted from the old umbrella chart's `argo-workflows`
 # namespace to `datalake-orchestration` (Plan 5's orchestration tier).
@@ -36,36 +36,30 @@ metadata:
 spec:
   schedules: [{{ .Values.ingest.schedules.nightly | quote }}]
   concurrencyPolicy: Forbid
+  # A week of nights to look back on: without these a CronWorkflow keeps 3 good runs
+  # and 1 failed one, whatever the ttlStrategy below says.
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
   workflowSpec:
     serviceAccountName: pipeline-runner
     {{- with .Values.ingest.nodeSelector }}
     nodeSelector: {{- toYaml . | nindent 6 }}
     {{- end }}
     entrypoint: main
-    ttlStrategy: {secondsAfterSuccess: 86400, secondsAfterFailure: 604800}
+    ttlStrategy: {secondsAfterSuccess: 604800, secondsAfterFailure: 604800}
     # Final-review N5: a stuck run-nightly/run-retention pod previously had
     # no upper bound and would hold concurrencyPolicy: Forbid's slot
     # indefinitely, blocking every later scheduled tick -- see
     # values.yaml's ingest.activeDeadlineSeconds comment.
     activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.nightly }}
     templates:
-      # DAG (Plan 3 Task 3 adds check-freshness): run-retention only
-      # starts once run-nightly has Succeeded (brief: "retention only after
-      # successful ingest -- hard dependency"); check-freshness only starts
-      # once run-retention has Succeeded (brief: "check-freshness AFTER
-      # run-retention" -- design D11 completion, the data-layer staleness
-      # gate documented in alice_ingest.maintenance's module docstring,
-      # "Data-layer freshness gate"). Argo's default DAG semantics already
-      # enforce this -- a task with `dependencies` does not start unless
-      # every dependency succeeded (no continueOn set here), and the DAG
-      # itself fails if an earlier step fails, so check-freshness never runs
-      # against a partial/failed ingest or retention pass, and a stale/
-      # missing core table (check-freshness's own non-zero exit, maintenance.
-      # py's run_freshness_check()) fails this Workflow the same way -- both
-      # surface through the existing WorkflowFailed alert (datalake-alerts.
-      # yaml), no new alerting component needed.
+      # Every step waits for the load alone. Retention stays red for as long as it holds
+      # back a single job, and that must not stop the check or the views; a red step of
+      # any kind still turns the Workflow red (WorkflowFailed). failFast off: by default
+      # nothing new starts once a task has failed.
       - name: main
         dag:
+          failFast: false
           tasks:
             - name: run-nightly
               template: run-nightly
@@ -74,15 +68,22 @@ spec:
               dependencies: [run-nightly]
             - name: check-freshness
               template: check-freshness
-              dependencies: [run-retention]
-            # Last, so that a broken contract cannot hold up anything else. Every
-            # night, so that a broken contract is noticed (it fails the Workflow),
-            # and because during the first weeks columns are still appearing
-            # (values.yaml, `ingest.allowUnseenFields`).
+              dependencies: [run-nightly]
+            # Every night, so that a broken contract is noticed, and because during the
+            # first weeks columns are still appearing (values.yaml, `ingest.allowUnseenFields`).
             - name: apply-views
               template: apply-views
-              dependencies: [check-freshness]
+              dependencies: [run-nightly]
       - name: run-nightly
+        # A second try goes on where the first stopped and costs little; a lost night costs a
+        # day. Not after a kill for memory: the next try would meet the same rows. By the
+        # reason and not by exit code 137, which is any SIGKILL: dlt holds SIGTERM back, so
+        # a drained pod can end with it, too. All tries share activeDeadlineSeconds.
+        retryStrategy:
+          limit: "2"
+          retryPolicy: Always
+          backoff: {duration: 5m, factor: "2"}
+          expression: '!(lastRetry.message matches "OOMKilled")'
         container:
           image: {{ .Values.images.ingest }}
           envFrom:
