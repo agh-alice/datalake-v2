@@ -59,11 +59,15 @@ cern-jobs-collector:
     restart:
       fullnameOverride: mlclient-restarter
   fetcher:
-    enabled: true  # since 2026-12-23, on trial: stage 5
+    enabled: true  # since 2026-12-23, on trial: stage 7 since 2026-12-27
     fullnameOverride: job-details-fetcher
-    # The most CERN has been told about, and the most the chart and the program take. If answers get slower, go back a
-    # stage (the fetcher's runbook, sections 4 and 9). 0 in either: it asks CERN nothing.
-    maxRequestsPerSecond: 120
+    # The most in a second, for peaks, and the mean over a day: 200 and 120, by the owner's word of 2026-12-25 ("below 120 is
+    # on average [...] If in peak hours we will go to 200, it's also okay"); CERN has been told of 120 and 8 connections. The
+    # chart and the program take no more (decision 8 of cern-jobs-collector), and hack/tests/test_job_details_fetcher.py holds
+    # all three. With 8 connections some 165 a second are reached. If answers get slower, go back a stage (the fetcher's
+    # runbook, sections 4 and 9). 0 in any of them: it asks CERN nothing.
+    maxRequestsPerSecond: 200
+    meanRequestsPerSecond: 120
     maxConnections: 8
     # Only if CERN wants us to stop altogether: allows MLClient's loops to be off while the limits are 0. Job details are
     # lost after a day of that.
@@ -72,12 +76,11 @@ cern-jobs-collector:
   # tables of its own, job_status_changes and job_counts, two pods side by side: docs/runbooks/mlclient.md.
   collector:
     enabled: true  # since 2026-12-25, on trial
-    # 0.3.0-collector: the new collector's small image. 0.4.0 changes nothing in this program, so it stays and its pods are
-    # not replaced. Not `image` below, which does not contain the program, and is
+    # 0.5.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
     # what MLClient and the fetcher run from: named here, a new one does not restart those two.
     image:
       repository: ghcr.io/agh-alice/cern-jobs-collector
-      digest: sha256:e686cac04d8476c6f0623d1e216dc903793c073095068870c30762851acd9734
+      digest: sha256:358000aaa64292cb27031a0e944b2e6b8db7fedfaaa5199578093c65014fbe3a
     # The chart's own (rather not two on one node), and never on the nodes of the databases.
     affinity:
       nodeAffinity:
@@ -96,12 +99,12 @@ cern-jobs-collector:
     renewalNote: >-
       Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in
       namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.
-  # What MLClient and the fetcher run from: 0.4.0 of cern-jobs-collector, MLClient's image plus our classes. Until 27 December
+  # What MLClient and the fetcher run from: 0.5.0 of cern-jobs-collector, MLClient's image plus our classes. Until 27 December
   # 2026 it was datalake-v2-collector, built from collector/ here. It belongs to the version of the chart (Chart.yaml): the
   # chart adds the columns that this fetcher writes. A new one restarts both programs.
   image:
     repository: ghcr.io/agh-alice/cern-jobs-collector
-    digest: sha256:39da18ca3376f81ae295e188b129081618cbd858ef44bd78b889f4567ffb82e0
+    digest: sha256:b54c11d5148dd7ed72d89c925b199e112dff1f062102ab86a4a8b2b84843d89a
   # The landing cluster's own PostgreSQL image, so that client and server cannot drift. hack/tests/test_mlclient.py asserts
   # that it equals the storage chart's. Tag and digest change together.
   psql:

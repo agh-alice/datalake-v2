@@ -8,4 +8,5 @@ cern-jobs-collector:
   fetcher:
     enabled: true
     maxRequestsPerSecond: 15
+    meanRequestsPerSecond: 15  # not above the most: the chart refuses that
     maxConnections: 1
