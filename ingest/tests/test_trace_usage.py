@@ -11,11 +11,11 @@ from ctypes import c_float
 from datetime import timedelta
 
 import pytest
-from test_completeness import Trino, check, job, old_job
+from test_completeness import QUIET_BEFORE, Trino, check, job, old_job
 from test_ingest import NOW, add_job, clock, nightly  # noqa: F401  (clock: autouse)
 from test_retention import CUTOFFS, FakeLake
 
-from alice_ingest import pipeline, retention
+from alice_ingest import completeness, pipeline, retention
 from alice_ingest.views import TrinoQueryError
 
 # As the collector makes it (cern-jobs-collector, files/job-tables.sql).
@@ -357,10 +357,13 @@ class TestCheckFreshness:
         landing.execute(DDL)
         for job_id in (1, 2, 3):
             add_usage(landing, job_id)
+        asked, run = [], trino.run
+        trino.run = lambda sql: (asked.append(sql), run(sql))[1]
         assert check(trino, monkeypatch) == 1
         out = capsys.readouterr().out
         assert "COMPLETENESS table=trace_usage rows=2 rows_missing=2 first_missing=1\n" in out
         assert "FRESHNESS CHECK FAILED" in out
+        assert asked.count(completeness.portions_query("trace_usage", QUIET_BEFORE)) == 1
 
     def test_without_the_table_nothing_is_asked_and_nothing_is_wrong(self, landing, lake, trino, monkeypatch, capsys):
         old_job(landing, 1)

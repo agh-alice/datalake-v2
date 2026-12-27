@@ -155,9 +155,14 @@ class Answer:
         )
 
 
-def _add_up(client, table: str, counts: int, before: datetime, **lake) -> tuple[list[int], list[int | None]]:
+def _portions(client, table: str, before: datetime) -> list[int]:
+    return sorted(row[0] for row in client.run(portions_query(table, before)))
+
+
+def _add_up(
+    client, table: str, counts: int, before: datetime, portions: list[int], **lake
+) -> tuple[list[int], list[int | None]]:
     """The statements of one table over its portions: (the counts, the smallest job_ids)."""
-    portions = sorted(row[0] for row in client.run(portions_query(table, before)))
     rows = [client.run(questions(before, portion, **lake)[table])[0] for portion in portions]
     columns = list(zip(*rows)) or [()] * (2 * counts - 1)  # no portion: nothing asked, nothing found
     return (
@@ -167,7 +172,10 @@ def _add_up(client, table: str, counts: int, before: datetime, **lake) -> tuple[
 
 
 def ask(client, before: datetime) -> Answer:
-    totals = {table: _add_up(client, table, counts, before) for table, counts in TABLES.items()}
+    totals = {
+        table: _add_up(client, table, counts, before, _portions(client, table, before))
+        for table, counts in TABLES.items()
+    }
     (jobs, first_jobs), (traces, first_trace), (jdls, first_jdl) = totals.values()
     return Answer(before, *jobs, *traces, *jdls, *first_jobs, *first_trace, *first_jdl)
 
@@ -188,10 +196,11 @@ def ask_usage(client, before: datetime) -> Usage | None:
     "no such table" from a count would not say whether landing's or the lake's is missing."""
     if not client.run(USAGE_THERE):
         return None
+    portions = _portions(client, USAGE, before)
     try:
-        (rows, missing), (first,) = _add_up(client, USAGE, 2, before)
+        (rows, missing), (first,) = _add_up(client, USAGE, 2, before, portions)
     except TrinoQueryError as exc:
         if not _is_missing_table(exc):  # landing's is there, so it is the lake's
             raise
-        (rows, missing), (first,) = _add_up(client, USAGE, 2, before, usage_in_lake=False)
+        (rows, missing), (first,) = _add_up(client, USAGE, 2, before, portions, usage_in_lake=False)
     return Usage(rows, missing, first)
