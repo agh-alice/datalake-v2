@@ -35,6 +35,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -459,6 +460,25 @@ class TestRunTrinoMaintenance:
         assert "TRINO MAINTENANCE table=trace files_before=2 files_after=2 files_removed=0" in out
 
 
+class _NotCut:
+    """A catalogue whose tables are not cut into partitions: `optimize` then takes each whole. These
+    tests are about which statements run at all; the portions are in test_compaction.py."""
+
+    def load_table(self, name):
+        from pyiceberg.partitioning import PartitionSpec
+        from pyiceberg.schema import Schema
+
+        return SimpleNamespace(spec=PartitionSpec, schema=Schema)
+
+
+@pytest.fixture
+def uncut_tables(monkeypatch):
+    import alice_ingest.maintenance as maintenance_module
+
+    monkeypatch.setattr(maintenance_module, "load_iceberg_catalog", lambda env: _NotCut())
+
+
+@pytest.mark.usefixtures("uncut_tables")
 class TestRunTrino:
     def test_requires_trino_uri_env_var(self):
         with pytest.raises(SystemExit, match="TRINO_URI"):
@@ -517,6 +537,7 @@ class TestRunTrino:
         assert exit_code == 0
 
 
+@pytest.mark.usefixtures("uncut_tables")
 class TestMaintenanceGoesOn:
     """One table or one statement that fails must not stop the rest: a compaction that
     cannot be made would otherwise stop the clean-up, too, week after week."""
