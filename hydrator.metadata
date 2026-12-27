@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "34ef18ad3281c6161f393eabadfbaa6499f4f07f",
+  "drySha": "597d84180a01de044a3898448e8511964d6caf98",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T02:35:04Z",
-  "subject": "Merge: a night that fails is tried again (PR #77)",
-  "body": "fix: try a failed night again, and do not let retention stop the check\n"
+  "date": "2026-12-27T02:36:14Z",
+  "subject": "Merge: every night asks whether the lake is complete (PR #84)",
+  "body": "fix: check that the lake is complete, not only that it was written\n"
 }

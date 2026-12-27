@@ -1299,6 +1299,8 @@ spec:
               value: us-east-1
             - name: TRINO_URI
               value: http://trino.datalake-compute.svc:8080
+            - name: NIGHT_BEGAN
+              value: '{{workflow.creationTimestamp}}'
           envFrom:
             - secretRef:
                 name: ingest-env
