@@ -11,7 +11,8 @@ tables:
   mon_jdls: {now: 5.2, v1: 3.1, bytes: 1987}  # the job description: 80% of all bytes
   trace: {now: 4.7, v1: 3.0, bytes: 249}
   # A row with every row of trace. 2026-12-27, made-up rows of 15 lines: 724 bytes in PostgreSQL, 242 in Parquet with zstd
-  # (numbers pack poorly, so five times the share the other tables have). Not measured on the cluster.
+  # (numbers pack poorly, so seven times the share the other tables have). Not measured on the cluster, and the made-up
+  # numbers are random: real series go up smoothly and will likely pack better.
   trace_usage: {now: 4.7, v1: 3.0, bytes: 724, lake_bytes: 242}
 
 # Job events: nearly all are updates of a row that exists. They cost no space in

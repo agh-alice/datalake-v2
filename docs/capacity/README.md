@@ -56,8 +56,8 @@ All [C], from `docs/capacity/model.yaml`; `hack/capacity.py` with the options ab
 wait, but an average above nine tenths of the ceiling leaves no room to catch up.
 
 **`trace_usage` is in this table since 27 December 2026, and changes it more than anything else has:** how each job used
-CPU, memory and disk, a row with every trace, 724 bytes in `landing` and 242 in the lake ([M] on made-up rows, nothing
-measured on the cluster). `landing` needs a third more disk: at the busiest week plus 20% not even 7 days of rows fit (6 do),
+CPU, memory and disk, a row with every trace, 724 bytes in `landing` and 242 in the lake ([M] on made-up rows of random
+numbers, so the second is likely high; nothing measured on the cluster). `landing` needs a third more disk: at the busiest week plus 20% not even 7 days of rows fit (6 do),
 5x V1 has room for 2 days and 5x today for 1 [C]. The lake grows more than three times as fast. **The text below was
 calculated without it.**
 
