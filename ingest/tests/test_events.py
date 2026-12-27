@@ -196,3 +196,85 @@ class TestHistory:
         out = capsys.readouterr().out
         assert "EVENTS table=job_status_changes FAILED: OSError: no such luck" in out
         assert lake.rows("job_status_changes") == []
+
+
+# As the collector makes them (cern-jobs-collector, src/JobCountsTable.java and files/job-tables.sql),
+# `job_counts` with two of its counts.
+COUNTS_DDL = """
+CREATE TABLE job_counts (
+  at timestamptz NOT NULL, site text NOT NULL, running integer, waiting integer,
+  written_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (at, site)
+)
+"""
+SITES_DDL = "CREATE TABLE site_names (trace_site text PRIMARY KEY, site text NOT NULL)"
+
+
+def count(landing, when: datetime, site: str = "CERN", running: int = 5):
+    landing.execute("INSERT INTO job_counts (at, site, running, waiting) VALUES (%s, %s, %s, 0)", (when, site, running))
+
+
+def counted(rows) -> set:
+    return {(r["at"].astimezone(timezone.utc), r["site"], r["running"]) for r in rows}
+
+
+class TestCounts:
+    """`job_counts`: CERN's counts of jobs, minute by minute and site by site. `landing` drops none of them."""
+
+    @pytest.fixture
+    def counts(self, landing):
+        landing.execute(COUNTS_DDL)
+
+    def everything(self, landing, lake) -> bool:
+        return counted(lake.rows("job_counts")) == counted(landing.dicts("SELECT * FROM job_counts"))
+
+    def test_every_count_reaches_the_lake_cut_by_day(self, counts, landing, lake):
+        for back in (3, 1, 0):
+            count(landing, day(back) + timedelta(hours=1))
+            count(landing, day(back) + timedelta(hours=1), "FZK")
+        nightly(landing, lake)
+        assert self.everything(landing, lake)
+        spec = lake.catalog().load_table("alice.job_counts").spec()
+        assert [str(part.transform) for part in spec.fields] == ["day"]
+
+    def test_days_are_compared_from_two_before_the_newest_in_the_lake(self, counts, landing, lake, capsys):
+        """Rows are added up to an hour back, after a start or a gap. Older days are over for good."""
+        for back in (5, 2, 0):
+            count(landing, day(back) + timedelta(hours=1))
+        nightly(landing, lake)
+        for back in (5, 2, 1):
+            count(landing, day(back) + timedelta(hours=2))
+        capsys.readouterr()
+        nightly(landing, lake)
+        assert "EVENTS table=job_counts days_in_landing=3 days_replaced=2\n" in capsys.readouterr().out
+        missing = counted(landing.dicts("SELECT * FROM job_counts")) - counted(lake.rows("job_counts"))
+        assert [when for when, *_ in missing] == [day(5) + timedelta(hours=2)]
+
+    def test_nights_that_were_missed_are_made_up(self, counts, landing, lake):
+        count(landing, day(9))
+        nightly(landing, lake)
+        for back in (8, 6, 4, 2):
+            count(landing, day(back))
+        nightly(landing, lake)
+        assert self.everything(landing, lake)
+
+
+class TestSiteNames:
+    """`site_names`: a small table that is corrected by hand, taken over as a whole."""
+
+    def test_the_lake_has_what_landing_has(self, landing, lake):
+        landing.execute(SITES_DDL)
+        landing.execute("INSERT INTO site_names VALUES ('ALICE::FZK::HTC', 'FZK'), ('ALICE::CERN::X', 'CERM')")
+        nightly(landing, lake)
+        landing.execute("UPDATE site_names SET site = 'CERN' WHERE site = 'CERM'")
+        landing.execute("DELETE FROM site_names WHERE site = 'FZK'")
+        landing.execute("INSERT INTO site_names VALUES ('ALICE::GSI::GSI', 'GSI')")
+        nightly(landing, lake)
+        assert {(r["trace_site"], r["site"]) for r in lake.rows("site_names")} == {
+            ("ALICE::CERN::X", "CERN"), ("ALICE::GSI::GSI", "GSI")
+        }
+
+    def test_without_the_table(self, landing, lake, capsys):
+        nightly(landing, lake)
+        out = capsys.readouterr().out
+        assert "EVENTS table=site_names: landing has no such table (yet)\n" in out
+        assert lake.rows("site_names") == []

@@ -1,16 +1,21 @@
-"""Tables of events: many rows to a job or none, added and never changed. The
+"""Tables of events: rows that are added and never changed, many to a job or none. The
 other tables have one row a job, read by transaction and replaced by job_id
 (pipeline.py); neither fits these.
 
-The lake is cut by the day (UTC) of the column `landing` cuts by, and drops whole
-days of. Each night the number of rows of each of `landing`'s days, and a sum
-over it, are compared with the lake's, and the days that differ are replaced as a
+The lake is cut by the day (UTC) of one column, the one `landing` cuts by where it
+drops whole days. Each night the number of rows of `landing`'s days, and a sum over
+each, are compared with the lake's, and the days that differ are replaced as a
 whole, each in one commit. A run that is killed, a second run, rows that come
 late and a failover all end the same, without a position to keep.
 
 Where the lake has rows of a day that `landing` lacks, by their key, they stay:
 after a failover `landing` can have lost rows, and gets new ones of the same day
 later. The lake only ever grows.
+
+`landing` drops the old days of `job_status_changes`, so all it has are compared.
+It drops none of `job_counts`, so only the days from two before the lake's newest
+are: rows are added there up to an hour back, after a start or a gap.
+`site_names` is no table of events: a few rows, corrected by hand, taken over whole.
 
 The sum is over `seq` and `job_id`. `seq` alone would do if a number were never
 given twice; `landing` commits without waiting for the disk, and after a crash
@@ -42,10 +47,17 @@ class Events:
     #: what tells one row from another
     key: tuple[str, ...]
     #: whole numbers summed over a day, beside the number of its rows
-    checksum: tuple[str, ...]
+    checksum: tuple[str, ...] = ()
+    #: the days before the lake's newest that are still compared; None: every day `landing` has
+    back: int | None = None
 
 
-TABLES = (Events("job_status_changes", "status_time", ("job_id", "status_time", "status_id"), ("seq", "job_id")),)
+TABLES = (
+    Events("job_status_changes", "status_time", ("job_id", "status_time", "status_id"), ("seq", "job_id")),
+    Events("job_counts", "at", ("at", "site"), back=2),
+)
+#: taken over as a whole every night
+WHOLE = ("site_names",)
 
 # A day is read from `landing` an hour at a time, and written in files of about this
 # many rows: today's days have 2.4 million, a peak one five times that.
@@ -65,15 +77,23 @@ def _of_day(events: Events, day: date):
     return And(GreaterThanOrEqual(events.day_column, start.isoformat()), LessThan(events.day_column, end.isoformat()))
 
 
-def landing_days(conn, events: Events) -> dict[date, tuple[int, int]]:
-    """{day: (rows, sum)} of what `landing` has. `conn`: psycopg2."""
+def landing_days(conn, events: Events, since: date | None = None) -> dict[date, tuple[int, int]]:
+    """{day: (rows, sum)} of what `landing` has, from `since` on. `conn`: psycopg2."""
     total = " + ".join(events.checksum) or "0"
+    column = events.day_column
+    where = "" if since is None else f" WHERE {column} >= '{_span(since)[0].isoformat()}'"
     with conn.cursor() as cur:
         cur.execute(
-            f"SELECT CAST({events.day_column} AT TIME ZONE 'UTC' AS date), count(*), CAST(sum({total}) AS bigint) "
-            f"FROM {events.name} GROUP BY 1 ORDER BY 1"
+            f"SELECT CAST({column} AT TIME ZONE 'UTC' AS date), count(*), CAST(sum({total}) AS bigint) "
+            f"FROM {events.name}{where} GROUP BY 1 ORDER BY 1"
         )
         return {day: (rows, total) for day, rows, total in cur.fetchall()}
+
+
+def newest_day(table) -> date | None:
+    """The lake's newest day, from the list of its files."""
+    days = [task.file.partition[0] for task in table.scan().plan_files()]
+    return date(1970, 1, 1) + timedelta(days=max(days)) if days else None
 
 
 def lake_day(table, events: Events, day: date) -> tuple[int, int]:
@@ -82,8 +102,9 @@ def lake_day(table, events: Events, day: date) -> tuple[int, int]:
 
     if table is None:
         return 0, 0
-    scan = table.scan(row_filter=_of_day(events, day), selected_fields=events.checksum or (events.day_column,))
-    rows = scan.to_arrow()
+    if not events.checksum:
+        return table.scan(row_filter=_of_day(events, day)).count(), 0
+    rows = table.scan(row_filter=_of_day(events, day), selected_fields=events.checksum).to_arrow()
     return rows.num_rows, sum(pc.sum(rows[name]).as_py() or 0 for name in events.checksum)
 
 
@@ -168,9 +189,12 @@ def _load(env: Mapping[str, str], events: Events) -> None:
         if not has_table(conn, events.name):
             print(f"EVENTS table={events.name}: landing has no such table (yet)")
             return
-        found = landing_days(conn, events)
-    catalog = retention.load_iceberg_catalog(env)
-    table = lake.open_table(catalog, f"{DATASET_NAME}.{events.name}")
+        catalog = retention.load_iceberg_catalog(env)
+        table = lake.open_table(catalog, f"{DATASET_NAME}.{events.name}")
+        since = None
+        if events.back is not None and table is not None and (newest := newest_day(table)) is not None:
+            since = newest - timedelta(days=events.back)
+        found = landing_days(conn, events, since)
     replaced = 0
     for day, theirs in found.items():
         if lake_day(table, events, day) != theirs:
@@ -180,13 +204,37 @@ def _load(env: Mapping[str, str], events: Events) -> None:
     print(f"EVENTS table={events.name} days_in_landing={len(found)} days_replaced={replaced}")
 
 
+def _load_whole(env: Mapping[str, str], name: str) -> None:
+    """The lake's table becomes `landing`'s, in one commit."""
+    import connectorx
+    import psycopg2
+
+    from alice_ingest import retention
+
+    pg_url = env["PG_URL"]
+    with contextlib.closing(psycopg2.connect(pg_url)) as conn:
+        if not has_table(conn, name):
+            print(f"EVENTS table={name}: landing has no such table (yet)")
+            return
+    rows = connectorx.read_sql(pg_url, f"SELECT * FROM {name}", return_type="arrow", protocol="binary")
+    catalog = retention.load_iceberg_catalog(env)
+    catalog.create_namespace_if_not_exists(DATASET_NAME)
+    table = catalog.create_table_if_not_exists(f"{DATASET_NAME}.{name}", schema=rows.schema)
+    if set(rows.schema.names) - set(table.schema().column_names):
+        with table.update_schema() as update:
+            update.union_by_name(rows.schema)
+    table.overwrite(lake._plain(rows))
+    print(f"EVENTS table={name} rows={rows.num_rows}")
+
+
 def load_all(env: Mapping[str, str]) -> None:
     """After the jobs' tables. A fault here is a line in the log and the check's
     business (`check-freshness`), not a failed night: retention, the check and
     the views come after the load."""
-    for events in TABLES:
+    loads = [(events.name, _load, events) for events in TABLES] + [(name, _load_whole, name) for name in WHOLE]
+    for name, load, what in loads:
         try:
-            _load(env, events)
+            load(env, what)
         except Exception as exc:  # whatever it is: it is said, and the night goes on
-            logger.exception("EVENTS table=%s", events.name)
-            print(f"EVENTS table={events.name} FAILED: {type(exc).__name__}: {str(exc)[:500]}")
+            logger.exception("EVENTS table=%s", name)
+            print(f"EVENTS table={name} FAILED: {type(exc).__name__}: {str(exc)[:500]}")
