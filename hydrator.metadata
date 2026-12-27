@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "cad502859f58755e88629c4c6c306a54197b4ba3",
+  "drySha": "3e4920f8a5fe7dfecf4bb11bc02297c3107a8d47",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T12:36:46Z",
-  "subject": "Merge: the nightly prefers the faster node (PR #98)",
-  "body": "feat: the nightly's load prefers the faster node (after the lake has moved)\n"
+  "date": "2026-12-27T15:40:41Z",
+  "subject": "Merge: how each job uses CPU, memory and disk is kept (PR #109)",
+  "body": "The fetcher keeps each job's CPU, memory and disk over time (0.7.0)\n"
 }
