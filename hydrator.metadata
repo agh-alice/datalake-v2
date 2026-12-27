@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "a146ea2cbd29f8cbacf1b809728b5703ef21b8fc",
+  "drySha": "88ca640ac31f37ba0fc23e1bc1c77cc49acb22fb",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T16:27:12Z",
-  "subject": "Merge: the ingest image with trace_usage (PR #110)",
-  "body": "chore: the ingest image that brings trace_usage into the lake\n"
+  "date": "2026-12-27T17:53:44Z",
+  "subject": "Merge: what cpu_seconds can begin with, said at the column (PR #112)",
+  "body": "The columns of trace_usage say where CPU time does not begin at 0 (0.7.1)\n"
 }
