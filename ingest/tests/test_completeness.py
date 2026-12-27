@@ -40,6 +40,10 @@ class Trino:
             "AS 'SELECT $1 + CASE WHEN $2 THEN 1 ELSE 0 END'"
         )
         landing.execute("CREATE OR REPLACE AGGREGATE count_if(boolean) (SFUNC = count_if_step, STYPE = bigint, INITCOND = '0')")
+        landing.execute(
+            "CREATE OR REPLACE FUNCTION to_unixtime(timestamptz) RETURNS double precision LANGUAGE sql STABLE "
+            "AS 'SELECT extract(epoch FROM $1)::double precision'"
+        )
 
     def copy_the_lake(self):
         catalog = self.lake.catalog()

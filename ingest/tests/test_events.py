@@ -415,6 +415,43 @@ class TestCounts:
         assert self.everything(landing, lake)
 
 
+    def test_as_many_counts_of_other_sites_are_seen(self, counts, landing, lake):
+        """A failover loses some of a day, and as many are written after it."""
+        count(landing, day(1) + timedelta(hours=1), "A")
+        count(landing, day(1) + timedelta(hours=2), "B")
+        load(landing, lake)
+        landing.execute("DELETE FROM job_counts WHERE site = 'B'")
+        count(landing, day(1) + timedelta(hours=2), "C")
+        landing.execute("UPDATE job_counts SET written_at = written_at + interval '1 hour' WHERE site = 'C'")
+        load(landing, lake)
+        assert {r["site"] for r in lake.rows("job_counts")} == {"A", "B", "C"}
+
+    def test_a_count_stamped_ahead_does_not_hide_the_nights_that_were_missed(self, counts, landing, lake):
+        count(landing, day(6) + timedelta(hours=1))
+        count(landing, day(0) + timedelta(days=30), "a wild one")
+        load(landing, lake)
+        for back in (5, 4, 3):
+            count(landing, day(back) + timedelta(hours=1), f"missed {back}")
+        load(landing, lake)
+        assert self.everything(landing, lake)
+
+    def test_no_transaction_stays_open_while_the_lake_is_read(self, counts, landing, lake, monkeypatch):
+        from alice_ingest import retention
+
+        count(landing, day(1))
+        load(landing, lake)
+        load_catalog, idle = retention.load_iceberg_catalog, []
+
+        def looking(env):
+            idle.extend(landing.rows("SELECT pid FROM pg_stat_activity WHERE datname = current_database() "
+                                     "AND state = 'idle in transaction'"))
+            return load_catalog(env)
+
+        monkeypatch.setattr(retention, "load_iceberg_catalog", looking)
+        load(landing, lake)
+        assert idle == []
+
+
 class TestSiteNames:
     """`site_names`: a small table that is corrected by hand, taken over as a whole."""
 
@@ -429,6 +466,31 @@ class TestSiteNames:
         assert {(r["trace_site"], r["site"]) for r in lake.rows("site_names")} == {
             ("ALICE::CERN::X", "CERN"), ("ALICE::GSI::GSI", "GSI")
         }
+
+    def test_it_is_written_only_when_it_differs(self, landing, lake):
+        landing.execute(SITES_DDL)
+        landing.execute("INSERT INTO site_names VALUES ('ALICE::FZK::HTC', 'FZK'), ('ALICE::CERN::X', 'CERN')")
+        load(landing, lake)
+        written = lambda: len(lake.catalog().load_table("alice.site_names").metadata.snapshots)
+        first = written()
+        load(landing, lake)
+        assert written() == first
+        landing.execute("UPDATE site_names SET site = 'GSI' WHERE site = 'FZK'")
+        load(landing, lake)
+        assert written() > first
+        assert {r["site"] for r in lake.rows("site_names")} == {"GSI", "CERN"}
+
+    def test_its_fault_turns_the_step_red_and_the_others_are_loaded(
+        self, history, landing, lake, monkeypatch, capsys
+    ):
+        def broken(*args):
+            raise OSError("no such luck")
+
+        monkeypatch.setattr(events, "_load_whole", broken)
+        change(landing, 1, day(1))
+        load(landing, lake, code=1)
+        assert "EVENTS table=site_names FAILED: OSError: no such luck" in capsys.readouterr().out
+        assert in_lake(lake) == in_landing(landing)
 
     def test_without_the_table(self, landing, lake, capsys):
         load(landing, lake)

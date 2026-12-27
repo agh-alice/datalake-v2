@@ -21,7 +21,8 @@ It drops none of `job_counts`, so only the days from two before the lake's newes
 are: rows are added there up to an hour back, after a start or a gap.
 `site_names` is no table of events: a few rows, corrected by hand, taken over whole.
 
-The sum is over `seq`, `job_id` and `status_id`. `seq` alone would do if a number
+The sum is over `seq`, `job_id` and `status_id` (of `job_counts`, over the second
+each row was written: as many rows of a day can be other ones). `seq` alone would do if a number
 were never given twice; `landing` commits without waiting for the disk, and after
 a crash or a failover a sequence can give one again (PostgreSQL, "Sequence
 Manipulation Functions").
@@ -56,13 +57,15 @@ class Events:
     key: tuple[str, ...]
     #: whole numbers summed over a day, beside the number of its rows
     checksum: tuple[str, ...] = ()
+    #: times summed with them, as whole seconds since 1970
+    seconds: tuple[str, ...] = ()
     #: the days before the lake's newest that are still compared; None: every day `landing` has
     back: int | None = None
 
 
 TABLES = (
     Events("job_status_changes", "status_time", ("job_id", "status_time", "status_id"), ("seq", "job_id", "status_id")),
-    Events("job_counts", "at", ("at", "site"), back=2),
+    Events("job_counts", "at", ("at", "site"), seconds=("written_at",), back=2),
 )
 #: taken over as a whole every night
 WHOLE = ("site_names",)
@@ -93,9 +96,24 @@ def _of_day(events: Events, day: date):
     return And(GreaterThanOrEqual(events.day_column, start.isoformat()), LessThan(events.day_column, end.isoformat()))
 
 
+def _summed(events: Events, seconds_of) -> str:
+    """What is summed over a row, in the words of whoever counts."""
+    terms = [f'"{name}"' for name in events.checksum]
+    terms += [f"CAST(floor({seconds_of(name)}) AS bigint)" for name in events.seconds]
+    return " + ".join(terms) or "0"
+
+
+def _pg_seconds(name: str) -> str:
+    return f'extract(epoch FROM "{name}")'
+
+
+def _trino_seconds(name: str) -> str:
+    return f'to_unixtime("{name}")'
+
+
 def landing_days(conn, events: Events, since: date | None = None) -> dict[date, tuple[int, int]]:
     """{day: (rows, sum)} of what `landing` has, from `since` on. `conn`: psycopg2."""
-    total = " + ".join(events.checksum) or "0"
+    total = _summed(events, _pg_seconds)
     column = f'"{events.day_column}"'
     where = "" if since is None else f" WHERE {column} >= '{_span(since)[0].isoformat()}'"
     with conn.cursor() as cur:
@@ -106,9 +124,11 @@ def landing_days(conn, events: Events, since: date | None = None) -> dict[date, 
         return {day: (rows, total) for day, rows, total in cur.fetchall()}
 
 
-def newest_day(table) -> date | None:
-    """The lake's newest day, from the list of its files."""
-    days = [task.file.partition[0] for task in table.scan().plan_files()]
+def newest_day(table, up_to: date) -> date | None:
+    """The lake's newest day that is not after `up_to`, from the list of its files: one
+    row stamped ahead would otherwise carry the window off the days that grow."""
+    last = (up_to - date(1970, 1, 1)).days
+    days = [day for task in table.scan().plan_files() if (day := task.file.partition[0]) <= last]
     return date(1970, 1, 1) + timedelta(days=max(days)) if days else None
 
 
@@ -118,10 +138,13 @@ def lake_day(table, events: Events, day: date) -> tuple[int, int]:
 
     if table is None:
         return 0, 0
-    if not events.checksum:
+    summed = events.checksum + events.seconds
+    if not summed:
         return table.scan(row_filter=_of_day(events, day)).count(), 0
-    rows = table.scan(row_filter=_of_day(events, day), selected_fields=events.checksum).to_arrow()
-    return rows.num_rows, sum(pc.sum(rows[name]).as_py() or 0 for name in events.checksum)
+    rows = table.scan(row_filter=_of_day(events, day), selected_fields=summed).to_arrow()
+    columns = [rows[name] for name in events.checksum]
+    columns += [pc.divide(rows[name].cast("int64"), 1_000_000) for name in events.seconds]  # microseconds there
+    return rows.num_rows, sum(pc.sum(column).as_py() or 0 for column in columns)
 
 
 def _read_landing(pg_url: str, events: Events, start: datetime, end: datetime):
@@ -229,9 +252,9 @@ def _load(env: Mapping[str, str], events: Events) -> None:
         catalog = retention.load_iceberg_catalog(env)
         table = lake.open_table(catalog, f"{DATASET_NAME}.{events.name}")
         since = None
-        if events.back is not None and table is not None and (newest := newest_day(table)) is not None:
-            # Not beyond today: one row stamped ahead would carry the window off the days that grow.
-            since = min(newest, pipeline._now().date()) - timedelta(days=events.back)
+        today = pipeline._now().date()
+        if events.back is not None and table is not None and (newest := newest_day(table, today)) is not None:
+            since = newest - timedelta(days=events.back)
         found = landing_days(conn, events, since)
     replaced = 0
     for day, theirs in found.items():
@@ -243,14 +266,24 @@ def _load(env: Mapping[str, str], events: Events) -> None:
     print(f"EVENTS table={events.name} days_in_landing={len(found)} days_replaced={replaced}")
 
 
+def _says_the_same(table, rows) -> bool:
+    """Whether the lake's table already has these rows and no others."""
+    names = rows.schema.names
+    if set(table.schema().column_names) != set(names):
+        return False
+    held = table.scan().to_arrow().select(names).cast(rows.schema)
+    order = [(name, "ascending") for name in names]
+    return held.sort_by(order).equals(rows.sort_by(order))
+
+
 def _load_whole(env: Mapping[str, str], name: str) -> None:
-    """The lake's table becomes `landing`'s, in one commit."""
+    """The lake's table becomes `landing`'s, in one commit, when the two differ."""
     import connectorx
     import psycopg2
 
     from alice_ingest import retention
 
-    pg_url = env["PG_URL"]
+    pg_url = _bounded(env["PG_URL"])
     with contextlib.closing(psycopg2.connect(pg_url)) as conn:
         if not has_table(conn, name):
             print(f"EVENTS table={name}: landing has no such table (yet)")
@@ -262,6 +295,9 @@ def _load_whole(env: Mapping[str, str], name: str) -> None:
     if set(rows.schema.names) - set(table.schema().column_names):
         with table.update_schema() as update:
             update.union_by_name(rows.schema)
+    if _says_the_same(table, rows):
+        print(f"EVENTS table={name} rows={rows.num_rows} unchanged")
+        return
     table.overwrite(lake._plain(rows))
     print(f"EVENTS table={name} rows={rows.num_rows}")
 
@@ -340,7 +376,7 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
         return None
     before = before.replace(tzinfo=timezone.utc)
     running = _span(before.date())[0]
-    column, total = f'"{events.day_column}"', " + ".join(events.checksum) or "0"
+    column = f'"{events.day_column}"'
     lake_table = f"{CATALOG}.{SOURCE_SCHEMA}.{events.name}"
     day_of = f"CAST({column} AT TIME ZONE 'UTC' AS date)"
     first = None if events.back is None else running - timedelta(days=events.back)
@@ -350,9 +386,10 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
         since = "" if first is None else f" AND {column} >= {as_time(first)}"
         return f"{column} < {as_time(running)}{since}"
 
+    summed = _summed(events, _pg_seconds)
     ours = client.run(
         _in_landing(
-            f"SELECT {day_of} AS day, count(*) AS n, CAST(sum({total}) AS bigint) AS total FROM {events.name} "
+            f"SELECT {day_of} AS day, count(*) AS n, CAST(sum({summed}) AS bigint) AS total FROM {events.name} "
             f"WHERE written_at < {_landing_time(before)} AND {over(_landing_time)} GROUP BY 1"
         )
     )
@@ -362,7 +399,8 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
         since = _trino_time(_span(min(ours))[0])  # the history in the lake grows for good
         try:
             theirs = client.run(
-                f"SELECT {day_of}, count(*), sum({total}) FROM {lake_table} WHERE written_at < {_trino_time(before)} "
+                f"SELECT {day_of}, count(*), sum({_summed(events, _trino_seconds)}) FROM {lake_table} "
+                f"WHERE written_at < {_trino_time(before)} "
                 f"AND {over(_trino_time)} AND {column} >= {since} GROUP BY 1"
             )
         except TrinoQueryError as exc:
@@ -403,7 +441,8 @@ def _keys_lacking(client, events: Events, day: date, before: datetime, rows: int
         )
         ((found,),) = client.run(
             f"SELECT count(*) FROM ({landing}) p LEFT JOIN {CATALOG}.{SOURCE_SCHEMA}.{events.name} l ON {same} "
-            f'AND l.{column} >= {_trino_time(start)} AND l.{column} < {_trino_time(end)} WHERE l."{events.key[0]}" IS NULL'
+            f"AND l.{column} >= {_trino_time(start)} AND l.{column} < {_trino_time(end)} "
+            f'WHERE l."{events.key[0]}" IS NULL'
         )
         lacking += found
     return lacking
