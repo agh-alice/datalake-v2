@@ -289,6 +289,9 @@ def _load_whole(env: Mapping[str, str], name: str) -> None:
             print(f"EVENTS table={name}: landing has no such table (yet)")
             return
     rows = connectorx.read_sql(pg_url, f"SELECT * FROM {name}", return_type="arrow", protocol="binary")
+    if not rows.num_rows:  # as after a new beginning of the database: fewer rows are corrections, none are not
+        print(f"EVENTS table={name}: landing has no rows, the lake keeps what it has")
+        return
     catalog = retention.load_iceberg_catalog(env)
     catalog.create_namespace_if_not_exists(DATASET_NAME)
     table = catalog.create_table_if_not_exists(f"{DATASET_NAME}.{name}", schema=rows.schema)

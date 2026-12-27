@@ -472,6 +472,17 @@ class TestSiteNames:
             ("ALICE::CERN::X", "CERN"), ("ALICE::GSI::GSI", "GSI")
         }
 
+    def test_an_empty_table_in_landing_leaves_the_lake_as_it_is(self, landing, lake, capsys):
+        """As after a new beginning of the database. The names are corrected by hand, never emptied."""
+        landing.execute(SITES_DDL)
+        landing.execute("INSERT INTO site_names VALUES ('ALICE::FZK::HTC', 'FZK')")
+        load(landing, lake)
+        landing.execute("DELETE FROM site_names")
+        capsys.readouterr()
+        load(landing, lake)
+        assert "EVENTS table=site_names: landing has no rows, the lake keeps what it has\n" in capsys.readouterr().out
+        assert {r["site"] for r in lake.rows("site_names")} == {"FZK"}
+
     def test_it_is_written_only_when_it_differs(self, landing, lake):
         landing.execute(SITES_DDL)
         landing.execute("INSERT INTO site_names VALUES ('ALICE::FZK::HTC', 'FZK'), ('ALICE::CERN::X', 'CERN')")
