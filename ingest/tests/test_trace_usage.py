@@ -222,6 +222,19 @@ class TestRetention:
         assert retention.run(landing.env) == 0
         assert left(landing) == everywhere()
 
+    def test_a_wider_column_than_real_is_compared_as_it_is(self, usage_table, landing, lake):
+        """Taken for `real`, 100.1 would never equal itself, and 1e39 would equal infinity."""
+        self.old_jobs(landing, 1, 2, 3)
+        landing.execute("ALTER TABLE trace_usage ADD COLUMN wide double precision[]")
+        for job_id, wide in ((1, "{100.1}"), (2, "{Infinity}"), (3, "{1}")):
+            add_usage(landing, job_id)
+            landing.execute("UPDATE trace_usage SET wide = %s WHERE job_id = %s", (wide, job_id))
+        nightly(landing, lake)
+        landing.execute("UPDATE trace_usage SET wide = '{1e39}' WHERE job_id = 2")
+        landing.execute("UPDATE trace_usage SET wide = '{1.00000001}' WHERE job_id = 3")
+        assert retention.run(landing.env) == 0
+        assert left(landing) == everywhere(2, 3)
+
     def test_a_table_that_the_lake_has_not_loaded_holds_back(self, landing, lake, caplog):
         self.old_jobs(landing, 1, 2)
         nightly(landing, lake)
@@ -283,19 +296,20 @@ class TestRetention:
     @pytest.mark.parametrize(
         "ours, theirs, same",
         [
-            ([100.1, 0.5], [c_float(100.1).value, 0.5], True),
+            ([100.5, 0.5], [100.5, 0.5], True),
             ([math.nan, None, math.inf], [math.nan, None, math.inf], True),
+            ([-0.0], [0.0], True),
             ([], [], True),
-            ([100.1], [c_float(100.2).value], False),
-            ([100.1], [], False),
-            ([100.1], None, False),
+            ([600, 1200], [600, 1200], True),
+            ([600], [601], False),
+            ([100.1], [c_float(100.1).value], False),  # a `real` is read as 32 bits before it gets here
+            ([1e39], [math.inf], False),
+            ([100.5], [], False),
+            ([100.5], None, False),
             ([None], [0.0], False),
             ([1.0], [None], False),
             ([math.nan], [0.0], False),
-            ([600, 1200], [600, 1200], True),
-            ([600], [601], False),
-            ([1e39], [1.0], False),  # were the column ever wider than real: kept, not a crash
         ],
     )
-    def test_lists_are_compared_as_the_lake_has_them(self, ours, theirs, same):
+    def test_lists_are_compared_value_by_value(self, ours, theirs, same):
         assert retention.trace_differences({"lines": ours}, {"lines": theirs}) == ([] if same else ["lines"])
