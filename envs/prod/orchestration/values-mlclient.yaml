@@ -11,3 +11,6 @@ cern-jobs-collector:
       digest: sha256:6a254de3263160ada63b9ecf9ab9e601a38950081acd22579241e4b7390ca06d
   fetcher:
     enabled: false
+  collector:
+    settings:
+      JOB_INFO: "off"  # needs the fetcher, whose pod prepares the table for it
