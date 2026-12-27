@@ -16,7 +16,7 @@ design doc (`deliverables/2026-07-12-datalake-v2-design.md`, section 4,
 ```mermaid
 flowchart LR
     subgraph landing-db [landing-db namespace: PG landing DB]
-        PG[(mon_data:\njob_info, trace, trace_usage, mon_jdls)]
+        PG[(mon_data:\njob_info, trace, mon_jdls, trace_usage)]
     end
     subgraph external [external]
         SS[alimonitor.cern.ch\nSite Sonar .out.xz dumps]
@@ -25,7 +25,7 @@ flowchart LR
         CW1[CronWorkflow\ningest-nightly\n02:00 daily]
         CW2[CronWorkflow\ningest-sitesonar\n03:00 daily]
         CW3[CronWorkflow\ningest-maintenance\n12:00 Sunday]
-        RN["run-nightly\n(job_info, trace, trace_usage, mon_jdls)"]
+        RN["run-nightly\n(job_info, trace, mon_jdls, trace_usage)"]
         RS[run-sitesonar]
         RR[run-retention]
         CF[check-freshness]

@@ -323,7 +323,7 @@ class TestBuildViewDdlIdentifierValidation:
         with pytest.raises(ValueError):
             build_view_ddl("mon_jdls_parsed", {"TTL": "jdl__ttl", 'Bad"Name': "jdl__bad"})
 
-    @pytest.mark.parametrize("table_name", ["job_info", "trace", "mon_jdls_parsed"])
+    @pytest.mark.parametrize("table_name", ["job_info", "trace", "mon_jdls_parsed", "trace_usage"])
     def test_every_real_table_spec_identifier_passes_validation(self, table_name):
         # The validator must accept every identifier this repo's real,
         # production-regenerated mapping actually contains -- a pattern
