@@ -70,7 +70,7 @@ def landing_days(conn, events: Events) -> dict[date, tuple[int, int]]:
     total = " + ".join(events.checksum) or "0"
     with conn.cursor() as cur:
         cur.execute(
-            f"SELECT CAST({events.day_column} AT TIME ZONE 'UTC' AS date), count(*), CAST(sum({total}) AS bigint) "
+            f"SELECT CAST(\"{events.day_column}\" AT TIME ZONE 'UTC' AS date), count(*), CAST(sum({total}) AS bigint) "
             f"FROM {events.name} GROUP BY 1 ORDER BY 1"
         )
         return {day: (rows, total) for day, rows, total in cur.fetchall()}
@@ -91,7 +91,7 @@ def _read_landing(pg_url: str, events: Events, start: datetime, end: datetime):
     """The rows of `[start, end)` as one Arrow table."""
     import connectorx
 
-    column = events.day_column
+    column = f'"{events.day_column}"'  # quoted: a day column can be called as a word of SQL is (`at`)
     query = f"SELECT * FROM {events.name} WHERE {column} >= '{start.isoformat()}' AND {column} < '{end.isoformat()}'"
     return connectorx.read_sql(pg_url, query, return_type="arrow", protocol="binary")
 

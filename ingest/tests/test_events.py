@@ -178,6 +178,24 @@ class TestHistory:
         assert in_lake(lake) == in_landing(landing)
         assert len(files(lake)[day(1).date()]) == 4
 
+    def test_a_run_that_dies_between_two_days_is_made_up(self, history, landing, lake, monkeypatch):
+        change(landing, 1, day(2))
+        change(landing, 2, day(1))
+        replace, calls = events._replace_day, []
+
+        def dies_at_the_second(*args):
+            calls.append(args)
+            if len(calls) == 2:
+                raise OSError("the pod is gone")
+            return replace(*args)
+
+        monkeypatch.setattr(events, "_replace_day", dies_at_the_second)
+        nightly(landing, lake)
+        assert {r["job_id"] for r in lake.rows("job_status_changes")} == {1}
+        monkeypatch.setattr(events, "_replace_day", replace)
+        nightly(landing, lake)
+        assert in_lake(lake) == in_landing(landing)
+
     def test_without_the_table_in_landing(self, landing, lake, capsys):
         add_job(landing, 1)
         nightly(landing, lake)
