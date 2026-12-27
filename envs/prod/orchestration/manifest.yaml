@@ -6,8 +6,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -36,8 +36,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -66,8 +66,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -108,8 +108,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -128,8 +128,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 ---
@@ -141,8 +141,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 ---
@@ -174,16 +174,16 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 ---
 apiVersion: v1
 data:
   indexes.sql: |
-    -- For the job details fetcher (docs/operations/job-details-fetcher.md), run by psql before it starts.
-    -- First the indexes, then two columns of its own (the end of this file).
+    -- For the job details fetcher (docs/operations/job-details-fetcher.md), run by psql before it starts, after job-tables.sql.
+    -- First the indexes, then two columns of its own, and site may be NULL (the end of this file).
     --
     -- Which jobs have no JDL, which no trace, and which have one but may be started again: without these
     -- every look reads the whole table. CONCURRENTLY: the collector goes on writing.
@@ -207,6 +207,9 @@ data:
     -- When the fetcher sent the question whose answer is in the row, by its own clock; NULL for rows from before. Looked up
     -- first: ADD COLUMN IF NOT EXISTS locks the table before it looks, and a column that is there takes no lock here at all.
     --
+    -- And site, which MLClient made NOT NULL, may be NULL: the new collector gives a job its row without one, and the fetcher
+    -- fills it in from the trace (docs/decisions/0010). Until this is done that collector cannot write job_info, and tries again.
+    --
     -- ALTER TABLE takes the whole table, and while it waits for that, everybody else waits behind it, MLClient's writes, 700 a
     -- second, too. So it waits 2 s and no longer, five times at most, 10 s apart, and then fails and says who holds the table:
     -- Kubernetes starts it again, after a growing pause. (More than deadlock_timeout, 1 s, or an autovacuum at work on the
@@ -216,20 +219,24 @@ data:
       held text[];
       holders text;
     BEGIN
-      IF (SELECT count(*) FROM pg_attribute WHERE attrelid = 'job_info'::regclass AND attname IN ('status_read_at', 'trace_read_at') AND NOT attisdropped) = 2 THEN
+      IF (SELECT count(*) FROM pg_attribute WHERE attrelid = 'job_info'::regclass AND attname IN ('status_read_at', 'trace_read_at') AND NOT attisdropped) = 2
+         AND NOT (SELECT attnotnull FROM pg_attribute WHERE attrelid = 'job_info'::regclass AND attname = 'site') THEN
         RETURN;
       END IF;
       SET LOCAL lock_timeout = '2s';
       FOR try IN 1..5 LOOP
         BEGIN
-          ALTER TABLE job_info ADD COLUMN IF NOT EXISTS status_read_at timestamptz, ADD COLUMN IF NOT EXISTS trace_read_at timestamptz;
+          ALTER TABLE job_info ADD COLUMN IF NOT EXISTS status_read_at timestamptz, ADD COLUMN IF NOT EXISTS trace_read_at timestamptz,
+            ALTER COLUMN site DROP NOT NULL;
+          COMMENT ON COLUMN job_info.site IS
+            'Where the job ran: from the new collector''s rows, the site of its last run as its trace says it, NULL until that is read; from MLClient, the site of its first report';
           COMMENT ON COLUMN job_info.status_read_at IS
             'When the job details fetcher sent the question whose answer gave status and job_submit_timestamp. A status that is confirmed is not written again. NULL: from before';
           COMMENT ON COLUMN job_info.trace_read_at IS
             'The row in trace is as of this moment: when the job details fetcher sent the last question that CERN answered with a trace. Earlier than last_update: the row may be out of date (the job may have run again). NULL: no answer since this column is there';
           RETURN;
         EXCEPTION WHEN lock_not_available THEN
-          RAISE NOTICE 'job_info is held: try % of 5 to add the two columns', try;
+          RAISE NOTICE 'job_info is held: try % of 5 to add the two columns and to let site be NULL', try;
         END;
         IF try < 5 THEN
           PERFORM pg_sleep(10);
@@ -242,7 +249,7 @@ data:
           coalesce(state, 'state not shown to this user'), mode, relation::regclass), ', ') INTO holders
         FROM pg_locks LEFT JOIN pg_stat_activity USING (pid)
         WHERE relation = 'job_info'::regclass AND granted AND virtualtransaction = ANY(held) AND pid <> pg_backend_pid();
-      RAISE EXCEPTION 'could not add the columns status_read_at and trace_read_at to job_info: five tries, each waited 2 s for the lock. Held by: %',
+      RAISE EXCEPTION 'could not add the columns status_read_at and trace_read_at to job_info, or let site be NULL: five tries, each waited 2 s for the lock. Held by: %',
           coalesce(holders, 'nobody any more')
         USING HINT = 'Kubernetes starts this step again, after a growing pause, and the job details fetcher starts when it has worked. If it goes on like this, see why that program holds the table so long, and end its session if it should not.';
     END
@@ -263,6 +270,158 @@ data:
       RAISE NOTICE 'trace is held: its comments are not written now';
     END
     $$;
+  tables.sql: |
+    -- The tables of the programs, run by psql before job-details-indexes.sql, in the fetcher's pod. Where they are there, this
+    -- does nothing and keeps nobody waiting.
+    --
+    -- First the three of MLClient, for a database that it has never been at: it makes them itself, when it first gets there.
+    -- The columns are MLClient's (tests/collector_schema.sql, which tests/fast/test_agreement.py holds this to), but for one
+    -- thing: site may be NULL. A job gets its row before anything says where it runs (docs/decisions/0010).
+    CREATE TABLE IF NOT EXISTS mon_jdls (
+      job_id bigint NOT NULL,
+      LPMJobTypeID varchar(255),
+      full_jdl text NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS job_info (
+      job_id bigint PRIMARY KEY,
+      jdl_set boolean DEFAULT false,
+      trace_set boolean DEFAULT false,
+      status text DEFAULT NULL,
+      job_submit_timestamp bigint,
+      last_update timestamp DEFAULT now(),
+      site varchar(255)
+    );
+
+    CREATE TABLE IF NOT EXISTS trace (
+      job_id bigint PRIMARY KEY,
+      aliEnCpuEfficiency decimal,
+      cpuTime decimal,
+      host text,
+      maxRSS bigint,
+      cpuEfficiency text,
+      finalTimestamp bigint,
+      masterJobID bigint,
+      pid bigint,
+      requestedCPUs int,
+      requestedTTL bigint,
+      runningTimestamp bigint,
+      savingTimestamp bigint,
+      startedTimestamp bigint,
+      wallTime int,
+      maxVirt bigint,
+      site text,
+      lastStatusChangeTimestamp bigint
+    );
+
+    -- What MLClient's own step `schema` adds (templates/mlclient.yaml), and looked up first as there: the IF NOT EXISTS forms
+    -- lock the table before they look. seq says which of several JDLs of a job was written last; the index is for whoever
+    -- deletes old jobs.
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'mon_jdls'::regclass AND attname = 'seq' AND NOT attisdropped) THEN
+        ALTER TABLE mon_jdls ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY;
+      END IF;
+      IF to_regclass('mon_jdls_job_id_idx') IS NULL THEN
+        CREATE INDEX mon_jdls_job_id_idx ON mon_jdls (job_id);
+      END IF;
+    END
+    $$;
+
+    -- Ours: the names MonALISA gives the sites, which job_info.site has, as MLClient writes it, and job_counts.site. A trace
+    -- names the computing element that the job ran on, ALICE::FZK::HTC, from which no rule gives the site, FZK_HTC: so the
+    -- fetcher looks it up here when it writes a trace, and an element that is not here gives NULL, not a guess.
+    -- docs/operations/job-details-fetcher.md says how to add one. Rows are added where they are missing and never changed: one
+    -- corrected by hand stays. From jobs that ran once, 2026-12-27.
+    CREATE TABLE IF NOT EXISTS site_names (
+      trace_site text PRIMARY KEY,
+      site text NOT NULL
+    );
+
+    -- A comment locks its table: only where there is none yet.
+    DO $$
+    BEGIN
+      IF obj_description('site_names'::regclass) IS NULL THEN
+        COMMENT ON TABLE site_names IS
+          'The site of each computing element, by the name MonALISA gives it, as in job_info.site and job_counts.site. trace_site is trace.site';
+      END IF;
+    END
+    $$;
+
+    -- Only the missing ones: an insert of a name that is there waits for whoever is changing its row at the moment.
+    INSERT INTO site_names (trace_site, site)
+    SELECT * FROM (VALUES
+      ('ALICE::Bari::HTC', 'Bari_HTC'),
+      ('ALICE::BdREN::LCG', 'BdREN'),
+      ('ALICE::Birmingham::LCG', 'Birmingham'),
+      ('ALICE::CBPF::LCG', 'CBPF'),
+      ('ALICE::CCIN2P3::HTC', 'CCIN2P3_HTC'),
+      ('ALICE::CCIN2P3::HTC_2', 'CCIN2P3_HTC_2'),
+      ('ALICE::CERN::Altaria', 'Altaria'),
+      ('ALICE::CERN::CERN-AURORA', 'CERN-AURORA'),
+      ('ALICE::CERN::CERN-CORONA', 'CERN-CORONA'),
+      ('ALICE::CERN::CERN-MIRAGE', 'CERN-MIRAGE'),
+      ('ALICE::CERN::CERN-PULSAR', 'CERN-PULSAR'),
+      ('ALICE::CERN::CERN-SIRIUS', 'CERN-SIRIUS'),
+      ('ALICE::CERN::CERN-TRITON', 'CERN-TRITON'),
+      ('ALICE::CERN::CERN-ZENITH', 'CERN-ZENITH'),
+      ('ALICE::CERN::Capella', 'Capella'),
+      ('ALICE::CERN::EPN', 'EPN'),
+      ('ALICE::CERN::EPN_MI100', 'EPN_MI100'),
+      ('ALICE::CERN::Eevee', 'Eevee'),
+      ('ALICE::CERN::Eevee_ARM64', 'Eevee_ARM64'),
+      ('ALICE::CERN::Nemesis', 'Nemesis'),
+      ('ALICE::CERN::Pandora', 'Pandora'),
+      ('ALICE::CERN::Pikachu', 'Pikachu'),
+      ('ALICE::CERN::Yerevan', 'Yerevan'),
+      ('ALICE::CNAF::CNAF-DUE', 'CNAF-DUE'),
+      ('ALICE::CNAF::CNAF_ARM', 'CNAF_ARM'),
+      ('ALICE::CNAF::LCG', 'CNAF'),
+      ('ALICE::DCSC_KU::ARC', 'DCSC_KU'),
+      ('ALICE::FZK::ARM64', 'FZK_ARM64'),
+      ('ALICE::FZK::HTC', 'FZK_HTC'),
+      ('ALICE::FZK::HTC_2', 'FZK_HTC_2'),
+      ('ALICE::GRIF_IPNO::IJCLAB', 'GRIF_IPNO_IJCLAB'),
+      ('ALICE::GRIF_IRFU::LCG', 'GRIF_IRFU'),
+      ('ALICE::GSI::GSI', 'GSI'),
+      ('ALICE::HIP::SLURM', 'HIP'),
+      ('ALICE::Hiroshima::LCG', 'Hiroshima'),
+      ('ALICE::IHEP_CN::LCG', 'IHEP_CN'),
+      ('ALICE::ISS::ARC', 'ISS'),
+      ('ALICE::JINR::LCG', 'JINR'),
+      ('ALICE::KFKI::LCG', 'KFKI'),
+      ('ALICE::KISTI_GSDC::LCG', 'KISTI_GSDC'),
+      ('ALICE::Kolkata::LCG', 'Kolkata'),
+      ('ALICE::Kosice::LCG', 'Kosice'),
+      ('ALICE::LBL::Perlmutter', 'Perlmutter'),
+      ('ALICE::LBL_HPCS::HPCS', 'LBL_HPCS'),
+      ('ALICE::LBL_HPCS::HPCS_Lr', 'HPCS_Lr'),
+      ('ALICE::LBL_HPCS::LBL_AFP', 'LBL_AFP'),
+      ('ALICE::Legnaro::LCG', 'Legnaro'),
+      ('ALICE::NIHAM::PBS', 'NIHAM'),
+      ('ALICE::NIKHEF::LCG', 'NIKHEF'),
+      ('ALICE::NIPNE::ARC', 'NIPNE_ARC'),
+      ('ALICE::ORNL::ORNL', 'ORNL'),
+      ('ALICE::Oxford::ARC', 'Oxford'),
+      ('ALICE::Poznan::ARC', 'Poznan_ARC'),
+      ('ALICE::Prague::LCG', 'Prague'),
+      ('ALICE::RAL::LCG', 'RAL'),
+      ('ALICE::SARA::LCG', 'SARA'),
+      ('ALICE::SNIC::SLURM', 'SNIC'),
+      ('ALICE::SUT::LCG', 'SUT'),
+      ('ALICE::SaoPaulo::LCG', 'SaoPaulo'),
+      ('ALICE::SaoPaulo::LCG_HTC', 'SaoPaulo_HTC'),
+      ('ALICE::Strasbourg_IRES::LCG', 'Strasbourg_IRES'),
+      ('ALICE::Torino::Torino-HTC', 'Torino-HTC'),
+      ('ALICE::Tsukuba::LCG', 'Tsukuba'),
+      ('ALICE::UNAM::LCG', 'UNAM'),
+      ('ALICE::UPB::LCG', 'UPB'),
+      ('ALICE::UiB::SLURM', 'UiB_LHC'),
+      ('ALICE::Vienna::HTC', 'Vienna_HTC'),
+      ('ALICE::ZA_CHPC::ZA_CHPC', 'ZA_CHPC')
+    ) AS known (trace_site, site)
+    WHERE NOT EXISTS (SELECT FROM site_names there WHERE there.trace_site = known.trace_site)
+    ON CONFLICT (trace_site) DO NOTHING;
 kind: ConfigMap
 metadata:
   labels:
@@ -271,8 +430,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 ---
@@ -287,8 +446,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient-jdbc
   namespace: datalake-orchestration
 ---
@@ -319,8 +478,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient-watch
   namespace: datalake-orchestration
 ---
@@ -332,8 +491,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 rules:
@@ -376,8 +535,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 roleRef:
@@ -412,8 +571,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -433,8 +592,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -454,8 +613,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -527,7 +686,7 @@ spec:
           name: ingest
         - image:
             pullPolicy: IfNotPresent
-            reference: ghcr.io/agh-alice/cern-jobs-collector@sha256:358000aaa64292cb27031a0e944b2e6b8db7fedfaaa5199578093c65014fbe3a
+            reference: ghcr.io/agh-alice/cern-jobs-collector@sha256:6f0c651c966674d5ecee59a0c18a64214698c8e3c3666a4c155a135dff31f6ea
           name: collector
   updateStrategy:
     rollingUpdate:
@@ -543,8 +702,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -624,8 +783,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -698,6 +857,8 @@ spec:
               value: "3600"
             - name: HISTORY_SECONDS
               value: "960"
+            - name: JOB_INFO
+              value: "on"
             - name: KEEP_DAYS
               value: "7"
             - name: MAX_CHANGES_IN_MEMORY
@@ -708,7 +869,7 @@ spec:
               value: monalisa.cern.ch
             - name: SILENCE_SECONDS
               value: "30"
-          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:358000aaa64292cb27031a0e944b2e6b8db7fedfaaa5199578093c65014fbe3a
+          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:6f0c651c966674d5ecee59a0c18a64214698c8e3c3666a4c155a135dff31f6ea
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
@@ -765,8 +926,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -835,7 +996,7 @@ spec:
                 secretKeyRef:
                   key: password
                   name: landing-mon-user
-          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:b54c11d5148dd7ed72d89c925b199e112dff1f062102ab86a4a8b2b84843d89a
+          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:64446e2bb1841a75275ed2d1dece601bc0b2d77f467ac9f8ca1dcfcdb02c062d
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
@@ -866,11 +1027,45 @@ spec:
             - mountPath: /grid
               name: grid
               readOnly: true
+        - command:
+            - bash
+            - -c
+            - trap 'exit 0' TERM; while true; do sleep 3600 & wait $!; done
+          env:
+            - name: PGHOST
+              value: landing-rw.datalake-storage.svc
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              value: mon_user
+            - name: PGDATABASE
+              value: mon_data
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: landing-mon-user
+          image: ghcr.io/cloudnative-pg/postgresql:19.0-202612210809-standard-trixie@sha256:3cf030e4f55fe5cc8f1ca8b8cd8ae0de8f6a3e532500a6d6e4c13131e99f559c
+          imagePullPolicy: IfNotPresent
+          name: ask
+          resources:
+            limits:
+              memory: 64Mi
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
       initContainers:
         - command:
             - psql
             - --no-psqlrc
             - --set=ON_ERROR_STOP=1
+            - --file=/sql/tables.sql
             - --file=/sql/indexes.sql
           env:
             - name: PGHOST
@@ -940,8 +1135,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient
   namespace: datalake-orchestration
 spec:
@@ -997,7 +1192,7 @@ spec:
                   name: landing-mon-user
             - name: POSTGRES_DB
               value: mon_data
-          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:b54c11d5148dd7ed72d89c925b199e112dff1f062102ab86a4a8b2b84843d89a
+          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:64446e2bb1841a75275ed2d1dece601bc0b2d77f467ac9f8ca1dcfcdb02c062d
           imagePullPolicy: IfNotPresent
           livenessProbe:
             exec:
@@ -1134,8 +1329,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 spec:
@@ -1604,8 +1799,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
     release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -1624,7 +1819,7 @@ spec:
             severity: warning
         - alert: GridCertificateExpiresInAWeek
           annotations:
-            description: 'Certificate serial {{ $labels.serial_number }} (issuer {{ $labels.issuer_CN }}) has {{ $value | humanizeDuration }} of validity left (negative means it has expired: JAliEn calls are failing and no new rows are written). Renew it on the CERN CA portal (same DN), replace it in the Secret mlclient-grid, then restart the collector and the fetcher: they read it only when they start. Steps: the runbook, sections 3 and 4. Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.'
+            description: 'Certificate serial {{ $labels.serial_number }} (issuer {{ $labels.issuer_CN }}) has {{ $value | humanizeDuration }} of validity left (negative means it has expired: JAliEn calls are failing and no new rows are written). Renew it on the CERN CA portal (same DN), replace it in the Secret mlclient-grid, then restart the fetcher, and MLClient where it runs: they read it only when they start. Steps: the runbook, sections 3 and 4. Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.'
             runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/mlclient.md
             summary: The Grid certificate of the collector expires in less than 7 days, or has expired
           expr: (x509_cert_not_after{namespace="datalake-orchestration", job="mlclient-cert-exporter", filepath="/grid/usercert.pem"} - time()) < 604800
@@ -1658,8 +1853,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
     release: monitoring
   name: jobs-collector
   namespace: datalake-orchestration
@@ -1679,7 +1874,7 @@ spec:
             severity: critical
         - alert: JobsCollectorDeaf
           annotations:
-            description: 'There is no such silence at CERN: the longest pause measured was 11 seconds. Each program has tried other proxies of MonALISA by itself. What to do: look into the logs whether they connect at all; if they do, MonALISA itself is silent, which MLClient or ALICE''s own monitoring pages show, too. Then ask there.'
+            description: 'There is no such silence at CERN: the longest pause measured was 11 seconds. Each program has tried other proxies of MonALISA by itself. What to do: look into the logs whether they connect at all; if they do, MonALISA itself is silent, which ALICE''s own monitoring pages show, too. Then ask there.'
             runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/collector.md
             summary: No new collector has heard of any job for more than five minutes
           expr: |-
@@ -1753,6 +1948,25 @@ spec:
           expr: increase(jobs_collector_counts_refused_total{namespace="datalake-orchestration", job="jobs-collector", reason=~"user|by_database|not_whole|malformed|full"}[10m]) > 0
           labels:
             severity: warning
+        - alert: JobsCollectorJobInfo
+          annotations:
+            description: 'The changes are written, job_info is not: the fetcher learns of no new job and of no end. The jobs wait in the memory of the programs (jobs_collector_job_info_jobs_owed). What to do: the log of the pods says what the database answers. Somebody holds the table, or it lacks something: the fetcher''s init container `indexes` lets site be NULL. Do not restart the programs meanwhile: what waits would be gone. No such metric at all: the image of the programs is too old for JOB_INFO.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/collector.md
+            summary: The jobs do not get into job_info, from which the fetcher takes its work
+          expr: |-
+            max by (namespace) (jobs_collector_job_info_jobs_owed{namespace="datalake-orchestration", job="jobs-collector"}) > 0 or (sum by (namespace) (rate(jobs_collector_changes_total{namespace="datalake-orchestration", job="jobs-collector", status=~"STARTED|RUNNING|SAVING"}[10m])) > 0
+              unless sum by (namespace) (rate(jobs_collector_job_info_rows_written_total{namespace="datalake-orchestration", job="jobs-collector"}[10m])) > 0)
+          for: 10m
+          labels:
+            severity: warning
+        - alert: JobsCollectorJobInfoDrops
+          annotations:
+            description: '{{ $labels.pod }} remembers as many jobs as it may for job_info, and leaves out the rest: the fetcher will know of them only if they change again. What to do: get job_info written again (see JobsCollectorJobInfo). Their changes are in job_status_changes.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/collector.md
+            summary: Jobs are left out of job_info
+          expr: increase(jobs_collector_job_info_changes_left_out_total{namespace="datalake-orchestration", job="jobs-collector"}[10m]) > 0
+          labels:
+            severity: critical
         - alert: JobsCollectorDrops
           annotations:
             description: '{{ $labels.pod }} has more changes waiting than MAX_CHANGES_IN_MEMORY allows. If the other one drops them, too, they are lost for good. What to do: bring the database back at once. JobsCollectorBehind has said for a while that it does not take the writes.'
@@ -1778,8 +1992,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
     release: monitoring
   name: job-details-fetcher
   namespace: datalake-orchestration
@@ -1816,7 +2030,7 @@ spec:
             severity: warning
         - alert: JobDetailsWithoutStatus
           annotations:
-            description: 'Questions about the status (GetPS) are answered, but the answers do not name the jobs. These get their JDL and trace, and no status and no submit time. If it is nearly all of them, GetPS does not work for us: go back to the collector''s own loops, which ask in another way.'
+            description: 'Questions about the status (GetPS) are answered, but the answers do not name the jobs. These get their JDL and trace, and no status and no submit time. If it is nearly all of them, GetPS does not work for us: go back to MLClient and its own loops, which ask in another way (the runbook, section 3).'
             runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
             summary: CERN's lists of jobs lack many of those we ask about
           expr: increase(job_details_status_jobs_total{namespace="datalake-orchestration", job="job-details-fetcher", listed="false"}[1h]) > ignoring (listed) (100 + 0.2 * increase(job_details_status_jobs_total{namespace="datalake-orchestration", job="job-details-fetcher", listed="true"}[1h]))
@@ -1825,7 +2039,7 @@ spec:
             severity: warning
         - alert: JobDetailsStatusFails
           annotations:
-            description: 'Jobs get their JDL and trace, but no status and no submit time, and everything else looks well. The fetcher''s log says why. Perhaps CERN has changed the form of the answer (GetPS), so that our library of 2022 cannot read it any more: then go back to the collector''s own loops, which ask in another way.'
+            description: 'Jobs get their JDL and trace, but no status and no submit time, and everything else looks well. The fetcher''s log says why. Perhaps CERN has changed the form of the answer (GetPS), so that our library of 2022 cannot read it any more: then go back to MLClient and its own loops, which ask in another way (the runbook, section 3).'
             runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
             summary: Most questions about the status of jobs fail
           expr: sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status", result="failed"}[1h])) > 20 and sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status", result="failed"}[1h])) > 0.5 * sum by (namespace) (increase(job_details_requests_total{namespace="datalake-orchestration", job="job-details-fetcher", kind="status"}[1h]))
@@ -1934,8 +2148,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
     release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -1955,8 +2169,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
     release: monitoring
   name: jobs-collector
   namespace: datalake-orchestration
@@ -1976,8 +2190,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.5.0
-    helm.sh/chart: cern-jobs-collector-0.5.0
+    app.kubernetes.io/version: 0.6.0
+    helm.sh/chart: cern-jobs-collector-0.6.0
     release: monitoring
   name: job-details-fetcher
   namespace: datalake-orchestration
