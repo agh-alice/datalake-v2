@@ -6,8 +6,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -36,8 +36,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -66,8 +66,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -108,8 +108,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -128,8 +128,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 ---
@@ -141,8 +141,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 ---
@@ -174,8 +174,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 ---
@@ -271,8 +271,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 ---
@@ -287,8 +287,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient-jdbc
   namespace: datalake-orchestration
 ---
@@ -319,8 +319,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient-watch
   namespace: datalake-orchestration
 ---
@@ -332,8 +332,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 rules:
@@ -376,8 +376,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 roleRef:
@@ -412,8 +412,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -433,8 +433,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -454,8 +454,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -527,7 +527,7 @@ spec:
           name: ingest
         - image:
             pullPolicy: IfNotPresent
-            reference: ghcr.io/agh-alice/cern-jobs-collector@sha256:e686cac04d8476c6f0623d1e216dc903793c073095068870c30762851acd9734
+            reference: ghcr.io/agh-alice/cern-jobs-collector@sha256:358000aaa64292cb27031a0e944b2e6b8db7fedfaaa5199578093c65014fbe3a
           name: collector
   updateStrategy:
     rollingUpdate:
@@ -543,8 +543,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -624,8 +624,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -708,7 +708,7 @@ spec:
               value: monalisa.cern.ch
             - name: SILENCE_SECONDS
               value: "30"
-          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:e686cac04d8476c6f0623d1e216dc903793c073095068870c30762851acd9734
+          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:358000aaa64292cb27031a0e944b2e6b8db7fedfaaa5199578093c65014fbe3a
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
@@ -765,8 +765,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -788,8 +788,9 @@ spec:
             - -c
             - |
               set -e; umask 077
-              # What a crash has left would still be there, and could fill it for good. A stop stays a stop.
-              find "$STATE_DIR" -mindepth 1 ! -name stop -delete
+              # What a crash has left would still be there, and could fill it for good. A stop stays a stop, and what is left of
+              # the allowance stays what it was: else every crash would begin with a full one.
+              find "$STATE_DIR" -mindepth 1 ! -name stop ! -name allowance -delete
               cp /grid/usercert.pem /grid/userkey.pem "$STATE_DIR/"
               printf '%s\n' "$PEM_PASSPHRASE" | java -Xmx2g \
                 -Dfile.encoding=UTF-8 \
@@ -801,6 +802,8 @@ spec:
                 Fetcher
           env:
             - name: MAX_REQUESTS_PER_SECOND
+              value: "200"
+            - name: MEAN_REQUESTS_PER_SECOND
               value: "120"
             - name: MAX_CONNECTIONS
               value: "8"
@@ -832,7 +835,7 @@ spec:
                 secretKeyRef:
                   key: password
                   name: landing-mon-user
-          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:39da18ca3376f81ae295e188b129081618cbd858ef44bd78b889f4567ffb82e0
+          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:b54c11d5148dd7ed72d89c925b199e112dff1f062102ab86a4a8b2b84843d89a
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
@@ -937,8 +940,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient
   namespace: datalake-orchestration
 spec:
@@ -994,7 +997,7 @@ spec:
                   name: landing-mon-user
             - name: POSTGRES_DB
               value: mon_data
-          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:39da18ca3376f81ae295e188b129081618cbd858ef44bd78b889f4567ffb82e0
+          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:b54c11d5148dd7ed72d89c925b199e112dff1f062102ab86a4a8b2b84843d89a
           imagePullPolicy: IfNotPresent
           livenessProbe:
             exec:
@@ -1131,8 +1134,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
   name: mlclient-restarter
   namespace: datalake-orchestration
 spec:
@@ -1601,8 +1604,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
     release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -1655,8 +1658,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
     release: monitoring
   name: jobs-collector
   namespace: datalake-orchestration
@@ -1704,6 +1707,14 @@ spec:
             summary: Changes have waited for more than three minutes to be written
           expr: max by (namespace) (jobs_collector_oldest_waiting_seconds{namespace="datalake-orchestration", job="jobs-collector"}) > 180
           for: 3m
+          labels:
+            severity: warning
+        - alert: JobsCollectorMemory
+          annotations:
+            description: '{{ $labels.pod }} has had more than 70% of its memory taken for half an hour. If changes wait (jobs_collector_changes_waiting), the database is away: look after that, and do not restart the program. If none wait, something grows that should not: delete this pod if the other one hears, and write down how fast it grew.'
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/collector.md
+            summary: The memory of a new collector is nearly full
+          expr: min_over_time(jobs_collector_heap_used_bytes{namespace="datalake-orchestration", job="jobs-collector"}[30m]) > 0.7 * jobs_collector_heap_max_bytes{namespace="datalake-orchestration", job="jobs-collector"}
           labels:
             severity: warning
         - alert: JobsCollectorGap
@@ -1767,8 +1778,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
     release: monitoring
   name: job-details-fetcher
   namespace: datalake-orchestration
@@ -1778,7 +1789,7 @@ spec:
       rules:
         - alert: JobDetailsLate
           annotations:
-            description: 'For its JDL a job waits since it appeared; for its status since its last report (it is asked about after five minutes); for its trace since CERN has said that it has ended. Jobs that are silent and still run do not count. So more jobs arrive or end than the fetcher may ask about: compare job_details_allowed_requests_per_second, the limit in force, with twice the number of new jobs a second. If the brake has lowered it, JobDetailsSlowedDown says so. After a day the details are lost.'
+            description: 'For its JDL a job waits since it appeared; for its status since its last report (it is asked about after five minutes); for its trace since CERN has said that it has ended. Jobs that are silent and still run do not count. So more jobs arrive or end than the fetcher may ask about: compare job_details_allowed_requests_per_second, the limit in force, with twice the number of new jobs a second. If the brake has lowered it, JobDetailsSlowedDown says so; if what was saved up for peaks is used, JobDetailsAllowanceSpent. After a day the details are lost.'
             runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
             summary: Jobs wait for more than 20 minutes for the first question about their {{ $labels.kind }}
           expr: max by (kind) (job_details_oldest_unasked_seconds{namespace="datalake-orchestration", job="job-details-fetcher", backlog="false"}) > 1200
@@ -1787,11 +1798,20 @@ spec:
             severity: warning
         - alert: JobDetailsSlowedDown
           annotations:
-            description: CERN answers slowly or with errors, or somebody has stopped it (a file `stop`), or it has no database. Its log says which. Do not raise the limit; if CERN is the reason, ask there.
+            description: CERN answers slowly or with errors, or somebody has stopped it (a file `stop`), or it has no database, or it cannot write what is left of its allowance. Its log says which. Do not raise the limit; if CERN is the reason, ask there.
             runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
             summary: The job details fetcher has run at less than half its speed for half an hour
-          expr: job_details_allowed_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"} < 0.5 * job_details_limit_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"}
+          expr: job_details_allowed_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"} < 0.5 * (job_details_ceiling_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"} or job_details_limit_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"}) unless on (namespace, job) sum by (namespace, job) (job_details_jobs_waiting{namespace="datalake-orchestration", job="job-details-fetcher"}) == 0
           for: 30m
+          labels:
+            severity: warning
+        - alert: JobDetailsAllowanceSpent
+          annotations:
+            description: For two hours jobs have waited and what may be asked above the mean over a day has been used up, so it asks only what fills that again. More jobs arrive or end than the mean allows, or it is still working off an outage. Jobs that have just ended go first; after a day the details of those still waiting are lost. The limits do not go up without a word with CERN.
+            runbook_url: https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/operations/job-details-fetcher.md
+            summary: The job details fetcher cannot keep up within what it is allowed
+          expr: (job_details_ceiling_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"} > 0) < job_details_limit_requests_per_second{namespace="datalake-orchestration", job="job-details-fetcher"} and on (namespace, job) sum by (namespace, job) (job_details_jobs_waiting{namespace="datalake-orchestration", job="job-details-fetcher"}) > 1000
+          for: 2h
           labels:
             severity: warning
         - alert: JobDetailsWithoutStatus
@@ -1914,8 +1934,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
     release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -1935,8 +1955,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
     release: monitoring
   name: jobs-collector
   namespace: datalake-orchestration
@@ -1956,8 +1976,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.4.0
-    helm.sh/chart: cern-jobs-collector-0.4.0
+    app.kubernetes.io/version: 0.5.0
+    helm.sh/chart: cern-jobs-collector-0.5.0
     release: monitoring
   name: job-details-fetcher
   namespace: datalake-orchestration

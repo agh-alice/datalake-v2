@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "105caa7995eca505e5c8fe05a20368d0917dbbec",
+  "drySha": "ce597e4d3da53efdacf5f596995aab37901c9ae8",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T03:21:16Z",
-  "subject": "Merge: one ingest image with all repairs, 16 GiB until the lake has moved (PR #92)",
-  "body": "chore: the ingest image with all repairs of the review, 16 GiB for the load\n"
+  "date": "2026-12-27T04:12:51Z",
+  "subject": "Merge: collector 0.5.0: peaks of 200 requests a second, bounded memory (PR #96)",
+  "body": "cern-jobs-collector 0.5.0: peaks for the fetcher, bounded memory for the collector\n"
 }
