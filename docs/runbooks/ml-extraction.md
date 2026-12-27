@@ -65,8 +65,9 @@ python tools/extract_training_data.py ... --job-ids 3100000000:3100999999 --tabl
   is still at work moves to a later day with its next event.
 - The jobs are `job_info`'s. Those that only the history knows (still waiting, master jobs) come only without a selection.
 - `job_counts` has no jobs and goes by the days of its own times; `site_names` and `site_sonar` are taken whole.
-- The smallest and largest `job_id` of the jobs picked are in each table's query. How many files DuckDB skips by them
-  has not been measured.
+- The smallest and largest `job_id` of the jobs picked are in each table's query. Measured on the lake from a VM with
+  DuckDB 1.5.6, 27 December 2026: the jobs of 26 December, 488,555 (Trino counts the same), `job_info`, `trace` and
+  `trace_usage` in 10 s, the descriptions in another 10. How much of that the bounds save has not been measured.
 
 ## 2. Where it can run today
 
@@ -144,66 +145,20 @@ is no "keep vended credentials, just override the endpoint" option --
 disabling delegation and supplying your own S3 secret is the only working
 combination).
 
-### Known gap: contract column spellings are not yet served (verified live, 2026-07-13)
+### The contract's column names
 
-The design keeps `alice-ingest apply-views` publishing ML-consumer
-dtypes-contract column spellings (`LPMPassName`, `TTL`, `Packages`, ...) as
-Iceberg REST-catalog **views** under `lake.contract.*` (see
-`ingest/src/alice_ingest/views.py`). This script tries that schema first
-for every table -- but as of duckdb 1.5.4 / duckdb-iceberg 75726455,
-**DuckDB's Iceberg REST-catalog client cannot read Iceberg views at all**
-(only tables; no view-read support is documented or was observed). This is
-not "the views are missing" -- Trino reads them fine
-(`hack/kind-verify.sh`'s Trino probes), and `SHOW SCHEMAS FROM lake` /
-`duckdb_schemas()` list `contract` right alongside `alice` -- it's a client
-capability gap in DuckDB's own Iceberg extension.
+The columns come out under the names that the training library uses (`LPMPassName`, `TTL`, `Packages`, ...), those of
+the views `lake.contract.*` that `alice-ingest apply-views` publishes. **DuckDB cannot run these views as they are:** 1.5
+reads no Iceberg views, and 2.x only one that carries SQL in its own dialect (`no SQL representation with dialect
+'duckdb'`), while ours are written by Trino. A second representation cannot be added beside Trino's: its `CREATE OR
+REPLACE VIEW` writes only its own, and Iceberg refuses a replace that drops a dialect
+([`replace.drop-dialect.allowed`](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/view/ViewProperties.java),
+false by default). So the tool reads the view's SQL from the catalogue (`GET .../namespaces/contract/views/<table>`, the
+current version) and has DuckDB run it.
 
-With DuckDB 2.0.1 (2026-12-23) the reason is another one: it reads views, but only
-those that carry SQL in its own dialect (`Cannot query Iceberg view "job_info": no SQL
-representation with dialect 'duckdb'`), and ours are written by Trino, in Trino's. The
-fallback works as before; the script's warning still names the old reason.
-
-**Practical effect today: every extraction falls back to `lake.alice.*`,**
-the raw dlt-normalized column names (`jdl__lpm_pass_name` instead of
-`LPMPassName`, `jdl__packages` instead of `Packages`, etc.), with a
-`WARNING` printed per table and recorded in `manifest.json`'s
-`fallback_reason` field. If your downstream loader expects the exact
-dtypes-contract spellings, you currently need to rename columns yourself
-after extraction (or wait for DuckDB to add Iceberg view support, at which
-point this script picks up the contract spellings automatically -- the
-fallback logic is generic "try, catch, fall back", not a special case, so
-no script change will be needed when that happens).
-
-**`fallback_reason` is disambiguated at runtime, not hardcoded (P3T4
-review Important 1).** DuckDB raises the exact same `CatalogException`
-whether the contract view genuinely exists server-side (the case above) or
-the view was never created at all (e.g. `alice-ingest apply-views` was
-never run after `kind-up` -- an ops mistake, not a client limitation) --
-those two situations look identical from DuckDB's side but need very
-different responses. Whenever the contract read fails and the `alice`
-fallback is usable, `resolve_source()` issues a direct REST call against
-the Iceberg REST catalog (`GET <catalog-uri>/v1/config?warehouse=<warehouse>`
-to resolve Lakekeeper's real REST prefix, a warehouse UUID -- NOT the
-`--warehouse` name -- then `GET <catalog-uri>/v1/<prefix>/namespaces/contract/views`)
-to check whether the view is actually listed server-side, and
-`fallback_reason` reports one of three outcomes accordingly:
-
-- view listed -- `"duckdb-iceberg cannot read REST-catalog views (view
-  EXISTS server-side)"` (today's true case, verified live above).
-- view absent from the list, or the `contract` namespace itself 404s --
-  `"contract view NOT FOUND server-side -- was apply-views run?"`, pointing
-  at `docs/runbooks/ingestion-pipeline.md`. This is the ops-mistake case
-  the old hardcoded reason would have silently misattributed to a
-  duckdb-iceberg limitation.
-- the REST check itself fails (network/auth/malformed response) --
-  `"contract read failed; could not determine cause (REST check failed:
-  <err>)"`, rather than guessing.
-
-If `alice` is *also* unreadable, the script raises immediately with both
-underlying errors -- there is no usable source, so no fallback reason to
-disambiguate. See `extract_training_data.py`'s module docstring
-("fallback_reason disambiguation") and `tools/tests/test_extract_training_data.py`'s
-`TestResolveSource` for the full branching, unit-tested without a cluster.
+A table without a view (`job_counts`, `site_names`, `site_sonar`) is taken from `lake.alice` under its own names, and so
+is one whose view cannot be had: one line at the end names those tables, and `manifest.json` says why
+(`fallback_reason`: `apply-views` has not run, the catalogue did not answer, or DuckDB refused the SQL).
 
 ## 4. Athena/SLURM mapping (old sbatch pattern -> new)
 
@@ -259,9 +214,8 @@ observed at cyfronet cutover rather than carrying the old numbers forever.
   for this). Always the physical table's snapshot, even when reading
   through a (future) `contract` view, because a view has no snapshot of
   its own and the view selects from that same base table.
-- `fallback_reason` -- present only when the `contract` schema wasn't
-  readable for that table (today: always, per section 3's known gap);
-  explains exactly why and what column-naming implication that has
+- `fallback_reason` -- present only when the table was taken from `lake.alice`,
+  under its own column names: why
 - one shared top-level `extracted_at` (UTC, `YYYY-MM-DDTHH:MM:SSZ`)
 
 Old script: no equivalent record existed at all -- a training run's input
@@ -298,12 +252,8 @@ here and in `tools/tests/`:
 - **`IOException: Could not resolve hostname ... minio.minio.svc:9000`**:
   you're on kind and forgot `--s3-endpoint`/`--s3-access-key`/
   `--s3-secret-key` (section 3).
-- **`CatalogException: Table with name <table> does not exist!` mentioning
-  `lake.contract.<table>`**: expected today, not an error -- this is the
-  known gap in section 3; the script catches this itself and falls back
-  automatically, printing a `WARNING`. If you see this exception escape
-  the script (rather than a `WARNING` line), something else changed;
-  re-check `lake.alice.<table>` is queryable at all first.
+- **A `WARNING` that some columns have the lake's own names:** `manifest.json` says why, per table
+  (section 3, "The contract's column names").
 - **`ParserException` around `ATTACH`**: DuckDB's `ATTACH` statement does
   not accept `?` placeholders in its option list -- if you're modifying
   `connect_catalog()`, keep credential values in `CREATE SECRET` (which
@@ -439,7 +389,8 @@ GROUP BY 1, 2 ORDER BY jobs DESC;
 extract() { python tools/extract_training_data.py --catalog-uri "$ALICE_CATALOG_URI" --token "$ALICE_CATALOG_TOKEN" "$@"; }
 ```
 
-(with the `--s3-...` options of section 2 in production). The SQL is Trino's, on the lake itself; change the dates.
+(with the `--s3-...` options of section 2 in production). The SQL is Trino's, on the lake itself; change the dates. The
+extracted files have the contract's names (section 3); they differ from the lake's own only for the job's description.
 
 **`job_info`: how the jobs of a day ended.**
 
@@ -470,10 +421,10 @@ extract --output-dir out --tables job_info,trace --from-day 2027-01-03 --to-day 
 **`mon_jdls_parsed`: the time a job asks for beside the time it takes,** by program.
 
 ```sql
-SELECT d.jdl__executable, count(*) AS jobs, avg(TRY_CAST(d.jdl__ttl AS double)) AS asked_seconds,
+SELECT d.Executable, count(*) AS jobs, avg(TRY_CAST(d.TTL AS double)) AS asked_seconds,
        avg(t.walltime / nullif(t.requestedcpus, 0)) AS elapsed_seconds
-FROM lake.alice.mon_jdls_parsed d JOIN lake.alice.trace t ON t.job_id = d.job_id
-GROUP BY d.jdl__executable ORDER BY jobs DESC LIMIT 20;
+FROM lake.contract.mon_jdls_parsed d JOIN lake.alice.trace t ON t.job_id = d.job_id
+GROUP BY d.Executable ORDER BY jobs DESC LIMIT 20;
 ```
 
 ```bash

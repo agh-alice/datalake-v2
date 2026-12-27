@@ -12,6 +12,7 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +24,11 @@ try:
     import duckdb
 except ImportError:
     duckdb = None
+try:  # the ingest's own, for the SQL of its views; needs `requests`
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ingest/src"))
+    from alice_ingest import views
+except ImportError:
+    views = None
 
 # job_id: the job's last event (UTC). 2 is at the first moment of a day, 3 at its last.
 JOBS = {
@@ -66,7 +72,7 @@ class TestExtraction(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
 
-    def run_tool(self, *argv, lake=ALL):
+    def run_tool(self, *argv, lake=ALL, view_of=None):
         """(exit code, what was said, the manifest, {table: its rows as tuples})"""
         con = lake_of(lake)
         there = [{"name": name} for name in lake]
@@ -76,16 +82,22 @@ class TestExtraction(unittest.TestCase):
                 return {"overrides": {"prefix": "p"}}
             if url.endswith("/namespaces/alice/tables"):
                 return {"identifiers": there}
-            return {"identifiers": []}
+            name = url.rsplit("/", 1)[1]
+            if name not in (view_of or {}):
+                raise urllib.error.HTTPError(url=url, code=404, msg="Not Found", hdrs=None, fp=None)
+            representations = [{"type": "sql", "dialect": "trino", "sql": view_of[name]}]
+            return {"metadata": {"current-version-id": 1, "versions": [
+                {"version-id": 1, "representations": representations}]}}
 
-        said = io.StringIO()
+        said, warned = io.StringIO(), io.StringIO()
         output = self.directory / str(len(list(self.directory.iterdir())))
         args = ["--output-dir", str(output), "--catalog-uri", "http://catalogue", "--token", "t", *argv]
         with mock.patch.object(etd, "connect_catalog", lambda _args: con), \
                 mock.patch.object(etd, "_rest_get_json", catalogue), \
                 mock.patch.object(etd, "get_snapshot_id", lambda _con, _table: 7), \
-                contextlib.redirect_stdout(said), contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(warned):
             code = etd.main(args)
+        self.warned = warned.getvalue()
         manifest = json.loads((output / "manifest.json").read_text())
         rows = {
             name: duckdb.connect().execute(f"SELECT * FROM '{output / f'{name}.parquet'}' ORDER BY ALL").fetchall()
@@ -147,9 +159,56 @@ class TestExtraction(unittest.TestCase):
         self.assertEqual(list(manifest["tables"]), ["job_info", "trace", "mon_jdls_parsed"])
         self.assertIn("trace_usage: not in the lake", said)
 
+    def test_the_contracts_names_come_from_the_views_own_sql(self):
+        view = 'SELECT\n  "job_id" "job_id"\n, "jdl__user" "User"\n, CAST(null AS array(real)) "Later"\nFROM\n  lake.alice.mon_jdls_parsed'
+        code, _said, manifest, rows = self.run_tool("--tables", "mon_jdls_parsed", "--job-ids", "2:3",
+                                                    view_of={"mon_jdls_parsed": view})
+        self.assertEqual(code, 0)
+        table = manifest["tables"]["mon_jdls_parsed"]
+        self.assertEqual((table["source"], table["source_schema"]), ("lake.contract.mon_jdls_parsed", "contract"))
+        self.assertEqual(rows["mon_jdls_parsed"], [(2, "x", None), (3, "x", None)])
+        self.assertEqual(self.warned, "")
+
+    def test_one_line_says_which_tables_have_the_lakes_own_names(self):
+        code, _said, manifest, _rows = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.warned.strip().splitlines()), 1, self.warned)
+        self.assertIn("job_info, trace, mon_jdls_parsed, trace_usage", self.warned)
+        self.assertIn("apply-views", manifest["tables"]["trace"]["fallback_reason"])
+
     def test_a_table_that_is_asked_for_by_name_has_to_be_there(self):
         with self.assertRaisesRegex(RuntimeError, "trace_usage"):
             self.run_tool("--tables", "job_info,trace_usage", lake=("job_info", "trace", "mon_jdls_parsed"))
+
+
+@unittest.skipIf(duckdb is None or views is None, "duckdb or requests is not installed")
+class TestEveryViewRunsInDuckDB(unittest.TestCase):
+    """The SQL of the views is Trino's; the tool hands it to DuckDB."""
+
+    def run_view(self, table, columns, spec):
+        ddl = views.build_view_ddl(table, columns, null_type=spec.null_type, passthrough=spec.passthrough)
+        sql = ddl.split(" AS\n", 1)[1]
+        con = duckdb.connect()
+        con.execute("ATTACH ':memory:' AS lake")
+        con.execute("CREATE SCHEMA lake.alice")
+        real = {column for column in [*columns.values(), *spec.passthrough] if column} | {"job_id"}
+        con.execute(f"CREATE TABLE lake.alice.{table} ({', '.join(f'{chr(34)}{c}{chr(34)} VARCHAR' for c in sorted(real))})")
+        return [d[0] for d in con.execute(f"SELECT * FROM (\n{etd.in_duckdbs_words(sql)}\n) LIMIT 0").description]
+
+    def test_each_view_and_each_with_nothing_but_nulls(self):
+        for table, spec in views.TABLE_SPECS.items():
+            nulls = {name: column if name == "job_id" else None for name, column in spec.columns.items()}
+            for columns in (spec.columns, nulls):
+                with self.subTest(table=table, nulls=columns is nulls):
+                    self.assertGreaterEqual(len(self.run_view(table, columns, spec)), len(columns))
+
+    def test_the_types_that_duckdb_names_otherwise(self):
+        sql = ('SELECT CAST(null AS array(real)) "a", CAST(NULL AS ARRAY(INTEGER)) AS "b", '
+               'CAST(null AS timestamp(6) with time zone) "c", CAST(NULL AS TIMESTAMP(6) WITH TIME ZONE) AS "d", '
+               'CAST(null AS integer) "e", \'CAST(null AS array(real))\' "text"')
+        row = duckdb.connect().execute(f"DESCRIBE {etd.in_duckdbs_words(sql)}").fetchall()
+        self.assertEqual([r[1] for r in row][:5], ["FLOAT[]", "INTEGER[]", "TIMESTAMP WITH TIME ZONE",
+                                                   "TIMESTAMP WITH TIME ZONE", "INTEGER"])
 
 
 class TestSelectionArguments(unittest.TestCase):
