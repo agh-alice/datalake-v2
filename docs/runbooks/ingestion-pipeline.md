@@ -16,7 +16,7 @@ design doc (`deliverables/2026-07-12-datalake-v2-design.md`, section 4,
 ```mermaid
 flowchart LR
     subgraph landing-db [landing-db namespace: PG landing DB]
-        PG[(mon_data:\njob_info, trace, mon_jdls)]
+        PG[(mon_data:\njob_info, trace, mon_jdls, trace_usage)]
     end
     subgraph external [external]
         SS[alimonitor.cern.ch\nSite Sonar .out.xz dumps]
@@ -25,7 +25,7 @@ flowchart LR
         CW1[CronWorkflow\ningest-nightly\n02:00 daily]
         CW2[CronWorkflow\ningest-sitesonar\n03:00 daily]
         CW3[CronWorkflow\ningest-maintenance\n12:00 Sunday]
-        RN["run-nightly\n(job_info, trace, mon_jdls)"]
+        RN["run-nightly\n(job_info, trace, mon_jdls, trace_usage)"]
         RS[run-sitesonar]
         RR[run-retention]
         CF[check-freshness]
@@ -186,9 +186,11 @@ Argo names after it).
 
 Commands:
 
-- `run-nightly` -- job_info, trace, mon_jdls (-> `mon_jdls_parsed`), each in
-  slices of up to 500,000 rows (JDLs: 50,000), every slice a `pipeline.run()`
-  call and one Iceberg commit of its own; merge/upsert write disposition.
+- `run-nightly` -- job_info, trace, mon_jdls (-> `mon_jdls_parsed`) and
+  `trace_usage`, each in slices of up to 500,000 rows (JDLs: 50,000), every slice
+  a `pipeline.run()` call and one Iceberg commit of its own; merge/upsert write
+  disposition. `trace_usage` is the collector's table of how each job used CPU,
+  memory and disk; where `landing` does not have it, one line says so.
 - `run-sitesonar [--limit N]` -- Site Sonar HTTP scrape -> `site_sonar`
   table. `--limit N` caps fetching to the N most-recent `.out.xz` files
   (bounded probe use; omit for the real nightly run, which uses the
@@ -267,13 +269,18 @@ s3://warehouse/lakekeeper-warehouse/alice/
   init                   marker object written on first pipeline init
   job_info/               } real Iceberg table dirs (data/ + metadata/),
   trace/                  } created/committed via the Lakekeeper REST catalog --
-  mon_jdls_parsed/        } these ARE visible to pyiceberg/Lakekeeper, unlike
-  site_sonar/              } everything above this line
+  trace_usage/            } these ARE visible to pyiceberg/Lakekeeper, unlike
+  mon_jdls_parsed/        } everything above this line
+  site_sonar/             }
   ...
 ```
 
-`pipeline_name` is `alice_ingest_nightly` for `run-nightly`'s three
-resources (job_info/trace via `sql_database`, mon_jdls via `sql_table`
+**A deletion in `landing` never reaches the lake:** a run reads the rows written
+since that transaction, and a row that is gone was not written. Whoever corrects
+something there changes the row.
+
+`pipeline_name` is `alice_ingest_nightly` for `run-nightly`'s four
+resources (job_info/trace/trace_usage via `sql_database`, mon_jdls via `sql_table`
 carries schema name `sql_database` in the `_dlt_loads`/`_dlt_version`
 filenames -- both land under the same `alice_ingest_nightly` pipeline
 state) and `alice_ingest_sitesonar` for `run-sitesonar`.
@@ -326,8 +333,8 @@ What to do:
 ### 5b. Retention: `unverified > 0`
 
 The rule (`retention.py`'s module docstring has the details): a job leaves the
-landing database as a whole or not at all. Its `job_info`, `trace` and `mon_jdls`
-rows are deleted together, when the job has been quiet for `RETENTION_DAYS`, the
+landing database as a whole or not at all. Its `job_info`, `trace`, `mon_jdls`
+and `trace_usage` rows are deleted together (a job need not have the last), when the job has been quiet for `RETENTION_DAYS`, the
 lake holds every one of them **with the values they have in PostgreSQL now**, and
 none has changed since they were compared.
 
@@ -413,6 +420,7 @@ quiet a day longer:
 | In the line | Meaning |
 |---|---|
 | `jobs_missing`, `traces_missing`, `jdls_missing` | rows of `landing` that the lake does not have |
+| `table=trace_usage rows_missing` | the same for `trace_usage`, which has a line of its own and is dated as traces are |
 | `jobs_older_in_lake` | the lake has an earlier `last_update` of the job than `landing` |
 | `first_missing_job`, `first_older_job`, ... | the smallest `job_id` of each thing found, to look at |
 
@@ -459,7 +467,7 @@ absent` / `0 object(s)` if there's nothing left to wipe.
 
 ## 7. Idempotency guarantees
 
-**`job_info`, `trace`, and `mon_jdls_parsed`** use
+**`job_info`, `trace`, `mon_jdls_parsed` and `trace_usage`** use
 `write_disposition={"disposition": "merge", "strategy": "upsert"}` on
 `primary_key="job_id"`: one row per job, whatever is read twice replaces itself.
 A run that fails or is killed leaves the watermark where it was; the next one
@@ -527,6 +535,10 @@ up and 113 MB/s down for one stream). **Check it against the first real nights.*
 | **`run-nightly`** | | **about 13 min** | **about 33 min** |
 | **`run-retention`** | 1.1 ms per job with a JDL, 0.13 ms per job without | **about 10 min** | **about 29 min** |
 
+`trace_usage` came later (2026-12-27) and is in none of these figures. Made-up
+rows suggest 0.36 ms more of retention for each job that has one, to read the
+lists and compare them; its load has not been timed.
+
 A slice makes 5 or 6 small writes one after the other (manifest list, one or two
 manifests, `metadata.json` written by Lakekeeper, dlt's state and load record),
 about 20 small reads and HEAD requests, and five calls to Lakekeeper.
@@ -554,11 +566,12 @@ maintenance there is one file per partition:
 | | Today | Five times gen-1 |
 |---|---|---|
 | data files per year, compacted (about 6 to 60 MB each) | 2,700 | 9,600 |
+| ... and of `trace_usage` (about 100 MB each) | 900 | 3,200 |
 | data files waiting for compaction and expiry (three weeks of nights) | 1,500 | 4,700 |
 | manifests, manifest lists, `metadata.json` (three weeks) | 1,400 | 3,300 |
 | dlt's records (30 days) and state | 700 | 1,400 |
 
-So about 6,300 objects after a year today, and 19,000 at five times gen-1. This
+So about 7,200 objects after a year today, and 22,000 at five times gen-1. This
 depends on `ingest-maintenance`: without it, five times gen-1 passes 50,000
 within the first half year.
 
@@ -583,8 +596,8 @@ partitions a statement writes at once (28 to 45 MB each) and the rewritten files
 it reads (about 75 MB each), not with the rows: 10 partitions of
 `mon_jdls_parsed` took 0.8 to 1.1 GB, 40 took 1.6, 81 failed at 2.4
 (2026-12-26). So each statement covers 2,000,000 `job_id`s on a fixed grid
-(`maintenance.py`, `OPTIMIZE_STRETCH`): 10 partitions of descriptions, one of
-`job_info` or `trace`. A stretch with nothing to join gets none, and the log has
+(`maintenance.py`, `OPTIMIZE_STRETCH`): 10 partitions of descriptions, 4 of
+`trace_usage`, one of `job_info` or `trace`. A stretch with nothing to join gets none, and the log has
 a line for each statement. One that fails is named in the last line, leaves
 nothing in the bucket, and the others go on. A run that is killed goes on the
 next week: a joined partition has one file and is left alone.

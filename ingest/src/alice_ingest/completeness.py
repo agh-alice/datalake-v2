@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from typing import Mapping
 
-from alice_ingest.views import CATALOG, SOURCE_SCHEMA
+from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_missing_table
 
 # The creation time of the workflow, RFC 3339 (the chart's check-freshness step).
 ENV_NIGHT_BEGAN = "NIGHT_BEGAN"
@@ -41,6 +41,10 @@ PORTION = 2_000_000
 # The landing tables, and how many of a statement's first columns are counts; the
 # others are the smallest job_id of each thing found, after the number of rows.
 TABLES = {"job_info": 3, "trace": 2, "mon_jdls": 2}
+# The fetcher's table is asked about by itself (`ask_usage`): `landing` can be without it.
+USAGE = "trace_usage"
+# A row where landing has the table.
+USAGE_THERE = f"SELECT 1 FROM landing.information_schema.tables WHERE table_schema = 'public' AND table_name = '{USAGE}'"
 
 
 def quiet_before(env: Mapping[str, str], now: datetime) -> datetime:
@@ -67,7 +71,7 @@ def portions_query(table: str, before: datetime) -> str:
     return f"SELECT job_id / {PORTION} FROM {LANDING}.{table}{where} GROUP BY 1"
 
 
-def questions(before: datetime, portion: int) -> dict[str, str]:
+def questions(before: datetime, portion: int, usage_in_lake: bool = True) -> dict[str, str]:
     """One statement per landing table for the jobs of one portion. Each answers with
     how many rows were asked about and how many are not in the lake; job_info also with
     how many the lake has older than `landing`, which an earlier state of the table does.
@@ -81,6 +85,8 @@ def questions(before: datetime, portion: int) -> dict[str, str]:
     missing = "count_if(l.job_id IS NULL)"
     first_missing = "min(p.job_id) FILTER (WHERE l.job_id IS NULL)"
     older = "l.last_update < p.last_update"
+    # Where the lake has no such table yet, it lacks every row: a join with a row of no job.
+    lake_usage = f"{LAKE}.{USAGE}" if usage_in_lake else "(SELECT CAST(NULL AS bigint) AS job_id)"
     return {
         "job_info": (
             f"SELECT count(*), {missing}, count_if({older}), {first_missing}, min(p.job_id) FILTER (WHERE {older}) "
@@ -94,6 +100,14 @@ def questions(before: datetime, portion: int) -> dict[str, str]:
             f"FROM {LANDING}.trace p LEFT JOIN {LANDING}.job_info j ON j.job_id = p.job_id "
             f"LEFT JOIN {LAKE}.trace l ON l.job_id = p.job_id "
             f"WHERE coalesce({quiet_since_long}, p.laststatuschangetimestamp < {settled_ms}){of_portion}"
+        ),
+        # Dated as a trace is: by the job, and without one by the time of the job's trace.
+        USAGE: (
+            f"SELECT count(*), {missing}, {first_missing} "
+            f"FROM {LANDING}.trace_usage p LEFT JOIN {LANDING}.job_info j ON j.job_id = p.job_id "
+            f"LEFT JOIN {LANDING}.trace t ON t.job_id = p.job_id "
+            f"LEFT JOIN {lake_usage} l ON l.job_id = p.job_id "
+            f"WHERE coalesce({quiet_since_long}, t.laststatuschangetimestamp < {settled_ms}){of_portion}"
         ),
         # A JDL has no time of its own: without a job it counts as retention counts it,
         # old when its job_id is below that of every job that is not.
@@ -141,15 +155,52 @@ class Answer:
         )
 
 
+def _portions(client, table: str, before: datetime) -> list[int]:
+    return sorted(row[0] for row in client.run(portions_query(table, before)))
+
+
+def _add_up(
+    client, table: str, counts: int, before: datetime, portions: list[int], **lake
+) -> tuple[list[int], list[int | None]]:
+    """The statements of one table over its portions: (the counts, the smallest job_ids)."""
+    rows = [client.run(questions(before, portion, **lake)[table])[0] for portion in portions]
+    columns = list(zip(*rows)) or [()] * (2 * counts - 1)  # no portion: nothing asked, nothing found
+    return (
+        [sum(column) for column in columns[:counts]],
+        [min((job_id for job_id in column if job_id is not None), default=None) for column in columns[counts:]],
+    )
+
+
 def ask(client, before: datetime) -> Answer:
-    totals = {}
-    for table, counts in TABLES.items():
-        portions = sorted(row[0] for row in client.run(portions_query(table, before)))
-        rows = [client.run(questions(before, portion)[table])[0] for portion in portions]
-        columns = list(zip(*rows)) or [()] * (2 * counts - 1)  # no portion: nothing asked, nothing found
-        totals[table] = (
-            [sum(column) for column in columns[:counts]],
-            [min((job_id for job_id in column if job_id is not None), default=None) for column in columns[counts:]],
-        )
+    totals = {
+        table: _add_up(client, table, counts, before, _portions(client, table, before))
+        for table, counts in TABLES.items()
+    }
     (jobs, first_jobs), (traces, first_trace), (jdls, first_jdl) = totals.values()
     return Answer(before, *jobs, *traces, *jdls, *first_jobs, *first_trace, *first_jdl)
+
+
+@dataclass(frozen=True)
+class Usage:
+    rows: int
+    missing: int
+    first_missing: int | None = None
+
+    def summary(self) -> str:
+        line = f"COMPLETENESS table={USAGE} rows={self.rows} rows_missing={self.missing}"
+        return line if self.first_missing is None else f"{line} first_missing={self.first_missing}"
+
+
+def ask_usage(client, before: datetime) -> Usage | None:
+    """trace_usage; None where `landing` does not have the table. Asked for by name first:
+    "no such table" from a count would not say whether landing's or the lake's is missing."""
+    if not client.run(USAGE_THERE):
+        return None
+    portions = _portions(client, USAGE, before)
+    try:
+        (rows, missing), (first,) = _add_up(client, USAGE, 2, before, portions)
+    except TrinoQueryError as exc:
+        if not _is_missing_table(exc):  # landing's is there, so it is the lake's
+            raise
+        (rows, missing), (first,) = _add_up(client, USAGE, 2, before, portions, usage_in_lake=False)
+    return Usage(rows, missing, first)

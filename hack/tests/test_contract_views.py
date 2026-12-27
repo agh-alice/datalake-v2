@@ -113,7 +113,7 @@ class AllowUnseen(unittest.TestCase):
 
     def test_strict_still_fails_on_an_unseen_field(self):
         code, created, _ = self.apply(self.without("jdl__job_tag"), strict=True)
-        self.assertEqual((code, len(created)), (2, 3))
+        self.assertEqual((code, len(created)), (2, len(views.TABLE_SPECS)))
 
     def test_without_unseen_fields_strict_passes(self):
         self.assertEqual(self.apply(everything(), strict=True)[0], 0)

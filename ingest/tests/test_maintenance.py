@@ -864,11 +864,12 @@ class TestFormatFreshnessSummary:
 def _rows_and_completeness_are_fine(now=NOW):
     """What `check-freshness` asks besides the commits (test_completeness.py has the answers
     of a real database)."""
-    from alice_ingest.completeness import TABLES, portions_query, questions, quiet_before
+    from alice_ingest.completeness import TABLES, USAGE_THERE, portions_query, questions, quiet_before
     from alice_ingest.maintenance import newest_row_query
 
     before = quiet_before({}, now)
-    job_info, trace, mon_jdls = questions(before, 0).values()
+    asked = questions(before, 0)
+    job_info, trace, mon_jdls = (asked[table] for table in TABLES)
     return {
         newest_row_query("job_info", now): [[["2026-07-13 02:00:00.000000"]]],
         newest_row_query("trace", now): [[[int((now - timedelta(hours=1)).timestamp() * 1000)]]],
@@ -876,6 +877,7 @@ def _rows_and_completeness_are_fine(now=NOW):
         job_info: [[[5, 0, 0, None, None]]],
         trace: [[[5, 0, None]]],
         mon_jdls: [[[5, 0, None]]],
+        USAGE_THERE: [[]],  # landing without trace_usage
     }
 
 

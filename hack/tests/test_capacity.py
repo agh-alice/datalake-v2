@@ -49,6 +49,15 @@ class Capacity(unittest.TestCase):
         self.assertAlmostEqual(table["per_day"] - base["per_day"], 50 * 120 * 86400 / 1e9)
         self.assertGreater(table["wal"], base["wal"])
 
+    def test_a_table_takes_its_own_bytes_in_the_lake_where_they_are_given(self):
+        """trace_usage is numbers that pack poorly: the share of the other tables would be far too little."""
+        own = MODEL["tables"]["trace_usage"]
+        shared = {**MODEL, "tables": {**MODEL["tables"], "trace_usage": {k: v for k, v in own.items() if k != "lake_bytes"}}}
+        today = argparse.Namespace(v1x=None, today=None, add_field=[], add_table=[], all_details=False)
+        a_year = lambda model: capacity.forecast(model, LIMIT, capacity.load(model, today), True)["lake_per_year"]  # noqa: E731
+        more = own["now"] * (own["lake_bytes"] - own["bytes"] * MODEL["lake_bytes_per_db_byte"])
+        self.assertAlmostEqual(a_year(MODEL) - a_year(shared), more * MODEL["lake_overhead"] * 86400 * 365 / 1e9)
+
     def test_a_table_that_drops_its_days_takes_space_but_no_night(self):
         """About 43 rows a second for 7 days: some 5 GB for good."""
         none = capacity.forecast({**MODEL, "dropped_tables": {}}, LIMIT, capacity.load({**MODEL, "dropped_tables": {}}, argparse.Namespace(

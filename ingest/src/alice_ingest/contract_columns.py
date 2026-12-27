@@ -192,7 +192,8 @@ JOB_INFO_COLUMNS: dict[str, str | None] = {
     "job_submit_timestamp": "job_submit_timestamp",
     "last_update": "last_update",
     # From MLClient the site of the job's first report. From the new collector that of its LAST run,
-    # and NULL until the trace is read: rows whose `trace_read_at` is later than its first day.
+    # and NULL until the trace is read: rows whose `trace_read_at` is at or after 2026-12-27 10:07:23 UTC.
+    # RUNNING jobs that have no site yet are missing from a count by site.
     "site": "site",
 }
 JOB_INFO_PASSTHROUGH: tuple[str, ...] = ()
@@ -205,6 +206,7 @@ TRACE_COLUMNS: dict[str, str | None] = {
     "aliencpuefficiency": "aliencpuefficiency",
     "cputime": "cputime",
     "host": "host",
+    # The PSS (shared pages counted in proportion), not the plain resident size.
     "maxrss": "maxrss",
     "cpuefficiency": "cpuefficiency",
     "finaltimestamp": "finaltimestamp",
@@ -215,12 +217,48 @@ TRACE_COLUMNS: dict[str, str | None] = {
     "runningtimestamp": "runningtimestamp",
     "savingtimestamp": "savingtimestamp",
     "startedtimestamp": "startedtimestamp",
+    # Core-seconds: real time times the job's cores. The real time that belongs to it is
+    # finaltimestamp - startedtimestamp (milliseconds), with the saving of the results;
+    # savingtimestamp - startedtimestamp ends where the saving begins.
     "walltime": "walltime",
+    # The PSS plus swapped-out memory, not the size of the address space.
     "maxvirt": "maxvirt",
     "site": "site",
     "laststatuschangetimestamp": "laststatuschangetimestamp",
 }
 TRACE_PASSTHROUGH: tuple[str, ...] = ()
+
+# --------------------------------------------------------------------------
+# trace_usage: how a job used CPU, memory and disk in its last run, from the lines its agent at CERN
+# writes into the trace. One row a job, written with its `trace` row. The lists of a row have one length
+# and order, a value for each line; they are empty where a trace has no such line. A trace without a
+# row was written before the fetcher kept this, or while it could not write the table. Identity mapping.
+#
+# The last lines of a course can repeat the measurement before: core_seconds, cpu_seconds, memory and disk
+# stand still while run_seconds goes on. So the cores a job used are the difference of core_seconds by
+# the difference of run_seconds between two lines that differ, and not to be read at the last line.
+# --------------------------------------------------------------------------
+TRACE_USAGE_COLUMNS: dict[str, str | None] = {
+    "job_id": "job_id",
+    # Real time since the start of the job's last run, seconds.
+    "run_seconds": "run_seconds",
+    # CERN's own number: real time times the job's cores.
+    "core_seconds": "core_seconds",
+    # cpu_seconds in percent of core_seconds: of the job's own cores, 0 to about 100, a mean since the
+    # start. For one interval: the difference of cpu_seconds by the difference of core_seconds, between
+    # two lines that differ (between two that repeat a measurement both are nothing).
+    "cpu_percent": "cpu_percent",
+    # CPU time since the start, all cores together, seconds.
+    "cpu_seconds": "cpu_seconds",
+    # Percent of the machine's memory.
+    "memory_percent": "memory_percent",
+    # The PSS (shared pages counted in proportion), MiB.
+    "rss_mb": "rss_mb",
+    # The PSS plus swapped-out memory, MiB: not the size of the address space.
+    "virtual_mb": "virtual_mb",
+    # Size of the job's working directory, MB.
+    "disk_mb": "disk_mb",
+}
 
 # --------------------------------------------------------------------------
 # mon_jdls_parsed: `job_id` identity + 66 JDL-derived fields. Order below

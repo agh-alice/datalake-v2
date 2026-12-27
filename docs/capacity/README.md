@@ -46,14 +46,17 @@ hack/capacity.py --all-details --add-table samples=500,150
 | change log a day | 36 GB | 81 GB | 134 GB | 182 GB |
 | collectors | 1 | 2 | 2 | 3 |
 | questions to CERN a second (peaks), of 114 | 22 (31) | 51 (71) | 84 (118) | 111 (156) |
-| nightly with retention, of 6 hours (the first after a failover) | 0.8 (1.7) | 1.8 (3.9) | 3.1 (6.4) | 4.0 (8.5) |
+| nightly with retention, of 6 hours (the first after a failover) | 0.9 (1.8) | 2.0 (4.1) | 3.4 (6.8) | 4.5 (9.0) |
 | a replica that is away is lost after | 14 hours | 6 hours | 4 hours | 3 hours |
 | S3, files in the backup bucket | 30,000 | 67,000 | 112,000 | 152,000 |
 | S3, database backups, of 2 TB for everything | 0.5 TB | 1.2 TB | 1.9 TB | 2.6 TB |
-| S3, the lake, per year | 0.1 TB | 0.3 TB | 0.5 TB | 0.7 TB |
+| S3, the lake, per year | 0.4 TB | 0.8 TB | 1.3 TB | 1.8 TB |
 
 All [C], from `docs/capacity/model.yaml`; `hack/capacity.py` with the options above adds what to do. Sizes and hours go by the average, processors and connections by the peak. Questions to CERN by both: in peaks jobs
 wait, but an average above nine tenths of the ceiling leaves no room to catch up.
+
+The lake's line counts `trace_usage` by its own 242 bytes a row (made-up, random numbers, so likely high); the text
+below has it at the other tables' share of what it takes in `landing`.
 
 ## In full size, 26 and 27 December 2026
 
@@ -236,7 +239,8 @@ Cyfronet shut down db-2 (from 10:44 UTC), workers-1 and db-1 (11:04 to 13:04), i
 
 - **Disk:** new bytes a day x days kept x 1.3 for space not reused yet, plus the collector's own tables. 26 GB (24 GiB) stay reserved for the change log.
 - **Change log:** 480 bytes per event, about 20 times the new data: the real database's 623 over its first 21 hours, less what new rows take, times what compression and rarer checkpoints left in the comparison. It decides the size of the backups: retention plus one week in which the bucket keeps deleted files.
-- **Lake:** 0.045 of the size in PostgreSQL [M], times 3 for old versions and small files [G].
+- **Lake:** 0.045 of the size in PostgreSQL [M], times 3 for old versions and small files [G]. `trace_usage` is numbers that
+  pack poorly and goes by its own bytes a row (`lake_bytes` in `model.yaml`).
 - Without ingest and retention `landing` only grows: full after about 50 days with the collector's own loops, 24 with all details.
 
 **Weakest:** the factors 1.3 and 3, the collector's 2,300 events a second, `gzip_ratio` for base backups, and 2.08 questions a job. The load test ran with made-up data on a table of 48 million jobs; per event it wrote a fifth less change log and used up to 10% less CPU than the real collector, so the

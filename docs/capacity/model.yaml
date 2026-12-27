@@ -4,14 +4,16 @@
 measured: "2026-12-22, three to four hours after the collector's start; V1 from 26 Apr to 10 May 2026"
 
 # New rows per second and what one row costs in PostgreSQL (indexes included).
+# `lake_bytes`: what a row takes in the lake, for a table that `lake_bytes_per_db_byte` does not fit.
 # Rates: `now` = V2, `v1` = the old system. The planning target is 5x v1.
 tables:
   job_info: {now: 10.7, v1: 8.1, bytes: 108}  # `now`: average of the first 21 hours, to 2026-12-23 10:22
   mon_jdls: {now: 5.2, v1: 3.1, bytes: 1987}  # the job description: 80% of all bytes
   trace: {now: 4.7, v1: 3.0, bytes: 249}
   # The course of each job's CPU, memory and disk, one row with every row of trace. `bytes`: measured on PostgreSQL 16 with
-  # made-up courses of 16.4 lines in the mean, 2026-12-27; 162 real traces of that day had 15.5.
-  trace_usage: {now: 4.7, v1: 3.0, bytes: 779}
+  # made-up courses of 16.4 lines in the mean, 2026-12-27; 162 real traces of that day had 15.5. `lake_bytes`: Parquet with
+  # zstd, made-up rows of random numbers, so likely high; not measured on the cluster.
+  trace_usage: {now: 4.7, v1: 3.0, bytes: 779, lake_bytes: 242}
 
 # Job events: nearly all are updates of a row that exists. They cost no space in
 # the tables, but every one is written to the change log (WAL).
@@ -58,7 +60,8 @@ database_cpu_ms_per_event: 0.97  # first 21 hours: 0.72 CPUs at 738 events/s, ev
 xids_per_event: 1.46           # the real landing: 112.8 million transaction ids in 29 hours at 740 events/s. The test: 1.40
 nightly_s_per_1000_jdls: 1.64  # 82 s per slice of 50,000 while the database is under load, 66 s without: one process parses them all
 nightly_s_per_1000_rows: 0.032 # any other table: 3.55 million traces in 113 s, 3.84 million job_info in 120 s. Loading only
-retention_s_per_1000_jobs: 1.41 # 419,595 jobs in 664 s: 85 s to select them, then 1.38 per 1000. For a whole day at 5x V1 that comes to 1.41
+retention_s_per_1000_jobs: 1.77 # 419,595 jobs in 664 s: 85 s to select them, then 1.38 per 1000. For a whole day at 5x V1 that comes to 1.41.
+                               # And 0.36 for comparing trace_usage, which that run did not have (made-up rows, 2026-12-27)
 archiver_mb_per_s: 20                  # four at a time: 1.2 to 1.6 files of 16 MiB a second, by what is in them (JDLs compress least)
 s3_deletes_per_s: 10                   # barman's retention; Cyfronet's S3 takes 95 ms for each file, bulk request or not
 s3_list_ms_per_file: 0.42              # 124,000 files in 52 s; writing and reading single files did not get slower
