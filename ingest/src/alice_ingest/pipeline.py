@@ -36,7 +36,7 @@ Env-var contract (brief, Task 2 Interfaces):
 
 What a nightly reads: every row written since the last one that succeeded
 -------------------------------------------------------------------------
-None of the three tables has a column that says when a row was written:
+No table has a column that says when a row was written:
 
   - `job_info.last_update` moves with every monitoring event, but NOT when the
     collector fills in `status`, `job_submit_timestamp` and the two flags, from
@@ -45,6 +45,7 @@ None of the three tables has a column that says when a row was written:
     the source's own `laststatuschangetimestamp`, which may be older than ones
     already read, or NULL.
   - `mon_jdls` has no timestamp, and JDLs do not arrive in `job_id` order.
+  - `trace_usage` has no timestamp either. A row is written with its `trace` row.
 
 PostgreSQL itself does record it. Every inserted or updated row version carries
 the transaction that wrote it (`xmin`), and transaction ids only go up. So a
@@ -161,8 +162,9 @@ REREAD_GRACE_DAYS = 2
 
 # Rows per slice (module docstring). Every slice costs a few seconds of its own
 # (a commit in the lake, dlt's bookkeeping), and its rows are held in memory:
-# 50,000 JDLs of 3.9 KB are 200 MB, 500,000 rows of the other two far less.
-SLICE_ROWS = {"job_info": 500_000, "trace": 500_000, "mon_jdls": 50_000}
+# 50,000 JDLs of 3.9 KB are 200 MB, 500,000 rows of trace_usage 280 MB (15 lines
+# a job), of the other two far less.
+SLICE_ROWS = {"job_info": 500_000, "trace": 500_000, "mon_jdls": 50_000, "trace_usage": 500_000}
 
 # (connect, read) in seconds for every request to the catalogue. pyiceberg 0.12.0 sends
 # them without any, and a catalogue that takes a request and says nothing held a step
@@ -233,6 +235,18 @@ _done_kept: set[int] = set()
 def _now() -> datetime:
     """Seam for tests to move the clock, same as maintenance.py's."""
     return datetime.now(timezone.utc)
+
+
+# The course of each job's CPU, memory and disk. The collector makes the table,
+# and `landing` can be without it: this image may be there first.
+USAGE_TABLE = "trace_usage"
+
+
+def has_table(conn, table: str) -> bool:
+    """Whether the landing database has this table. `conn`: psycopg2."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (table,))
+        return cur.fetchone()[0]
 
 
 def _require_env(env: Mapping[str, str], name: str) -> str:
@@ -672,14 +686,14 @@ _WORK_MEM = "work_mem=1GB"
 
 
 def _with_work_mem(pg_url: str) -> str:
-    """The address for the two tables that connectorx reads. Both connectorx and
+    """The address for the tables that connectorx reads. Both connectorx and
     the engine that cuts the slices take `options` from it. Written as one word:
     a space would be rendered as `+`, which connectorx does not read as a space."""
     address = sa.make_url(pg_url).update_query_dict({"options": f"--{_WORK_MEM}"})
     return address.render_as_string(hide_password=False)
 
 
-def _build_arrow_source(pg_url: str, table: str, env: Mapping[str, str], through: _Pass, shape):
+def _build_arrow_source(pg_url: str, table: str, env: Mapping[str, str], through: _Pass, shape, reflected=None):
     """connectorx backend (fast, columnar): a whole slice as one Arrow table."""
     return sql_database(
         credentials=_with_work_mem(pg_url),
@@ -688,6 +702,7 @@ def _build_arrow_source(pg_url: str, table: str, env: Mapping[str, str], through
         table_names=[table],
         backend="connectorx",
         chunk_size=SLICE_ROWS[table],
+        table_adapter_callback=reflected,
         query_adapter_callback=_next_slice(env, through, shape),
     )
 
@@ -715,13 +730,33 @@ def build_trace_source(pg_url: str, env: Mapping[str, str] | None = None, throug
     return source
 
 
+def _only_the_job_is_never_unknown(table) -> None:
+    """dlt `table_adapter_callback`: no NOT NULL but job_id's goes into the lake.
+    dlt would keep it, and take a NOT NULL that is dropped in `landing` later
+    for a change of type, which `data_type: freeze` refuses: no load at all."""
+    for column in table.columns:
+        if column.name != "job_id":
+            column.nullable = True
+
+
+def build_trace_usage_source(pg_url: str, env: Mapping[str, str] | None = None, through: _Pass | None = None):
+    """The course of each job's CPU, memory and disk: a list for each quantity,
+    with one value for each line of the job's trace."""
+    env, through = env if env is not None else os.environ, through or _Pass()
+    source = _build_arrow_source(
+        pg_url, USAGE_TABLE, env, through, lambda query, table: query, _only_the_job_is_never_unknown
+    )
+    source.trace_usage.apply_hints(**_upsert_hints(USAGE_TABLE))
+    return source
+
+
 # The JDLs are read through a server-side cursor, and PostgreSQL plans one for a
 # quick start: for its first tenth (`cursor_tuple_fraction`, 0.1 by default). We
 # always read all of it. With 14 days of JDLs the first slice, which has no lower
 # bound, was then read by walking through the whole table in the order of job_id:
 # some 50 minutes (calculated from 7.8 MB/s) instead of 77 s (trial of 2026-12-25,
 # 15 million JDLs). Set here and not in the database, where the ingest shares its
-# role with the collector. The other two tables do not go through a cursor.
+# role with the collector. The other tables do not go through a cursor.
 _PLAN_FOR_ALL_ROWS = {"connect_args": {"options": f"-c cursor_tuple_fraction=1 -c {_WORK_MEM}"}}
 
 
@@ -850,6 +885,8 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
 
 
 def _load_all_tables(env: Mapping[str, str]) -> int:
+    import psycopg2
+
     pg_url = env["PG_URL"]
 
     pipeline = dlt.pipeline(
@@ -864,6 +901,14 @@ def _load_all_tables(env: Mapping[str, str]) -> int:
 
     for build in (build_job_info_source, build_trace_source, build_mon_jdls_resource):
         _load_table(pipeline, build, pg_url, env)
+    # Asked only now: the three take long, and a table that appears meanwhile has to be in
+    # the lake tonight, or the check that follows finds rows in landing that the lake lacks.
+    with contextlib.closing(psycopg2.connect(pg_url)) as conn:
+        usage_there = has_table(conn, USAGE_TABLE)
+    if usage_there:
+        _load_table(pipeline, build_trace_usage_source, pg_url, env)
+    else:
+        print(f"{USAGE_TABLE}: landing has no such table (yet), nothing to load")
     _remove_old_load_records(pipeline)
     return 0
 
