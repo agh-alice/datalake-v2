@@ -537,6 +537,24 @@ spec:
       labels:
         app.kubernetes.io/name: images-in-advance
     spec:
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - preference:
+                matchExpressions:
+                  - key: cpu
+                    operator: In
+                    values:
+                      - x86-64-v3
+              weight: 100
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: pool
+                    operator: In
+                    values:
+                      - workers
+                      - avx2
       automountServiceAccountToken: false
       containers:
         - command:
@@ -565,8 +583,6 @@ spec:
               name: collector
               readOnly: true
       enableServiceLinks: false
-      nodeSelector:
-        pool: workers
       priorityClassName: images-in-advance
       securityContext:
         runAsNonRoot: true
@@ -1037,8 +1053,6 @@ spec:
   workflowSpec:
     activeDeadlineSeconds: 21600
     entrypoint: main
-    nodeSelector:
-      pool: workers
     serviceAccountName: pipeline-runner
     templates:
       - dag:
@@ -1059,7 +1073,25 @@ spec:
               name: apply-views
               template: apply-views
         name: main
-      - container:
+      - affinity:
+          nodeAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution:
+              - preference:
+                  matchExpressions:
+                    - key: cpu
+                      operator: In
+                      values:
+                        - x86-64-v3
+                weight: 100
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: pool
+                      operator: In
+                      values:
+                        - workers
+                        - avx2
+        container:
           args:
             - run-nightly
           env:
@@ -1087,8 +1119,8 @@ spec:
           image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:6b7153ae079dad0f90daee17a3d4a135dbde651f6fe928986ac0f3f071f6bac4
           resources:
             limits:
-              ephemeral-storage: 20Gi
-              memory: 16Gi
+              ephemeral-storage: 12Gi
+              memory: 12Gi
             requests:
               cpu: 1
               ephemeral-storage: 1Gi
@@ -1101,7 +1133,25 @@ spec:
           expression: '!(lastRetry.message matches "OOMKilled")'
           limit: "2"
           retryPolicy: Always
-      - container:
+      - affinity:
+          nodeAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution:
+              - preference:
+                  matchExpressions:
+                    - key: cpu
+                      operator: In
+                      values:
+                        - x86-64-v3
+                weight: 100
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: pool
+                      operator: In
+                      values:
+                        - workers
+                        - avx2
+        container:
           args:
             - run-retention
           env:
@@ -1167,6 +1217,8 @@ spec:
               ephemeral-storage: 100Mi
               memory: 256Mi
         name: check-freshness
+        nodeSelector:
+          pool: workers
       - container:
           args:
             - apply-views
@@ -1198,6 +1250,8 @@ spec:
               ephemeral-storage: 100Mi
               memory: 256Mi
         name: apply-views
+        nodeSelector:
+          pool: workers
     ttlStrategy:
       secondsAfterFailure: 604800
       secondsAfterSuccess: 604800

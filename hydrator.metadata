@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "c2f7dbed939cdc133a4d1c4943905d88db31e2b7",
+  "drySha": "cad502859f58755e88629c4c6c306a54197b4ba3",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T12:29:26Z",
-  "subject": "Merge: MLClient off, on the owner's word (PR #104)",
-  "body": "MLClient off: the new collector writes job_info in its place\n"
+  "date": "2026-12-27T12:36:46Z",
+  "subject": "Merge: the nightly prefers the faster node (PR #98)",
+  "body": "feat: the nightly's load prefers the faster node (after the lake has moved)\n"
 }
