@@ -1019,12 +1019,13 @@ LATER = {
 
 
 class TestColumnsThatAreNotThereYet:
-    def client(self, monkeypatch, without):
+    def client(self, monkeypatch, without, in_place=None, also=()):
         from alice_ingest import views
 
         columns = {table: _known_live_rows(spec) for table, spec in views.TABLE_SPECS.items()}
         for table in ("job_info", "trace_usage"):
             columns[table] = [row for row in columns[table] if row[0] not in without]
+            columns[table] += [[name, kind, "", None] for of, name, kind in also if of == table]
         statements = []
 
         class Client:
@@ -1036,6 +1037,8 @@ class TestColumnsThatAreNotThereYet:
                 for table, rows in columns.items():
                     if sql == f"SHOW COLUMNS FROM lake.alice.{table}":
                         return rows
+                if "information_schema.views" in sql:
+                    return [[table, definition] for table, definition in (in_place or {}).items()]
                 return []
 
         monkeypatch.setattr(views, "TrinoClient", Client)
@@ -1083,6 +1086,40 @@ class TestColumnsThatAreNotThereYet:
         view = self.view(statements)
         assert all(f'"{name}" AS "{name}"' in view for name in LATER) and "CAST(NULL" not in view
         assert "does not have yet" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
+    @pytest.mark.parametrize("table, column", [("job_info", "resubmissions"), ("trace_usage", "rss_max_mb")])
+    def test_a_column_that_was_served_and_is_gone_is_a_broken_contract(self, monkeypatch, capsys, env, table, column):
+        from alice_ingest.views import TABLE_SPECS, build_view_ddl, run
+
+        served = build_view_ddl(table, TABLE_SPECS[table].columns)
+        statements = self.client(monkeypatch, without=(column,), in_place={table: served})
+        assert run({"TRINO_URI": "http://trino:8080", **env}) == 2
+        assert not [s for s in statements if s.startswith(f"CREATE OR REPLACE VIEW lake.contract.{table} ")]
+        assert f"{column} is missing, and the view in place serves it" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
+    @pytest.mark.parametrize(
+        "stand_in",
+        ['CAST(NULL AS {kind}) AS "{name}"', "CAST(null AS {lower}) {name}", "CAST(null AS {lower}) AS {name}"],
+        ids=["as written", "as Trino may give it back", "with AS"],
+    )
+    def test_a_null_stand_in_in_the_view_in_place_is_not_a_column_served(self, monkeypatch, env, stand_in):
+        from alice_ingest.views import run
+
+        definition = ",\n".join(stand_in.format(name=n, kind=k, lower=k.lower()) for n, k in LATER.items())
+        self.client(monkeypatch, without=LATER, in_place={"job_info": f"SELECT {definition} FROM lake.alice.job_info"})
+        assert run({"TRINO_URI": "http://trino:8080", **env}, strict=True) == 0
+
+    @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
+    def test_a_later_column_that_came_with_another_type_breaks_the_view(self, monkeypatch, capsys, env):
+        from alice_ingest.views import run
+
+        also = [("job_info", "price__v_double", "double")]
+        statements = self.client(monkeypatch, without=("price",), also=also)
+        assert run({"TRINO_URI": "http://trino:8080", **env}) == 2
+        assert not [s for s in statements if s.startswith("CREATE OR REPLACE VIEW lake.contract.job_info ")]
+        assert "price__v_double" in capsys.readouterr().err
 
     @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
     def test_any_other_column_of_job_info_that_is_missing_still_breaks_the_view(self, monkeypatch, env):

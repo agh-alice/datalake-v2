@@ -94,7 +94,8 @@ about, too (the fetcher and the collector add some), but it never makes
 `--strict` fail.
 
 A column of `_TableSpec.later` that the lake does not have yet is neither: the
-view serves it as a NULL of its type until the lake has it.
+view serves it as a NULL of its type until the lake has it. One that the view in
+place already reads from the table, and that is gone, is a broken contract.
 
 `run()` calls `check_drift()` once, after `apply_views()` has applied all
 the views, and prints one line per table with actionable drift:
@@ -440,9 +441,29 @@ def _serves(view_definition: str, column: str) -> bool:
     return re.search(rf"(?<!\w){re.escape(column)}(?!\w)", view_definition) is not None
 
 
-def plan_table(spec: _TableSpec, drift: "DriftResult", view_definition: str = "") -> TablePlan:
+def _served_and_gone(view_definition: str, spec: _TableSpec, not_yet: tuple[str, ...]) -> list[str]:
+    """Columns of `later` that the view in place reads from the table, which has them no more:
+    not "not yet", but gone."""
+    fields = {column: field_ for field_, column in spec.columns.items()}
+
+    def stands_in(name: str) -> bool:  # a NULL under the column's own name, as we write it or Trino gives it back
+        return re.search(rf'cast\s*\(\s*null\s+as\s[^,]*?\)\s*(as\s+)?"?{re.escape(name)}(?!\w)',
+                         view_definition, re.IGNORECASE) is not None
+
+    return [name for name in not_yet if _serves(view_definition, name) and not stands_in(fields[name])]
+
+
+def plan_table(
+    spec: _TableSpec, drift: "DriftResult", view_definition: str = "", whole: _TableSpec | None = None
+) -> TablePlan:
+    """`whole`: the spec with every column it has, where `spec` is already without some."""
     unmapped = {_spelling(name): name for name, _type in drift.unmapped_jdl_columns}
-    broken = [f"{name} holds values of another type" for name in _type_variants(spec, drift)]
+    whole = whole or spec
+    broken = [f"{name} holds values of another type" for name in _type_variants(whole, drift)]
+    broken += [
+        f"{name} is missing, and the view in place serves it"
+        for name in _served_and_gone(view_definition, whole, drift.not_yet)
+    ]
     for name in drift.missing_mapped_columns:
         if not name.startswith("jdl__"):
             broken.append(f"{name} is missing")
@@ -497,7 +518,7 @@ def apply_seen_columns(client: Any, strict: bool = False) -> int:
             if table in in_place or not _not_there_yet(table, exc):
                 plans.append(TablePlan(table, spec, broken=(f"{CATALOG}.{SOURCE_SCHEMA}.{table} does not exist",)))
             continue
-        plans.append(plan_table(_as_far_as_there(table, drift.not_yet), drift, in_place.get(table, "")))
+        plans.append(plan_table(_as_far_as_there(table, drift.not_yet), drift, in_place.get(table, ""), whole=spec))
         # The missing columns are reported below, by what they mean here.
         drift_results.append(replace(drift, missing_mapped_columns=()))
     any_jdl_drift = _report_drift(drift_results)
@@ -723,6 +744,22 @@ def run(env: Mapping[str, str], strict: bool = False) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if any(result.not_yet for result in drift_results):
+        client.run(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.{CONTRACT_SCHEMA}")  # or Trino cannot say what is in it
+        in_place = existing_views(client)
+        gone = [
+            f"{CATALOG}.{SOURCE_SCHEMA}.{r.table}.{name}"
+            for r in drift_results
+            for name in _served_and_gone(in_place.get(r.table, ""), TABLE_SPECS[r.table], r.not_yet)
+        ]
+        if gone:
+            print(
+                f"apply-views: ABORTED before DDL -- contract broken: {', '.join(gone)} is missing, and the view "
+                "in place serves it",
+                file=sys.stderr,
+            )
+            return 2
 
     served = {result.table: _as_far_as_there(result.table, result.not_yet) for result in drift_results}
     executed = apply_views(client, served)
