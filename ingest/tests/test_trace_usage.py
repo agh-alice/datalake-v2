@@ -4,14 +4,17 @@ every row of `trace`; `landing` can be without it."""
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import math
 from ctypes import c_float
 from datetime import timedelta
 
 import pytest
 from test_ingest import NOW, add_job, clock, nightly  # noqa: F401  (clock: autouse)
+from test_retention import CUTOFFS, FakeLake
 
-from alice_ingest import pipeline
+from alice_ingest import pipeline, retention
 
 # As the collector's chart makes it (cern-jobs-collector, files/job-tables.sql).
 DDL = """CREATE TABLE trace_usage (
@@ -166,3 +169,147 @@ class TestLoad:
         add_usage(landing, 1)
         nightly(landing, lake)
         assert set(usage(lake)) == {1}
+
+TABLES = ("job_info", "trace", "mon_jdls", "trace_usage")
+
+
+def left(landing):
+    """{table: its job_ids} of what is still in landing."""
+    return {table: [r[0] for r in landing.rows(f"SELECT job_id FROM {table} ORDER BY job_id")] for table in TABLES}
+
+
+def everywhere(*job_ids):
+    return {table: list(job_ids) for table in TABLES}
+
+
+class TestRetention:
+    def old_jobs(self, landing, *job_ids):
+        for job_id in job_ids:
+            add_job(landing, job_id, last_update=OLD)
+            landing.execute("UPDATE trace SET laststatuschangetimestamp = NULL WHERE job_id = %s", (job_id,))
+
+    def test_a_job_goes_with_its_course(self, usage_table, landing, lake, capsys):
+        self.old_jobs(landing, 1, 2, 3)
+        add_usage(landing, 1)
+        add_usage(landing, 2, lines=0)
+        nightly(landing, lake)  # job 3 has no row, which is fine
+        assert retention.run(landing.env) == 0
+        assert left(landing) == everywhere()
+        out = capsys.readouterr().out
+        assert "RETENTION table=trace_usage kept=0 deleted=2 unverified=0\n" in out
+
+    @pytest.mark.parametrize(
+        "change",
+        ["rss_mb = '{100.1,100.2}'", "rss_mb = '{2048.3}'", "disk_mb = '{12,13}'", "cpu_percent = '{99.7,NULL}'",
+         "run_seconds = '{}'"],
+    )
+    def test_a_course_that_the_lake_does_not_have_keeps_the_whole_job(
+        self, usage_table, landing, lake, caplog, change
+    ):
+        self.old_jobs(landing, 1, 2)
+        add_usage(landing, 1)
+        add_usage(landing, 2)
+        nightly(landing, lake)
+        landing.execute(f"UPDATE trace_usage SET {change} WHERE job_id = 1")
+        with caplog.at_level(logging.WARNING):
+            assert retention.run(landing.env) == 0
+        assert left(landing) == everywhere(1)
+        assert f"1 differs in {change.split()[0]}" in caplog.text
+
+    def test_odd_values_are_equal_to_themselves(self, usage_table, landing, lake):
+        add_odd_jobs(landing)
+        nightly(landing, lake)
+        assert retention.run(landing.env) == 0
+        assert left(landing) == everywhere()
+
+    def test_a_wider_column_than_real_is_compared_as_it_is(self, usage_table, landing, lake):
+        """Taken for `real`, 100.1 would never equal itself, and 1e39 would equal infinity."""
+        self.old_jobs(landing, 1, 2, 3)
+        landing.execute("ALTER TABLE trace_usage ADD COLUMN wide double precision[]")
+        for job_id, wide in ((1, "{100.1}"), (2, "{Infinity}"), (3, "{1}")):
+            add_usage(landing, job_id)
+            landing.execute("UPDATE trace_usage SET wide = %s WHERE job_id = %s", (wide, job_id))
+        nightly(landing, lake)
+        landing.execute("UPDATE trace_usage SET wide = '{1e39}' WHERE job_id = 2")
+        landing.execute("UPDATE trace_usage SET wide = '{1.00000001}' WHERE job_id = 3")
+        assert retention.run(landing.env) == 0
+        assert left(landing) == everywhere(2, 3)
+
+    def test_a_table_that_the_lake_has_not_loaded_holds_back(self, landing, lake, caplog):
+        self.old_jobs(landing, 1, 2)
+        nightly(landing, lake)
+        landing.execute(DDL)
+        add_usage(landing, 1)  # no nightly since
+        with caplog.at_level(logging.WARNING):
+            assert retention.run(landing.env) == 0
+        assert left(landing) == {"job_info": [1], "trace": [1], "mon_jdls": [1], "trace_usage": [1]}
+        assert "1 not in the lake" in caplog.text
+
+    def test_without_the_table_in_landing_it_does_as_before(self, landing, lake, capsys):
+        self.old_jobs(landing, 1)
+        nightly(landing, lake)
+        capsys.readouterr()
+        assert retention.run(landing.env) == 0
+        assert landing.rows("SELECT job_id FROM job_info") == []
+        out = capsys.readouterr().out
+        assert out.count("trace_usage: landing has no such table (yet)") == 1
+        assert "table=trace_usage" not in out
+
+    def test_a_course_left_alone_is_deleted_as_a_jdl_is(self, usage_table, landing, lake):
+        """Its job and trace were deleted without it: by a retention that did not know the table, or by hand."""
+        self.old_jobs(landing, 1)
+        add_usage(landing, 1)
+        nightly(landing, lake)
+        landing.execute("DELETE FROM job_info; DELETE FROM trace; DELETE FROM mon_jdls")
+        add_job(landing, 2)  # a young job with a higher job_id
+        assert retention.run(landing.env) == 0
+        assert [r[0] for r in landing.rows("SELECT job_id FROM trace_usage")] == []
+
+    @pytest.mark.parametrize(
+        "meanwhile",
+        ["UPDATE trace_usage SET disk_mb = '{1,2}' WHERE job_id = 1", "a row appears"],
+    )
+    def test_written_between_comparison_and_delete(self, usage_table, landing, meanwhile):
+        self.old_jobs(landing, 1, 2)
+        add_usage(landing, 2)
+        if meanwhile != "a row appears":
+            add_usage(landing, 1)
+
+        def write():
+            if meanwhile == "a row appears":
+                add_usage(landing, 1)
+            else:
+                landing.execute(meanwhile)
+
+        lake = FakeLake.copy_of(landing, write)
+        lake.tables["trace_usage"] = {row["job_id"]: [row] for row in landing.dicts("SELECT * FROM trace_usage")}
+        for row, in lake.tables["trace_usage"].values():  # as the lake's float32 has them
+            for name, value in row.items():
+                if name in ("cpu_percent", "cpu_seconds", "memory_percent", "rss_mb", "virtual_mb"):
+                    row[name] = [c_float(item).value for item in value]
+        with contextlib.closing(landing.connect()) as conn:
+            conn.autocommit = False
+            results = retention.run_retention_pass(conn, lake, CUTOFFS)
+        assert left(landing) == everywhere(1)
+        assert results["trace_usage"].unverified == 0
+
+    @pytest.mark.parametrize(
+        "ours, theirs, same",
+        [
+            ([100.5, 0.5], [100.5, 0.5], True),
+            ([math.nan, None, math.inf], [math.nan, None, math.inf], True),
+            ([-0.0], [0.0], True),
+            ([], [], True),
+            ([600, 1200], [600, 1200], True),
+            ([600], [601], False),
+            ([100.1], [c_float(100.1).value], False),  # a `real` is read as 32 bits before it gets here
+            ([1e39], [math.inf], False),
+            ([100.5], [], False),
+            ([100.5], None, False),
+            ([None], [0.0], False),
+            ([1.0], [None], False),
+            ([math.nan], [0.0], False),
+        ],
+    )
+    def test_lists_are_compared_value_by_value(self, ours, theirs, same):
+        assert retention.trace_differences({"lines": ours}, {"lines": theirs}) == ([] if same else ["lines"])

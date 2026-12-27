@@ -619,12 +619,13 @@ class TestSqlDiscipline:
     """No value is ever formatted into SQL ("that's a gen-1 disease")."""
 
     @pytest.mark.parametrize(
-        "sql", [retention._OLD_JOBS_SQL, *retention._ROWS_SQL.values(), *retention._DELETE_SQL.values()]
+        "sql",
+        [retention._OLD_JOBS_SQL, retention._OLD_JOBS_AND_USAGE_SQL, *retention._ROWS_SQL.values(), *retention._DELETE_SQL.values()],
     )
     def test_statements_are_fixed_and_parameterized(self, sql):
         assert "%" in sql and "{" not in sql and "}" not in sql
 
-    @pytest.mark.parametrize("table", ["job_info", "trace", "mon_jdls"])
+    @pytest.mark.parametrize("table", ["job_info", "trace", "mon_jdls", "trace_usage"])
     def test_every_delete_names_the_row_version_it_compared(self, table):
         assert "d.ctid = v.c AND d.xmin = v.x" in retention._DELETE_SQL[table]
 
@@ -872,4 +873,5 @@ class TestTableResultAndSummary:
             "job_info": "alice.job_info",
             "trace": "alice.trace",
             "mon_jdls": "alice.mon_jdls_parsed",
+            "trace_usage": "alice.trace_usage",
         }
