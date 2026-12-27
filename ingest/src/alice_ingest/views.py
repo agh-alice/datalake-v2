@@ -176,6 +176,7 @@ from alice_ingest.contract_columns import (
     TRACE_COLUMNS,
     TRACE_PASSTHROUGH,
     TRACE_USAGE_COLUMNS,
+    TRACE_USAGE_LATER,
 )
 
 CATALOG = "lake"
@@ -199,8 +200,8 @@ DEFAULT_NULL_TYPE = "VARCHAR"
 # would need this pattern widened deliberately; that's a real tradeoff of
 # validating over escaping, not an oversight.
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-# A type such as INTEGER or TIMESTAMP(6) WITH TIME ZONE.
-_SAFE_TYPE = re.compile(r"^[A-Z]+(\([0-9]+\))?( WITH TIME ZONE)?$")
+# A type such as INTEGER, ARRAY(REAL) or TIMESTAMP(6) WITH TIME ZONE.
+_SAFE_TYPE = re.compile(r"^(ARRAY\([A-Z]+\)|[A-Z]+(\([0-9]+\))?( WITH TIME ZONE)?)$")
 _MAX_IDENTIFIER_LENGTH = 128
 
 
@@ -351,7 +352,7 @@ TABLE_SPECS: dict[str, _TableSpec] = {
         null_type=MON_JDLS_PARSED_NULL_TYPE,
     ),
     # The lake has it once `landing` does (pipeline.py, USAGE_TABLE).
-    "trace_usage": _TableSpec(columns=TRACE_USAGE_COLUMNS, optional=True),
+    "trace_usage": _TableSpec(columns=TRACE_USAGE_COLUMNS, optional=True, later=TRACE_USAGE_LATER),
 }
 
 

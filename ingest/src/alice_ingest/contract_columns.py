@@ -223,7 +223,11 @@ TRACE_COLUMNS: dict[str, str | None] = {
     "aliencpuefficiency": "aliencpuefficiency",
     "cputime": "cputime",
     "host": "host",
-    # The PSS (shared pages counted in proportion), not the plain resident size.
+    # The PSS (shared pages counted in proportion), not the plain resident size. NOT the true peak, nor is
+    # maxvirt: they are the greatest of the lines that are written, every 10 minutes, while CERN measures every
+    # 30 seconds. Of 339 jobs, 80 had a peak more than 10% higher; at the 90th percentile 42% higher. The peak is
+    # the last value of trace_usage.rss_max_mb (virtual_max_mb); for jobs from before those lists there is no way
+    # to it, and whoever sets a memory limit from maxrss needs a margin.
     "maxrss": "maxrss",
     "cpuefficiency": "cpuefficiency",
     "finaltimestamp": "finaltimestamp",
@@ -275,6 +279,17 @@ TRACE_USAGE_COLUMNS: dict[str, str | None] = {
     "virtual_mb": "virtual_mb",
     # Size of the job's working directory, MB.
     "disk_mb": "disk_mb",
+    # The greatest value so far at each line, of rss_mb, virtual_mb and disk_mb: the job's true peaks, from the
+    # measurements the agent takes every 30 seconds. NULL in the rows from before the collector kept them.
+    "rss_max_mb": "rss_max_mb",
+    "virtual_max_mb": "virtual_max_mb",
+    "disk_max_mb": "disk_max_mb",
+}
+# Of these, what a lake may not have (yet): served as NULL of this Trino type until it does.
+TRACE_USAGE_LATER: dict[str, str] = {
+    "rss_max_mb": "ARRAY(REAL)",
+    "virtual_max_mb": "ARRAY(REAL)",
+    "disk_max_mb": "ARRAY(INTEGER)",
 }
 
 # --------------------------------------------------------------------------

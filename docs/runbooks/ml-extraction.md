@@ -297,10 +297,16 @@ a trace without a row was written before the fetcher kept them, or while it coul
 | `rss_mb` | the PSS (shared pages counted in proportion), MiB |
 | `virtual_mb` | the PSS plus swapped-out memory, MiB: not the size of the address space |
 | `disk_mb` | size of the job's working directory, MB |
+| `rss_max_mb`, `virtual_max_mb`, `disk_max_mb` | the greatest value so far of the three above, from all of CERN's measurements. NULL in rows from before the collector kept them |
 
 **The last lines of a course can repeat the measurement before:** `core_seconds`, `cpu_seconds`, memory and disk stand
 still while `run_seconds` goes on. So the cores a job used are the difference of `core_seconds` by the difference of
 `run_seconds` between two lines that differ, and not to be read at the last line.
+
+**`trace.maxrss` and `maxvirt` are NOT the job's peak.** CERN measures every 30 seconds and writes a line every 10
+minutes; these two are the greatest of the written lines. Of 339 jobs, 80 had a true peak more than 10% higher, and at
+the 90th percentile it was 42% higher. **The peak is the last value of `rss_max_mb`** (and of `virtual_max_mb`). For jobs
+from before those lists there is no way to it: whoever sets a memory limit from `maxrss` needs a margin.
 
 In `trace`: `maxrss` is the PSS and `maxvirt` the PSS plus swapped-out memory, as above. `walltime` is core-seconds; the real
 time that belongs to it is `finaltimestamp - startedtimestamp` (milliseconds), with the saving of the results

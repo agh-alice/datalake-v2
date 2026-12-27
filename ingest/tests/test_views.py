@@ -999,7 +999,7 @@ class TestATableThatTheLakeDoesNotHaveYet:
         columns = TABLE_SPECS["trace_usage"].columns
         assert list(columns) == list(columns.values()) == [
             "job_id", "run_seconds", "core_seconds", "cpu_percent", "cpu_seconds", "memory_percent", "rss_mb",
-            "virtual_mb", "disk_mb",
+            "virtual_mb", "disk_mb", "rss_max_mb", "virtual_max_mb", "disk_max_mb",
         ]
 
 
@@ -1023,7 +1023,8 @@ class TestColumnsThatAreNotThereYet:
         from alice_ingest import views
 
         columns = {table: _known_live_rows(spec) for table, spec in views.TABLE_SPECS.items()}
-        columns["job_info"] = [row for row in columns["job_info"] if row[0] not in without]
+        for table in ("job_info", "trace_usage"):
+            columns[table] = [row for row in columns[table] if row[0] not in without]
         statements = []
 
         class Client:
@@ -1041,8 +1042,8 @@ class TestColumnsThatAreNotThereYet:
         return statements
 
     @staticmethod
-    def view(statements):
-        return next(s for s in statements if s.startswith("CREATE OR REPLACE VIEW lake.contract.job_info "))
+    def view(statements, table="job_info"):
+        return next(s for s in statements if s.startswith(f"CREATE OR REPLACE VIEW lake.contract.{table} "))
 
     @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
     @pytest.mark.parametrize("strict", [False, True])
@@ -1055,6 +1056,23 @@ class TestColumnsThatAreNotThereYet:
             assert f'CAST(NULL AS {kind}) AS "{name}"' in self.view(statements)
         said = capsys.readouterr().out
         assert "lake.contract.job_info serves NULL for column(s) the lake does not have yet: [status_read_at, " in said
+
+    @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
+    def test_the_greatest_values_of_trace_usage_are_lists_that_may_not_be_there(self, monkeypatch, capsys, env):
+        from alice_ingest.views import run
+
+        lists = {"rss_max_mb": "ARRAY(REAL)", "virtual_max_mb": "ARRAY(REAL)", "disk_max_mb": "ARRAY(INTEGER)"}
+        statements = self.client(monkeypatch, without=lists)
+        assert run({"TRINO_URI": "http://trino:8080", **env}, strict=True) == 0
+        for name, kind in lists.items():
+            assert f'CAST(NULL AS {kind}) AS "{name}"' in self.view(statements, "trace_usage")
+        assert "lake.contract.trace_usage serves NULL for column(s) the lake does not have yet" in capsys.readouterr().out
+
+    def test_a_type_for_a_null_column_is_no_way_into_the_statement(self):
+        from alice_ingest.views import build_view_ddl
+
+        with pytest.raises(ValueError, match="evil"):
+            build_view_ddl("trace_usage", {"rss_max_mb": None}, null_types={"rss_max_mb": "REAL) AS evil FROM x --"})
 
     @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
     def test_they_are_served_once_the_lake_has_them(self, monkeypatch, capsys, env):
