@@ -61,7 +61,7 @@ def load(model: dict, args) -> dict:
     tables = {n: [t[column] * times, float(t["bytes"])] for n, t in model["tables"].items()}
     events = model["events_per_s"][column] * times
     if args.all_details:
-        for name in ("mon_jdls", "trace"):
+        for name in ("mon_jdls", "trace", "trace_usage"):
             tables[name][0] = tables["job_info"][0]
     for name, extra in args.add_field:
         if name not in tables:
