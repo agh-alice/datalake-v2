@@ -103,9 +103,9 @@ landingDb:
   name: landing
   # The PostgreSQL role that owns the `mon_data` database: CNPG creates it at
   # bootstrap (`CREATE ROLE ... LOGIN`, random password in `<name>-app`) and
-  # it is the identity the generation-1 MLClient collector writes with. One
-  # value, used by bootstrap.initdb.owner and, when mlclient.enabled, by the
-  # managed role below -- the two cannot drift apart.
+  # it is the identity with which the programs that collect write (the one
+  # generation-1 MLClient uses). One value, used by bootstrap.initdb.owner and,
+  # when mlclient.enabled, by the managed role below -- the two cannot drift apart.
   owner: mon_user
   instances: 3
   # 100Gi per instance, sized from the July design brief
@@ -329,18 +329,26 @@ backups:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {memory: 2Gi}
 
-# MLClient collector (docs/runbooks/mlclient.md): the database half. The
-# collector (envs/prod/orchestration) writes the landing tables as the
-# database owner `landingDb.owner`; this gate puts that bootstrap-created role
-# under CNPG's declarative management with a password from the remote key
-# `secret` (an ExternalSecret in this namespace, templates/external-secrets.yaml)
-# and makes the same Secret the cluster's application secret, so CNPG has ONE
-# source for the owner's password. Default FALSE: nothing may run until the
-# owner has provisioned the remote secrets and given the go-ahead. The
-# orchestration chart has `cern-jobs-collector.mlclient.enabled`; switch both together
-# (hack/tests/test_mlclient.py renders the enabled state as `prod+mlclient`).
+# MLClient (docs/runbooks/mlclient.md): the database half, in two switches.
+#
+# `enabled`: the database's user, whether MLClient runs or not. The programs that
+# collect (envs/prod/orchestration) write the landing tables as the database owner
+# `landingDb.owner`; this puts that bootstrap-created role under CNPG's declarative
+# management with a password from the remote key `secret` (an ExternalSecret in
+# this namespace, templates/external-secrets.yaml) and makes the same Secret the
+# cluster's application secret, so CNPG has ONE source for the owner's password.
+# It STAYS ON: the fetcher and the new collector log in with that password, and
+# switched off it goes back to that of `<landingDb.name>-app`.
+#
+# `running`: the program itself, the twin of
+# `cern-jobs-collector.mlclient.enabled` in envs/prod/orchestration; switch both
+# together. It lets the pod into the database, and watches what only MLClient
+# does (alert LandingWritesStalled and its metric). Needs `enabled`.
+# (hack/tests/test_mlclient.py renders it on as `prod+mlclient` and
+# `prod+mlclient-beside`.)
 mlclient:
   enabled: true
+  running: false  # off: the new collector writes job_info in its place
   secret: landing-mon-user
 
 # The job details fetcher's twin switch: true lets its pod connect to the landing

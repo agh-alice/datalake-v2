@@ -1,0 +1,32 @@
+# LandingFetchesStalled as production has it (run by hack/tests/test_alert_rules.py against the production render): whoever
+# writes job_info, details have to arrive. landing-1 is the primary.
+rule_files: [rules.yaml]
+evaluation_interval: 1m
+tests:
+  - name: details-arrive
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_landing_tables_n_tup_ins{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1",relname="mon_jdls"}', values: '0+600x90'}
+      - {series: 'cnpg_landing_tables_n_tup_ins{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1",relname="trace"}', values: '0+600x90'}
+    alert_rule_test:
+      - {eval_time: 80m, alertname: LandingFetchesStalled, exp_alerts: []}
+  - name: jdls-stop
+    interval: 1m
+    input_series:
+      - {series: 'cnpg_landing_tables_n_tup_ins{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1",relname="mon_jdls"}', values: '0+600x60 36000x90'}
+      - {series: 'cnpg_landing_tables_n_tup_ins{namespace="datalake-storage",job="datalake-storage/landing",datname="mon_data",pod="landing-1",relname="trace"}', values: '0+600x150'}
+    alert_rule_test:
+      - {eval_time: 60m, alertname: LandingFetchesStalled, exp_alerts: []}
+      - eval_time: 140m
+        alertname: LandingFetchesStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, cluster: landing, namespace: datalake-storage, job: datalake-storage/landing, relname: mon_jdls}
+  - name: the-metric-is-gone
+    interval: 1m
+    input_series:
+      - {series: 'up{job="something-else"}', values: '1x60'}
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: LandingFetchesStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, cluster: landing, namespace: datalake-storage, job: datalake-storage/landing, relname: mon_jdls}

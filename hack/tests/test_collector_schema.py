@@ -7,9 +7,11 @@ copy in this repo of what the collector creates; everything that needs those
 tables uses it, and this test fails when something drifts away:
 
   - the seed script growing table definitions of its own again;
-  - the chart's CREATE TABLE for mon_jdls (its init container creates that
-    table before the collector does) differing from the collector's, or its
-    definition of `seq`, the column we add, from the one the tests run with;
+  - the chart's CREATE TABLE statements (the fetcher's first step makes the
+    tables where MLClient, the collector these are read from, has not, and
+    MLClient's own init container mon_jdls, where it runs) differing from the
+    collector's, or their definition of `seq`, the column we add, from the one
+    the tests run with;
   - the collector image being bumped without anybody reading the statements out
     of the new one.
 
@@ -43,9 +45,15 @@ def create_statements(text: str) -> dict[str, str]:
     return found
 
 
-def statements_of_the_chart() -> str:
-    """What the chart cern-jobs-collector does to the tables before the collector starts."""
-    (deployment,) = [d for d in r.of_kind(r.render_env("prod", "orchestration"), "Deployment") if d["metadata"]["name"] == "mlclient"]
+def statements_of_the_fetcher() -> str:
+    """What the chart cern-jobs-collector does to the tables before the fetcher starts: what production has."""
+    (config,) = [d for d in r.of_kind(r.render_env("prod", "orchestration"), "ConfigMap") if d["metadata"]["name"] == "job-details-fetcher"]
+    return config["data"]["tables.sql"]
+
+
+def statements_of_mlclient() -> str:
+    """What it does before MLClient starts, where that runs."""
+    (deployment,) = [d for d in r.of_kind(r.render_env("prod+mlclient", "orchestration"), "Deployment") if d["metadata"]["name"] == "mlclient"]
     (schema,) = deployment["spec"]["template"]["spec"]["initContainers"]
     return "\n".join(schema["args"])
 
@@ -70,7 +78,15 @@ class TestCollectorSchema(unittest.TestCase):
         self.assertNotRegex(script, r"(?i)alter\s+table\s+\w+\s+(add|drop|alter)\b")
 
     def test_chart_creates_mon_jdls_as_the_collector_would(self):
-        self.assertEqual(create_statements(statements_of_the_chart()), {"mon_jdls": self.schema["mon_jdls"]})
+        self.assertEqual(create_statements(statements_of_mlclient()), {"mon_jdls": self.schema["mon_jdls"]})
+
+    def test_the_fetchers_step_creates_the_tables_as_the_collector_would(self):
+        made = create_statements(without_comments(statements_of_the_fetcher(), "--"))
+        for table in ("mon_jdls", "trace"):
+            self.assertEqual(made[table], self.schema[table], table)
+        # One difference, on purpose: a job has its row before anything says where it runs (the chart's decision 10).
+        self.assertIn("site varchar(255)not null", self.schema["job_info"])
+        self.assertEqual(made["job_info"], self.schema["job_info"].replace("site varchar(255)not null", "site varchar(255)"))
 
     def test_chart_adds_the_seq_that_the_pipeline_was_tested_with(self):
         # ingest orders the JDLs of a job by it and refuses to run without it
@@ -80,7 +96,8 @@ class TestCollectorSchema(unittest.TestCase):
 
         ours = added_columns(without_comments(self.schema_text, "--"))
         self.assertEqual(ours, [("mon_jdls", "seq bigint generated always as identity")])
-        self.assertEqual(added_columns(statements_of_the_chart()), ours)
+        self.assertEqual(added_columns(statements_of_mlclient()), ours)
+        self.assertEqual(added_columns(without_comments(statements_of_the_fetcher(), "--")), ours)
 
     def test_definitions_were_read_from_the_pinned_collector_image(self):
         read_from = re.search(r"^-- collector-image: (\S+)$", self.schema_text, re.MULTILINE).group(1)

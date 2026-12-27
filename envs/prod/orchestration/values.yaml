@@ -37,13 +37,16 @@ externalSecrets:
 # why the defaults are as they are: `helm show values oci://ghcr.io/agh-alice/charts/cern-jobs-collector`. Here is only what
 # is ours. Runbooks: docs/runbooks/mlclient.md says where.
 #
-# MLClient and the fetcher each have a twin in envs/prod/storage/values.yaml, which makes the database's user and lets the
-# pods in: switch both in the same change. hack/tests/test_mlclient.py compares them. On kind all of it is off.
+# MLClient (`mlclient.running` there), the fetcher and the new collector each have a twin switch in envs/prod/storage/values.yaml,
+# which lets the pod into the database: switch both in the same change. hack/tests/test_mlclient.py and
+# test_job_details_fetcher.py compare them. On kind all of it is off.
 cern-jobs-collector:
   # The names from before the chart. They are the labels by which the Deployments find their pods, which cannot be changed,
   # and by which envs/prod/storage lets the pods into the database.
+  # MLClient, the inherited collector, is off: the new collector (`collector` below) writes job_info in its place. All that is
+  # set here stays for the way back (docs/runbooks/mlclient.md), and the name by which the certificate's alerts are grouped.
   mlclient:
-    enabled: true
+    enabled: false
     fullnameOverride: mlclient
     # Its own three loops that fetch JDL, status and trace, one question at a time. Off only while the fetcher does that.
     detailLoops: false  # since 2026-12-23, on trial
@@ -72,12 +75,12 @@ cern-jobs-collector:
     # Only if CERN wants us to stop altogether: allows MLClient's loops to be off while the limits are 0. Job details are
     # lost after a day of that.
     nobodyAsks: false
-  # The new collector, which takes MLClient's place: two pods side by side (docs/runbooks/mlclient.md). It writes tables of its
-  # own, job_status_changes and job_counts, and since 2026-12-27 job_info, too, beside MLClient, which can go after that.
+  # The new collector, in MLClient's place: two pods side by side (docs/runbooks/mlclient.md). It writes tables of its own,
+  # job_status_changes and job_counts, and since 2026-12-27 job_info, from which the fetcher takes its work.
   collector:
-    enabled: true  # since 2026-12-25, on trial
+    enabled: true  # since 2026-12-25
     # 0.6.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
-    # what MLClient and the fetcher run from: named here, a new one does not restart those two.
+    # what the fetcher (and MLClient, where it runs) run from: named here, a new one does not restart those.
     image:
       repository: ghcr.io/agh-alice/cern-jobs-collector
       digest: sha256:6f0c651c966674d5ecee59a0c18a64214698c8e3c3666a4c155a135dff31f6ea
@@ -94,8 +97,8 @@ cern-jobs-collector:
               topologyKey: kubernetes.io/hostname
               labelSelector: {matchLabels: {app: jobs-collector}}
     settings:
-      # "on": the jobs that run get their rows in job_info from it, too (decision 10 of cern-jobs-collector). With "off" only
-      # MLClient writes them.
+      # "on": the jobs that run get their rows in job_info from it (decision 10 of cern-jobs-collector). "off" is possible only
+      # where MLClient writes them: without a writer the chart refuses the fetcher.
       JOB_INFO: "on"
   certificateWatch:
     enabled: true
@@ -103,9 +106,9 @@ cern-jobs-collector:
     renewalNote: >-
       Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in
       namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.
-  # What MLClient and the fetcher run from: 0.6.0 of cern-jobs-collector, MLClient's image plus our classes. Until 27 December
-  # 2026 it was datalake-v2-collector, built from collector/ here. It belongs to the version of the chart (Chart.yaml): the
-  # chart adds the columns that this fetcher writes. A new one restarts both programs.
+  # What the fetcher (and MLClient, where it runs) run from: 0.6.0 of cern-jobs-collector, MLClient's image plus our classes.
+  # Until 27 December 2026 it was datalake-v2-collector, built from collector/ here. It belongs to the version of the chart
+  # (Chart.yaml): the chart adds the columns that this fetcher writes. A new one restarts the fetcher (and MLClient).
   image:
     repository: ghcr.io/agh-alice/cern-jobs-collector
     digest: sha256:64446e2bb1841a75275ed2d1dece601bc0b2d77f467ac9f8ca1dcfcdb02c062d

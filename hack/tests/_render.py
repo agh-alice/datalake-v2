@@ -59,6 +59,13 @@ ENVIRONMENTS: dict[str, dict[str, list[str]]] = {
         "compute": ["values.yaml"],
         "orchestration": ["values.yaml", "values-mlclient.yaml"],
     },
+    # MLClient beside the new collector, its own loops off and the fetcher asking: the way back from
+    # MLClient being off (docs/runbooks/mlclient.md). Only its two switches differ from production.
+    "prod+mlclient-beside": {
+        "storage": ["values.yaml", "values-mlclient-beside.yaml"],
+        "compute": ["values.yaml"],
+        "orchestration": ["values.yaml", "values-mlclient-beside.yaml"],
+    },
     # The job details fetcher looking at the database only, beside MLClient's own loops (stage 1
     # of its runbook). Not what production has.
     "prod+fetcher-looks": {

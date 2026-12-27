@@ -1,5 +1,8 @@
 # Scaling: what happens when more data comes
 
+**MLClient is switched off** (`docs/runbooks/mlclient.md`). What is said here of one "collector", with its 2,300 to 3,000 events a second, its connections, its memory and the `monitor_*` tables, was measured on MLClient, and `model.yaml`
+still counts it: the forecast has not been redone without it. Of the new collector: "In full size", below.
+
 For whoever plans to collect more, perhaps in half a year. **[M]** measured, **[C]** calculated from measurements, **[G]** guessed; dates are
 2026-12-23 unless given. Three yardsticks, side by side:
 
@@ -130,12 +133,12 @@ what it assumes: `docs/runbooks/backup-vaults.md`, "How much is held".
 2. **Before the next busy weeks (in 2026 they were in April and June): `ingest.retentionDays` from `"14"` to `"7"`.** At the busiest week plus 20%, 14 days need 86 of 59 GB; 7 days need 43, a broken nightly may then stand for 3.4 days, and S3 may refuse for 7 hours [C].
    **Before the load doubles for good: to `"5"`, and the new collector's list (`job_status_changes`) from 7 days to 2 (`KEEP_DAYS` in `cern-jobs-collector.collector.settings`).** Today 14 days fit (39 of 70 GB [C]), and while V2 is in development they are the second copy of what the lake has. 5x V1 needs `"4"` (43 of 51 GB [C]), 5x today `"3"` (42 of 49).
    The price: a nightly that fails may stay unnoticed for 1.0 day (5x V1) or 0.6 days (5x today), and an S3 that refuses the change log for 2.7 or 1.8 hours before the backups are given up [C]. **So an alert has to reach a person first**; today none does.
-   **What the `monitor_*` tables cost:** the CPU use of every job, written and dropped within hours, read by nobody. At five times the load they need 24 GB at their largest [C, if they grow with the jobs], as much as two days of rows. Without them 5x V1 has room for 5 days and 5x today for 4, and a broken nightly may stand for 2.6 and 1.5 days. Whether they are wanted is the owner's decision (open, 2026-12-25).
+   **What the `monitor_*` tables cost while MLClient writes them** (it is off: they get no new rows, and what they hold can be dropped by hand): the CPU use of every job, written and dropped within hours, read by nobody. At five times the load they need 24 GB at their largest [C, if they grow with the jobs], as much as two days of rows. Without them 5x V1 has room for 5 days and 5x today for 4, and a broken nightly may stand for 2.6 and 1.5 days.
 3. **Done on `landing`, 2026-12-23.** Settings against dead sessions (`tcp_keepalives_*` 60/15/4, `tcp_user_timeout: "180000"`, `idle_in_transaction_session_timeout: 10min`; "Lessons").
    `wal_compression: lz4` with `checkpoint_timeout: 30min`: 19% less change log than without both, at 5x V1 and in whole checkpoint intervals: 394 instead of 488 bytes an event, 13% fewer bytes on S3, no more CPU, no slower writes [M]. The rarer checkpoints do most of it:
    alone they bring 16%, `lz4` alone 12% and nothing on S3. At 5x V1 `max_wal_size` starts a checkpoint after 25 minutes already, at 5x today after 18 [C]. Price: up to 2 GB to replay after a crash, and a new replica first waits up to an hour for a checkpoint (a base backup no longer, since 2026-12-25: `immediateCheckpoint`).
-4. **At twice today's rate: a second collector.** Not `replicas: 2`: that would write everything twice. It takes a second Deployment, with the sites divided between them (`mlclient.sites` is `"*"`), its own restarter, network
-   policy and alerts. The connections for it are there: 250 since 2026-12-27.
+4. **Only if MLClient runs again: at twice today's rate a second one.** Not `replicas: 2`: that would write everything twice. It takes a second Deployment, with the sites divided between them (`mlclient.sites` is `"*"`), its own restarter, network
+   policy and alerts. The connections for it are there: 250 since 2026-12-27. The new collector's load on the database was measured at ten times the highest hour since 2018 ("In full size").
 5. **Before 3 times today: more time for the nightly,** `activeDeadlineSeconds.nightly: 36000`. A failover makes the next one read three days of JDLs again, and if it is killed, retention never runs. Not more than 10 hours: weekly maintenance starts on Sunday at 12:00,
    and gives way to a running nightly without a word. Also the other two changes in the ingest.
 6. **Before 50 jobs a second: 170 questions a second over 10 connections.** The ceilings are ours: `Brake.MOST_REQUESTS` and `Jalien.MOST_CONNECTIONS` in the program, and `values.schema.json`. What CERN's server can take we do not know; it answered 114 a second as fast as 15 (48 and 45 ms [M]). Go up in
@@ -183,7 +186,7 @@ Later, for speed: parsing in four processes that also build the columns took 19 
 | backups | `DatabaseBackupTooOld`, `OldBackupsNotDeleted`, `WALArchivingStopped`, `WALGuardNotWorking` | |
 | S3 | `S3NearlyFull` at 80% and 95% of the grant's 2 TB, `S3FullInThirtyDays`; `s3_bucket_bytes` and `s3_bucket_objects` per bucket, old versions included | |
 | job details | `JobDetailsLate`; `job_details_jobs_waiting`, `job_details_oldest_unasked_seconds`, `job_details_allowed_requests_per_second` | |
-| collector | `LandingWritesStalled`; `cnpg_landing_collector_jobs_heard_of` | events it had to drop |
+| collector | `JobsCollectorGone`, `JobsCollectorDeaf`, `JobsCollectorBehind`, `JobsCollectorJobInfo`, `JobsCollectorDrops` | |
 | nightly | `WorkflowFailed`, `IcebergIngestStale`; `container_memory_working_set_bytes` | how long each step took against its 6 hours |
 | weekly maintenance | `IcebergMaintenanceStale`, if it is not started | that it gave way to a nightly: it says so in its log only, and succeeds |
 | Trino, Lakekeeper | none: neither is scraped | everything |

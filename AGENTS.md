@@ -4,7 +4,7 @@ Start here if you change how ALICE job data is processed. The infrastructure is
 deployed and has run end to end on the real system; this page says how to use it.
 
 ```
-CERN (MonALISA, JAliEn) -> MLClient -> landing (PostgreSQL) -> ingest -> lake (Iceberg on S3) -> Trino -> consumers
+CERN (MonALISA, JAliEn) -> collector, fetcher -> landing (PostgreSQL) -> ingest -> lake (Iceberg on S3) -> Trino -> consumers
 ```
 
 ## State, 2026-12-24

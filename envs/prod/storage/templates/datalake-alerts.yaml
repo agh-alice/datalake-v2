@@ -130,10 +130,14 @@ spec:
               running, with its retention step? Has the collector been given more to
               collect? What to do first: docs/capacity/README.md.
         {{- if .Values.mlclient.enabled }}
-        # The collector can hang while its pod stays Running: on gen-1 that went
+        {{- if .Values.mlclient.running }}
+        # MLClient can hang while its pod stays Running: on gen-1 that went
         # unnoticed for weeks (May 2026). So this watches the RESULT, rows
         # written to mon_data, not the pod. Normal is ~530/s, measured on gen-1
         # 2026-12-22. Replicas report 0, hence the sum.
+        # Only while MLClient runs: it counts what MLClient does, a report of each
+        # running job every two minutes. The new collector writes a job's row only
+        # at a change of status; its alerts come with its chart (JobsCollector...).
         {{- $sel := printf "{namespace=\"datalake-storage\", job=\"datalake-storage/%s\", datname=\"mon_data\"}" .Values.landingDb.name }}
         - alert: LandingWritesStalled
           {{- if .Values.fetcher.enabled }}
@@ -156,6 +160,7 @@ spec:
               not stored in V2 while this lasts. Check the pod and its log in
               datalake-orchestration, then the grid certificate, then the
               database (docs/runbooks/mlclient.md, sections 5 and 6).
+        {{- end }}
         # JDLs and traces are fetched from JAliEn, a different path than the
         # MonALISA events that make up 99% of the writes: either can fail alone.
         # Normal is ~3.4/s each (gen-1, 2026-12-22).

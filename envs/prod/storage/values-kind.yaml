@@ -143,6 +143,7 @@ lakekeeperDb:
 # (hack/tests/test_mlclient.py asserts both kind states stay off.)
 mlclient:
   enabled: false
+  running: false
 fetcher:
   enabled: false
 collector:

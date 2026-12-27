@@ -1,3 +1,6 @@
+{{- if and .Values.mlclient.running (not .Values.mlclient.enabled) }}
+{{- fail "mlclient.running needs mlclient.enabled, which makes the database's user and its password" }}
+{{- end }}
 # Landing DB replacing the RAID0 VM (design D7). max_connections deliberately
 # low: the historical multi-client scaling attempts DDoSed Postgres (E6).
 #

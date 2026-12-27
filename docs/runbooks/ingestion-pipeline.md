@@ -471,8 +471,9 @@ new snapshots.
 
 Several JDL rows of one job (the landing table has no key, and a restarted
 collector inserts a JDL twice) become one row in the lake: the one written last,
-by `mon_jdls.seq`. That column is ours, added by the collector's schema step
-(`mlclient.md`); without it `run-nightly` and `run-retention` refuse to start.
+by `mon_jdls.seq`. That column is ours, added by the fetcher's first step before it
+starts (and by MLClient's, where it runs: `mlclient.md`); without it `run-nightly` and
+`run-retention` refuse to start.
 
 Only one nightly or retention runs at a time, also when one is started by hand:
 a second one exits at once with `another nightly or retention is running`.

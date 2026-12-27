@@ -1,4 +1,5 @@
-"""MLClient, the collector, as this repository runs it: its two switches, its database role and password, its Secrets, and the
+"""MLClient, the inherited collector, as this repository has it: off since the new collector writes job_info, its switches, the
+database role and password and the Secrets that the other programs need although they bear its name, the way back, and the
 settings that are only true here.
 
 The program, its image and its chart come from https://github.com/agh-alice/cern-jobs-collector, a dependency of the
@@ -19,6 +20,7 @@ import unittest
 import _render as r
 
 ON = "prod+mlclient"
+BESIDE = "prod+mlclient-beside"
 NS_ORCH = "datalake-orchestration"
 NS_STORAGE = "datalake-storage"
 
@@ -44,6 +46,19 @@ def deployment():
     return by_name(r.render_env(ON, "orchestration"), "Deployment")["mlclient"]
 
 
+def orchestration_names(env):
+    return {(d["kind"], d["metadata"]["name"]) for d in r.render_env(env, "orchestration")}
+
+
+def secrets_used(docs, name):
+    """{(Secret, key)} that the pods of one Deployment read."""
+    pod = by_name(docs, "Deployment")[name]["spec"]["template"]["spec"]
+    used = set()
+    for c in pod["containers"] + pod.get("initContainers", []):
+        used |= {(e["valueFrom"]["secretKeyRef"]["name"], e["valueFrom"]["secretKeyRef"]["key"]) for e in c.get("env", []) if "valueFrom" in e}
+    return used | {(v["secret"]["secretName"], i["key"]) for v in pod["volumes"] if "secret" in v for i in v["secret"]["items"]}
+
+
 def container(dep):
     """The collector itself (or an only container), not its companion `watch`."""
     (c,) = [c for c in dep["spec"]["template"]["spec"]["containers"] if c["name"] != "watch"]
@@ -54,52 +69,78 @@ def env_of(c):
     return {e["name"]: e for e in c["env"]}
 
 
-def enabled(env, chart):
-    """The merged switch of one chart in one environment."""
-    values = r.values_of(chart, r.ENVIRONMENTS[env][chart])
-    return (values[CHART] if chart == "orchestration" else values)["mlclient"]["enabled"]
+def storage_switches(env):
+    """The merged `mlclient` of the storage chart in one environment."""
+    return r.values_of("storage", r.ENVIRONMENTS[env]["storage"])["mlclient"]
+
+
+def user(env):
+    """Whether the database has MLClient's user with its password: the fetcher and the new collector log in as it, too."""
+    return storage_switches(env)["enabled"]
+
+
+def running(env):
+    """Whether the program runs, by the orchestration chart."""
+    return r.values_of("orchestration", r.ENVIRONMENTS[env]["orchestration"])[CHART]["mlclient"]["enabled"]
 
 
 class Gate(unittest.TestCase):
-    """One switch per chart. Everything below keys on the MERGED value of each
-    environment, not on the environment's name."""
+    """One switch in the orchestration chart, and its twin `mlclient.running` in the storage chart, whose `mlclient.enabled`
+    is the database's user. Everything below keys on the MERGED value of each environment, not on the environment's name."""
 
-    def test_production_is_on_in_both_charts(self):
-        # Switched on 2026-12-22, on the owner's word. Both gates or neither:
-        # the collector without its database half cannot log in.
-        for chart in ("storage", "orchestration"):
-            self.assertIs(enabled("prod", chart), True, chart)
+    def test_production_has_it_off_and_keeps_its_user(self):
+        # Switched off with this test on the owner's word only: the CPU use over time (monitor_s_*) has no other writer.
+        # Whoever brings it back changes this test in the same commit (docs/runbooks/mlclient.md).
+        self.assertIs(running("prod"), False)
+        self.assertIs(storage_switches("prod")["running"], False)
+        self.assertIs(user("prod"), True, "the fetcher and the new collector would lose their password")
 
     def test_kind_states_are_always_off(self):
         # no grid certificate on kind, and hack/kind-up.sh provisions neither
         # remote secret: kind's values-kind.yaml states `false` explicitly so
         # that flipping production's gate cannot turn kind on
         for env in ("kind", "kind-no-s3"):
-            for chart in ("storage", "orchestration"):
-                self.assertIs(enabled(env, chart), False, f"{env}/{chart}")
+            self.assertIs(running(env), False, env)
+            self.assertIs(storage_switches(env)["running"], False, env)
+            self.assertIs(user(env), False, env)
 
     def test_the_two_charts_agree_in_every_environment(self):
-        # half a switch-on (collector without its database role, or the role
-        # without the collector) is a broken state, not an intermediate one
+        # half a switch-on (MLClient without its door into the database, or the
+        # other way round) is a broken state, not an intermediate one
         for env in r.ENVIRONMENTS:
-            self.assertEqual(enabled(env, "storage"), enabled(env, "orchestration"), env)
+            self.assertEqual(storage_switches(env)["running"], running(env), env)
+            if running(env):
+                self.assertIs(user(env), True, f"{env}: it cannot log in without its user")
 
-    def test_the_overlay_is_the_enabled_state(self):
-        for chart in ("storage", "orchestration"):
-            self.assertIs(enabled(ON, chart), True, chart)
+    def test_both_ways_back_are_the_enabled_state(self):
+        for env in (ON, BESIDE):
+            self.assertEqual((running(env), storage_switches(env)["running"], user(env)), (True, True, True), env)
 
-    def test_objects_render_exactly_when_enabled(self):
+    def test_the_way_back_is_its_two_switches(self):
+        # one commit: nothing else has to change for MLClient to run beside the new collector again
+        for chart, switch in (("orchestration", f"{CHART}.mlclient.enabled=true"), ("storage", "mlclient.running=true")):
+            self.assertEqual(r.render(chart, ("values.yaml",), (switch,)), r.render_env(BESIDE, chart), chart)
+        self.assertNotIn("JOB_INFO", r.values_of("orchestration", ["values-mlclient-beside.yaml"])[CHART].get("collector", {}))
+
+    def test_the_programs_objects_render_exactly_when_it_runs(self):
+        program = {("Deployment", "mlclient"), ("ConfigMap", "mlclient-jdbc"), ("ConfigMap", "mlclient-watch"),
+                   ("CronJob", "mlclient-restarter"), ("ServiceAccount", "mlclient-restarter"), ("Role", "mlclient-restarter"),
+                   ("RoleBinding", "mlclient-restarter")}
         for env in r.ENVIRONMENTS:
-            on = enabled(env, "orchestration")
-            orch = r.render_env(env, "orchestration")
-            for kind, name in [("Deployment", "mlclient"), ("CronJob", "mlclient-restarter"),
-                               ("ServiceAccount", "mlclient-restarter"), ("Role", "mlclient-restarter"),
-                               ("RoleBinding", "mlclient-restarter"), ("ExternalSecret", "mlclient-grid"),
-                               ("ExternalSecret", "landing-mon-user"), ("Deployment", "mlclient-cert-exporter"),
-                               ("ConfigMap", "mlclient-cert-exporter"), ("ServiceAccount", "mlclient-cert-exporter"),
-                               ("Service", "mlclient-cert-exporter"), ("ServiceMonitor", "mlclient-cert-exporter"),
-                               ("PrometheusRule", "mlclient-cert-exporter")]:
-                self.assertEqual(name in by_name(orch, kind), on, f"{env}: {kind}/{name}")
+            self.assertEqual(program & orchestration_names(env), program if running(env) else set(), env)
+
+    def test_what_the_other_programs_need_stays_without_it(self):
+        # these bear MLClient's name and serve the fetcher and the new collector: everywhere but on kind, MLClient or not
+        shared = {("ExternalSecret", "mlclient-grid"), ("ExternalSecret", "landing-mon-user"),
+                  *((kind, "mlclient-cert-exporter") for kind in ("Deployment", "ConfigMap", "ServiceAccount", "Service",
+                                                                   "ServiceMonitor", "PrometheusRule", "NetworkPolicy"))}
+        for env in r.ENVIRONMENTS:
+            kind = env.startswith("kind")
+            self.assertEqual(shared & orchestration_names(env), set() if kind else shared, env)
+
+    def test_the_database_keeps_its_user_without_it(self):
+        for env in r.ENVIRONMENTS:
+            on = user(env)
             storage = r.render_env(env, "storage")
             self.assertEqual("landing-mon-user" in by_name(storage, "ExternalSecret"), on, env)
             cluster = landing_cluster(storage)
@@ -107,10 +148,19 @@ class Gate(unittest.TestCase):
             self.assertEqual(roles, ["landing_ro", "mon_user"] if on else ["landing_ro"], env)
             self.assertEqual("secret" in r.bootstrap(cluster), on, env)
 
+    def test_the_certificate_does_not_hang_on_it(self):
+        # nor on the watch of its expiry: the fetcher reads it
+        docs = r.render("orchestration", ("values.yaml",), (f"{CHART}.certificateWatch.enabled=false",))
+        self.assertIn("mlclient-grid", by_name(docs, "ExternalSecret"))
+
     def test_enabled_without_external_secrets_fails_the_render(self):
         # a Deployment whose Secrets nothing materialises would crash-loop
         with self.assertRaises(AssertionError):
             r.render("orchestration", ("values.yaml",), ("externalSecrets.enabled=false",))
+
+    def test_running_without_its_user_fails_the_render(self):
+        with self.assertRaisesRegex(AssertionError, "mlclient.running needs mlclient.enabled"):
+            r.render("storage", ("values.yaml",), ("mlclient.enabled=false", "mlclient.running=true"))
 
 
 class Collector(unittest.TestCase):
@@ -128,16 +178,13 @@ class Collector(unittest.TestCase):
                          (database["host"], "5432", "mon_data", database["user"]))
 
     def test_the_secrets_are_the_ones_that_external_secrets_make(self):
-        docs = r.render_env(ON, "orchestration")
-        made = {(name, d["secretKey"]) for name, es in by_name(docs, "ExternalSecret").items() for d in es["spec"].get("data", [])}
-        used = set()
-        for name in ("mlclient", "mlclient-cert-exporter"):
-            pod = by_name(docs, "Deployment")[name]["spec"]["template"]["spec"]
-            for c in pod["containers"] + pod.get("initContainers", []):
-                used |= {(e["valueFrom"]["secretKeyRef"]["name"], e["valueFrom"]["secretKeyRef"]["key"]) for e in c.get("env", []) if "valueFrom" in e}
-            used |= {(v["secret"]["secretName"], i["key"]) for v in pod["volumes"] if "secret" in v for i in v["secret"]["items"]}
-        self.assertEqual(used, {("landing-mon-user", "password")} | {("mlclient-grid", k) for k in ("usercert.pem", "userkey.pem", "pem-passphrase")})
-        self.assertLessEqual(used, made)
+        every = {("landing-mon-user", "password")} | {("mlclient-grid", k) for k in ("usercert.pem", "userkey.pem", "pem-passphrase")}
+        for env, programs in ((ON, ("mlclient", "mlclient-cert-exporter")), ("prod", ("job-details-fetcher", "jobs-collector", "mlclient-cert-exporter"))):
+            docs = r.render_env(env, "orchestration")
+            made = {(name, d["secretKey"]) for name, es in by_name(docs, "ExternalSecret").items() for d in es["spec"].get("data", [])}
+            used = set().union(*(secrets_used(docs, name) for name in programs))
+            self.assertEqual(used, every, env)
+            self.assertLessEqual(used, made, env)
 
     def test_psql_is_that_of_the_database(self):
         (init,) = deployment()["spec"]["template"]["spec"]["initContainers"]
@@ -159,11 +206,23 @@ class Collector(unittest.TestCase):
 
     def test_it_keeps_the_names_it_had_before_the_chart(self):
         """The labels by which the Deployments find their pods, which cannot be changed, and by which the storage chart lets them in."""
-        deployments = by_name(r.render_env("prod", "orchestration"), "Deployment")
-        for name in ("mlclient", "job-details-fetcher", "mlclient-cert-exporter"):
-            self.assertEqual(deployments[name]["spec"]["selector"], {"matchLabels": {"app": name}})
-            self.assertEqual(deployments[name]["spec"]["template"]["metadata"]["labels"], {"app": name})
-        self.assertIn("mlclient-restarter", by_name(r.render_env("prod", "orchestration"), "CronJob"))
+        for env, names in (("prod", ("job-details-fetcher", "mlclient-cert-exporter")), (BESIDE, ("mlclient", "job-details-fetcher"))):
+            deployments = by_name(r.render_env(env, "orchestration"), "Deployment")
+            for name in names:
+                self.assertEqual(deployments[name]["spec"]["selector"], {"matchLabels": {"app": name}})
+                self.assertEqual(deployments[name]["spec"]["template"]["metadata"]["labels"], {"app": name})
+        self.assertIn("mlclient-restarter", by_name(r.render_env(BESIDE, "orchestration"), "CronJob"))
+
+    def test_the_fetcher_leaves_running_jobs_alone_only_without_it(self):
+        # without MLClient's reports every running job is silent: asked again and again they would be too many
+        # (decision 10 of cern-jobs-collector)
+        for env in r.ENVIRONMENTS:
+            deployments = by_name(r.render_env(env, "orchestration"), "Deployment")
+            if "job-details-fetcher" not in deployments:
+                continue
+            (c,) = [c for c in deployments["job-details-fetcher"]["spec"]["template"]["spec"]["containers"] if c["name"] == "fetcher"]
+            seconds = env_of(c).get("RUNNING_ASK_SECONDS", {}).get("value")
+            self.assertEqual(seconds, None if running(env) else "3600", env)
 
 
 class Alerts(unittest.TestCase):
@@ -172,8 +231,15 @@ class Alerts(unittest.TestCase):
     def test_the_platforms_prometheus_adopts_them(self):
         docs = r.render_env("prod", "orchestration")
         for kind in ("ServiceMonitor", "PrometheusRule"):
-            for name in ("job-details-fetcher", "mlclient-cert-exporter"):
+            for name in ("job-details-fetcher", "jobs-collector", "mlclient-cert-exporter"):
                 self.assertEqual(by_name(docs, kind)[name]["metadata"]["labels"]["release"], "monitoring", f"{kind}/{name}")
+
+    def test_somebody_watches_whoever_writes_job_info(self):
+        # Without MLClient there is no LandingWritesStalled (hack/tests/test_alert_rules.py): these, of the new collector's
+        # chart and tested there, take its place.
+        rule = by_name(r.render_env("prod", "orchestration"), "PrometheusRule")["jobs-collector"]
+        alerts = {a["alert"] for g in rule["spec"]["groups"] for a in g["rules"]}
+        self.assertLessEqual({"JobsCollectorGone", "JobsCollectorDeaf", "JobsCollectorBehind", "JobsCollectorJobInfo"}, alerts)
 
     def test_the_alerts_on_the_certificate_say_where_it_is_replaced_here(self):
         rule = by_name(r.render_env("prod", "orchestration"), "PrometheusRule")["mlclient-cert-exporter"]
@@ -303,7 +369,7 @@ class NoSecretMaterial(unittest.TestCase):
         on = {(d["kind"], d["metadata"]["name"]) for d in r.render_env(ON, "orchestration")}
         self.assertEqual([k for k, _ in on - off if k == "Secret"], [])
         self.assertNotIn("Secret", {k for k, _ in on})
-        off_s = {(d["kind"], d["metadata"]["name"]) for d in r.render("storage", ("values.yaml",), ("mlclient.enabled=false", "fetcher.enabled=false"))}
+        off_s = {(d["kind"], d["metadata"]["name"]) for d in r.render("storage", ("values.yaml",), ("mlclient.running=false", "mlclient.enabled=false", "fetcher.enabled=false"))}
         on_s = {(d["kind"], d["metadata"]["name"]) for d in r.render_env(ON, "storage")}
         self.assertEqual([k for k, _ in on_s - off_s if k == "Secret"], [])
 

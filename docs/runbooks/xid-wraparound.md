@@ -100,7 +100,7 @@ starting — don't wait for the hard-stop error.
 
 ## Recovery
 
-**⚠️ CRITICAL FIRST STEP:** Pause or scale down the MLClient writing process (or any other persistent client creating session-scoped temp tables) BEFORE terminating its backend connection. Persistent connections will immediately reconnect and re-occupy the backend slot, masking the orphaned temp tables from autovacuum's cleanup and keeping them pinned to the old XID horizon.
+**⚠️ CRITICAL FIRST STEP:** Pause or scale down the program whose session holds the temp tables (one that writes `landing`: the new collector, the job details fetcher, MLClient where it runs; or any other persistent client creating session-scoped temp tables) BEFORE terminating its backend connection. Persistent connections will immediately reconnect and re-occupy the backend slot, masking the orphaned temp tables from autovacuum's cleanup and keeping them pinned to the old XID horizon.
 
 1. **Terminate and drop the orphans.** If the offending backend is still
    connected, terminate it first, then drop its temp tables (superusers can

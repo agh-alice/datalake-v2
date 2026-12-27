@@ -4,6 +4,7 @@ cern-jobs-collector:
   image:
     digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   mlclient:
+    enabled: true  # this stage ran beside MLClient; production has it off
     detailLoops: true
     image:
       repository: groundnuty/mlclient
