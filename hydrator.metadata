@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "31256857a8bf5e492aa381aef88811cdd045fb3f",
+  "drySha": "105caa7995eca505e5c8fe05a20368d0917dbbec",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T03:06:17Z",
-  "subject": "Merge: the databases' backups can move into a locked bucket (switched off) (PR #81)",
-  "body": "feat: database backups into locked vaults, recovery to a moment (gates off)\n"
+  "date": "2026-12-27T03:21:16Z",
+  "subject": "Merge: one ingest image with all repairs, 16 GiB until the lake has moved (PR #92)",
+  "body": "chore: the ingest image with all repairs of the review, 16 GiB for the load\n"
 }
