@@ -196,7 +196,8 @@ Commands:
 - `run-events` -- without dlt, `job_status_changes`, every change of status of
   every job: rows are added and never changed, so each day whose rows differ from
   the lake's is replaced as a whole (`events.py`). The same for `job_counts`,
-  CERN's counts by site and minute; `site_names` is taken over whole. A table that
+  CERN's counts by site and minute; `site_names` is taken over whole, but not when
+  `landing`'s is empty: the lake keeps what it has. A table that
   fails is a line
   `EVENTS table=... FAILED`, the others are still tried, and the step ends red.
   It takes a lock of its own, so it runs beside `run-retention`.
