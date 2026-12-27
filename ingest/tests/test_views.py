@@ -108,13 +108,26 @@ class TestContractColumnsInvariants:
         mapped = {v for v in MON_JDLS_PARSED_COLUMNS.values() if v is not None}
         assert mapped.isdisjoint(MON_JDLS_PARSED_PASSTHROUGH)
 
-    def test_passthrough_contains_the_six_dlt_only_extras_plus_production_fields(self):
-        # The six pipeline/dlt bookkeeping columns, plus the 38 real
+    def test_no_view_has_two_columns_that_trino_cannot_tell_apart(self):
+        # Trino takes no notice of case: every query that names one of the two ends with "is ambiguous".
+        # A JDL field that is new does not get into a view by itself, only through these lists.
+        from alice_ingest.views import TABLE_SPECS
+
+        for table, spec in TABLE_SPECS.items():
+            names = [name.lower() for name in (*spec.columns, *spec.passthrough)]
+            assert sorted({name for name in names if names.count(name) > 1}) == [], table
+
+    def test_the_job_type_is_served_from_the_description_only(self):
+        # `landing`'s column `lpmjobtypeid` holds the same; the lake table keeps it, for retention.
+        assert MON_JDLS_PARSED_COLUMNS["LPMJobTypeID"] == "jdl__lpm_job_type_id"
+        assert "lpmjobtypeid" not in MON_JDLS_PARSED_PASSTHROUGH
+
+    def test_passthrough_contains_the_five_pipeline_extras_plus_production_fields(self):
+        # The five pipeline/dlt bookkeeping columns, plus the 38 real
         # production JDL fields outside the 66-key dtypes contract found by
         # the 2026-07-13 dress rehearsal (each verified against dlt's real
         # normalizer to match NO contract field).
         base = {
-            "lpmjobtypeid",
             "full_jdl",
             "jdl_parse_ok",
             "full_jdl_raw",
@@ -593,6 +606,14 @@ def _known_live_rows(spec) -> list[list]:
 
 
 class TestCheckTableDrift:
+    def test_a_column_left_out_on_purpose_is_not_reported_as_new(self):
+        from alice_ingest.views import TABLE_SPECS, check_table_drift
+
+        spec = TABLE_SPECS["mon_jdls_parsed"]
+        live = _known_live_rows(spec) + [["lpmjobtypeid", "varchar", "", None]]
+        drift = check_table_drift(FakeShowColumnsClient({"mon_jdls_parsed": live}), "mon_jdls_parsed", spec)
+        assert drift.other_unmapped_columns == ()
+
     def test_no_drift_when_live_columns_are_all_known(self):
         from alice_ingest.views import TABLE_SPECS, check_table_drift
 
