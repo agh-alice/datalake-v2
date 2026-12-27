@@ -252,7 +252,7 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
         return None
     before = before.replace(tzinfo=timezone.utc)
     running = _span(before.date())[0]
-    column, total = events.day_column, " + ".join(events.checksum) or "0"
+    column, total = f'"{events.day_column}"', " + ".join(events.checksum) or "0"
     lake_table = f"{CATALOG}.{SOURCE_SCHEMA}.{events.name}"
     day_of = f"CAST({column} AT TIME ZONE 'UTC' AS date)"
     ours = client.run(
@@ -261,16 +261,18 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
             f"WHERE written_at < {_landing_time(before)} AND {column} < {_landing_time(running)} GROUP BY 1"
         )
     )
-    try:
-        theirs = client.run(
-            f"SELECT {day_of}, count(*), sum({total}) FROM {lake_table} "
-            f"WHERE written_at < {_trino_time(before)} AND {column} < {_trino_time(running)} GROUP BY 1"
-        )
-    except TrinoQueryError as exc:
-        if not _is_missing_table(exc):  # landing's is there, so it is the lake's
-            raise
-        theirs = []
     ours = {_day(day): (rows, total) for day, rows, total in ours}
+    theirs = []
+    if ours:
+        since = _trino_time(_span(min(ours))[0])  # the history in the lake grows for good
+        try:
+            theirs = client.run(
+                f"SELECT {day_of}, count(*), sum({total}) FROM {lake_table} WHERE written_at < {_trino_time(before)} "
+                f"AND {column} < {_trino_time(running)} AND {column} >= {since} GROUP BY 1"
+            )
+        except TrinoQueryError as exc:
+            if not _is_missing_table(exc):  # landing's is there, so it is the lake's
+                raise
     theirs = {_day(day): (rows, total) for day, rows, total in theirs}
 
     lacking, more = [], []
@@ -295,14 +297,14 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
 
 def _keys_lacking(client, events: Events, day: date, before: datetime) -> int:
     start, end = _span(day)
-    column, keys = events.day_column, ", ".join(events.key)
+    column, keys = f'"{events.day_column}"', ", ".join(f'"{key}"' for key in events.key)
     landing = _in_landing(
         f"SELECT {keys} FROM {events.name} WHERE {column} >= {_landing_time(start)} AND {column} < {_landing_time(end)} "
         f"AND written_at < {_landing_time(before)}"
     )
-    same = " AND ".join(f"l.{key} = p.{key}" for key in events.key)
+    same = " AND ".join(f'l."{key}" = p."{key}"' for key in events.key)
     ((lacking,),) = client.run(
         f"SELECT count(*) FROM ({landing}) p LEFT JOIN {CATALOG}.{SOURCE_SCHEMA}.{events.name} l ON {same} "
-        f"AND l.{column} >= {_trino_time(start)} AND l.{column} < {_trino_time(end)} WHERE l.{events.key[0]} IS NULL"
+        f'AND l.{column} >= {_trino_time(start)} AND l.{column} < {_trino_time(end)} WHERE l."{events.key[0]}" IS NULL'
     )
     return lacking

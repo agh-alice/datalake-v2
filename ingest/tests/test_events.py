@@ -275,6 +275,19 @@ class TestCheck:
         assert check(trino, monkeypatch) == 1
         assert f"day={day(2).date()} rows_landing=2 rows_lake=3 keys_lacking=1\n" in capsys.readouterr().out
 
+    def test_the_lake_is_asked_only_about_the_days_landing_has(self, night, landing, trino, monkeypatch):
+        """The history in the lake grows for good."""
+        asked, run = [], trino.run
+        trino.run = lambda sql: (asked.append(sql), run(sql))[1]
+        assert check(trino, monkeypatch) == 0
+        (of_the_lake,) = [sql for sql in asked if "FROM lake.alice.job_status_changes" in sql]
+        assert f"""AND "status_time" >= TIMESTAMP '{day(2):%Y-%m-%d %H:%M:%S.%f} UTC'""" in of_the_lake
+
+        asked.clear()
+        landing.execute("DELETE FROM job_status_changes")
+        check(trino, monkeypatch)
+        assert not [sql for sql in asked if "lake.alice.job_status_changes" in sql]
+
     def test_without_the_table_in_landing(self, landing, lake, trino, monkeypatch, capsys):
         job(landing, 1)
         nightly(landing, lake)
