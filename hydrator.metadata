@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "3e4920f8a5fe7dfecf4bb11bc02297c3107a8d47",
+  "drySha": "a146ea2cbd29f8cbacf1b809728b5703ef21b8fc",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T15:40:41Z",
-  "subject": "Merge: how each job uses CPU, memory and disk is kept (PR #109)",
-  "body": "The fetcher keeps each job's CPU, memory and disk over time (0.7.0)\n"
+  "date": "2026-12-27T16:27:12Z",
+  "subject": "Merge: the ingest image with trace_usage (PR #110)",
+  "body": "chore: the ingest image that brings trace_usage into the lake\n"
 }
