@@ -817,7 +817,7 @@ spec:
             - name: JOB_INFO
               value: "on"
             - name: KEEP_DAYS
-              value: "7"
+              value: "14"
             - name: MAX_CHANGES_IN_MEMORY
               value: "2000000"
             - name: MONALISA_GROUP

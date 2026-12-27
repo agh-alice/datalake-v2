@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "88ca640ac31f37ba0fc23e1bc1c77cc49acb22fb",
+  "drySha": "195c2b7ab991b2972a7e51f9ee3bcad9d768f28c",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T17:53:44Z",
-  "subject": "Merge: what cpu_seconds can begin with, said at the column (PR #112)",
-  "body": "The columns of trace_usage say where CPU time does not begin at 0 (0.7.1)\n"
+  "date": "2026-12-27T19:54:10Z",
+  "subject": "Merge: every change of status is kept for 14 days (PR #113)",
+  "body": "Every change of a job's status is kept for 14 days\n"
 }
