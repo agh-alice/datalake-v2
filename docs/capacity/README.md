@@ -85,7 +85,7 @@ pick a table up by itself: loading, retention and view need code.
 | `landing`, transaction ids | every table has to be frozen again after 200 million | every 14 hours | every 10 hours | nothing: one worker froze 9 to 16 MB a second beside 5x load, a day brings 11 GB, so a quarter of an hour in every ten. What stops it is a transaction or a temporary table left open: `docs/runbooks/xid-wraparound.md` | [M] 1.46 ids per event on the real database, and the freezing; [C] |
 | `landing`, delay of a write, median / 99% | | 1.8 / 18 ms | peaks 6 / 80 ms | | [M] at 2,850 and 5,700 events a second |
 | `landing`, processors | 8, shared with the catalog and replicas | 2.7; peaks 3.7 [C] | 3.6 [C]; peaks 4.5 | | [M] at the same two rates |
-| `landing`, memory | 8 GiB | 2 GiB of buffers and 0.3 GB for processes; the rest is file cache | same | 200 connections need 13 GiB (step 4) | [M] |
+| `landing`, memory | 20 GiB | `shared_buffers` and 0.6 GB for 95 processes; the rest is file cache, which fills whatever the limit leaves | same | a node has 31 GiB | [M] |
 | Replica | keeps up; when it is away, 20 GB of change log wait for it | behind by 1 MB, 0.3 s. **Lost after 4 hours away** | lost after 3 hours | then it catches up from S3 or is copied anew | [M]; [C] |
 | Archiving the change log | 20 to 26 MB a second, by content; 26 to 39 with `maxParallel: 8` | 1.5 | 2.0 | | [M]; needed: [C] |
 | Files in the bucket | none found up to 125,000 (forecast: 105,000 and 143,000): writing, reading and looking up one take as long as with none | yes | yes | | [M] |

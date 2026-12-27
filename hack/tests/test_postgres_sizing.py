@@ -95,10 +95,10 @@ class SharedBuffersFitInThePod(unittest.TestCase):
         self.assertGreaterEqual(checked, len(r.ENVIRONMENTS), "expected the landing cluster in every environment to set shared_buffers")
 
     def test_the_guard_trips_on_an_oversized_shared_buffers(self):
-        # Prove the check is not vacuous: 7GB of shared_buffers in an 8Gi pod
+        # Prove the check is not vacuous: 17GB of shared_buffers in a 20Gi pod
         # (what a careless edit looks like) must fail it, as must a limit
         # shrunk under an unchanged shared_buffers.
-        docs = r.render("storage", ("values.yaml",), sets=("landingDb.parameters.shared_buffers=7GB",))
+        docs = r.render("storage", ("values.yaml",), sets=("landingDb.parameters.shared_buffers=17GB",))
         oversized = [c for c in r.of_kind(docs, "Cluster") if r.bootstrap(c)["database"] == "mon_data"][0]
         with self.assertRaises(AssertionError):
             assert_shared_buffers_fit(self, "negative-control", oversized)
@@ -136,6 +136,18 @@ class SharedBuffersFitInThePod(unittest.TestCase):
             self.assertGreater(ecs, r.pg_bytes(params["shared_buffers"]), f"{env}: effective_cache_size must exceed shared_buffers")
             self.assertGreaterEqual(ecs, 0.60 * limit, f"{env}: effective_cache_size below 60% of the limit")
             self.assertLessEqual(ecs, 0.75 * limit, f"{env}: effective_cache_size above 75% of the limit")
+
+    def test_the_operator_accepts_the_request(self):
+        # Its webhook: "Memory request is lower than PostgreSQL `shared_buffers` value".
+        for env in r.ENVIRONMENTS:
+            c = landing(env)
+            request = r.k8s_bytes(c["spec"]["resources"]["requests"]["memory"])
+            self.assertGreaterEqual(request, r.pg_bytes(c["spec"]["postgresql"]["parameters"]["shared_buffers"]), env)
+
+    def test_a_restored_landing_fits_beside_the_old_one(self):
+        # hack/recover_database.py makes a second Cluster while the first one still holds its
+        # nodes. 31 GiB is what a db node has to give, 3 are for everything else there.
+        self.assertLessEqual(2 * r.k8s_bytes(landing("prod")["spec"]["resources"]["requests"]["memory"]), 28 * 1024**3)
 
     def test_requests_do_not_exceed_limits(self):
         for env in r.ENVIRONMENTS:
@@ -178,15 +190,14 @@ class LandingMatchesJulyDesign(unittest.TestCase):
     def test_prod_resources_and_storage(self):
         c = landing("prod")
         self.assertEqual(c["spec"]["instances"], 3)
-        self.assertEqual(c["spec"]["resources"]["requests"]["memory"], "4Gi")
-        self.assertEqual(c["spec"]["resources"]["limits"]["memory"], "8Gi")
+        self.assertEqual(c["spec"]["resources"]["requests"]["memory"], "9Gi")
+        self.assertEqual(c["spec"]["resources"]["limits"]["memory"], "20Gi")
         self.assertEqual(c["spec"]["storage"]["size"], "100Gi")
         self.assertEqual(c["spec"]["storage"]["storageClass"], "cinder-perf")
 
     def test_prod_parameters(self):
         p = landing("prod")["spec"]["postgresql"]["parameters"]
-        limit = limit_bytes(landing("prod"))
-        self.assertAlmostEqual(r.pg_bytes(p["shared_buffers"]) / limit, 0.25, delta=0.02)
+        self.assertEqual(p["shared_buffers"], "2GB")
         self.assertTrue(16 * 1024**2 <= r.pg_bytes(p["work_mem"]) <= 64 * 1024**2, p["work_mem"])
         self.assertTrue(2 * 1024**3 <= r.pg_bytes(p["max_wal_size"]) <= 4 * 1024**3, p["max_wal_size"])
         self.assertEqual(p["checkpoint_completion_target"], "0.9")

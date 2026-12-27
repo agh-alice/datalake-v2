@@ -942,6 +942,121 @@ tables equal row by row, then the ingest, Trino and the collector's driver on it
 All three instances at 05:19:51. 2,024,288 quiet jobs compared before and after: none missing. The first base backup
 took until 05:48:13, 23 minutes of it waiting for the checkpoint of point 2.
 
+### 8.11 Settings that need a restart, and checksums, in one interruption
+
+`landing` on 2026-12-27: `shared_buffers` 8 GB, `max_connections` 250, checksums. **Between one and two
+minutes without a database.** Tried on 2026-12-26 with 46 connections open, on three instances of 7 GB:
+68 s, of which stopping 9 (a fence does not wait for `smartShutdownTimeout`), `pg_checksums` 47 with all
+three on one volume, starting 11. Alone on its volume it takes 3.6 s for every GB, so 15 GB are about 75 s
+in all [calculated], two minutes if the volumes are as slow as that one. The collector's own restart comes
+on top.
+
+**Checksums:** a damaged page is noticed when it is read, instead of being served and copied into
+every backup. New databases have them since PostgreSQL 18, ours began on 16, and an upgrade keeps the
+old state (`show data_checksums`). PostgreSQL 19 switches them on only while it is stopped: "the same
+operation must be executed on every node in a replicated cluster before the cluster is restarted"
+([28.2](https://www.postgresql.org/docs/19/checksums.html)). CloudNativePG 1.31 has a setting for new
+Clusters only. So all instances are fenced once, which keeps their pods and volumes.
+
+**When.** Right after a run of `wal-guard` (every five minutes); not from 00:00 to 03:00 UTC (base
+backups, nightly), not on Sunday from 12:00 (maintenance). While all are fenced `wal-guard` misses a
+metric, says FAIL and changes nothing. No alert fires before 15 minutes. Tell whoever owns the
+collector.
+
+**Do not begin** if one of these is true:
+
+- `hack/db-backups.sh verify landing` is not content, or WAL files are waiting (`hack/db-backups.sh status`)
+- `hack/db-checksums.sh look landing <primary>` refuses: it wants all instances ready and streaming,
+  no pod that waits for memory, no base backup and no Workflow running
+- `verify` of the night before is still running
+- somebody still reads `landing` for an evaluation: on the 27th the collector's owner, from 01:00 UTC on
+- a node with `pool=db` is not Ready or is to be replaced, or a volume is between two states
+- a node with `pool=db` has less than 6 GiB of memory left to promise (`kubectl describe node`, Allocated resources)
+- the Application `datalake-storage` is not Synced and Healthy, or somebody is about to merge
+
+| | Do | Look before going on | Back |
+|---|---|---|---|
+| 1 | **Write down the primary.** Merge: more memory, `effective_cache_size`, `resourcesUpdateStrategy: inPlace`, `primaryUpdateStrategy: supervised`. Nothing restarts | in each instance `cat /sys/fs/cgroup/memory.max` says 21474836480; no pod is new; no pod has the condition `PodResizePending` (`kubectl describe pod`): **if one has, stop here,** with step 2 it would be killed for memory | revert everything but `supervised`: the copies are made anew, the primary keeps its memory and waits |
+| 2 | Merge: the parameters, **directly before step 3.** The copies restart one after the other, about 40 s | `look`: the primary is the one you wrote down and still has 2GB and 100, the copies 8GB and 250. **Another primary: stop,** it runs with the new values already, on a new timeline and without checksums | revert: the copies restart once more, the primary has never changed |
+| 3 | **`EXPECT_SERVER=https://192.168.102.22:6443 hack/db-checksums.sh enable landing <primary>`**; it refuses another cluster | what it prints at the end: `on`, 8GB, 250 on every instance, 2 of 2 streaming. Then all who write: `job_info`, `trace`, `mon_jdls`, `job_status_changes`, `job_counts` | `hack/db-checksums.sh disable landing <primary>`. It takes back the checksums only |
+| 4 | A base backup, below, about 6 minutes, then `hack/db-backups.sh verify landing`. Merge: `primaryUpdateStrategy: unsupervised`; `resourcesUpdateStrategy: inPlace` stays | in `verify`'s list the NEWEST backup says "usable, without a gap to the newest WAL file" (`verify` alone is content with an older one); the Application is Synced and Healthy; nothing restarts | |
+
+- **From 2 to 3 the Application is Degraded,** and its sync may be reported as failed: that is how Argo
+  CD reads "Waiting for user action". Do not leave it like that for long, and merge nothing else.
+- **Three numbers before the interruption, the same three after it:** rows of `job_info`, rows of `trace`
+  and the newest `last_update`. The first two may only have grown, the third goes on when the collector is back.
+- **No merge at all between fencing and lifting.** Argo CD leaves the annotation alone, also when it
+  applies the Cluster anew (both tried), but nothing should move in that minute.
+- **The latest point to turn back without loss:** any. While all are fenced nothing is written. What
+  cannot be taken back cheaply is 250 connections, once the primary has run with them: going down is
+  another interruption (18 s; the operator takes the primary first), and a restore to a moment in
+  between needs 250 in its Cluster or stops for good with "recovery has paused" (all three tried).
+
+**What the script does:** a checkpoint; the annotation `cnpg.io/fencedInstances=["*"]`, which stops all
+instances and keeps their pods and volumes; `pg_checksums` on each; the annotation away. It lifts the
+fence only if every instance is still down, no `pg_checksums` runs any more and each says checksum
+version 1. Otherwise it leaves the database down and fenced, which is the safe state, and says why;
+**start it again with the same words,** it goes on where it was. If the connection breaks, `pg_checksums`
+goes on in the pod: the script sees that and waits for you to start it again later.
+
+**THE PHASE SAYS "Cluster in healthy state" ALL THE TIME, ALSO WITH NO DATABASE RUNNING. LOOK AT THE
+READY INSTANCES:**
+
+```bash
+kubectl -n datalake-storage get cluster.postgresql.cnpg.io landing -o jsonpath='{.status.readyInstances} ready, primary {.status.currentPrimary}{"\n"}'
+```
+
+3 again after about 10 s. **IF NOT AFTER A MINUTE, NOTHING WILL HAPPEN BY ITSELF** (the script says so
+after 90 s): an instance whose PostgreSQL fails to start after a fence waits for up to an hour (`startDelay`) and hears nothing
+meanwhile, neither that the cause is gone nor another fence. There is no failover either. Why it
+fails: `kubectl -n datalake-storage logs <pod> -c postgres --tail=50`. Remove the cause, then delete its pod.
+
+- A copy: back 20 s later, nobody notices.
+- The primary: a copy takes over at once. That is a new timeline: the next nightly reads three days
+  again, and the old change log stays in S3 (`hack/db-backups.sh old-wal`).
+
+**If the fence disappears while `pg_checksums` runs:** PostgreSQL starts under it (tried: both ran for
+24 s), and "data loss may occur" (its documentation). `pg_checksums` still says "Checksums enabled in
+cluster"; the server says `off`. The script notices and says "THE FENCE IS GONE". Until the next
+checkpoint the control file also says "shut down", so that a crash would skip recovery: at once
+`psql -c checkpoint` on the primary. Then trust none of the volumes, and restore into a new Cluster
+(8.6; one instance at first, the volume quota has no room for three) **to the moment before the
+interruption began,** not to the end of the change log: a damaged
+page that was changed afterwards is in the log as well. This follows from the documentation, the
+restore was not tried.
+
+**The base backup of step 4,** with a fixed name, so that a second try cannot make a second one:
+
+```bash
+kubectl apply -f - <<'Y'
+apiVersion: postgresql.cnpg.io/v1
+kind: Backup
+metadata: {name: landing-with-checksums, namespace: datalake-storage}
+spec: {method: plugin, cluster: {name: landing}, pluginConfiguration: {name: barman-cloud.cloudnative-pg.io}}
+Y
+kubectl -n datalake-storage get backup.postgresql.cnpg.io landing-with-checksums   # until it is "completed"
+```
+
+**Restores** need nothing new: same directory, same identifier, same timeline, and the ingest reads
+nothing twice. From a base backup made before the interruption the restored database has no checksums,
+from one made after it it has. Both were restored up to the newest row.
+
+**`catalog`** (its Cluster is `catalog-b`) needs no merge, only step 3 and a base backup:
+`hack/db-checksums.sh enable catalog <primary>`, then the Backup above with `catalog-b` in both places
+where it says `landing`, and `hack/db-backups.sh verify catalog`. 7.4 s without a database, tried on a
+restored copy with a real Lakekeeper beside it, which stayed up and answered all the time. It is restarted
+after 25 s without an answer.
+
+**Cost of the checksums,** beside five times today's load, on and off in turns: nothing measurable on
+writes; reading 23 GB from disk took 47.1 instead of 45.9 s.
+
+**What was tried and rejected, 2026-12-25.** One copy after the other, then a switchover: 14 s, but if
+the primary dies while only the copies have checksums, `pg_rewind` gives it the new primary's control
+file. It then said `on` with 3,071 wrong pages, every read of them failed, `pg_checksums --enable`
+refused, and the Cluster was "healthy". A new Cluster by import: 8.5 minutes for 6.8 GB, another
+identifier, everything read again, 300 GB of volumes. A guard of our own that kept PostgreSQL from
+starting: it did what is written in capitals above.
+
 ## Trino sizing note (resolved, kept for history)
 
 The kind harness pins Trino chart 1.40.0/appVersion 476 because the kind

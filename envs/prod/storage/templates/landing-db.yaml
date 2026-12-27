@@ -47,6 +47,10 @@ metadata:
     {{- end }}
 spec:
   instances: {{ .Values.landingDb.instances }}
+  primaryUpdateStrategy: {{ .Values.landingDb.primaryUpdateStrategy }}
+  {{- with .Values.landingDb.resourcesUpdateStrategy }}
+  resourcesUpdateStrategy: {{ . }}
+  {{- end }}
   # Digest-pinned per no-mutable-tags convention (Plan-1 final-review N2). Which
   # image, and why that kind: templates/lakekeeper-db.yaml.
   imageName: ghcr.io/cloudnative-pg/postgresql:19.0-202612210809-standard-trixie@sha256:3cf030e4f55fe5cc8f1ca8b8cd8ae0de8f6a3e532500a6d6e4c13131e99f559c
