@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "84614921b2d9a0af6500bc6453fd1a9814d36e83",
+  "drySha": "615f00994fd9978b2bf8f33a89df11db7cf9d08e",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T02:40:37Z",
-  "subject": "Merge: landing gets 20 GiB, and the way to switch on checksums (PR #87)",
-  "body": "feat: landing gets 20 GiB of memory while it runs\n"
+  "date": "2026-12-27T02:43:57Z",
+  "subject": "Merge: landing: 8 GB shared_buffers and 250 connections, as at CERN (PR #89)",
+  "body": "feat: landing takes over CERN's shared_buffers and max_connections\n"
 }

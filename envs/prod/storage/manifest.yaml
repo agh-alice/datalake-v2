@@ -1261,10 +1261,10 @@ spec:
       checkpoint_timeout: 30min
       effective_cache_size: 15GB
       idle_in_transaction_session_timeout: 10min
-      max_connections: "100"
+      max_connections: "250"
       max_slot_wal_keep_size: 20GB
       max_wal_size: 4GB
-      shared_buffers: 2GB
+      shared_buffers: 8GB
       synchronous_commit: "off"
       tcp_keepalives_count: "4"
       tcp_keepalives_idle: "60"
