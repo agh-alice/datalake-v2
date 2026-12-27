@@ -7,6 +7,11 @@
   on       versioning on, and a rule that removes a hidden or replaced version after OLD_VERSION_DAYS. Rules of others
            stay: setting the rules replaces ALL of a bucket's, so they are read first and written back.
   suspend  no new versions; those there stay until the rule removes them. Versioning cannot be taken off again.
+  create   a NEW bucket for the lake: versioned, with object lock but WITHOUT a default retention, the two rules and a
+           README. Whatever is there already is refused: this never touches a bucket that exists.
+
+Object lock can only be given to a bucket when it is made (this S3 answers 409 later). Without a default retention it
+locks nothing: every version can be deleted as in any versioned bucket, and so can the bucket. It leaves the choice open.
 
 It is a protection against a wrong command or a fault of a program. It is not a second copy.
 """
@@ -15,10 +20,13 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 from s3_keys import Failure, Keys
 
 OURS = "old-versions"
+ABORT = "abort-uploads-7d"
+README = "lake-bucket.README.md"
 
 
 def rules(s3, bucket: str) -> list[dict]:
@@ -73,9 +81,42 @@ def suspend(s3, bucket: str) -> None:
     status(s3, bucket)
 
 
+def create(s3, bucket: str, days: int, readme: bytes) -> None:
+    try:
+        s3.head_bucket(Bucket=bucket)
+    except s3.exceptions.ClientError as exc:
+        if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 404:  # 403: somebody else's
+            raise Failure(f"cannot ask about {bucket}: {exc.response['Error']['Code']}") from None
+    else:
+        raise Failure(f"{bucket} exists: nothing was done. `status` shows what it is")
+    s3.create_bucket(Bucket=bucket, ObjectLockEnabledForBucket=True)
+    abort = {"ID": ABORT, "Status": "Enabled", "Filter": {"Prefix": ""}, "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}}
+    s3.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={"Rules": [abort, rule(days)]})
+    s3.put_object(Bucket=bucket, Key="README.md", Body=readme)
+
+    lock = s3.get_object_lock_configuration(Bucket=bucket)["ObjectLockConfiguration"]
+    there = {one.get("ID"): one for one in rules(s3, bucket)}
+    head = s3.head_object(Bucket=bucket, Key="README.md")
+    wrong = [what for what, right in {
+        "object lock": lock.get("ObjectLockEnabled") == "Enabled",
+        "NO default retention": not lock.get("Rule"),
+        "versioning": s3.get_bucket_versioning(Bucket=bucket).get("Status") == "Enabled",
+        "the rule for uploads": there.get(ABORT, {}).get("AbortIncompleteMultipartUpload", {}).get("DaysAfterInitiation") == 7,
+        "the rule for old versions": there.get(OURS, {}).get("NoncurrentVersionExpiration", {}).get("NoncurrentDays") == days,
+        "the README, not locked": head["ContentLength"] == len(readme) and not head.get("ObjectLockMode"),
+    }.items() if not right]
+    if wrong:
+        raise Failure(f"{bucket} was made, but read back otherwise than set: {', '.join(wrong)}")
+    print(f"made {bucket}: object lock possible, no default retention")
+    status(s3, bucket)
+
+
+COMMANDS = ("status", "on", "suspend", "create")
+
+
 def main(argv: list[str], env) -> int:
-    if len(argv) != 1 or argv[0] not in ("status", "on", "suspend"):
-        print("usage: lake_versioning.py {status,on,suspend}", file=sys.stderr)
+    if len(argv) != 1 or argv[0] not in COMMANDS:
+        print(f"usage: lake_versioning.py {{{','.join(COMMANDS)}}}", file=sys.stderr)
         return 2
     try:
         keys = Keys.read(env["LAKE_KEYS_DIR"])
@@ -91,7 +132,9 @@ def main(argv: list[str], env) -> int:
                           aws_access_key_id=keys.access_key_id, aws_secret_access_key=keys.secret_access_key,
                           config=Config(s3={"addressing_style": "path"}))
         bucket = env["LAKE_BUCKET"]
-        if argv[0] == "on":
+        if argv[0] == "create":
+            create(s3, bucket, int(env["OLD_VERSION_DAYS"]), Path(__file__).with_name(README).read_bytes())
+        elif argv[0] == "on":
             on(s3, bucket, int(env["OLD_VERSION_DAYS"]))
         else:
             {"status": status, "suspend": suspend}[argv[0]](s3, bucket)

@@ -53,11 +53,14 @@ fi
 # instead. Cyfronet's real S3 may or may not hit the same gap; per-object
 # delete is slower but safe everywhere, so it stays the only path here
 # rather than special-casing by environment.
-if kubectl -n datalake-orchestration get workflows.argoproj.io -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase}{"\n"}{end}' 2>/dev/null | grep -E '^ingest-.* (Running|Pending)$'; then
+RUNNING=$(ingest_running)
+if [ -n "$RUNNING" ]; then
+  echo "$RUNNING"
   echo "reset-pipeline: REFUSING while this runs: it would go on writing into what is being deleted"; exit 1
 fi
 INGEST_IMAGE=$(yq -r '.images.ingest' envs/prod/orchestration/values.yaml)
 INGEST_ENV=$(ingest_env)
+same_lake "$INGEST_ENV"
 kubectl -n datalake-orchestration delete pod reset-pipeline --ignore-not-found >/dev/null 2>&1
 # Single-quoted delimiter (fully literal) + sed placeholder substitution --
 # same pattern as hack/lakekeeper-warehouse.sh, and for the same reason: an

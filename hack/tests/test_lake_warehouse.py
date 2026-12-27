@@ -27,6 +27,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import yaml
 
@@ -305,6 +306,77 @@ esac
 """
 
 
+# As pyiceberg wrote it for the ingest's table, cut down: an earlier schema and an earlier spec are still in it.
+METADATA = {
+    "location": "s3://lake/warehouse/alice/mon_jdls_parsed", "current-schema-id": 1, "default-spec-id": 1, "current-snapshot-id": 7,
+    "schemas": [{"schema-id": 0, "fields": [{"id": 1, "name": "old"}]}, {"schema-id": 1, "fields": [{"id": 1, "name": "job_id"}, {"id": 2, "name": "day"}]}],
+    "partition-specs": [{"spec-id": 0, "fields": []}, {"spec-id": 1, "fields": [{"source-id": 1, "transform": "truncate[200000]", "name": "p"}]}],
+    "snapshots": [{"snapshot-id": 6, "summary": {"total-records": "1"}}, {"snapshot-id": 7, "summary": {"total-records": "50000", "total-data-files": "3"}}],
+}
+
+
+class Tables(unittest.TestCase):
+    def test_a_table_in_one_line(self):
+        self.assertEqual(lw.described(METADATA), "partitions truncate(job_id, 200000); 50000 rows in 3 files; s3://lake/warehouse/alice/mon_jdls_parsed")
+        self.assertIn("identity(day)", lw.described({**METADATA, "partition-specs": [{"spec-id": 1, "fields": [{"source-id": 2, "transform": "identity"}]}]}))
+        empty = lw.described({**METADATA, "default-spec-id": 0, "current-snapshot-id": None, "snapshots": None})
+        self.assertIn("partitions none; 0 rows in 0 files", empty)
+
+    def tables(self, answers):
+        lines = []
+        warehouse = lw.Warehouse(SimpleNamespace(warehouse="lake-b"), lines.append, http=lambda method, url: answers[url])
+        with mock.patch.object(lw.Warehouse, "wait"), mock.patch.object(lw.Warehouse, "existing"), mock.patch.object(lw.Warehouse, "catalog_url", return_value="c"):
+            warehouse.tables()
+        return lines
+
+    def test_each_table_of_the_ingest_or_that_there_is_none(self):
+        listed = {"identifiers": [{"namespace": ["alice"], "name": "mon_jdls_parsed"}]}
+        self.assertEqual(len(self.tables({"c/namespaces/alice/tables": (200, listed), "c/namespaces/alice/tables/mon_jdls_parsed": (200, {"metadata": METADATA})})), 1)
+        self.assertIn("no table of the ingest yet", self.tables({"c/namespaces/alice/tables": (404, {})})[0])
+        with self.assertRaises(lw.Failure):
+            self.tables({"c/namespaces/alice/tables": (500, {})})
+
+
+class Compare(unittest.TestCase):
+    """`compare` with two made-up catalogs; pyiceberg itself is not here."""
+
+    def compare(self, old, new):
+        lines = []
+        settings = SimpleNamespace(warehouse="lake-b")
+        warehouse = lw.Warehouse(settings, lines.append)
+        catalog = lambda tables: SimpleNamespace(list_tables=lambda namespace: [(namespace, name) for name in tables], tables=tables)  # noqa: E731
+        patches = (
+            mock.patch.object(lw.Warehouse, "wait"),
+            mock.patch.object(lw.Warehouse, "find", return_value={"id": "w0"}),
+            mock.patch.object(lw.dataclasses, "replace", side_effect=lambda s, warehouse: SimpleNamespace(warehouse=warehouse)),
+            mock.patch.object(lw.Warehouse, "pyiceberg_catalog", autospec=True, side_effect=lambda w: catalog(old if w.s.warehouse == "default" else new)),
+            mock.patch.object(lw, "job_ids", side_effect=lambda c, name: c.tables[name]),
+        )
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            warehouse.compare("default")
+        return lines
+
+    def test_a_lake_that_has_everything_and_more(self):
+        (line, other) = self.compare({"job_info": [3, 1, 2], "note": None}, {"job_info": [1, 2, 3, 4]})
+        self.assertRegex(line, r"job_info: rows 3 -> 4, jobs only here 1, missing 0, twice 0, .*checksum .* (\w{16}) -> \1$")
+        self.assertIn("not compared", other)
+
+    def test_what_is_missing_or_twice_or_a_whole_table_fails(self):
+        for old, new, said in (
+            ({"trace": [1, 2, 3]}, {"trace": [1, 3]}, "trace: 1 jobs are missing, like 2"),
+            ({"trace": [1, 2]}, {"trace": [1, 2, 2]}, "1 rows too many"),
+            ({"trace": [1]}, {}, "trace is not in 'lake-b'"),
+        ):
+            with self.assertRaisesRegex(lw.Failure, said):
+                self.compare(old, new)
+
+    def test_the_same_warehouse_is_no_comparison(self):
+        with mock.patch.object(lw.Warehouse, "wait"), self.assertRaises(lw.Failure):
+            lw.Warehouse(SimpleNamespace(warehouse="default"), print).compare("default")
+
+
 class Scripts(unittest.TestCase):
     """The shell scripts, in a copy of the tree whose values have the buckets."""
 
@@ -373,6 +445,9 @@ class Scripts(unittest.TestCase):
             ("lake-warehouse.sh", ()),
             ("lake-warehouse.sh", ("delete",)),
             ("lake-warehouse.sh", ("ensure", "--trino")),
+            ("lake-warehouse.sh", ("compare",)),
+            ("lake-warehouse.sh", ("compare", "--print")),
+            ("lake-warehouse.sh", ("compare", 'x"')),
             ("s3-key.sh", ("put",)),
             ("s3-key.sh", ("put", "ingest-env")),
             ("s3-key.sh", ("delete", "lake-s3")),
