@@ -93,7 +93,7 @@ def test_tables_and_columns_the_consumer_relies_on(landing, lake):
         "_dlt_load_id": "string",
         "_dlt_id": "string",
     }
-    assert set(columns("job_info")) == set(JOB_INFO_COLUMNS.values())
+    assert set(columns("job_info")) == set(JOB_INFO_COLUMNS.values()) - set(JOB_INFO_LATER)  # not the fetcher's columns here
 
 
 def test_layout_of_the_tables(landing, lake):
