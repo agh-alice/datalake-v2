@@ -6,8 +6,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -36,8 +36,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -66,8 +66,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -108,8 +108,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -128,22 +128,9 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: mlclient-cert-exporter
-  namespace: datalake-orchestration
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  labels:
-    app.kubernetes.io/component: mlclient-restart
-    app.kubernetes.io/instance: datalake-orchestration
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
-  name: mlclient-restarter
   namespace: datalake-orchestration
 ---
 apiVersion: v1
@@ -174,8 +161,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 ---
@@ -430,81 +417,10 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: job-details-fetcher
   namespace: datalake-orchestration
----
-apiVersion: v1
-data:
-  driverconfig.properties: |
-    sslmode=disable
-kind: ConfigMap
-metadata:
-  labels:
-    app.kubernetes.io/component: mlclient
-    app.kubernetes.io/instance: datalake-orchestration
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
-  name: mlclient-jdbc
-  namespace: datalake-orchestration
----
-apiVersion: v1
-data:
-  watch.sh: |
-    # See the container `watch` in the Deployment mlclient.
-    export PGCONNECT_TIMEOUT=5 PGOPTIONS='-c statement_timeout=5s'
-    trap 'exit 0' TERM
-    # The job details fetcher writes to job_info, too, but last_update only the collector. It has no index, so
-    # this looks at the newest 100,000 jobs, through the primary key: 0.03 ms when the first of them has
-    # just reported, 0.3 s when none has, however large the table is (2026-12-23). Whatever the rate, many
-    # of the newest are running. Do not write it as job_id > max(job_id) - n: that reads the whole table.
-    #
-    # No answer says nothing about the collector: the database may be away. But not for ever: after some ten
-    # minutes of that the file is left to age for two and a half, so the collector is restarted, and so on.
-    unknown=0
-    while true; do
-      alive=$(psql -XAtc "select exists (select from (select last_update from job_info order by job_id desc limit 100000) newest where last_update > now() - interval '10 s')" 2>/dev/null)
-      case "$alive" in t|f) unknown=0 ;; *) unknown=$(( (unknown + 1) % 75 )) ;; esac
-      if [ "$alive" != f ] && [ "$unknown" -le 60 ]; then touch /watch/rows-arriving; fi
-      sleep 10 & wait $!
-    done
-kind: ConfigMap
-metadata:
-  labels:
-    app.kubernetes.io/component: mlclient
-    app.kubernetes.io/instance: datalake-orchestration
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
-  name: mlclient-watch
-  namespace: datalake-orchestration
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  labels:
-    app.kubernetes.io/component: mlclient-restart
-    app.kubernetes.io/instance: datalake-orchestration
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
-  name: mlclient-restarter
-  namespace: datalake-orchestration
-rules:
-  - apiGroups:
-      - apps
-    resourceNames:
-      - mlclient
-    resources:
-      - deployments
-    verbs:
-      - get
-      - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -530,27 +446,6 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  labels:
-    app.kubernetes.io/component: mlclient-restart
-    app.kubernetes.io/instance: datalake-orchestration
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
-  name: mlclient-restarter
-  namespace: datalake-orchestration
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: mlclient-restarter
-subjects:
-  - kind: ServiceAccount
-    name: mlclient-restarter
-    namespace: datalake-orchestration
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
   name: pipeline-runner
   namespace: datalake-orchestration
 roleRef:
@@ -571,8 +466,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -592,8 +487,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -613,8 +508,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -702,8 +597,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -783,8 +678,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -926,8 +821,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -968,6 +863,8 @@ spec:
               value: "120"
             - name: MAX_CONNECTIONS
               value: "8"
+            - name: RUNNING_ASK_SECONDS
+              value: "3600"
             - name: JALIEN_SERVER
               value: alice-jcentral.cern.ch:8098
             - name: METRICS_PORT
@@ -1125,248 +1022,6 @@ spec:
               - key: userkey.pem
                 path: userkey.pem
             secretName: mlclient-grid
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  labels:
-    app: mlclient
-    app.kubernetes.io/component: mlclient
-    app.kubernetes.io/instance: datalake-orchestration
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
-  name: mlclient
-  namespace: datalake-orchestration
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: mlclient
-  strategy:
-    type: Recreate
-  template:
-    metadata:
-      labels:
-        app: mlclient
-    spec:
-      containers:
-        - command:
-            - /bin/sh
-            - -c
-            - |
-              sleep 10; set -e ; mkdir -p /root/.globus ;  cp /root/certs/..data/userkey.pem /root/.globus/ ; cp -r /root/certs/..data/usercert.pem /root/.globus/ ; chmod -R 777 /root/.globus ; envsubst < conf/App.properties.template > conf/App.properties ; echo "$PEM_PASSPHRASE" | java \
-                  -server -XX:CompileThreshold=500 \
-                  -classpath "fetcher:bin:lib/*" \
-                  -Djava.security.policy=conf/policy.all \
-                  -Dlia.Monitor.ConfigURL=file:conf/App.properties \
-                  -Djava.util.logging.config.class=lia.Monitor.monitor.LoggerConfigClass \
-                  -Dalien.jobs.Trace.url= \
-                  -Dsites="${SITES}" \
-                  -Xmx16G \
-                  -Xms16G \
-                  -XX:ActiveProcessorCount=32 \
-                  -XX:+DisableExplicitGC \
-                  CollectorWithoutLoops ;
-          env:
-            - name: PEM_PASSPHRASE
-              valueFrom:
-                secretKeyRef:
-                  key: pem-passphrase
-                  name: mlclient-grid
-            - name: SITES
-              value: '*'
-            - name: APMON_CONFIG
-              value: alice-box.grid.cyfronet.pl
-            - name: POSTGRES_HOST
-              value: landing-rw.datalake-storage.svc
-            - name: POSTGRES_PORT
-              value: "5432"
-            - name: POSTGRES_USER
-              value: mon_user
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  key: password
-                  name: landing-mon-user
-            - name: POSTGRES_DB
-              value: mon_data
-          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:64446e2bb1841a75275ed2d1dece601bc0b2d77f467ac9f8ca1dcfcdb02c062d
-          imagePullPolicy: IfNotPresent
-          livenessProbe:
-            exec:
-              command:
-                - sh
-                - -c
-                - test $(( $(date +%s) - $(stat -c %Y /watch/rows-arriving) )) -lt 60
-            failureThreshold: 2
-            initialDelaySeconds: 180
-            periodSeconds: 15
-            terminationGracePeriodSeconds: 5
-            timeoutSeconds: 5
-          name: client
-          resources:
-            limits:
-              cpu: "14"
-              memory: 26Gi
-            requests:
-              cpu: "4"
-              memory: 20Gi
-          volumeMounts:
-            - mountPath: /root/certs
-              name: cern-certificate-volume
-            - mountPath: /app/bin/org/postgresql/driverconfig.properties
-              name: jdbc-defaults
-              subPath: driverconfig.properties
-            - mountPath: /watch
-              name: watch-state
-              readOnly: true
-        - command:
-            - bash
-            - /script/watch.sh
-          env:
-            - name: PGHOST
-              value: landing-rw.datalake-storage.svc
-            - name: PGPORT
-              value: "5432"
-            - name: PGUSER
-              value: mon_user
-            - name: PGDATABASE
-              value: mon_data
-            - name: PGPASSWORD
-              valueFrom:
-                secretKeyRef:
-                  key: password
-                  name: landing-mon-user
-          image: ghcr.io/cloudnative-pg/postgresql:19.0-202612210809-standard-trixie@sha256:3cf030e4f55fe5cc8f1ca8b8cd8ae0de8f6a3e532500a6d6e4c13131e99f559c
-          imagePullPolicy: IfNotPresent
-          name: watch
-          resources:
-            limits:
-              memory: 64Mi
-            requests:
-              cpu: 10m
-              memory: 32Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-            readOnlyRootFilesystem: true
-            runAsNonRoot: true
-            runAsUser: 26
-          volumeMounts:
-            - mountPath: /watch
-              name: watch-state
-            - mountPath: /script
-              name: watch-script
-              readOnly: true
-      initContainers:
-        - args:
-            - --command=CREATE TABLE IF NOT EXISTS mon_jdls (job_id bigint NOT NULL, LPMJobTypeID VARCHAR (255), full_jdl text NOT NULL)
-            - --command=DO 'BEGIN IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = ''mon_jdls''::regclass AND attname = ''seq'' AND NOT attisdropped) THEN ALTER TABLE mon_jdls ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY; END IF; END'
-            - --command=DO 'BEGIN IF to_regclass(''mon_jdls_job_id_idx'') IS NULL THEN CREATE INDEX mon_jdls_job_id_idx ON mon_jdls (job_id); END IF; END'
-          command:
-            - psql
-            - --no-psqlrc
-            - --set=ON_ERROR_STOP=1
-          env:
-            - name: PGHOST
-              value: landing-rw.datalake-storage.svc
-            - name: PGPORT
-              value: "5432"
-            - name: PGUSER
-              value: mon_user
-            - name: PGDATABASE
-              value: mon_data
-            - name: PGPASSWORD
-              valueFrom:
-                secretKeyRef:
-                  key: password
-                  name: landing-mon-user
-          image: ghcr.io/cloudnative-pg/postgresql:19.0-202612210809-standard-trixie@sha256:3cf030e4f55fe5cc8f1ca8b8cd8ae0de8f6a3e532500a6d6e4c13131e99f559c
-          imagePullPolicy: IfNotPresent
-          name: schema
-          resources:
-            limits:
-              memory: 128Mi
-            requests:
-              cpu: 50m
-              memory: 64Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-            runAsNonRoot: true
-            runAsUser: 26
-      volumes:
-        - emptyDir:
-            medium: Memory
-            sizeLimit: 1Mi
-          name: watch-state
-        - configMap:
-            name: mlclient-watch
-          name: watch-script
-        - configMap:
-            name: mlclient-jdbc
-          name: jdbc-defaults
-        - name: cern-certificate-volume
-          secret:
-            items:
-              - key: usercert.pem
-                path: usercert.pem
-              - key: userkey.pem
-                path: userkey.pem
-            secretName: mlclient-grid
----
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-  labels:
-    app.kubernetes.io/component: mlclient-restart
-    app.kubernetes.io/instance: datalake-orchestration
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
-  name: mlclient-restarter
-  namespace: datalake-orchestration
-spec:
-  concurrencyPolicy: Forbid
-  jobTemplate:
-    spec:
-      activeDeadlineSeconds: 300
-      template:
-        spec:
-          containers:
-            - args:
-                - rollout
-                - restart
-                - deployment/mlclient
-                - -n
-                - datalake-orchestration
-              image: registry.k8s.io/kubectl@sha256:ffa73f706fa1bd37dee6b5300670334b0275a8754ac263f7623b1ff51e219c21
-              imagePullPolicy: IfNotPresent
-              name: kubectl
-              resources:
-                limits:
-                  memory: 256Mi
-                requests:
-                  cpu: 10m
-                  memory: 64Mi
-              securityContext:
-                allowPrivilegeEscalation: false
-                capabilities:
-                  drop:
-                    - ALL
-                runAsNonRoot: true
-                runAsUser: 65534
-          restartPolicy: OnFailure
-          serviceAccountName: mlclient-restarter
-      ttlSecondsAfterFinished: 86400
-  schedule: 0 0 * * *
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: CronWorkflow
@@ -1799,8 +1454,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
     release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -1853,8 +1508,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
     release: monitoring
   name: jobs-collector
   namespace: datalake-orchestration
@@ -1958,7 +1613,7 @@ spec:
               unless sum by (namespace) (rate(jobs_collector_job_info_rows_written_total{namespace="datalake-orchestration", job="jobs-collector"}[10m])) > 0)
           for: 10m
           labels:
-            severity: warning
+            severity: critical
         - alert: JobsCollectorJobInfoDrops
           annotations:
             description: '{{ $labels.pod }} remembers as many jobs as it may for job_info, and leaves out the rest: the fetcher will know of them only if they change again. What to do: get job_info written again (see JobsCollectorJobInfo). Their changes are in job_status_changes.'
@@ -1992,8 +1647,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
     release: monitoring
   name: job-details-fetcher
   namespace: datalake-orchestration
@@ -2148,8 +1803,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
     release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -2169,8 +1824,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
     release: monitoring
   name: jobs-collector
   namespace: datalake-orchestration
@@ -2190,8 +1845,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.6.0
-    helm.sh/chart: cern-jobs-collector-0.6.0
+    app.kubernetes.io/version: 0.6.1
+    helm.sh/chart: cern-jobs-collector-0.6.1
     release: monitoring
   name: job-details-fetcher
   namespace: datalake-orchestration

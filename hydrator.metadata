@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "1a159f2f00a92e5438b0a1a43a171e62b964ecaa",
+  "drySha": "c2f7dbed939cdc133a4d1c4943905d88db31e2b7",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T10:03:20Z",
-  "subject": "Merge: the new collector writes job_info (PR #101)",
-  "body": "The new collector writes job_info, too (cern-jobs-collector 0.6.0)\n"
+  "date": "2026-12-27T12:29:26Z",
+  "subject": "Merge: MLClient off, on the owner's word (PR #104)",
+  "body": "MLClient off: the new collector writes job_info in its place\n"
 }
