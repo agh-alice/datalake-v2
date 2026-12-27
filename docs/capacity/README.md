@@ -1,10 +1,10 @@
 # Scaling: what happens when more data comes
 
-For whoever plans to collect more, perhaps in half a year. **[M]** measured, **[C]** calculated from measurements, **[G]** guessed; dates are
-2026-12-23 unless given. Three yardsticks, side by side:
-
 **MLClient is switched off** (`docs/runbooks/mlclient.md`). What is said here of one "collector", with its 2,300 to 3,000 events a second, its connections, its memory and the `monitor_*` tables, was measured on MLClient, and `model.yaml`
 still counts it: the forecast has not been redone without it. Of the new collector: "In full size", below.
+
+For whoever plans to collect more, perhaps in half a year. **[M]** measured, **[C]** calculated from measurements, **[G]** guessed; dates are
+2026-12-23 unless given. Three yardsticks, side by side:
 
 | | new jobs a second | events a second |
 |---|---|---|

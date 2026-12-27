@@ -1,5 +1,5 @@
 # The storage half of `prod+fetcher`: see the file of the same name in envs/prod/orchestration.
 mlclient:
-  running: true
+  running: true  # this stage ran beside MLClient; production has it off
 fetcher:
   enabled: true
