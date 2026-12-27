@@ -4,12 +4,14 @@ Weeks of mixed traffic are in test_collector_simulation.py."""
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import local_stack
 import pytest
 import requests
+import sqlalchemy as sa
 from dlt.sources.sql_database.helpers import engine_from_credentials
 from hostile import hostile_jdls
 from pyiceberg.expressions import EqualTo
@@ -312,8 +314,8 @@ def test_no_single_row_stops_the_nightly_or_gets_lost(landing, lake):
     assert [rows[6][f"jdl__{c}"] for c in "tmniz"] == ["true", "[true,0,1.0,null]", "NaN", "[NaN,-Infinity]", "1e-07"]
     assert (rows[7]["jdl_parse_ok"], rows[7]["full_jdl_raw"]) == (True, jdls[7])
 
-    # 2 and 3: the lake has no way to hold these numbers, so they stay.
-    assert retention.run(landing.env) == 1
+    # 2 and 3: the lake has no way to hold these numbers, so they stay. Two odd jobs are no red night.
+    assert retention.run(landing.env) == 0
     for table in ("job_info", "trace", "mon_jdls"):
         assert [r[0] for r in landing.rows(f"SELECT job_id FROM {table} ORDER BY 1")] == [2, 3]
 
@@ -360,7 +362,7 @@ def test_freezing_rows_changes_nothing(landing, lake):
 
     retention.find_unverified = freeze_before_the_delete
     try:
-        assert retention.run(landing.env) == 1  # job 2 is not in the lake
+        assert retention.run(landing.env) == 0  # job 2 is not in the lake: held back, no red night for one
     finally:
         retention.find_unverified = drop
     assert landing.rows("SELECT job_id FROM job_info UNION SELECT job_id FROM mon_jdls") == [(2,)]
@@ -379,6 +381,77 @@ def test_a_transaction_open_while_the_nightly_reads(landing, lake):
     writer.close()
     nightly(landing, lake)
     assert served(lake, "job_info", "status") == {1: "DONE", 2: "DONE"}
+
+
+class TestSiteMayBeUnknown:
+    """`job_info.site` was NOT NULL until the new collector made rows of jobs whose site is not
+    known yet. dlt copies that into the lake's table and into a schema of its own, and refuses
+    any change of it: the load has to get past both, whichever comes first."""
+
+    @pytest.fixture
+    def from_before(self, landing, lake, monkeypatch):
+        """A lake that was loaded by the program of then."""
+        from dlt.extract.resource import DltResource
+
+        hints = DltResource.apply_hints
+        with monkeypatch.context() as then:
+            then.setattr(pipeline, "_let_site_be_unknown", lambda _: None)
+            then.setattr(
+                DltResource, "apply_hints", lambda self, *a, columns=None, **k: hints(self, *a, **k) if self.name == "job_info"
+                else hints(self, *a, columns=columns, **k)
+            )
+            add_job(landing, 1)
+            nightly(landing, lake)
+        assert self.required(lake)
+
+    def required(self, lake) -> bool:
+        return lake.catalog().load_table("alice.job_info").schema().find_field("site").required
+
+    def job_without_site(self, landing, job_id):
+        add_job(landing, job_id)
+        landing.execute("ALTER TABLE job_info ALTER COLUMN site DROP NOT NULL")
+        landing.execute("UPDATE job_info SET site = NULL WHERE job_id = %s", (job_id,))
+
+    def sites(self, lake) -> dict:
+        return served(lake, "job_info", "site")
+
+    def test_in_a_new_lake(self, landing, lake):
+        add_job(landing, 1)
+        nightly(landing, lake)  # landing still says NOT NULL
+        assert not self.required(lake)
+        self.job_without_site(landing, 2)
+        nightly(landing, lake)
+        assert self.sites(lake) == {1: "CERN", 2: None}
+
+    def test_in_a_lake_from_before(self, from_before, landing, lake):
+        add_job(landing, 2)
+        nightly(landing, lake)  # landing still says NOT NULL
+        self.job_without_site(landing, 3)
+        nightly(landing, lake)
+        assert self.sites(lake) == {1: "CERN", 2: "CERN", 3: None}
+        landing.execute("UPDATE job_info SET site = 'FZK_HTC' WHERE job_id = 3")  # its trace has been read
+        nightly(landing, lake)
+        assert self.sites(lake)[3] == "FZK_HTC"
+
+    def test_in_a_lake_from_before_when_landing_was_changed_first(self, from_before, landing, lake):
+        self.job_without_site(landing, 2)
+        nightly(landing, lake)
+        assert self.sites(lake) == {1: "CERN", 2: None}
+
+    def test_retention_waits_for_the_site(self, landing, lake):
+        old = NOW - timedelta(days=20)
+        for job_id in (1, 2):
+            self.job_without_site(landing, job_id)
+            landing.execute("UPDATE job_info SET last_update = %s WHERE job_id = %s", (old, job_id))
+        old_ms = int(old.replace(tzinfo=timezone.utc).timestamp() * 1000)
+        landing.execute("UPDATE trace SET laststatuschangetimestamp = %s", (old_ms,))
+        nightly(landing, lake)
+        landing.execute("UPDATE job_info SET site = 'FZK_HTC' WHERE job_id = 2")
+        retention.run(landing.env)
+        assert [row["job_id"] for row in landing.dicts("SELECT job_id FROM job_info")] == [2]
+        nightly(landing, lake)
+        retention.run(landing.env)
+        assert not landing.dicts("SELECT job_id FROM job_info")
 
 
 class TestSlices:
@@ -553,6 +626,50 @@ class TestSlices:
         nightly(landing, lake)
         assert sessions["mon_jdls"] == "1"
         assert set(served(lake, "mon_jdls_parsed")) == {1}
+
+    def test_the_loads_own_sessions_have_memory_to_sort_in(self, landing, lake, monkeypatch):
+        """`work_mem`, in every session that cuts a table's slices or reads them (pipeline.py, `_WORK_MEM`)."""
+        import connectorx
+
+        add_job(landing, 1)
+        read_sql, sessions, by_connectorx = connectorx.read_sql, set(), []
+
+        def noted_statement(conn, cursor, statement, *args):
+            table = re.search(r"FROM (job_info|trace|mon_jdls)\b", statement)
+            if table:
+                with conn.connection.cursor() as own:
+                    own.execute("SHOW work_mem")
+                    sessions.add((table[1], own.fetchone()[0]))
+
+        def noted_read(address, query, **kwargs):
+            setting = read_sql(address, "SELECT current_setting('work_mem') AS work_mem", **kwargs)
+            by_connectorx.append(setting["work_mem"][0].as_py())
+            return read_sql(address, query, **kwargs)
+
+        monkeypatch.setattr(connectorx, "read_sql", noted_read)
+        sa.event.listen(sa.engine.Engine, "before_cursor_execute", noted_statement)
+        try:
+            nightly(landing, lake)
+        finally:
+            sa.event.remove(sa.engine.Engine, "before_cursor_execute", noted_statement)
+        assert sessions == {("job_info", "1GB"), ("trace", "1GB"), ("mon_jdls", "1GB")}
+        assert by_connectorx == ["1GB", "1GB"]  # job_info and trace
+
+    def test_retention_selects_the_old_jobs_with_the_servers_work_mem(self, landing, lake, monkeypatch):
+        """With the load's 1GB that query took 133 s instead of 76."""
+        add_job(landing, 1)
+        nightly(landing, lake)
+        select, sessions = retention.select_old_job_ids, []
+
+        def noted(conn, cutoffs):
+            with conn.cursor() as cur:
+                cur.execute("SHOW work_mem")
+                sessions.append(cur.fetchone()[0])
+            return select(conn, cutoffs)
+
+        monkeypatch.setattr(retention, "select_old_job_ids", noted)
+        assert retention.run(landing.env) == 0
+        assert sessions == [landing.dicts("SHOW work_mem")[0]["work_mem"]]
 
     def test_a_slice_that_was_never_read_is_not_taken_for_loaded(self):
         with pytest.raises(RuntimeError, match="without reading"):
@@ -777,13 +894,14 @@ class TestTheLakeKnowsMore:
         assert retention.run(landing.env) == 0
         assert landing.rows("SELECT count(*) FROM job_info") == [(0,)]
 
-    def test_retention_notices_a_status_the_nightly_has_missed(self, landing, lake, monkeypatch):
+    def test_retention_notices_a_status_the_nightly_has_missed(self, landing, lake, monkeypatch, capsys):
         """The same job, with the last nightly missing."""
         add_job(landing, 1, status="ERROR_E")
         nightly(landing, lake)
         landing.execute("UPDATE job_info SET status = 'ZOMBIE'")
         monkeypatch.setattr(retention, "_now", lambda: (NOW + timedelta(days=20)).replace(tzinfo=timezone.utc))
-        assert retention.run(landing.env) == 1
+        assert retention.run(landing.env) == 0
+        assert "RETENTION held_back=1 allowed=100 job_ids=1" in capsys.readouterr().out
         assert landing.rows("SELECT status FROM job_info") == [("ZOMBIE",)]
 
     def test_only_rows_that_may_need_it_are_looked_up(self, landing, lake, monkeypatch):

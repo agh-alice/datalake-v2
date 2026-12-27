@@ -160,10 +160,11 @@ spec:
               the first scheduled run.
             incident: E4
 
-        # A step that fails says which one in its log: `RETENTION ... unverified=<n>`
-        # (retention held rows back), `FRESHNESS CHECK FAILED` (a table has had no new
-        # snapshot for 26 hours). Until 2026-12-22 each of these had an alert of its own,
-        # with WorkflowFailed's very expression: every failure raised all three.
+        # A step that fails says why in its log: `RETENTION held_back=<n> allowed=100`
+        # with n above 100 (up to that, held-back jobs fail nothing), `FRESHNESS CHECK
+        # FAILED` (a table has had no new snapshot for 26 hours). Until 2026-12-22 each
+        # of these had an alert of its own, with WorkflowFailed's very expression: every
+        # failure raised all three.
         - alert: ExternalSecretNotReady
           expr: max by (exported_namespace, name) (externalsecret_status_condition{exported_namespace=~"datalake-.*", condition="Ready", status="False"}) == 1
           for: 30m

@@ -191,6 +191,8 @@ JOB_INFO_COLUMNS: dict[str, str | None] = {
     "status": "status",
     "job_submit_timestamp": "job_submit_timestamp",
     "last_update": "last_update",
+    # From MLClient the site of the job's first report. From the new collector that of its LAST run,
+    # and NULL until the trace is read: rows whose `trace_read_at` is later than its first day.
     "site": "site",
 }
 JOB_INFO_PASSTHROUGH: tuple[str, ...] = ()

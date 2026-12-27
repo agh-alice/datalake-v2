@@ -28,11 +28,12 @@ def switches(env, part):
 
 
 class Stage(unittest.TestCase):
-    def test_production_is_at_stage_5(self):
-        # Whoever goes to another stage changes this test in the same commit.
+    def test_production_is_at_stage_7(self):
+        # Whoever goes to another stage changes this test in the same commit. 200 a second in peaks and 120 on average over a
+        # day rest on the owner's word of 2026-12-25; the 120 protects CERN. More connections than 8 nobody has allowed.
         fetcher = settings("prod")["fetcher"]
-        self.assertEqual({k: fetcher[k] for k in ("enabled", "maxRequestsPerSecond", "maxConnections")},
-                         {"enabled": True, "maxRequestsPerSecond": 120, "maxConnections": 8})
+        self.assertEqual({k: fetcher[k] for k in ("enabled", "maxRequestsPerSecond", "meanRequestsPerSecond", "maxConnections")},
+                         {"enabled": True, "maxRequestsPerSecond": 200, "meanRequestsPerSecond": 120, "maxConnections": 8})
         self.assertIs(settings("prod")["mlclient"]["detailLoops"], False)
 
     def test_off_nothing_of_it_is_rendered(self):
@@ -80,8 +81,9 @@ class Guards(unittest.TestCase):
     def test_somebody_has_to_fetch(self):
         self.fails("nobody would fetch", f"{CHART}.fetcher.enabled=false")
 
-    def test_never_more_than_cern_has_been_told(self):
-        self.fails("maxRequestsPerSecond", f"{CHART}.fetcher.maxRequestsPerSecond=121")
+    def test_never_more_than_is_allowed_towards_cern(self):
+        self.fails("maxRequestsPerSecond", f"{CHART}.fetcher.maxRequestsPerSecond=201")
+        self.fails("meanRequestsPerSecond", f"{CHART}.fetcher.meanRequestsPerSecond=121")
         self.fails("maxConnections", f"{CHART}.fetcher.maxConnections=9")
 
     def test_a_setting_at_its_old_place_is_refused(self):

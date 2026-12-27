@@ -663,10 +663,26 @@ def _upsert_hints(lake_table: str) -> dict:
     )
 
 
+# Memory to sort and join in, for the load's own sessions. With it a night's
+# queries took 246 s instead of 261 and wrote no temporary files, instead of
+# 4.2 GB (14 days of rows). Not for the whole server: 20 of Trino's joins at once
+# had it killed for memory, and the load asks one query at a time. Not for
+# retention: its selection of old jobs took 133 s with it, 76 without.
+_WORK_MEM = "work_mem=1GB"
+
+
+def _with_work_mem(pg_url: str) -> str:
+    """The address for the two tables that connectorx reads. Both connectorx and
+    the engine that cuts the slices take `options` from it. Written as one word:
+    a space would be rendered as `+`, which connectorx does not read as a space."""
+    address = sa.make_url(pg_url).update_query_dict({"options": f"--{_WORK_MEM}"})
+    return address.render_as_string(hide_password=False)
+
+
 def _build_arrow_source(pg_url: str, table: str, env: Mapping[str, str], through: _Pass, shape):
     """connectorx backend (fast, columnar): a whole slice as one Arrow table."""
     return sql_database(
-        credentials=pg_url,
+        credentials=_with_work_mem(pg_url),
         # Without it dlt reflects the whole schema, which has some twenty tables
         # of the collector's own library in it.
         table_names=[table],
@@ -680,7 +696,12 @@ def build_job_info_source(pg_url: str, env: Mapping[str, str] | None = None, thr
     env, through = env if env is not None else os.environ, through or _Pass()
     source = _build_arrow_source(pg_url, "job_info", env, through, lambda query, table: query)
     source.job_info.add_map(_keep_what_the_lake_knows(env, through))
-    source.job_info.apply_hints(**_upsert_hints("job_info"))
+    source.job_info.apply_hints(
+        **_upsert_hints("job_info"),
+        # Unknown until the trace is read (the new collector). NOT NULL in the landing table until that
+        # writes there, and dlt copies it: the first job without a site would then stop the nightly.
+        columns={"site": {"nullable": True}},
+    )
     return source
 
 
@@ -701,7 +722,7 @@ def build_trace_source(pg_url: str, env: Mapping[str, str] | None = None, throug
 # some 50 minutes (calculated from 7.8 MB/s) instead of 77 s (trial of 2026-12-25,
 # 15 million JDLs). Set here and not in the database, where the ingest shares its
 # role with the collector. The other two tables do not go through a cursor.
-_PLAN_FOR_ALL_ROWS = {"connect_args": {"options": "-c cursor_tuple_fraction=1"}}
+_PLAN_FOR_ALL_ROWS = {"connect_args": {"options": f"-c cursor_tuple_fraction=1 -c {_WORK_MEM}"}}
 
 
 def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None, through: _Pass | None = None):
@@ -839,11 +860,27 @@ def _load_all_tables(env: Mapping[str, str]) -> int:
 
     # Refuses a mon_jdls without `seq`, before anything is loaded.
     build_mon_jdls_resource(pg_url, env)
+    _let_site_be_unknown(pipeline)
 
     for build in (build_job_info_source, build_trace_source, build_mon_jdls_resource):
         _load_table(pipeline, build, pg_url, env)
     _remove_old_load_records(pipeline)
     return 0
+
+
+def _let_site_be_unknown(pipeline) -> None:
+    """For a lake from before 27 December 2026. dlt keeps a schema of its own beside the tables, copied
+    from a `job_info.site` that was NOT NULL, and under `data_type: freeze` it takes the hint of
+    `build_job_info_source` for a change of type: every load would fail, with or without such a job.
+    The Iceberg table itself follows by `union_by_name`."""
+    pipeline.sync_destination()
+    if pipeline.default_schema_name is None:
+        return  # a new lake: the hint is enough
+    schema = pipeline.default_schema
+    site = schema.tables.get("job_info", {}).get("columns", {}).get("site")
+    if site is not None and not site.get("nullable", True):
+        site["nullable"] = True
+        pipeline.schemas.save_schema(schema)
 
 
 def _remove_old_load_records(pipeline) -> None:
