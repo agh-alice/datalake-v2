@@ -114,7 +114,7 @@ spec:
           args: ["run-nightly"]
           resources:
             {{- toYaml .Values.ingest.resources.nightly | nindent 12 }}
-      # The history of statuses and CERN's counts (events.py), where the load runs and with its limits.
+      # The history of statuses and CERN's counts (events.py), where the load runs.
       - name: run-events
         {{- include "datalake.ingest.retry" . | nindent 8 }}
         activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.events }}
@@ -128,7 +128,7 @@ spec:
             {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
           args: ["run-events"]
           resources:
-            {{- toYaml .Values.ingest.resources.nightly | nindent 12 }}
+            {{- toYaml .Values.ingest.resources.events | nindent 12 }}
       - name: run-retention
         {{- include "datalake.ingest.loadPlacement" . | nindent 8 }}
         container:

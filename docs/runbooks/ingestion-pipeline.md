@@ -239,7 +239,7 @@ succeeded, `run-events`, `run-retention` and `apply-views` beside each other; an
 `check-freshness` once `run-events` has ended, however it ended. A red step does not stop the
 others and turns the workflow red. A load that fails (`run-nightly`, `run-events`) is tried
 twice more, after 5 and 10 minutes, unless it was killed for memory; all tries share the
-workflow's 6 hours, and one try of `run-events` has an hour. On the first night after the
+workflow's 6 hours, and one try of `run-events` has an hour and 6 GiB of memory. On the first night after the
 history is new, its view appears a night later: the views do not wait for it.
 The load and retention prefer `avx2-0`, whose processor is twice as fast as a worker's.
 **A load of everything** (a restored `landing`, a new major version of PostgreSQL) takes longer
