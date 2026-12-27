@@ -4,12 +4,14 @@ Weeks of mixed traffic are in test_collector_simulation.py."""
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import local_stack
 import pytest
 import requests
+import sqlalchemy as sa
 from dlt.sources.sql_database.helpers import engine_from_credentials
 from hostile import hostile_jdls
 from pyiceberg.expressions import EqualTo
@@ -553,6 +555,50 @@ class TestSlices:
         nightly(landing, lake)
         assert sessions["mon_jdls"] == "1"
         assert set(served(lake, "mon_jdls_parsed")) == {1}
+
+    def test_the_loads_own_sessions_have_memory_to_sort_in(self, landing, lake, monkeypatch):
+        """`work_mem`, in every session that cuts a table's slices or reads them (pipeline.py, `_WORK_MEM`)."""
+        import connectorx
+
+        add_job(landing, 1)
+        read_sql, sessions, by_connectorx = connectorx.read_sql, set(), []
+
+        def noted_statement(conn, cursor, statement, *args):
+            table = re.search(r"FROM (job_info|trace|mon_jdls)\b", statement)
+            if table:
+                with conn.connection.cursor() as own:
+                    own.execute("SHOW work_mem")
+                    sessions.add((table[1], own.fetchone()[0]))
+
+        def noted_read(address, query, **kwargs):
+            setting = read_sql(address, "SELECT current_setting('work_mem') AS work_mem", **kwargs)
+            by_connectorx.append(setting["work_mem"][0].as_py())
+            return read_sql(address, query, **kwargs)
+
+        monkeypatch.setattr(connectorx, "read_sql", noted_read)
+        sa.event.listen(sa.engine.Engine, "before_cursor_execute", noted_statement)
+        try:
+            nightly(landing, lake)
+        finally:
+            sa.event.remove(sa.engine.Engine, "before_cursor_execute", noted_statement)
+        assert sessions == {("job_info", "1GB"), ("trace", "1GB"), ("mon_jdls", "1GB")}
+        assert by_connectorx == ["1GB", "1GB"]  # job_info and trace
+
+    def test_retention_selects_the_old_jobs_with_the_servers_work_mem(self, landing, lake, monkeypatch):
+        """With the load's 1GB that query took 133 s instead of 76."""
+        add_job(landing, 1)
+        nightly(landing, lake)
+        select, sessions = retention.select_old_job_ids, []
+
+        def noted(conn, cutoffs):
+            with conn.cursor() as cur:
+                cur.execute("SHOW work_mem")
+                sessions.append(cur.fetchone()[0])
+            return select(conn, cutoffs)
+
+        monkeypatch.setattr(retention, "select_old_job_ids", noted)
+        assert retention.run(landing.env) == 0
+        assert sessions == [landing.dicts("SHOW work_mem")[0]["work_mem"]]
 
     def test_a_slice_that_was_never_read_is_not_taken_for_loaded(self):
         with pytest.raises(RuntimeError, match="without reading"):
