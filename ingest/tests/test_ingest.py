@@ -661,11 +661,11 @@ class TestSlices:
         nightly(landing, lake)
         select, sessions = retention.select_old_job_ids, []
 
-        def noted(conn, cutoffs):
+        def noted(conn, *args):
             with conn.cursor() as cur:
                 cur.execute("SHOW work_mem")
                 sessions.append(cur.fetchone()[0])
-            return select(conn, cutoffs)
+            return select(conn, *args)
 
         monkeypatch.setattr(retention, "select_old_job_ids", noted)
         assert retention.run(landing.env) == 0

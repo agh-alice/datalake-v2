@@ -5,16 +5,18 @@ decision 2026-07-12; content check added 2026-12-22).
 The rule
 --------
 A job leaves the landing database as a whole or not at all. Its rows in
-`job_info`, `trace` and `mon_jdls` are deleted, in one transaction, when ALL of
-this holds:
+`job_info`, `trace`, `mon_jdls` and `trace_usage` (where `landing` has that
+table; a job need not have a row there) are deleted, in one transaction, when
+ALL of this holds:
 
   1. OLD. `job_info.last_update` is more than RETENTION_DAYS ago, and so is the
      trace's own `laststatuschangetimestamp` if it has one.
   2. IN THE LAKE, WITH THE SAME CONTENT. For each of the job's rows the lake has
      exactly one row, and its values are the ones in PostgreSQL now: every
-     column of `job_info` and `trace`, every field of the JDL. (Details, and the
-     cases in which the lake may know more, in `job_info_differences`,
-     `trace_differences`, `jdl_differences`.) Of several JDL rows, the one
+     column of `job_info`, `trace` and `trace_usage`, every field of the JDL.
+     (Details, and the cases in which the lake may know more, in
+     `job_info_differences`, `trace_differences`, which `trace_usage` goes by,
+     too, and `jdl_differences`.) Of several JDL rows, the one
      written last is the one compared; the superseded copies go with it.
   3. UNCHANGED SINCE, AND NOTHING LEFT. What is deleted are the row versions that
      were compared (`ctid` + `xmin`), not "the rows with these job_ids". If any
@@ -42,7 +44,8 @@ retained away usually is, one that has merely not arrived yet would be new, and
 its job_id among the highest. (Old jobs do not count, or a single one that is
 held back for ever would keep all later orphans for ever.) Should a late parent
 have a lower job_id all the same, nothing is lost: the JDL is only deleted once
-the lake has it.
+the lake has it. A row of `trace_usage` without a job and a trace (something
+deleted them without it) counts as a JDL does.
 
 `laststatuschangetimestamp` is epoch MILLISECONDS (research/2026-07-12_ml-
 consumer-data-contract.md, "Production schema ground truth": sampled live). A
@@ -65,7 +68,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import os
+from ctypes import c_float
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, localcontext
@@ -77,10 +82,12 @@ from alice_ingest.pipeline import (
     DEFAULT_RETENTION_DAYS,
     NEWEST_JDL_FIRST,
     NO_SEQ,
+    USAGE_TABLE,
     _require_env,
     done_kept_line,
     done_stands_over,
     exclusive_run,
+    has_table,
     iceberg_catalog_properties,
     lake_status_stands,
 )
@@ -94,12 +101,14 @@ logger = logging.getLogger(__name__)
 # A module-level variable so tests can make it small.
 BATCH_SIZE = 2_000
 
+# The tables every landing database has. USAGE_TABLE comes on top where it is (`_tables`).
 LANDING_TABLES = ("job_info", "trace", "mon_jdls")
 # mon_jdls -> mon_jdls_parsed mirrors pipeline.py's table_name hint.
 LAKE_TABLES = {
     "job_info": "alice.job_info",
     "trace": "alice.trace",
     "mon_jdls": "alice.mon_jdls_parsed",
+    USAGE_TABLE: f"alice.{USAGE_TABLE}",
 }
 
 
@@ -111,7 +120,7 @@ LAKE_TABLES = {
 # docstring). COALESCE(..., 0): without any young job nothing counts as below
 # them, instead of a NULL comparison deciding. A trace timestamp beyond every
 # plausible date is no reason to skip a job here: it would never be looked at.
-_OLD_JOBS_SQL = """
+_OLD_JOBS = """
 SELECT j.job_id
 FROM job_info j LEFT JOIN trace t ON t.job_id = j.job_id
 WHERE j.last_update < %(naive)s
@@ -129,8 +138,17 @@ WHERE NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = o.job_id)
   AND (o.job_id < (SELECT COALESCE(MIN(job_id), 0) FROM job_info WHERE last_update >= %(naive)s)
        OR (t.laststatuschangetimestamp IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM mon_jdls m WHERE m.job_id = o.job_id)))
-ORDER BY job_id
 """
+# The rows of trace_usage that have neither a job nor a trace. Bounded by job_id, so
+# that the primary key finds them without reading the table.
+_OLD_USAGE_ALONE = """UNION
+SELECT u.job_id FROM trace_usage u
+WHERE u.job_id < (SELECT COALESCE(MIN(job_id), 0) FROM job_info WHERE last_update >= %(naive)s)
+  AND NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = u.job_id)
+  AND NOT EXISTS (SELECT 1 FROM trace t WHERE t.job_id = u.job_id)
+"""
+_OLD_JOBS_SQL = _OLD_JOBS + "ORDER BY job_id"
+_OLD_JOBS_AND_USAGE_SQL = _OLD_JOBS + _OLD_USAGE_ALONE + "ORDER BY job_id"
 
 # The rows of a batch, each with the identity of its row version (rule 3).
 _ROWS_SQL = {
@@ -140,10 +158,12 @@ _ROWS_SQL = {
     "FROM trace WHERE job_id = ANY(%s)",
     "mon_jdls": "SELECT ctid::text AS row_ctid, xmin::text AS row_xmin, mon_jdls.* "
     "FROM mon_jdls WHERE job_id = ANY(%s) ORDER BY job_id, " + NEWEST_JDL_FIRST,
+    "trace_usage": "SELECT ctid::text AS row_ctid, xmin::text AS row_xmin, trace_usage.* "
+    "FROM trace_usage WHERE job_id = ANY(%s)",
 }
 
 # Rule 3. The age is asked again as well; the row version already implies it.
-# job_info goes first, so that the other two can ask whether the job is still
+# job_info goes first, so that the others can ask whether the job is still
 # there: it is when its row changed (the job came back), or when a row has
 # appeared for a job that had none.
 _DELETE_SQL = {
@@ -157,12 +177,12 @@ _DELETE_SQL = {
     "mon_jdls": "DELETE FROM mon_jdls d USING unnest(%(ctids)s::tid[], %(xmins)s::xid[]) AS v(c, x) "
     "WHERE d.ctid = v.c AND d.xmin = v.x "
     "AND NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = d.job_id)",
+    "trace_usage": "DELETE FROM trace_usage d USING unnest(%(ctids)s::tid[], %(xmins)s::xid[]) AS v(c, x) "
+    "WHERE d.ctid = v.c AND d.xmin = v.x "
+    "AND NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = d.job_id)",
 }
-_LEFT_SQL = (
-    "SELECT job_id FROM job_info WHERE job_id = ANY(%(job_ids)s) "
-    "UNION SELECT job_id FROM trace WHERE job_id = ANY(%(job_ids)s) "
-    "UNION SELECT job_id FROM mon_jdls WHERE job_id = ANY(%(job_ids)s)"
-)
+# The jobs of the batch that still have a row, table by table.
+_LEFT_SQL = {table: f"SELECT job_id FROM {table} WHERE job_id = ANY(%(job_ids)s)" for table in _DELETE_SQL}
 
 
 # --------------------------------------------------------------------------
@@ -331,7 +351,17 @@ def load_iceberg_catalog(env: Mapping[str, str]):
 # names go to a log.
 # --------------------------------------------------------------------------
 
+def _same_item(landing, lake) -> bool:
+    """Two values of a list. A `real` of PostgreSQL comes as the shortest text that
+    names it, 100.1, where the lake has the 32 bits themselves, 100.0999984741211."""
+    if isinstance(landing, float) and isinstance(lake, float):
+        return lake == c_float(landing).value or (math.isnan(landing) and math.isnan(lake))
+    return _same(landing, lake)
+
+
 def _same(landing, lake) -> bool:
+    if isinstance(landing, list):
+        return isinstance(lake, list) and len(landing) == len(lake) and all(map(_same_item, landing, lake))
     if isinstance(landing, Decimal):
         # decimal(38, 10) in the lake: pipeline.py, _storable_numbers
         if landing.is_nan():
@@ -402,6 +432,7 @@ _DIFFERENCES = {
     "job_info": job_info_differences,
     "trace": trace_differences,
     "mon_jdls": jdl_differences,
+    USAGE_TABLE: trace_differences,  # every column, too
 }
 
 
@@ -432,10 +463,16 @@ class TableResult:
         )
 
 
-def select_old_job_ids(conn, cutoffs: Mapping[str, datetime]) -> list[int]:
+def _tables(conn) -> tuple[str, ...]:
+    """The landing tables of this run. Asked once: a table that appears meanwhile
+    is the next run's."""
+    return LANDING_TABLES + ((USAGE_TABLE,) if has_table(conn, USAGE_TABLE) else ())
+
+
+def select_old_job_ids(conn, cutoffs: Mapping[str, datetime], tables: Sequence[str] = LANDING_TABLES) -> list[int]:
     """Rule 1."""
     with conn.cursor() as cur:
-        cur.execute(_OLD_JOBS_SQL, _bounds(cutoffs))
+        cur.execute(_OLD_JOBS_AND_USAGE_SQL if USAGE_TABLE in tables else _OLD_JOBS_SQL, _bounds(cutoffs))
         return [row[0] for row in cur.fetchall()]
 
 
@@ -486,13 +523,15 @@ def _no_longer_old(landing: Mapping[str, Mapping[int, list[dict]]], cutoffs: Map
     return active
 
 
-def retain_batch(conn, lake: Lake, job_ids: list[int], cutoffs: Mapping[str, datetime]) -> dict[str, TableResult]:
+def retain_batch(
+    conn, lake: Lake, job_ids: list[int], cutoffs: Mapping[str, datetime], tables: Sequence[str] = LANDING_TABLES
+) -> dict[str, TableResult]:
     """Rules 2 and 3 for up to BATCH_SIZE old jobs."""
     with conn.cursor() as cur:
-        # All three tables as of one moment: a job that comes back in between
+        # All the tables as of one moment: a job that comes back in between
         # would otherwise look old, with a JDL that the lake does not have.
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    landing = {table: _landing_rows(conn, table, job_ids) for table in LANDING_TABLES}
+    landing = {table: _landing_rows(conn, table, job_ids) for table in tables}
     conn.commit()  # no transaction stays open while the lake is read
     for job_id in _no_longer_old(landing, cutoffs):
         for rows in landing.values():
@@ -500,8 +539,8 @@ def retain_batch(conn, lake: Lake, job_ids: list[int], cutoffs: Mapping[str, dat
 
     unverified: dict[str, dict[int, str]] = {}
     versions: dict[str, dict[int, list[tuple[str, str]]]] = {}
-    done_kept = dict.fromkeys(LANDING_TABLES, 0)
-    for table in LANDING_TABLES:
+    done_kept = dict.fromkeys(tables, 0)
+    for table in tables:
         present = list(landing[table])
         served = lake.rows(table, present) if present else {}
         unverified[table] = find_unverified(table, landing[table], served)
@@ -537,22 +576,23 @@ def retain_batch(conn, lake: Lake, job_ids: list[int], cutoffs: Mapping[str, dat
             done_kept=done_kept[table],
             held=frozenset(unverified[table]),
         )
-        for table in LANDING_TABLES
+        for table in tables
     }
 
 
 def _delete_jobs(conn, versions, job_ids: set[int], cutoffs: Mapping[str, datetime]) -> dict[str, int]:
     """Rule 3, in one transaction: afterwards none of these jobs has a row left
-    in any table, or it is tried again without the ones that do."""
+    in any table, or it is tried again without the ones that do. `versions` has
+    the tables of this run, job_info first."""
     while job_ids:
         deleted = {}
         with conn.cursor() as cur:
-            for table in LANDING_TABLES:
+            for table in versions:
                 rows = [version for job_id in job_ids for version in versions[table].get(job_id, ())]
                 named = {"ctids": [ctid for ctid, _ in rows], "xmins": [xmin for _, xmin in rows]}
                 cur.execute(_DELETE_SQL[table], {**_bounds(cutoffs), **named})
                 deleted[table] = cur.rowcount
-            cur.execute(_LEFT_SQL, {"job_ids": list(job_ids)})
+            cur.execute(" UNION ".join(_LEFT_SQL[table] for table in versions), {"job_ids": list(job_ids)})
             left = {row[0] for row in cur.fetchall()}
         if not left:
             conn.commit()
@@ -560,7 +600,7 @@ def _delete_jobs(conn, versions, job_ids: set[int], cutoffs: Mapping[str, dateti
         conn.rollback()
         logger.info("RETENTION: %d job(s) changed since they were compared, kept: %s", len(left), sorted(left)[:20])
         job_ids = job_ids - left
-    return dict.fromkeys(LANDING_TABLES, 0)
+    return dict.fromkeys(versions, 0)
 
 
 def _log_superseded_jdls(landing: Mapping[int, list[dict]], unverified: Mapping[int, str]) -> None:
@@ -582,12 +622,13 @@ def _log_superseded_jdls(landing: Mapping[int, list[dict]], unverified: Mapping[
 def run_retention_pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dict[str, TableResult]:
     """The whole rule (module docstring) for every old job."""
     check_trace_plausibility(conn, cutoffs)
-    job_ids = select_old_job_ids(conn, cutoffs)
+    tables = _tables(conn)
+    job_ids = select_old_job_ids(conn, cutoffs, tables)
     conn.commit()
     lake.expect(job_ids)
-    totals = {table: TableResult(kept=0, deleted=0, unverified=0) for table in LANDING_TABLES}
+    totals = {table: TableResult(kept=0, deleted=0, unverified=0) for table in tables}
     for i in range(0, len(job_ids), BATCH_SIZE):
-        for table, result in retain_batch(conn, lake, job_ids[i : i + BATCH_SIZE], cutoffs).items():
+        for table, result in retain_batch(conn, lake, job_ids[i : i + BATCH_SIZE], cutoffs, tables).items():
             totals[table] += result
     return totals
 
@@ -645,9 +686,10 @@ def run(env: Mapping[str, str] | None = None) -> int:
             print(str(exc))
             return 1
 
+    if USAGE_TABLE not in results:
+        print(f"RETENTION {USAGE_TABLE}: landing has no such table (yet)")
     total = TableResult(kept=0, deleted=0, unverified=0)
-    for table in LANDING_TABLES:
-        result = results[table]
+    for table, result in results.items():
         print(
             f"RETENTION table={table} kept={result.kept} "
             f"deleted={result.deleted} unverified={result.unverified}"
