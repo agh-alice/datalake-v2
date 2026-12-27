@@ -468,7 +468,8 @@ def apply_seen_columns(client: Any, strict: bool = False) -> int:
         except TrinoQueryError as exc:
             if not _is_missing_table(exc):
                 raise
-            if not _not_there_yet(table, exc):
+            # With a view in place it is not "yet": the table is gone from under it.
+            if table in in_place or not _not_there_yet(table, exc):
                 plans.append(TablePlan(table, spec, broken=(f"{CATALOG}.{SOURCE_SCHEMA}.{table} does not exist",)))
             continue
         plans.append(plan_table(spec, drift, in_place.get(table, "")))

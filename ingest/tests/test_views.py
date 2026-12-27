@@ -920,7 +920,7 @@ class TestRunSubtractiveDrift:
 
 
 class TestATableThatTheLakeDoesNotHaveYet:
-    def client(self, monkeypatch, missing):
+    def client(self, monkeypatch, missing, in_place=()):
         from alice_ingest import views
 
         statements = []
@@ -931,6 +931,8 @@ class TestATableThatTheLakeDoesNotHaveYet:
 
             def run(self, sql, poll_interval=1.0):
                 statements.append(sql)
+                if "information_schema.views" in sql:
+                    return [[table, "SELECT 1"] for table in in_place]
                 for table, spec in views.TABLE_SPECS.items():
                     if sql == f"SHOW COLUMNS FROM lake.alice.{table}":
                         if table == missing:
@@ -952,6 +954,16 @@ class TestATableThatTheLakeDoesNotHaveYet:
         assert views == ["lake.contract.job_info", "lake.contract.trace", "lake.contract.mon_jdls_parsed"]
         out = capsys.readouterr().out
         assert "no view lake.contract.trace_usage: lake.alice.trace_usage does not exist (yet)" in out
+
+    def test_a_table_that_is_gone_from_under_its_view_is_not_one_that_has_not_come(self, monkeypatch, capsys):
+        from alice_ingest.views import run
+
+        statements = self.client(monkeypatch, "trace_usage", in_place=["trace_usage"])
+        assert run({"TRINO_URI": "http://trino:8080", "APPLY_VIEWS_ALLOW_UNSEEN": "true"}) == 2
+        said = capsys.readouterr()
+        assert "lake.contract.trace_usage NOT applied, contract broken: lake.alice.trace_usage does not exist" in said.err
+        assert "(yet)" not in said.out
+        assert len([s for s in statements if s.startswith("CREATE OR REPLACE VIEW")]) == 3  # the others all the same
 
     def test_any_other_table_that_is_missing_still_fails(self, monkeypatch):
         from alice_ingest.views import TrinoQueryError, run
