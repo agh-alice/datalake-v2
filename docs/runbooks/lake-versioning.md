@@ -163,6 +163,8 @@ are kept as long: what is older does not come back this way, and the table would
 
    It takes as long as a nightly that reads those days again (`docs/runbooks/backfill.md`, section 2); for many days add
    `--detach`.
+   For `job_status_changes`: `hack/try-ingest.sh run-events` compares each day that `landing` still has and needs no
+   time given.
 4. The query of step 2 again: `missing` and `older_in_the_lake` are both 0, or nearly (what came while step 3 ran), because step 3
    has also loaded what was waiting. Then the three queries at the beginning.
 

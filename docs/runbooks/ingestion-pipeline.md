@@ -25,7 +25,8 @@ flowchart LR
         CW1[CronWorkflow\ningest-nightly\n02:00 daily]
         CW2[CronWorkflow\ningest-sitesonar\n03:00 daily]
         CW3[CronWorkflow\ningest-maintenance\n12:00 Sunday]
-        RN["run-nightly\n(job_info, trace, mon_jdls, trace_usage, job_status_changes)"]
+        RN["run-nightly\n(job_info, trace, mon_jdls, trace_usage)"]
+        RE["run-events\n(job_status_changes)"]
         RS[run-sitesonar]
         RR[run-retention]
         CF[check-freshness]
@@ -47,6 +48,7 @@ flowchart LR
     PG -->|read-only, landing_ro role| TR
     SS -->|HTTP, dlt resource| RS
     CW1 --> RN --> RR
+    RN --> RE --> CF
     RN --> CF
     CW2 --> RS
     CW3 --> RM --> RTM
@@ -191,10 +193,11 @@ Commands:
   a `pipeline.run()` call and one Iceberg commit of its own; merge/upsert write
   disposition. `trace_usage` is the collector's table of how each job used CPU,
   memory and disk; where `landing` does not have it, one line says so.
-  Last, and without dlt, `job_status_changes`, every change of status of every
-  job: rows are added and never changed, so each day whose rows differ from the
-  lake's is replaced as a whole (`events.py`). A fault there is a line in the log
-  and `check-freshness`'s business; the step goes on.
+- `run-events` -- without dlt, `job_status_changes`, every change of status of
+  every job: rows are added and never changed, so each day whose rows differ from
+  the lake's is replaced as a whole (`events.py`). A table that fails is a line
+  `EVENTS table=... FAILED`, the others are still tried, and the step ends red.
+  It takes a lock of its own, so it runs beside `run-retention`.
 - `run-sitesonar [--limit N]` -- Site Sonar HTTP scrape -> `site_sonar`
   table. `--limit N` caps fetching to the N most-recent `.out.xz` files
   (bounded probe use; omit for the real nightly run, which uses the
@@ -231,11 +234,13 @@ The scheduled `CronWorkflow`s (`envs/prod/orchestration/templates/ingest-cronwor
 run `run-nightly`/`run-sitesonar`/`run-maintenance` on
 `.Values.ingest.schedules.{nightly,sitesonar,maintenance}` (kind/default:
 `02:00`, `03:00`, Sunday `12:00`: maintenance gives way to a running nightly, silently, and
-waits another week). `ingest-nightly` is a 4-step DAG: `run-nightly` first, then
-`run-retention`, `check-freshness` and `apply-views` beside each other, each once the load
-has succeeded. A red step does not stop the others and turns the workflow red. A load that
-fails is tried twice more, after 5 and 10 minutes, unless it was killed for memory; all
-tries share the workflow's 6 hours.
+waits another week). `ingest-nightly` is a 5-step DAG: `run-nightly` first; once it has
+succeeded, `run-events`, `run-retention` and `apply-views` beside each other; and
+`check-freshness` once `run-events` has ended, however it ended. A red step does not stop the
+others and turns the workflow red. A load that fails (`run-nightly`, `run-events`) is tried
+twice more, after 5 and 10 minutes, unless it was killed for memory; all tries share the
+workflow's 6 hours, and one try of `run-events` has an hour. On the first night after the
+history is new, its view appears a night later: the views do not wait for it.
 The load and retention prefer `avx2-0`, whose processor is twice as fast as a worker's.
 **A load of everything** (a restored `landing`, a new major version of PostgreSQL) takes longer
 than that deadline on a worker once 14 days are there: 15.3 million jobs took 3 h 38 min on
