@@ -502,7 +502,7 @@ about 20 small reads and HEAD requests, and five calls to Lakekeeper.
   second more per JDL slice after two years at today's rate.
 - Memory: with the slice, and with the fullest partition of JDLs. Partitions that Trino
   has compacted need more than the 2.9 GB measured on the ingest's own files. Measured
-  2026-12-23 with 500,000 JDLs of 3.9 KB in each: 3.7 GiB for a slice that replaces rows in
+  2026-12-23 with 500,000 JDLs of 3.9 KB in each (the width until 2026-12-25; now 200,000): 3.7 GiB for a slice that replaces rows in
   one of them, 5.9 for one spread over seven, 5.0 in a whole nightly, 2.1 for retention.
   The last slice has no upper bound: everything that arrives during the night is in it.
   It doubles if JDLs become twice as long.
@@ -512,12 +512,12 @@ maintenance there is one file per partition:
 
 | | Today | Five times gen-1 |
 |---|---|---|
-| data files per year, compacted (about 20 to 60 MB each) | 1,400 | 4,800 |
+| data files per year, compacted (about 6 to 60 MB each) | 2,700 | 9,600 |
 | data files waiting for compaction and expiry (three weeks of nights) | 1,500 | 4,700 |
 | manifests, manifest lists, `metadata.json` (three weeks) | 1,400 | 3,300 |
 | dlt's records (30 days) and state | 700 | 1,400 |
 
-So about 5,000 objects after a year today, and 14,000 at five times gen-1. This
+So about 6,300 objects after a year today, and 19,000 at five times gen-1. This
 depends on `ingest-maintenance`: without it, five times gen-1 passes 50,000
 within the first half year.
 
@@ -530,9 +530,10 @@ within the first half year.
    (dlt's `table_loader_class`), and give each retention process its own range of
    the old job_ids. Neither is built.
 3. `PARTITION_WIDTH` (`lake.py`) if there are too many files, or too much memory
-   is needed. It takes effect when a table is created. For one that exists:
+   is needed. It takes effect when a table is created. For one that exists (a
+   `mon_jdls_parsed` from before 2026-12-25 still has 500,000):
    `ALTER TABLE lake.alice.mon_jdls_parsed SET PROPERTIES partitioning =
-   ARRAY['truncate(job_id, 1000000)']`, and change the constant with it. Files of
+   ARRAY['truncate(job_id, 200000)']`, and keep the constant the same. Files of
    both kinds work side by side (`test_lake.py`); the next `optimize` rewrites
    all of them, once.
 

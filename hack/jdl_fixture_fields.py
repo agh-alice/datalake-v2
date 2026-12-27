@@ -36,12 +36,12 @@ Field selection
   columns / parser bookkeeping / dlt metadata (contract_columns.py's own
   comment above `MON_JDLS_PARSED_PASSTHROUGH`) and must not be seeded as
   JDL keys.
-- `HardBins`/`MasterResubmitThreshold` (the two `None`-mapped fields) are
-  deliberately EXCLUDED: production truly never populates them (module
-  docstring), and seeding them here would fabricate a live `jdl__*` column
-  with no contract mapping -- additive drift that `apply-views --strict`
-  would then (correctly) flag as needing regeneration, for a gap this
-  script itself invented rather than one production actually has.
+- `MasterResubmitThreshold` (the `None`-mapped field) is deliberately
+  EXCLUDED: no job has had it, and seeding it here would fabricate a live
+  `jdl__*` column with no contract mapping -- additive drift that
+  `apply-views --strict` would then (correctly) flag as needing
+  regeneration, for a gap this script itself invented rather than one
+  production actually has.
 
 Source-key spelling and dlt's actual normalizer
 --------------------------------------------------------------------------
