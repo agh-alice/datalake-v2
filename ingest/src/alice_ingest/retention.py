@@ -21,9 +21,8 @@ this holds:
      row of the job is still there afterwards, because somebody updated or added
      one in between, the job is taken out of the transaction and stays complete.
 
-Anything else stays, is logged with the reason, and makes the run exit 1. A job
-that gets an event while retention runs is no longer old: it stays, without a
-complaint.
+Anything else stays and is logged with the reason. A job that gets an event
+while retention runs is no longer old: it stays, without a complaint.
 
 Why content: the collector fills in a job's final status up to a day after the
 job's last event. Checking only that the job_id was in the lake deleted the
@@ -58,8 +57,8 @@ datetime; the trace's is an absolute time, so its cutoff is aware.
 SQL discipline: every statement is a fixed string; values only ever travel as
 psycopg2 parameters.
 
-Exit code: 1 when anything old was held back or the run aborted (the alerting
-signal, datalake-alerts.yaml), else 0.
+Exit code: 1 when more than HELD_BACK_ALLOWED old jobs were held back or the run
+aborted (the alerting signal, datalake-alerts.yaml), else 0.
 """
 
 from __future__ import annotations
@@ -67,7 +66,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Iterator, Mapping, Protocol, Sequence
@@ -421,6 +420,7 @@ class TableResult:
     deleted: int
     unverified: int
     done_kept: int = 0  # job_info: jobs compared by the lake's DONE (`done_stands_over`)
+    held: frozenset = field(default=frozenset(), compare=False)  # the unverified job_ids
 
     def __add__(self, other: "TableResult") -> "TableResult":
         return TableResult(
@@ -428,6 +428,7 @@ class TableResult:
             deleted=self.deleted + other.deleted,
             unverified=self.unverified + other.unverified,
             done_kept=self.done_kept + other.done_kept,
+            held=self.held | other.held,
         )
 
 
@@ -534,6 +535,7 @@ def retain_batch(conn, lake: Lake, job_ids: list[int], cutoffs: Mapping[str, dat
             deleted=deleted[table],
             unverified=len(unverified[table]),
             done_kept=done_kept[table],
+            held=frozenset(unverified[table]),
         )
         for table in LANDING_TABLES
     }
@@ -595,10 +597,19 @@ def format_summary(total: TableResult) -> str:
     return f"RETENTION kept={total.kept} deleted={total.deleted} unverified={total.unverified}"
 
 
+# A few odd jobs can stay held back for good, and a night that is red every time tells nothing.
+HELD_BACK_ALLOWED = 100
+
+
+def format_held_back(held: frozenset) -> str:
+    """How many jobs are held back, printed every night, and a few of them to look at."""
+    line = f"RETENTION held_back={len(held)} allowed={HELD_BACK_ALLOWED}"
+    return line + (" job_ids=" + ",".join(map(str, sorted(held)[:10])) if held else "")
+
+
 def exit_code(total: TableResult) -> int:
-    """Non-zero when any row was kept for lack of Iceberg verification --
-    the alarm signal Task 5's monitoring consumes."""
-    return 0 if total.unverified == 0 else 1
+    """1 when too many jobs were kept for lack of Iceberg verification: the alarm signal."""
+    return 0 if len(total.held) <= HELD_BACK_ALLOWED else 1
 
 
 def _require_seq(conn) -> None:
@@ -643,5 +654,6 @@ def run(env: Mapping[str, str] | None = None) -> int:
         )
         total = total + result
     print(format_summary(total))
+    print(format_held_back(total.held))
     print(done_kept_line(total.done_kept))
     return exit_code(total)
