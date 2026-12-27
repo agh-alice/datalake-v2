@@ -127,6 +127,20 @@ class IngestGate(unittest.TestCase):
         step = next(t["container"] for t in nightly["spec"]["workflowSpec"]["templates"] if t["name"] == "run-nightly")
         self.assertEqual(step["resources"]["limits"], {"memory": "12Gi", "ephemeral-storage": "12Gi"})
 
+    def test_what_runs_beside_each_other_fits_the_faster_node(self):
+        """run-events and run-retention run at the same time, and Trino is on avx2-0: 31 GiB of memory,
+        and 24.8 GiB of disk free (2026-12-27)."""
+        nightly = next(d for d in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow")
+                       if d["metadata"]["name"] == "ingest-nightly")
+        limits = {t["name"]: t["container"]["resources"]["limits"]
+                  for t in nightly["spec"]["workflowSpec"]["templates"] if "container" in t}
+        trino = r.values_of("compute", ["values.yaml"])["trino"]["coordinator"]["resources"]["limits"]["memory"]
+        gib = lambda quantity: int(quantity.removesuffix("Gi"))
+        beside = [limits["run-events"], limits["run-retention"]]
+        self.assertLessEqual(sum(gib(one["memory"]) for one in beside) + gib(trino), 31 - 4)  # 4 for the node itself
+        self.assertLessEqual(sum(gib(one["ephemeral-storage"]) for one in beside), 24)
+        self.assertEqual(limits["run-events"], {"memory": "6Gi", "ephemeral-storage": "5Gi"})
+
     def test_the_history_has_a_step_of_its_own(self):
         """A kill for memory or a hang there stops neither retention nor the views; the check waits for
         it, however it ends, so that a history still being loaded is not called missing."""
@@ -143,7 +157,7 @@ class IngestGate(unittest.TestCase):
         load, history = templates["run-nightly"], templates["run-events"]
         for part in ("retryStrategy", "affinity"):
             self.assertEqual(history[part], load[part], part)
-        self.assertEqual(history["container"]["resources"], load["container"]["resources"])
+        self.assertEqual(history["container"]["resources"]["requests"], load["container"]["resources"]["requests"])
         self.assertEqual(history["container"]["args"], ["run-events"])
         self.assertLess(history["activeDeadlineSeconds"] * 3, spec["activeDeadlineSeconds"])  # all its tries fit
 
