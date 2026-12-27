@@ -413,6 +413,24 @@ class TestRunTrinoTableMaintenance:
         assert result == TrinoMaintenanceResult(table="job_info", files_before=5, files_after=1)
         assert result.files_removed == 4
 
+    def test_a_table_of_events_is_not_compacted(self, capsys):
+        """Each of its days is written whole. One `optimize` over hundreds of days would pass Trino's 100 writers."""
+        table = "job_status_changes"
+        client = ScriptedTrinoClient(
+            {
+                f'SELECT count(*) FROM lake.alice."{table}$files"': [[[5]], [[5]]],
+                f"ALTER TABLE lake.alice.{table} EXECUTE expire_snapshots(retention_threshold => '7d')": [[]],
+                f"ALTER TABLE lake.alice.{table} EXECUTE remove_orphan_files(retention_threshold => '7d')": [[]],
+            }
+        )
+        failed = []
+
+        run_trino_table_maintenance(client, table, failed=failed)
+
+        assert failed == []
+        assert not [statement for statement in client.statements if "optimize" in statement]
+        assert f"TRINO MAINTENANCE table={table} not compacted: each day is written whole" in capsys.readouterr().out
+
     def test_honors_a_non_default_retention_threshold(self):
         client = ScriptedTrinoClient(
             {
