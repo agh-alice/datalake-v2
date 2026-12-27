@@ -1003,3 +1003,19 @@ class TestATableThatTheLakeDoesNotHaveYet:
             "job_id", "run_seconds", "core_seconds", "cpu_percent", "cpu_seconds", "memory_percent", "rss_mb",
             "virtual_mb", "disk_mb",
         ]
+
+
+def test_the_extraction_tool_knows_every_table_with_a_view():
+    """A table that is served is as easy to take for training as the others (tools/extract_training_data.py), or
+    this fails."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from alice_ingest.views import TABLE_SPECS
+
+    path = Path(__file__).resolve().parents[2] / "tools/extract_training_data.py"
+    spec = importlib.util.spec_from_file_location("extract_training_data", path)
+    tool = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    assert set(TABLE_SPECS) <= set(tool.TABLES)

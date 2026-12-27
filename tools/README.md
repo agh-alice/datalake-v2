@@ -7,8 +7,9 @@ outside the cluster, with the smallest possible dependency footprint.
 
 ## `extract_training_data.py`
 
-Bulk-extracts ALICE datalake tables (`job_info`, `trace`,
-`mon_jdls_parsed` by default) to Parquet, using DuckDB's Iceberg
+Bulk-extracts ALICE datalake tables (by default those with one row a job:
+`job_info`, `trace`, `mon_jdls_parsed`, `trace_usage`; `--tables all` for every one,
+`--from-day`/`--to-day`/`--job-ids` for some jobs only) to Parquet, using DuckDB's Iceberg
 REST-catalog reader against Lakekeeper. Replaces the ML consumer's
 `alice_data_downloader.py` (Arrow Flight through Dremio, `job_id`
 percentile sharding, bisection retries, hardcoded admin credentials -- see
@@ -36,8 +37,9 @@ cluster, the S3-endpoint override flags and why they're needed there, the
 Athena/SLURM `sbatch` mapping, and the manifest's provenance fields):
 see `docs/runbooks/ml-extraction.md`.
 
-Unit tests (pure logic -- arg parsing/validation, S3-endpoint-string
-parsing, SQL-literal escaping, manifest assembly; no cluster needed):
+Unit tests (arg parsing/validation, S3-endpoint-string parsing, SQL-literal
+escaping, manifest assembly, and, with duckdb installed, what is taken from which
+table, on tables in memory; no cluster needed):
 
 ```bash
 python3 -m unittest discover -s tools/tests

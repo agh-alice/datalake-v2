@@ -44,9 +44,6 @@ class TestParseTables(unittest.TestCase):
     def test_splits_and_strips(self):
         self.assertEqual(etd.parse_tables("job_info, trace,mon_jdls_parsed"), ["job_info", "trace", "mon_jdls_parsed"])
 
-    def test_default_tables_constant_matches_brief(self):
-        self.assertEqual(etd.DEFAULT_TABLES, ("job_info", "trace", "mon_jdls_parsed"))
-
     def test_empty_and_whitespace_entries_dropped(self):
         self.assertEqual(etd.parse_tables("job_info,, trace , "), ["job_info", "trace"])
 

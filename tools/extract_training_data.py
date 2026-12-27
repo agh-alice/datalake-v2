@@ -8,6 +8,14 @@ retry dance, no hardcoded admin credentials. This script attaches
 Lakekeeper's Iceberg REST catalog directly with DuckDB and does one
 `COPY (SELECT ...) TO ... (FORMAT parquet)` per table.
 
+Which jobs
+----------
+`--from-day` / `--to-day` (UTC, both included) and `--job-ids FIRST:LAST` pick
+jobs from `job_info`: by the day of its `last_update`, the job's last event, and
+by number. The same jobs are then taken from every table that has a row or rows
+a job; `job_counts` has no jobs and goes by the days of its own times. Without
+them every row is taken. `TABLES` below is the one list of what there is.
+
 Standalone, stdlib + duckdb ONLY -- deliberately NOT part of the `alice-
 ingest` package or its container image (Plan 3 Task 4 brief): consumers
 `pip install duckdb` and run this file, nothing else. See
@@ -185,11 +193,40 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-DEFAULT_TABLES = ("job_info", "trace", "mon_jdls_parsed")
+
+
+@dataclass(frozen=True)
+class Table:
+    """What the tool knows of a table of the lake."""
+
+    what: str
+    #: it has a `job_id`, so the jobs asked for can be picked from it
+    by_job: bool = True
+    #: for a table without jobs: the column that `--from-day` and `--to-day` are about
+    day: str | None = None
+    #: taken when `--tables` is not given: the tables with one row a job
+    default: bool = False
+    #: the lake can be without it, and it is then left out
+    optional: bool = False
+
+
+# Every table of the lake that is for training. A test of the ingest fails when a table with a view in
+# lake.contract is missing here (ingest/tests/test_views.py).
+TABLES: dict[str, Table] = {
+    "job_info": Table("every job: status, site, times", default=True),
+    "trace": Table("what a job used in its last run: time, CPU, memory", default=True),
+    "mon_jdls_parsed": Table("what a job asked for: its description (JDL), a column a field", default=True),
+    "trace_usage": Table("how CPU, memory and disk went over the last run", default=True, optional=True),
+    "job_status_changes": Table("every change of status of every job, many rows a job", optional=True),
+    "job_counts": Table("CERN's counts of jobs by site and minute", by_job=False, day="at", optional=True),
+    "site_names": Table("which site a name in a trace stands for", by_job=False, optional=True),
+    "site_sonar": Table("Site Sonar's tests of worker nodes; not collected at present", by_job=False, optional=True),
+}
+DEFAULT_TABLES = tuple(name for name, table in TABLES.items() if table.default)
 CATALOG_NAME = "lake"
 CONTRACT_SCHEMA = "contract"
 SOURCE_SCHEMA = "alice"
@@ -215,8 +252,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tables",
         default=",".join(DEFAULT_TABLES),
-        help=f"Comma-separated table names (default: {','.join(DEFAULT_TABLES)})",
+        help=f"Comma-separated table names, or `all` (default: {','.join(DEFAULT_TABLES)}). There are: "
+        + "; ".join(f"{name}: {table.what}" for name, table in TABLES.items()),
     )
+    parser.add_argument("--from-day", type=date.fromisoformat, help="only jobs whose last event is on this day (UTC) or later")
+    parser.add_argument("--to-day", type=date.fromisoformat, help="... and on this day or earlier")
+    parser.add_argument("--job-ids", type=parse_job_ids, metavar="FIRST:LAST", help="only jobs with these numbers, both included")
     parser.add_argument(
         "--output-dir",
         required=True,
@@ -268,7 +309,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def parse_tables(raw: str) -> list[str]:
+    if raw.strip() == "all":
+        return list(TABLES)
     return [t.strip() for t in raw.split(",") if t.strip()]
+
+
+def parse_job_ids(raw: str) -> tuple[int, int]:
+    try:
+        first, last = (int(part) for part in raw.split(":"))
+    except ValueError:
+        first, last = 1, 0
+    if first > last:
+        raise argparse.ArgumentTypeError(f"FIRST:LAST, two whole numbers, the smaller first; got {raw!r}")
+    return first, last
 
 
 def validate_args(args: argparse.Namespace) -> list[str]:
@@ -285,6 +338,10 @@ def validate_args(args: argparse.Namespace) -> list[str]:
     for t in tables:
         if not IDENTIFIER_RE.match(t):
             errors.append(f"--tables: {t!r} is not a valid SQL identifier")
+
+    from_day, to_day = getattr(args, "from_day", None), getattr(args, "to_day", None)
+    if from_day and to_day and from_day > to_day:
+        errors.append(f"--from-day {from_day} is after --to-day {to_day}")
 
     if args.s3_endpoint and not (args.s3_access_key and args.s3_secret_key):
         errors.append("--s3-access-key and --s3-secret-key are required when --s3-endpoint is given")
@@ -339,12 +396,55 @@ class TableResult:
     fallback_reason: str | None = None
 
 
+def _midnight(day: date) -> str:
+    return f"{day:%Y-%m-%d} 00:00:00"
+
+
+def job_conditions(from_day: date | None, to_day: date | None, job_ids: tuple[int, int] | None) -> list[str]:
+    """SQL on job_info's columns for the jobs asked for; none when every job is. Only dates and whole
+    numbers that have been parsed go into it."""
+    conditions = []
+    if job_ids:
+        conditions.append(f"job_id BETWEEN {job_ids[0]:d} AND {job_ids[1]:d}")
+    if from_day:
+        conditions.append(f"last_update >= TIMESTAMP '{_midnight(from_day)}'")
+    if to_day:
+        conditions.append(f"last_update < TIMESTAMP '{_midnight(to_day + timedelta(days=1))}'")
+    return conditions
+
+
+def where_clause(name: str, from_day: date | None, to_day: date | None, jobs: tuple | None) -> str:
+    """What of a table is taken: `jobs` is (how many, the smallest job_id, the largest) of the jobs
+    picked, None when every job is."""
+    table = TABLES.get(name)
+    if table is None:  # not known: nothing can be said about its columns
+        return ""
+    if table.by_job:
+        if jobs is None:
+            return ""
+        count, first, last = jobs
+        if not count:
+            return " WHERE false"
+        # The bounds are in the query itself for the reader to skip files by; the list makes it exact.
+        return f" WHERE job_id BETWEEN {first:d} AND {last:d} AND job_id IN (SELECT job_id FROM selected_jobs)"
+    if table.day and (from_day or to_day):
+        bounds = []
+        if from_day:
+            bounds.append(f'"{table.day}" >= TIMESTAMPTZ \'{_midnight(from_day)}+00\'')
+        if to_day:
+            bounds.append(f'"{table.day}" < TIMESTAMPTZ \'{_midnight(to_day + timedelta(days=1))}+00\'')
+        return " WHERE " + " AND ".join(bounds)
+    return ""
+
+
 def build_manifest(
     results: list[TableResult],
     *,
     extracted_at: datetime,
     catalog_uri: str,
     warehouse: str,
+    selection: dict[str, Any] | None = None,
+    left_out: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Provenance the old Dremio script never had (brief): per-table row
     count, Iceberg snapshot ID, and one shared extraction timestamp."""
@@ -352,6 +452,8 @@ def build_manifest(
         "extracted_at": extracted_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "catalog_uri": catalog_uri,
         "warehouse": warehouse,
+        **({"selection": selection} if selection else {}),
+        **({"left_out": left_out} if left_out else {}),
         "tables": {
             r.table: {
                 "source": r.source,
@@ -507,6 +609,20 @@ def _fallback_reason(
     )
 
 
+def lake_tables(catalog_uri: str, warehouse: str, token: str) -> set[str]:
+    """The names of the lake's tables, from the catalogue itself: "not there" and "cannot be read" are
+    two things."""
+    prefix = rest_catalog_prefix(catalog_uri, warehouse, token)
+    url = f"{catalog_uri.rstrip('/')}/v1/{urllib.parse.quote(prefix, safe='')}/namespaces/{SOURCE_SCHEMA}/tables"
+    names: set[str] = set()
+    page = None
+    while True:
+        payload = _rest_get_json(url + (f"?pageToken={urllib.parse.quote(page, safe='')}" if page else ""), token)
+        names |= {entry["name"] for entry in payload.get("identifiers") or []}
+        if not (page := payload.get("next-page-token")):
+            return names
+
+
 def resolve_source(
     con: Any,
     table: str,
@@ -579,6 +695,7 @@ def extract_table(
     catalog_uri: str,
     warehouse: str,
     token: str,
+    where: str = "",
 ) -> TableResult:
     schema, source_ref, fallback_reason = resolve_source(
         con, table, catalog_uri=catalog_uri, warehouse=warehouse, token=token
@@ -589,7 +706,7 @@ def extract_table(
     output_file = f"{table}.parquet"
     output_path = output_dir / output_file
     copy_result = con.execute(
-        f"COPY (SELECT * FROM {source_ref}) TO '{escape_sql_literal(str(output_path))}' (FORMAT parquet)"
+        f"COPY (SELECT * FROM {source_ref}{where}) TO '{escape_sql_literal(str(output_path))}' (FORMAT parquet)"
     ).fetchone()
     row_count = copy_result[0] if copy_result else 0
     snapshot_id = get_snapshot_id(con, table)
@@ -610,7 +727,31 @@ def run(args: argparse.Namespace) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     con = connect_catalog(args)
-    tables = parse_tables(args.tables)
+    there = lake_tables(args.catalog_uri, args.warehouse, args.token)
+    by_default = args.tables.strip() in ("all", ",".join(DEFAULT_TABLES))
+    tables = []
+    for name in parse_tables(args.tables):
+        if name not in there and by_default and TABLES[name].optional:
+            print(f"{name}: not in the lake (yet), left out")
+        else:  # asked for by name, or one that every lake has: it is an error if it cannot be read
+            tables.append(name)
+
+    jobs, selection = None, None
+    conditions = job_conditions(args.from_day, args.to_day, args.job_ids)
+    if conditions:
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE selected_jobs AS SELECT job_id FROM {CATALOG_NAME}.{SOURCE_SCHEMA}.job_info "
+            f"WHERE {' AND '.join(conditions)}"
+        )
+        jobs = con.execute("SELECT count(*), min(job_id), max(job_id) FROM selected_jobs").fetchone()
+        print(f"{jobs[0]} jobs" + (f", job ids {jobs[1]} to {jobs[2]}" if jobs[0] else ""))
+        selection = {
+            "from_day": args.from_day and args.from_day.isoformat(),
+            "to_day": args.to_day and args.to_day.isoformat(),
+            "job_ids": args.job_ids and list(args.job_ids),
+            "jobs": jobs[0],
+        }
+
     results = [
         extract_table(
             con,
@@ -619,21 +760,31 @@ def run(args: argparse.Namespace) -> int:
             catalog_uri=args.catalog_uri,
             warehouse=args.warehouse,
             token=args.token,
+            where=where_clause(t, args.from_day, args.to_day, jobs),
         )
         for t in tables
     ]
 
+    left_out = {
+        name: con.execute(f"SELECT count(*) FROM {CATALOG_NAME}.{SOURCE_SCHEMA}.{name}").fetchone()[0]
+        for name in TABLES
+        if name in there and name not in tables
+    }
     manifest = build_manifest(
         results,
         extracted_at=datetime.now(timezone.utc),
         catalog_uri=args.catalog_uri,
         warehouse=args.warehouse,
+        selection=selection,
+        left_out=left_out,
     )
     manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
 
     for r in results:
         print(f"{r.table}: {r.row_count} rows from {r.source} (snapshot {r.snapshot_id}) -> {r.output_file}")
+    for name, rows in left_out.items():
+        print(f"left out: {name}, {rows} rows in all ({TABLES[name].what}); add it with --tables")
     print(f"manifest: {manifest_path}")
     return 0
 

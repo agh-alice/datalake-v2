@@ -1,6 +1,6 @@
 # Runbook: ML bulk-extraction (`tools/extract_training_data.py`)
 
-How to pull `job_info`/`trace`/`mon_jdls_parsed` out of the datalake as
+How to pull the datalake's tables out as
 Parquet for offline ML training -- the replacement for
 `alice_data_downloader.py`, the ML consumer's current script (Apache Arrow
 Flight through Dremio, `job_id`-percentile shard/bisection retries,
@@ -9,6 +9,21 @@ hardcoded admin credentials in the script itself; see the redesign repo's
 what it does and why it's flaky). No Dremio, no Flight, no bisection, no
 credentials baked into a script -- one DuckDB `COPY` per table against
 Lakekeeper's Iceberg REST catalog.
+
+## The tables
+
+All of them are taken the same way; an example for each is in section 11. `job_id` joins them.
+
+| table (`lake.alice.`) | one row is | good for | taken by default |
+|---|---|---|---|
+| `job_info` | a job: status, site, time of its last event | which jobs there are and how they ended: labels, and the key the others are picked by | yes |
+| `trace` | a job: what its last run used | what a model is to predict: elapsed time, CPU time, memory | yes |
+| `mon_jdls_parsed` | a job: its description (JDL), a column a field | what is known before a job runs: the features | yes |
+| `trace_usage` | a job: lists of CPU, memory and disk over its last run (section 8) | how use changes while a job runs; the peak | yes, once the lake has it |
+| `job_status_changes` | a change of a job's status (section 10) | waiting times, failures and repeated attempts, jobs that never ran | no |
+| `job_counts` | a site in a minute: CERN's count of jobs running and waiting | how busy a site was | no |
+| `site_names` | a name that a trace gives a site, and the site | joining `job_counts` with `trace` | no |
+| `site_sonar` | a test of a worker node (`hostname`, `last_updated`) | what hardware a job ran on. **Not collected at present** | no |
 
 ## 1. Quickstart (PhD-student persona)
 
@@ -28,14 +43,30 @@ python tools/extract_training_data.py \
 
 Produces, in `./training-data/`:
 
-- `job_info.parquet`, `trace.parquet`, `mon_jdls_parsed.parquet`
+- a Parquet file for each table with one row a job: `job_info.parquet`, `trace.parquet`,
+  `mon_jdls_parsed.parquet` and, where the lake has it, `trace_usage.parquet`
 - `manifest.json` -- row counts, Iceberg snapshot IDs, extraction
   timestamp (see section 5)
 
-That's the whole tool. `--tables` (default
-`job_info,trace,mon_jdls_parsed`) lets you extract a subset; every other
-flag has a sane default except `--catalog-uri` and `--token`, which are
-deployment-specific and always required.
+`--tables` takes other tables, or `all`. What is not taken is named at the end, with its number of rows. Every other
+flag has a sane default except `--catalog-uri` and `--token`, which are deployment-specific and always required.
+
+### Which jobs
+
+Without the two options every row of every table is taken. `--from-day` and `--to-day` (UTC, both included) and
+`--job-ids FIRST:LAST` pick jobs, and **the same jobs are then taken from every table**:
+
+```bash
+python tools/extract_training_data.py ... --from-day 2027-01-03 --to-day 2027-01-09
+python tools/extract_training_data.py ... --job-ids 3100000000:3100999999 --tables all
+```
+
+- A job's day is that of `job_info.last_update`, its last event: for a job that has ended, about when it ended. A job that
+  is still at work moves to a later day with its next event.
+- The jobs are `job_info`'s. Those that only the history knows (still waiting, master jobs) come only without a selection.
+- `job_counts` has no jobs and goes by the days of its own times; `site_names` and `site_sonar` are taken whole.
+- The smallest and largest `job_id` of the jobs picked are in each table's query. How many files DuckDB skips by them
+  has not been measured.
 
 ## 2. Where it can run today
 
@@ -213,7 +244,8 @@ observed at cyfronet cutover rather than carrying the old numbers forever.
 
 ## 5. The manifest: provenance the old script never had
 
-`manifest.json` (written next to the Parquet files) records, per table:
+`manifest.json` (written next to the Parquet files) records the selection asked for and the number of jobs it picked
+(`selection`), the tables left out with their rows (`left_out`), and per table:
 
 - `source` -- the fully-qualified table/view actually read (e.g.
   `lake.alice.job_info` or, once DuckDB supports Iceberg views,
@@ -284,8 +316,8 @@ here and in `tools/tests/`:
 `lake.alice.trace` has one row a job with its totals, and `lake.alice.trace_usage` how the job got there: from the lines its
 agent at CERN writes into the trace, at the start, every 10 minutes, at changes of state and at the end, for the job's last
 run. The lists of a row have one length and order, a value for each line; they are empty where a trace has no such line, and
-a trace without a row was written before the fetcher kept them, or while it could not write the table. Extract it with
-`--tables job_info,trace,mon_jdls_parsed,trace_usage`, once the lake has it.
+a trace without a row was written before the fetcher kept them, or while it could not write the table. It is extracted by
+default, once the lake has it.
 
 | `trace_usage` | what one value is |
 |---|---|
@@ -397,4 +429,117 @@ SELECT h.status, h.started, count(*) AS jobs
 FROM history h LEFT JOIN lake.alice.job_info j ON j.job_id = h.job_id
 WHERE j.job_id IS NULL
 GROUP BY 1, 2 ORDER BY jobs DESC;
+```
+
+## 11. One example for each table
+
+`extract` stands for the tool with where the lake is:
+
+```bash
+extract() { python tools/extract_training_data.py --catalog-uri "$ALICE_CATALOG_URI" --token "$ALICE_CATALOG_TOKEN" "$@"; }
+```
+
+(with the `--s3-...` options of section 2 in production). The SQL is Trino's, on the lake itself; change the dates.
+
+**`job_info`: how the jobs of a day ended.**
+
+```sql
+SELECT status, count(*) AS jobs FROM lake.alice.job_info
+WHERE last_update >= TIMESTAMP '2027-01-03 00:00:00' AND last_update < TIMESTAMP '2027-01-04 00:00:00'
+GROUP BY status ORDER BY jobs DESC;
+```
+
+```bash
+extract --output-dir out --tables job_info --from-day 2027-01-03 --to-day 2027-01-03
+```
+
+**`trace`: what the finished jobs of each site used.** `walltime` is core-seconds (section 8); `maxrss` is not the peak.
+
+```sql
+SELECT j.site, count(*) AS jobs, avg(t.walltime / nullif(t.requestedcpus, 0)) AS elapsed_seconds,
+       max(t.maxrss) / 1073741824.0 AS maxrss_gib
+FROM lake.alice.trace t JOIN lake.alice.job_info j ON j.job_id = t.job_id
+WHERE j.status = 'DONE' AND j.last_update >= TIMESTAMP '2027-01-03 00:00:00' AND j.last_update < TIMESTAMP '2027-01-04 00:00:00'
+GROUP BY j.site ORDER BY jobs DESC;
+```
+
+```bash
+extract --output-dir out --tables job_info,trace --from-day 2027-01-03 --to-day 2027-01-03
+```
+
+**`mon_jdls_parsed`: the time a job asks for beside the time it takes,** by program.
+
+```sql
+SELECT d.jdl__executable, count(*) AS jobs, avg(TRY_CAST(d.jdl__ttl AS double)) AS asked_seconds,
+       avg(t.walltime / nullif(t.requestedcpus, 0)) AS elapsed_seconds
+FROM lake.alice.mon_jdls_parsed d JOIN lake.alice.trace t ON t.job_id = d.job_id
+GROUP BY d.jdl__executable ORDER BY jobs DESC LIMIT 20;
+```
+
+```bash
+extract --output-dir out --tables mon_jdls_parsed,trace --from-day 2027-01-03 --to-day 2027-01-09
+```
+
+**`trace_usage`: the jobs that used the most memory,** over all the lines of their last run.
+
+```sql
+SELECT u.job_id, max(l.mib) AS rss_mib, count(*) AS lines
+FROM lake.alice.trace_usage u CROSS JOIN UNNEST(u.rss_mb) AS l(mib)
+GROUP BY u.job_id ORDER BY rss_mib DESC LIMIT 10;
+```
+
+```bash
+extract --output-dir out --tables trace_usage --job-ids 3100000000:3100999999
+```
+
+**`job_status_changes`: how many jobs needed how many attempts.**
+
+```sql
+SELECT attempts, count(*) AS jobs
+FROM (
+  SELECT job_id, count(*) AS attempts FROM lake.alice.job_status_changes
+  WHERE status = 'STARTED'
+    AND status_time >= TIMESTAMP '2027-01-03 00:00:00 UTC' AND status_time < TIMESTAMP '2027-01-05 00:00:00 UTC'
+  GROUP BY job_id
+) AS per_job
+GROUP BY attempts ORDER BY attempts;
+```
+
+```bash
+extract --output-dir out --tables job_info,job_status_changes --from-day 2027-01-03 --to-day 2027-01-04
+```
+
+**`job_counts`: how busy each site was,** by day.
+
+```sql
+SELECT site, date_trunc('day', "at") AS day, avg(running) AS running, avg(waiting) AS waiting
+FROM lake.alice.job_counts GROUP BY 1, 2 ORDER BY 1, 2;
+```
+
+```bash
+extract --output-dir out --tables job_counts --from-day 2027-01-03 --to-day 2027-01-09
+```
+
+**`site_names`: traces by the site that `job_counts` knows.**
+
+```sql
+SELECT n.site, count(*) AS traces
+FROM lake.alice.trace t JOIN lake.alice.site_names n ON n.trace_site = t.site
+GROUP BY n.site ORDER BY traces DESC;
+```
+
+```bash
+extract --output-dir out --tables trace,site_names,job_counts
+```
+
+**`site_sonar`: the tests of the node a job ran on.** `last_updated` is in seconds, the trace's times in milliseconds.
+
+```sql
+SELECT t.job_id, max(s.last_updated) AS tested_at
+FROM lake.alice.trace t JOIN lake.alice.site_sonar s ON s.hostname = t.host AND s.last_updated < t.startedtimestamp / 1000
+GROUP BY t.job_id LIMIT 10;
+```
+
+```bash
+extract --output-dir out --tables trace,site_sonar
 ```
