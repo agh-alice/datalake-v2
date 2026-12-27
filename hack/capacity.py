@@ -61,7 +61,7 @@ def load(model: dict, args) -> dict:
     tables = {n: [t[column] * times, float(t["bytes"])] for n, t in model["tables"].items()}
     events = model["events_per_s"][column] * times
     if args.all_details:
-        for name in ("mon_jdls", "trace"):
+        for name in ("mon_jdls", "trace", "trace_usage"):
             tables[name][0] = tables["job_info"][0]
     for name, extra in args.add_field:
         if name not in tables:
@@ -71,7 +71,8 @@ def load(model: dict, args) -> dict:
         tables[name] = [rows, size]
         events += updates
     dropped = {n: (t[column] * times, float(t["bytes"]), t["days"]) for n, t in model["dropped_tables"].items()}
-    return {"tables": tables, "dropped": dropped, "events": events, "monalisa": model["monalisa_gb"][column] * times, "fetcher": args.all_details}
+    in_lake = {n: t["lake_bytes"] for n, t in model["tables"].items() if "lake_bytes" in t}
+    return {"tables": tables, "in_lake": in_lake, "dropped": dropped, "events": events, "monalisa": model["monalisa_gb"][column] * times, "fetcher": args.all_details}
 
 
 def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
@@ -88,7 +89,9 @@ def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
     # Deleted backup files stay as old versions for another week (bucket rule).
     days = limit["backup_days"] + 7
     backups = (wal + size) * model["gzip_ratio"] * days
-    lake = per_day * model["lake_bytes_per_db_byte"] * model["lake_overhead"]
+    in_lake = scenario.get("in_lake", {})
+    lake = sum(rows * in_lake.get(name, size * model["lake_bytes_per_db_byte"]) for name, (rows, size) in scenario["tables"].items())
+    lake *= DAY / GB * model["lake_overhead"]
     # mon_jdls is what the collector manages today, not what there is.
     needed = lambda rate: max(1, -(-rate // model["collector"]["details_per_s"]))  # noqa: E731
     collectors = needed(scenario["tables"]["mon_jdls"][0])

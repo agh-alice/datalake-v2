@@ -278,3 +278,26 @@ here and in `tools/tests/`:
   does support parameter binding) and only hand-escape the `ATTACH`
   statement's own literals (warehouse name, catalog URI), same as the
   existing code.
+
+## 8. CPU, memory and disk: what the columns mean
+
+`lake.alice.trace` has one row a job with its totals, and `lake.alice.trace_usage` how the job got there: from the lines its
+agent at CERN writes into the trace, at the start, every 10 minutes, at changes of state and at the end, for the job's last
+run. The lists of a row have one length and order, a value for each line; they are empty where a trace has no such line, and
+a trace without a row was written before 27 December 2026, when the collector began to keep them. Extract it with
+`--tables job_info,trace,mon_jdls_parsed,trace_usage`, once the lake has it.
+
+| `trace_usage` | what one value is |
+|---|---|
+| `run_seconds` | real time since the start of the run, seconds |
+| `core_seconds` | CERN's own number: real time times the job's cores |
+| `cpu_seconds` | CPU time since the start, all cores together, seconds |
+| `cpu_percent` | `cpu_seconds` in percent of `core_seconds`: of the job's own cores, 0 to about 100, a mean since the start. For one interval: the difference of `cpu_seconds` by the difference of `core_seconds` |
+| `memory_percent` | percent of the machine's memory |
+| `rss_mb` | the PSS (shared pages counted in proportion), MiB |
+| `virtual_mb` | the PSS plus swapped-out memory, MiB: not the size of the address space |
+| `disk_mb` | size of the job's working directory, MB |
+
+In `trace`: `maxrss` is the PSS and `maxvirt` the PSS plus swapped-out memory, as above. `walltime` is core-seconds; the real
+time that belongs to it is `finaltimestamp - startedtimestamp` (milliseconds), with the saving of the results
+(`savingtimestamp - startedtimestamp` ends where the saving begins).
