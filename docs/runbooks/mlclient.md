@@ -29,12 +29,13 @@ make fetcher-stop NAMESPACE=datalake-orchestration KUBECONFIG=<yours> CONFIRM=ye
 
 ## The new collector
 
-On trial beside MLClient since 25 December 2026, from the chart like the other two programs; nothing of it is applied by hand. It has two pods, always, and writes two tables of its own in `mon_data`, which it makes itself:
+Beside MLClient since 25 December 2026, from the chart like the other two programs; nothing of it is applied by hand. It has two pods, always, and writes two tables of its own in `mon_data`, which it makes itself, and since 27 December `job_info`:
 
 | Table | |
 |---|---|
 | `job_status_changes` | every change of status of every job, kept for 7 days (`KEEP_DAYS`) |
 | `job_counts`, since chart 0.3.0 | CERN's own counts of jobs by site, a set every two minutes: running, waiting, and how many started, ended or failed. Views by hour, day and set. **Never deleted,** because CERN keeps these numbers for some hours only: about 12 MB a day. Off with `COUNTS: "off"` in `cern-jobs-collector.collector.settings` |
+| `job_info`, since chart 0.6.0 | a row for every job that has started or ended on a machine, also those that MLClient never hears of (83% of the jobs under a minute). `last_update` is the last change of its status; `site` is that of its last run, NULL until its trace is read. Off with `JOB_INFO: "off"` in the same place. What changes for whoever reads the table: [decision 10 there](https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/decisions/0010-the-new-collector-writes-job-info.md) |
 
 What the counts mean is in the comments on the table's columns, and in [decision 7 there](https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/decisions/0007-cerns-counts-of-jobs.md). As CSV: `make counts` in cern-jobs-collector, for example with `SITE='*' RESOLUTION=1h`.
 

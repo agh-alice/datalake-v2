@@ -72,15 +72,15 @@ cern-jobs-collector:
     # Only if CERN wants us to stop altogether: allows MLClient's loops to be off while the limits are 0. Job details are
     # lost after a day of that.
     nobodyAsks: false
-  # The new collector, which is to take MLClient's place, beside it until it has shown that it misses nothing. It writes
-  # tables of its own, job_status_changes and job_counts, two pods side by side: docs/runbooks/mlclient.md.
+  # The new collector, which takes MLClient's place: two pods side by side (docs/runbooks/mlclient.md). It writes tables of its
+  # own, job_status_changes and job_counts, and since 2026-12-27 job_info, too, beside MLClient, which can go after that.
   collector:
     enabled: true  # since 2026-12-25, on trial
-    # 0.5.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
+    # 0.6.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
     # what MLClient and the fetcher run from: named here, a new one does not restart those two.
     image:
       repository: ghcr.io/agh-alice/cern-jobs-collector
-      digest: sha256:358000aaa64292cb27031a0e944b2e6b8db7fedfaaa5199578093c65014fbe3a
+      digest: sha256:6f0c651c966674d5ecee59a0c18a64214698c8e3c3666a4c155a135dff31f6ea
     # The chart's own (rather not two on one node), and never on the nodes of the databases.
     affinity:
       nodeAffinity:
@@ -93,18 +93,22 @@ cern-jobs-collector:
             podAffinityTerm:
               topologyKey: kubernetes.io/hostname
               labelSelector: {matchLabels: {app: jobs-collector}}
+    settings:
+      # "on": the jobs that run get their rows in job_info from it, too (decision 10 of cern-jobs-collector). With "off" only
+      # MLClient writes them.
+      JOB_INFO: "on"
   certificateWatch:
     enabled: true
     fullnameOverride: mlclient-cert-exporter
     renewalNote: >-
       Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in
       namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.
-  # What MLClient and the fetcher run from: 0.5.0 of cern-jobs-collector, MLClient's image plus our classes. Until 27 December
+  # What MLClient and the fetcher run from: 0.6.0 of cern-jobs-collector, MLClient's image plus our classes. Until 27 December
   # 2026 it was datalake-v2-collector, built from collector/ here. It belongs to the version of the chart (Chart.yaml): the
   # chart adds the columns that this fetcher writes. A new one restarts both programs.
   image:
     repository: ghcr.io/agh-alice/cern-jobs-collector
-    digest: sha256:b54c11d5148dd7ed72d89c925b199e112dff1f062102ab86a4a8b2b84843d89a
+    digest: sha256:64446e2bb1841a75275ed2d1dece601bc0b2d77f467ac9f8ca1dcfcdb02c062d
   # The landing cluster's own PostgreSQL image, so that client and server cannot drift. hack/tests/test_mlclient.py asserts
   # that it equals the storage chart's. Tag and digest change together.
   psql:
