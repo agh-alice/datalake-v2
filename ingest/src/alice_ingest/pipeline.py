@@ -686,7 +686,7 @@ _WORK_MEM = "work_mem=1GB"
 
 
 def _with_work_mem(pg_url: str) -> str:
-    """The address for the two tables that connectorx reads. Both connectorx and
+    """The address for the tables that connectorx reads. Both connectorx and
     the engine that cuts the slices take `options` from it. Written as one word:
     a space would be rendered as `+`, which connectorx does not read as a space."""
     address = sa.make_url(pg_url).update_query_dict({"options": f"--{_WORK_MEM}"})
