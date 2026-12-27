@@ -95,14 +95,14 @@ class SharedBuffersFitInThePod(unittest.TestCase):
         self.assertGreaterEqual(checked, len(r.ENVIRONMENTS), "expected the landing cluster in every environment to set shared_buffers")
 
     def test_the_guard_trips_on_an_oversized_shared_buffers(self):
-        # Prove the check is not vacuous: 7GB of shared_buffers in an 8Gi pod
+        # Prove the check is not vacuous: 17GB of shared_buffers in a 20Gi pod
         # (what a careless edit looks like) must fail it, as must a limit
         # shrunk under an unchanged shared_buffers.
-        docs = r.render("storage", ("values.yaml",), sets=("landingDb.parameters.shared_buffers=7GB",))
+        docs = r.render("storage", ("values.yaml",), sets=("landingDb.parameters.shared_buffers=17GB",))
         oversized = [c for c in r.of_kind(docs, "Cluster") if r.bootstrap(c)["database"] == "mon_data"][0]
         with self.assertRaises(AssertionError):
             assert_shared_buffers_fit(self, "negative-control", oversized)
-        docs = r.render("storage", ("values.yaml",), sets=("landingDb.resources.limits.memory=3Gi",))
+        docs = r.render("storage", ("values.yaml",), sets=("landingDb.resources.limits.memory=9Gi",))
         shrunk = [c for c in r.of_kind(docs, "Cluster") if r.bootstrap(c)["database"] == "mon_data"][0]
         with self.assertRaises(AssertionError):
             assert_shared_buffers_fit(self, "negative-control", shrunk)
@@ -136,6 +136,18 @@ class SharedBuffersFitInThePod(unittest.TestCase):
             self.assertGreater(ecs, r.pg_bytes(params["shared_buffers"]), f"{env}: effective_cache_size must exceed shared_buffers")
             self.assertGreaterEqual(ecs, 0.60 * limit, f"{env}: effective_cache_size below 60% of the limit")
             self.assertLessEqual(ecs, 0.75 * limit, f"{env}: effective_cache_size above 75% of the limit")
+
+    def test_the_operator_accepts_the_request(self):
+        # Its webhook: "Memory request is lower than PostgreSQL `shared_buffers` value".
+        for env in r.ENVIRONMENTS:
+            c = landing(env)
+            request = r.k8s_bytes(c["spec"]["resources"]["requests"]["memory"])
+            self.assertGreaterEqual(request, r.pg_bytes(c["spec"]["postgresql"]["parameters"]["shared_buffers"]), env)
+
+    def test_a_restored_landing_fits_beside_the_old_one(self):
+        # hack/recover_database.py makes a second Cluster while the first one still holds its
+        # nodes. 31 GiB is what a db node has to give, 3 are for everything else there.
+        self.assertLessEqual(2 * r.k8s_bytes(landing("prod")["spec"]["resources"]["requests"]["memory"]), 28 * 1024**3)
 
     def test_requests_do_not_exceed_limits(self):
         for env in r.ENVIRONMENTS:
@@ -178,15 +190,14 @@ class LandingMatchesJulyDesign(unittest.TestCase):
     def test_prod_resources_and_storage(self):
         c = landing("prod")
         self.assertEqual(c["spec"]["instances"], 3)
-        self.assertEqual(c["spec"]["resources"]["requests"]["memory"], "4Gi")
-        self.assertEqual(c["spec"]["resources"]["limits"]["memory"], "8Gi")
+        self.assertEqual(c["spec"]["resources"]["requests"]["memory"], "9Gi")
+        self.assertEqual(c["spec"]["resources"]["limits"]["memory"], "20Gi")
         self.assertEqual(c["spec"]["storage"]["size"], "100Gi")
         self.assertEqual(c["spec"]["storage"]["storageClass"], "cinder-perf")
 
     def test_prod_parameters(self):
         p = landing("prod")["spec"]["postgresql"]["parameters"]
-        limit = limit_bytes(landing("prod"))
-        self.assertAlmostEqual(r.pg_bytes(p["shared_buffers"]) / limit, 0.25, delta=0.02)
+        self.assertEqual(p["shared_buffers"], "8GB")  # CERN's, on generation 1
         self.assertTrue(16 * 1024**2 <= r.pg_bytes(p["work_mem"]) <= 64 * 1024**2, p["work_mem"])
         self.assertTrue(2 * 1024**3 <= r.pg_bytes(p["max_wal_size"]) <= 4 * 1024**3, p["max_wal_size"])
         self.assertEqual(p["checkpoint_completion_target"], "0.9")
@@ -199,8 +210,9 @@ class LandingMatchesJulyDesign(unittest.TestCase):
         self.assertEqual(p["idle_in_transaction_session_timeout"], "10min")
         self.assertGreater(int(p["autovacuum_max_workers"]), 3, "autovacuum_max_workers must exceed PostgreSQL's default of 3")
         self.assertLess(float(p["autovacuum_vacuum_scale_factor"]), 0.2, "autovacuum_vacuum_scale_factor must be below the 0.2 default")
-        # July said 60; raised 2026-12-22 after measuring the collector at 43.
-        self.assertEqual(p["max_connections"], "100")
+        # CERN's, on generation 1. Never lower it without reading values.yaml: a restore
+        # needs as many as the change log it replays.
+        self.assertEqual(p["max_connections"], "250")
 
     def test_catalog_keeps_its_small_sizing(self):
         c = catalog("prod")
@@ -228,11 +240,14 @@ class LandingHeadroom(unittest.TestCase):
         c = self.landing()["spec"]
         conns = int(c["postgresql"]["parameters"]["max_connections"])
         self.assertGreaterEqual(conns, 43 * 2, "collector peak measured on gen-1: 43")
-        # Worst case: every connection runs one hash node at PostgreSQL 16's
-        # hash_mem_multiplier of 2, plus ~12MB per backend process, plus
-        # autovacuum workers at the 64MB maintenance_work_mem default.
+        # Worst case: a process takes 12MB (measured: 6, page tables included, 95 connections
+        # at five times today's load, 2026-12-25), and everybody who sorts runs one hash node at
+        # hash_mem_multiplier 2 at once: Trino's role with all its connections, and ten of the
+        # ingest and of people. The collector's upserts and the fetcher's inserts sort nothing.
+        # Plus autovacuum workers at the 64MB maintenance_work_mem default.
         params, mb = c["postgresql"]["parameters"], 1024**2
-        worst = (r.pg_bytes(params["shared_buffers"]) + conns * (2 * r.pg_bytes(params["work_mem"]) + 12 * mb)
+        sorting = 10 + next(x for x in c["managed"]["roles"] if x["name"] == "landing_ro")["connectionLimit"]
+        worst = (r.pg_bytes(params["shared_buffers"]) + conns * 12 * mb + sorting * 2 * r.pg_bytes(params["work_mem"])
                  + int(params["autovacuum_max_workers"]) * 64 * mb)
         self.assertLess(worst, r.k8s_bytes(c["resources"]["limits"]["memory"]) * 0.9)
 
