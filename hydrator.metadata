@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "366cd3517d8c57be28f0c0ccb88dda54253df148",
+  "drySha": "32f9d126d9d680454a08fbe9414c71a29145b6fb",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-25T14:59:50Z",
-  "subject": "Merge: the new collector also records CERN's counts of jobs (PR #75)",
-  "body": "The new collector 0.3.0 keeps CERN's counts of jobs by site\n"
+  "date": "2026-12-27T02:34:33Z",
+  "subject": "Merge: the job details fetcher repairs traces of earlier runs (PR #88)",
+  "body": "A job that has run again gets its trace again (fetcher 0.4.0)\n"
 }
