@@ -162,7 +162,7 @@ spec:
         # Production's Application is the platform's, so there is no
         # ignoreDifferences for us to add -- the manifest has to be complete.
         inherit: true
-        # 20 of 100: Trino must not be able to starve the collector.
+        # 20 of 250: Trino must not be able to starve the collector.
         connectionLimit: 20
         inRoles:
           - pg_read_all_data
