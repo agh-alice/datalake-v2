@@ -230,9 +230,10 @@ waits another week). `ingest-nightly` is a 4-step DAG: `run-nightly` first, then
 has succeeded. A red step does not stop the others and turns the workflow red. A load that
 fails is tried twice more, after 5 and 10 minutes, unless it was killed for memory; all
 tries share the workflow's 6 hours.
+The load and retention prefer `avx2-0`, whose processor is twice as fast as a worker's.
 **A load of everything** (a restored `landing`, a new major version of PostgreSQL) takes longer
-than that on the worker nodes once 14 days are there: 15.3 million jobs took 3 h 38 min on the
-faster processors of `avx2-0`, about 6 to 7.5 h on a worker (2026-12-26). The workflow then turns
+than that deadline on a worker once 14 days are there: 15.3 million jobs took 3 h 38 min on
+`avx2-0`, about 6 to 7.5 h on a worker (2026-12-26). The workflow then turns
 red at its deadline and the next night goes on after the last slice: nothing to do. In a hurry,
 start `run-nightly` by hand.
 `ingest-maintenance` is a 2-step DAG: `run-maintenance` (pyiceberg) ->

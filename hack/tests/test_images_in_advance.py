@@ -40,8 +40,12 @@ class ImagesInAdvance(unittest.TestCase):
                 if w["metadata"]["name"].startswith("ingest-")]
         self.assertTrue(runs)
         self.assertTrue(held(daemonset) & {t["container"]["image"] for run in runs for t in run["templates"] if "container" in t})
+        # held wherever a step may land: the faster node, too, or the first night there waits for a download
         for run in runs:
-            self.assertEqual(pod(daemonset)["nodeSelector"], run["nodeSelector"])
+            for template in run["templates"]:
+                if "container" in template:
+                    self.assertLessEqual(r.pools(template, run), r.pools(pod(daemonset)), template["name"])
+        self.assertEqual(r.pools(pod(daemonset)), {"workers", "avx2"})
 
     def test_new_collector(self):
         (daemonset,) = holder("prod", "orchestration")
@@ -51,7 +55,7 @@ class ImagesInAdvance(unittest.TestCase):
         # it may land on every node of the DaemonSet, and on some more: there it has to wait
         (term,) = collector["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
         self.assertEqual(term["matchExpressions"], [{"key": "pool", "operator": "NotIn", "values": ["db"]}])
-        self.assertEqual(pod(daemonset)["nodeSelector"], {"pool": "workers"})
+        self.assertEqual(r.pools(pod(daemonset)), {"workers", "avx2"})
 
     def test_nothing_is_held_that_no_pod_uses(self):
         used = {"storage": set(), "orchestration": set()}

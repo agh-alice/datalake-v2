@@ -37,6 +37,7 @@ ingest:
   sitesonarLimit: "5"
   sitesonarSuspended: false
   nodeSelector: null
+  loadAffinity: null
   schedules:
     nightly: "0 */6 * * *"
 

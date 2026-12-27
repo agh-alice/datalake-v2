@@ -1,9 +1,9 @@
 {{- /*
-The ingest's image on every worker before a run needs it, and the new collector's before a pod of it has to move: until it
-has its image (111 MB, 6 minutes a node on 2026-12-25) only the other one hears. How and why: the same file in the storage
-chart.
+The ingest's image on every node a run may land on before it needs it (the workers and avx2-0), and the new collector's before
+a pod of it has to move: until it has its image (111 MB, 6 minutes a node on 2026-12-25) only the other one hears. How and why:
+the same file in the storage chart.
 
-The collector may also land outside the workers, on every node but those of the databases. There it has to wait.
+The collector may also land on further nodes, every one but those of the databases. There it has to wait.
 */}}
 {{- $collector := (index .Values "cern-jobs-collector").collector }}
 {{- if and .Values.imagesInAdvance.enabled (or .Values.ingest.enabled $collector.enabled) }}
@@ -32,8 +32,12 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 0
+      {{- if .Values.ingest.loadAffinity }}
+      affinity: {{- toYaml .Values.ingest.loadAffinity | nindent 8 }}
+      {{- else }}
       {{- with .Values.ingest.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- end }}
       securityContext: {runAsNonRoot: true, runAsUser: 65535, seccompProfile: {type: RuntimeDefault}}
       containers:
