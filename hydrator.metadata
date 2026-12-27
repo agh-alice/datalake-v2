@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "32f9d126d9d680454a08fbe9414c71a29145b6fb",
+  "drySha": "34ef18ad3281c6161f393eabadfbaa6499f4f07f",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T02:34:33Z",
-  "subject": "Merge: the job details fetcher repairs traces of earlier runs (PR #88)",
-  "body": "A job that has run again gets its trace again (fetcher 0.4.0)\n"
+  "date": "2026-12-27T02:35:04Z",
+  "subject": "Merge: a night that fails is tried again (PR #77)",
+  "body": "fix: try a failed night again, and do not let retention stop the check\n"
 }

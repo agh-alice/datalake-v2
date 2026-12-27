@@ -1177,8 +1177,10 @@ metadata:
   namespace: datalake-orchestration
 spec:
   concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 7
   schedules:
     - 0 2 * * *
+  successfulJobsHistoryLimit: 7
   workflowSpec:
     activeDeadlineSeconds: 21600
     entrypoint: main
@@ -1187,6 +1189,7 @@ spec:
     serviceAccountName: pipeline-runner
     templates:
       - dag:
+          failFast: false
           tasks:
             - name: run-nightly
               template: run-nightly
@@ -1195,11 +1198,11 @@ spec:
               name: run-retention
               template: run-retention
             - dependencies:
-                - run-retention
+                - run-nightly
               name: check-freshness
               template: check-freshness
             - dependencies:
-                - check-freshness
+                - run-nightly
               name: apply-views
               template: apply-views
         name: main
@@ -1238,6 +1241,13 @@ spec:
               ephemeral-storage: 1Gi
               memory: 2Gi
         name: run-nightly
+        retryStrategy:
+          backoff:
+            duration: 5m
+            factor: "2"
+          expression: '!(lastRetry.message matches "OOMKilled")'
+          limit: "2"
+          retryPolicy: Always
       - container:
           args:
             - run-retention
@@ -1335,7 +1345,7 @@ spec:
         name: apply-views
     ttlStrategy:
       secondsAfterFailure: 604800
-      secondsAfterSuccess: 86400
+      secondsAfterSuccess: 604800
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: CronWorkflow
