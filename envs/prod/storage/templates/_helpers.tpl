@@ -6,6 +6,25 @@
 {{- end }}
 
 {{- /*
+Each database writes to backups.<database>.bucket, or to backups.bucket when that is empty; a closed directory lies
+where its entry says (`bucket`), or in backups.bucket. Argument: the dict of datalake.backup.plugins, `bucket` being
+backups.bucket. A restore from another bucket than the database writes to needs an ObjectStore of its own.
+*/}}
+{{- define "datalake.backup.bucket" -}}{{ .backup.bucket | default .bucket }}{{- end }}
+{{- define "datalake.backup.sourceBucket" -}}
+{{- $found := .bucket -}}
+{{- range .backup.closed }}{{- if eq .directory $.backup.restoreFrom }}{{- $found = .bucket | default $.bucket }}{{- end }}{{- end -}}
+{{- $found -}}
+{{- end }}
+{{- define "datalake.backup.restoreStore" -}}
+{{- if eq (include "datalake.backup.sourceBucket" .) (include "datalake.backup.bucket" .) -}}
+{{- include "datalake.backup.store" . -}}
+{{- else -}}
+restore-{{ .backup.restoreFrom }}
+{{- end -}}
+{{- end }}
+
+{{- /*
 What a Cluster gets for its backups (values.yaml `backups`). Argument: a dict with
 `name` (the Cluster), `backup` (its block in values) and `enabled`.
 */}}
@@ -29,7 +48,7 @@ What a Cluster gets for its backups (values.yaml `backups`). Argument: a dict wi
         enabled: true
         isWALArchiver: false
         parameters:
-          barmanObjectName: {{ include "datalake.backup.store" $ }}
+          barmanObjectName: {{ include "datalake.backup.restoreStore" $ }}
           serverName: {{ . | quote }}
 {{- end }}
 {{- end }}

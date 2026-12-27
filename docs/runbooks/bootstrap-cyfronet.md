@@ -456,6 +456,8 @@ kubectl -n eso-secret-source-datalake get secret lakekeeper-pg-encryption \
   kubectl -n eso-secret-source-datalake get secret lakekeeper-pg-encryption \
     -o jsonpath='{.data.encryptionKey}' | base64 -d | sha256sum
   ```
+- Done 2026-12-24: it is also in the platform repository, encrypted (`secrets/escrow/`; `make
+  lakekeeper-key-check` compares it with the one in use).
 - Rollback: none needed.
 
 **5. Create the warehouse** — us, from a checkout of `main`, with kubectl on the
@@ -765,9 +767,49 @@ it fails while the Cluster is broken. If it has to be:
      -p '{"operation":{"initiatedBy":{"username":"recovery"},"sync":{"syncOptions":["ServerSideApply=true"]}}}'
    ```
 
-Restored to the latest moment, the lake is complete. A `catalog` restored to an
-earlier one also needs the data files of that time, and the weekly maintenance deletes
-replaced ones after 7 days: further back, single tables may be unreadable.
+A `catalog` restored to an earlier moment also needs the data files of that time, and the
+weekly maintenance deletes replaced ones after 7 days: further back, single tables may be
+unreadable (for 14 days more they can be brought back: `lake-versioning.md`).
+
+**After every recovery of `catalog`, to the end of the log too: the ingest.** Its position
+stands in the lake's bucket, the tables stand in the catalogue. A catalogue that went back
+lacks what was loaded since that moment, and the ingest does not notice: the next nights
+succeed without loading it again. As a step of its own, tell whoever keeps the pipeline
+(`AGENTS.md`) and run one nightly by hand, from the commit that is deployed and not beside
+the scheduled one (02:00 UTC):
+
+```bash
+# INGEST_REREAD_SINCE: the moment recovered to, LESS ONE DAY. UTC, written without Z. Recovered to the end of the log:
+# the time the database was lost. `recover_database.py catalog` prints the line with the value filled in.
+hack/try-ingest.sh -e INGEST_REREAD_SINCE=2027-01-02T11:00:00 run-nightly
+```
+
+If no nightly had succeeded in the day before that moment, count from the last one that
+had. A longer window only costs time: a row read twice replaces itself. It brings back
+everything `landing` still holds, **not what is older than its 14 days**.
+
+Whether anything is missing: Q1 to Q3 below, each with
+`kubectl -n datalake-compute exec -i deploy/trino-coordinator -- trino <<'SQL' ... SQL`
+(5 to 20 seconds each; they read `landing`). Ask them **before the run and after it**: they
+go by the clock and not by the lake's last commit, so they see the hole right after the
+recovery. After the run every `missing` has to be 0.
+
+```sql
+-- Q1 to Q3 go by the clock: "due" is the scheduled load that has to be over by now (02:00 UTC, deadline 6 h: from 08:00 on
+-- today's, before that yesterday's), less 15 minutes. NOT by the lake's last commit: after a restore that is the old one.
+-- Q1 jobs that load had to bring: missing, with another status, or older than in landing
+WITH due AS (SELECT date_trunc('day', CAST(current_timestamp AT TIME ZONE 'UTC' AS timestamp(6)) - INTERVAL '8' HOUR) + INTERVAL '105' MINUTE AS began)
+SELECT count(*) AS quiet, count_if(l.job_id IS NULL) AS missing, count_if(l.job_id IS NOT NULL AND l.status IS DISTINCT FROM p.status) AS other_status, count_if(l.last_update < p.last_update) AS lake_older
+FROM landing.public.job_info p CROSS JOIN due LEFT JOIN lake.alice.job_info l ON l.job_id = p.job_id WHERE p.last_update < due.began;
+
+-- Q2 traces of jobs that ended a day before that load
+WITH due AS (SELECT date_trunc('day', CAST(current_timestamp AT TIME ZONE 'UTC' AS timestamp(6)) - INTERVAL '8' HOUR) + INTERVAL '105' MINUTE AS began)
+SELECT count(*) AS a_day_old, count_if(l.job_id IS NULL) AS missing FROM landing.public.trace p CROSS JOIN due LEFT JOIN lake.alice.trace l ON l.job_id = p.job_id WHERE p.laststatuschangetimestamp < to_unixtime(with_timezone(due.began, 'UTC') - INTERVAL '1' DAY) * 1000;
+
+-- Q3 descriptions of jobs quiet since a day before that load
+WITH due AS (SELECT date_trunc('day', CAST(current_timestamp AT TIME ZONE 'UTC' AS timestamp(6)) - INTERVAL '8' HOUR) + INTERVAL '105' MINUTE AS began)
+SELECT count(*) AS a_day_old, count_if(l.job_id IS NULL) AS missing FROM landing.public.mon_jdls p JOIN landing.public.job_info j ON j.job_id = p.job_id CROSS JOIN due LEFT JOIN lake.alice.mon_jdls_parsed l ON l.job_id = p.job_id WHERE j.last_update < due.began - INTERVAL '1' DAY;
+```
 
 ### 8.7 Not on S3 day: the ingest
 

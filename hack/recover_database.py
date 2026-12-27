@@ -101,7 +101,19 @@ def closed_directories(text: Text, database: str) -> list[str]:
     return re.findall(r"^\s+- \{?\s*directory: ([a-z0-9-]+)", "\n".join(text.lines[first:last]), re.M)
 
 
-def recover(database: str, name: str, until: str, why: str, source: str = "") -> tuple[str, str, str]:
+def bucket_of_database(text: Text, database: str) -> str:
+    """Where a database's backups go now: its own `bucket`, or backups.bucket."""
+    return text.get("backups", database, "bucket") or text.get("backups", "bucket")
+
+
+def closed_entry(text: Text, database: str, directory: str, until: str, why: str) -> str:
+    """What `closed` gets for the directory a database leaves: with its bucket, when that is not backups.bucket."""
+    bucket = bucket_of_database(text, database)
+    noted = "" if bucket == text.get("backups", "bucket") else f", bucket: {bucket}"
+    return f'{{directory: {directory}, until: "{until}", why: "{why}"{noted}}}'
+
+
+def recover(database: str, name: str, until: str, why: str, source: str = "", target: str = "") -> tuple[str, str, str]:
     texts = {tier: Text(path) for tier, path in VALUES.items()}
     storage = texts["storage"]
     key = {"landing": "landingDb", "catalog": "lakekeeperDb"}[database]
@@ -111,7 +123,7 @@ def recover(database: str, name: str, until: str, why: str, source: str = "") ->
         raise Refused(f"{database} is called {old} already")
     closed = closed_directories(storage, database)
     if directory:
-        storage.append(f'{{directory: {directory}, until: "{until}", why: "{why}"}}', "backups", database, "closed")
+        storage.append(closed_entry(storage, database, directory, until, why), "backups", database, "closed")
         closed.append(directory)
     if not closed:
         raise Refused(f"{database} was never backed up: there is no directory to recover from")
@@ -123,6 +135,7 @@ def recover(database: str, name: str, until: str, why: str, source: str = "") ->
     storage.set(new, key, "name")
     storage.set(new, "backups", database, "directory")
     storage.set(source, "backups", database, "restoreFrom")
+    storage.set(f'"{target}"', "backups", database, "restoreUntil")  # "" takes an earlier recovery's moment away
     if database == "catalog":
         for item, suffix in (("host_read", "-rw.datalake-storage.svc"), ("host_write", "-rw.datalake-storage.svc"),
                              ("userSecret", "-app"), ("passwordSecret", "-app")):
@@ -141,6 +154,16 @@ def recover(database: str, name: str, until: str, why: str, source: str = "") ->
     return old, new, source
 
 
+def reread_since(moment: str) -> str:
+    """One day before the moment a catalog is recovered to, as INGEST_REREAD_SINCE takes it: UTC, without Z."""
+    for form in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%MZ"):
+        try:
+            return f"{datetime.datetime.strptime(moment, form) - datetime.timedelta(days=1):%Y-%m-%dT%H:%M:%S}"
+        except ValueError:
+            pass
+    return "<the moment recovered to, less one day>"
+
+
 def main(argv: list[str]) -> int:
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     parser = argparse.ArgumentParser(description="Prepare the recovery of a database under a new name.")
@@ -149,20 +172,32 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--source", default="", help="the directory to recover from (default: the newest, which may be too new to have a base backup)")
     parser.add_argument("--until", default=now, help="when the old directory ends (default: now, %(default)s)")
     parser.add_argument("--why", default="the Cluster was lost")
+    parser.add_argument("--target-time", default="", help="recover up to this moment only, as 2027-01-03T11:00:00Z: before a leak or a "
+                        "wrong write (default: everything the change log has)")
     args = parser.parse_args(argv)
+    if args.target_time:
+        try:
+            datetime.datetime.strptime(args.target_time, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            parser.error("--target-time: as 2027-01-03T11:00:00Z (UTC, with seconds)")
     if args.name and not re.fullmatch(r"[a-z][a-z0-9-]*[a-z0-9]", args.name):
         parser.error("--name: a-z, 0-9 and - only")
     try:
-        old, new, source = recover(args.database, args.name, args.until, args.why, args.source)
+        old, new, source = recover(args.database, args.name, args.until, args.why, args.source, args.target_time)
     except Refused as exc:
         print(f"REFUSED, nothing was changed: {exc}", file=sys.stderr)
         return 1
-    print(f"{args.database}: Cluster {new} from directory {source}, in place of {old}. Next:")
+    upto = f", up to {args.target_time}" if args.target_time else ""
+    print(f"{args.database}: Cluster {new} from directory {source}{upto}, in place of {old}. Next:")
     print(f"  hack/db-backups.sh chain {source}: is its newest base backup usable, and up to when?")
     print("  git diff; make lint; then a pull request")
     if args.database == "landing":
         print(f"  the remote Secret `ingest-env`: PG_URL has to say {new}-rw instead of {old}-rw")
     print(f"  after the merge: hack/db-backups.sh verify {args.database}")
+    if args.database == "catalog":  # the ingest's position is in the lake's bucket and does not go back with the tables
+        print("  then the tables get back what was loaded since that moment (bootstrap-cyfronet.md, 8.6): tell whoever keeps")
+        print("  the pipeline, and run one nightly by hand:")
+        print(f"    hack/try-ingest.sh -e INGEST_REREAD_SINCE={reread_since(args.target_time or args.until)} run-nightly")
     return 0
 
 

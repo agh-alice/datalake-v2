@@ -11,5 +11,5 @@ backups:
   bucket: example-backups
   # The whole state, so that the tests do not depend on what production is doing: a
   # stop or a recovery is merged in a hurry, and must not find the tests red.
-  landing: {directory: landing, closed: [], restoreFrom: ""}
-  catalog: {directory: catalog, closed: [], restoreFrom: ""}
+  landing: {directory: landing, closed: [], restoreFrom: "", restoreUntil: "", bucket: ""}
+  catalog: {directory: catalog, closed: [], restoreFrom: "", restoreUntil: "", bucket: ""}
