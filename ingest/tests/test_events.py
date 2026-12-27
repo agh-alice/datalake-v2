@@ -213,7 +213,10 @@ SITES_DDL = "CREATE TABLE site_names (trace_site text PRIMARY KEY, site text NOT
 
 
 def count(landing, when: datetime, site: str = "CERN", running: int = 5):
-    landing.execute("INSERT INTO job_counts (at, site, running, waiting) VALUES (%s, %s, %s, 0)", (when, site, running))
+    landing.execute(
+        "INSERT INTO job_counts (at, site, running, waiting, written_at) VALUES (%s, %s, %s, 0, %s)",
+        (when, site, running, when + timedelta(seconds=1)),
+    )
 
 
 def counted(rows) -> set:
@@ -351,3 +354,19 @@ class TestCheck:
         change(landing, 1, day(2))  # the load of the history has never run
         assert check(trino, monkeypatch) == 1
         assert "rows_landing=1 rows_lake=0 days_lacking=1\n" in capsys.readouterr().out
+
+    def test_counts_are_checked_by_their_number_from_two_days_before(self, landing, lake, trino, monkeypatch, capsys):
+        landing.execute(COUNTS_DDL)
+        for back in (5, 2, 1, 0):
+            count(landing, day(back) + timedelta(hours=1), f"site {back}")
+        job(landing, 1)
+        nightly(landing, lake)
+        assert check(trino, monkeypatch) == 0
+        assert "EVENTS table=job_counts days=2 rows_landing=2 rows_lake=2 days_lacking=0\n" in capsys.readouterr().out
+
+        counted_in = lake.catalog().load_table("alice.job_counts")
+        counted_in.delete(EqualTo("site", "site 5"))  # an older day is not asked about
+        assert check(trino, monkeypatch) == 0
+        counted_in.delete(EqualTo("site", "site 1"))
+        assert check(trino, monkeypatch) == 1
+        assert "the lake lacks rows of job_counts for 1 day(s)" in capsys.readouterr().out

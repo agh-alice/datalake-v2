@@ -294,8 +294,8 @@ def there(events: Events) -> str:
 
 def ask(client, events: Events, before: datetime) -> Checked | None:
     """Every day of `landing`'s that is over, as far as it was written before `before`
-    (naive UTC: what a night's load has to have seen), beside the lake's. None where
-    `landing` does not have the table."""
+    (naive UTC: what a night's load has to have seen), beside the lake's; with `back`,
+    only so many days. None where `landing` does not have the table."""
     if not client.run(there(events)):
         return None
     before = before.replace(tzinfo=timezone.utc)
@@ -303,16 +303,23 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
     column, total = events.day_column, " + ".join(events.checksum) or "0"
     lake_table = f"{CATALOG}.{SOURCE_SCHEMA}.{events.name}"
     day_of = f"CAST({column} AT TIME ZONE 'UTC' AS date)"
+    first = None if events.back is None else running - timedelta(days=events.back)
+
+    def over(as_time) -> str:
+        """The condition on the day column: the days that are asked about."""
+        since = "" if first is None else f" AND {column} >= {as_time(first)}"
+        return f"{column} < {as_time(running)}{since}"
+
     ours = client.run(
         _in_landing(
             f"SELECT {day_of} AS day, count(*) AS n, CAST(sum({total}) AS bigint) AS total FROM {events.name} "
-            f"WHERE written_at < {_landing_time(before)} AND {column} < {_landing_time(running)} GROUP BY 1"
+            f"WHERE written_at < {_landing_time(before)} AND {over(_landing_time)} GROUP BY 1"
         )
     )
     try:
         theirs = client.run(
             f"SELECT {day_of}, count(*), sum({total}) FROM {lake_table} "
-            f"WHERE written_at < {_trino_time(before)} AND {column} < {_trino_time(running)} GROUP BY 1"
+            f"WHERE written_at < {_trino_time(before)} AND {over(_trino_time)} GROUP BY 1"
         )
     except TrinoQueryError as exc:
         if not _is_missing_table(exc):  # landing's is there, so it is the lake's

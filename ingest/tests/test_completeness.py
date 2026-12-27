@@ -20,7 +20,7 @@ from alice_ingest.views import TrinoQueryError
 NIGHT = NOW.replace(tzinfo=timezone.utc)  # 02:00, when the workflow of a night is created
 QUIET_BEFORE = NOW - timedelta(minutes=15)
 ENV = {"TRINO_URI": "http://trino:8080", "NIGHT_BEGAN": "2026-11-20T02:00:00Z"}
-# What the statements name of each lake table beside job_id. Copied where the lake table has it.
+# What the statements name of each lake table beside job_id. Each is copied where the lake table has it.
 COLUMNS = {
     "job_info": [("last_update", "timestamp")],
     "trace": [("laststatuschangetimestamp", "bigint")],
@@ -28,7 +28,8 @@ COLUMNS = {
     "trace_usage": [],
     "job_status_changes": [("status_id", "integer"), ("status_time", "timestamptz"), ("written_at", "timestamptz"), ("seq", "bigint")],
 }
-NOT_ALWAYS_THERE = ("trace_usage", "job_status_changes")
+COLUMNS["job_counts"] = [("at", "timestamptz"), ("site", "text"), ("written_at", "timestamptz")]
+NOT_ALWAYS_THERE = ("trace_usage", "job_status_changes", "job_counts")
 
 
 class Trino:
@@ -50,9 +51,9 @@ class Trino:
         self.landing.execute("DROP SCHEMA IF EXISTS lake_alice CASCADE; CREATE SCHEMA lake_alice")
         for table in tables:
             found = catalog.load_table(f"alice.{table}")
-            columns = [(n, t) for n, t in COLUMNS[table] if n in found.schema().column_names]
-            names = ["job_id", *(n for n, _ in columns)]
-            types = ["bigint", *(t for _, t in columns)]
+            columns = [(n, t) for n, t in [("job_id", "bigint"), *COLUMNS[table]] if n in found.schema().column_names]
+            names = [n for n, _ in columns]
+            types = [t for _, t in columns]
             self.landing.execute(
                 f"CREATE TABLE lake_alice.{table} ({', '.join(f'{n} {t}' for n, t in zip(names, types))}); "
                 f'CREATE TABLE lake_alice."{table}$snapshots" (committed_at timestamptz, operation text)'
