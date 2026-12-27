@@ -881,6 +881,9 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
         _done_kept.clear()
         code = _load_all_tables(env)
         print(done_kept_line(len(_done_kept)))
+        from alice_ingest import events  # it imports from here
+
+        events.load_all(env)  # last, so that nothing before it depends on it
         return code
 
 
