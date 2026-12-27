@@ -44,8 +44,8 @@ from alice_ingest.contract_columns import (
 
 
 class TestContractColumnsInvariants:
-    def test_job_info_is_a_pure_identity_mapping_with_seven_columns(self):
-        assert len(JOB_INFO_COLUMNS) == 7
+    def test_job_info_is_a_pure_identity_mapping_with_thirteen_columns(self):
+        assert len(JOB_INFO_COLUMNS) == 13
         assert JOB_INFO_PASSTHROUGH == ()
         for contract_name, dlt_name in JOB_INFO_COLUMNS.items():
             assert dlt_name == contract_name
@@ -767,7 +767,7 @@ class TestRunDriftReporting:
         assert exit_code == 2
         assert "jdl__new_field:varchar" in capsys.readouterr().err
 
-    def test_non_jdl_unmapped_column_never_strict_fails(self, monkeypatch, capsys):
+    def test_a_column_the_view_does_not_serve_is_somebodys_to_decide_and_never_strict_fails(self, monkeypatch, capsys):
         from alice_ingest import views as views_module
 
         columns_by_table = self._no_drift_columns()
@@ -780,9 +780,8 @@ class TestRunDriftReporting:
 
         assert exit_code == 0
         err = capsys.readouterr().err
-        assert "WARNING" not in err
-        assert "INFO" in err
         assert "some_new_dlt_helper:varchar" in err
+        assert "lake.contract.mon_jdls_parsed does not serve" in err and "somebody has to decide" in err
 
     def test_strict_defaults_to_false(self, monkeypatch, capsys):
         from alice_ingest import views as views_module
@@ -1002,3 +1001,75 @@ class TestATableThatTheLakeDoesNotHaveYet:
             "job_id", "run_seconds", "core_seconds", "cpu_percent", "cpu_seconds", "memory_percent", "rss_mb",
             "virtual_mb", "disk_mb",
         ]
+
+
+# ---------------------------------------------------------------------------
+# Columns of job_info that a lake may not have: the fetcher's read times, and
+# what the collector adds.
+# ---------------------------------------------------------------------------
+
+LATER = {
+    "status_read_at": "TIMESTAMP(6) WITH TIME ZONE",
+    "trace_read_at": "TIMESTAMP(6) WITH TIME ZONE",
+    "resubmissions": "INTEGER",
+    "error_code": "INTEGER",
+    "priority": "INTEGER",
+    "price": "REAL",
+}
+
+
+class TestColumnsThatAreNotThereYet:
+    def client(self, monkeypatch, without):
+        from alice_ingest import views
+
+        columns = {table: _known_live_rows(spec) for table, spec in views.TABLE_SPECS.items()}
+        columns["job_info"] = [row for row in columns["job_info"] if row[0] not in without]
+        statements = []
+
+        class Client:
+            def __init__(self, base_uri=None):
+                pass
+
+            def run(self, sql, poll_interval=1.0):
+                statements.append(sql)
+                for table, rows in columns.items():
+                    if sql == f"SHOW COLUMNS FROM lake.alice.{table}":
+                        return rows
+                return []
+
+        monkeypatch.setattr(views, "TrinoClient", Client)
+        return statements
+
+    @staticmethod
+    def view(statements):
+        return next(s for s in statements if s.startswith("CREATE OR REPLACE VIEW lake.contract.job_info "))
+
+    @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_they_are_served_as_null_of_their_type_and_nothing_fails(self, monkeypatch, capsys, env, strict):
+        from alice_ingest.views import run
+
+        statements = self.client(monkeypatch, without=LATER)
+        assert run({"TRINO_URI": "http://trino:8080", **env}, strict=strict) == 0
+        for name, kind in LATER.items():
+            assert f'CAST(NULL AS {kind}) AS "{name}"' in self.view(statements)
+        said = capsys.readouterr().out
+        assert "lake.contract.job_info serves NULL for column(s) the lake does not have yet: [status_read_at, " in said
+
+    @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
+    def test_they_are_served_once_the_lake_has_them(self, monkeypatch, capsys, env):
+        from alice_ingest.views import run
+
+        statements = self.client(monkeypatch, without=())
+        assert run({"TRINO_URI": "http://trino:8080", **env}, strict=True) == 0
+        view = self.view(statements)
+        assert all(f'"{name}" AS "{name}"' in view for name in LATER) and "CAST(NULL" not in view
+        assert "does not have yet" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
+    def test_any_other_column_of_job_info_that_is_missing_still_breaks_the_view(self, monkeypatch, env):
+        from alice_ingest.views import run
+
+        statements = self.client(monkeypatch, without=("site",))
+        assert run({"TRINO_URI": "http://trino:8080", **env}) == 2
+        assert not [s for s in statements if s.startswith("CREATE OR REPLACE VIEW lake.contract.job_info ")]

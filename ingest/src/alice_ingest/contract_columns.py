@@ -195,8 +195,25 @@ JOB_INFO_COLUMNS: dict[str, str | None] = {
     # and NULL until the trace is read: rows whose `trace_read_at` is at or after 2026-12-27 10:07:23 UTC.
     # RUNNING jobs that have no site yet are missing from a count by site.
     "site": "site",
+    # When CERN was last asked about the job's status, and about its trace (`site`, above).
+    "status_read_at": "status_read_at",
+    "trace_read_at": "trace_read_at",
+    # From the collector: how often the job was put back, its error code, priority and price.
+    "resubmissions": "resubmissions",
+    "error_code": "error_code",
+    "priority": "priority",
+    "price": "price",
 }
 JOB_INFO_PASSTHROUGH: tuple[str, ...] = ()
+# Of these, what a lake may not have (yet): served as NULL of this Trino type until it does.
+JOB_INFO_LATER: dict[str, str] = {
+    "status_read_at": "TIMESTAMP(6) WITH TIME ZONE",
+    "trace_read_at": "TIMESTAMP(6) WITH TIME ZONE",
+    "resubmissions": "INTEGER",
+    "error_code": "INTEGER",
+    "priority": "INTEGER",
+    "price": "REAL",
+}
 
 # --------------------------------------------------------------------------
 # trace: identity mapping, same reasoning as job_info. No dlt-only extras.

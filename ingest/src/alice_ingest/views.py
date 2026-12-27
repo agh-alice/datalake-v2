@@ -89,9 +89,12 @@ today, like job_info/trace, still get a correct baseline), and
 `parse_jdl`/pipeline bookkeeping columns, same reasoning). Anything left
 over is classified by name: a live `jdl__*` column is ACTIONABLE drift
 (contract_columns.py needs regenerating -- real base data exists with no
-contract mapping to surface it); anything else is informational only, e.g.
-some future dlt-internal helper column that was never going to be a
-contract field regardless (brief: "never strict-fails").
+contract mapping to surface it); any other column somebody has to decide
+about, too (the fetcher and the collector add some), but it never makes
+`--strict` fail.
+
+A column of `_TableSpec.later` that the lake does not have yet is neither: the
+view serves it as a NULL of its type until the lake has it.
 
 `run()` calls `check_drift()` once, after `apply_views()` has applied all
 the views, and prints one line per table with actionable drift:
@@ -99,8 +102,8 @@ the views, and prints one line per table with actionable drift:
 (contract regeneration needed): [name:type, ...]` to stderr -- INCLUDING
 each column's live TYPE (so a future non-varchar arrival, e.g. `bigint`
 where every column mapped today is `varchar`, is visible without a second
-query). Informational-only columns print as `INFO: ...` to stderr and never
-affect the exit code. On kind today this prints nothing: the fixture's 12
+query). Other columns have a WARNING of their own, which asks for a decision, and
+never affect the exit code. On kind today this prints nothing: the fixture's 12
 live `jdl__*` columns are all mapped, so `check_drift()` finds zero
 actionable drift on any table -- the warning path only fires
 on real drift (verified live, this task).
@@ -158,13 +161,14 @@ from __future__ import annotations
 import re
 import sys
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 import requests
 
 from alice_ingest.contract_columns import (
     JOB_INFO_COLUMNS,
+    JOB_INFO_LATER,
     JOB_INFO_PASSTHROUGH,
     MON_JDLS_PARSED_COLUMNS,
     MON_JDLS_PARSED_NULL_TYPE,
@@ -195,6 +199,8 @@ DEFAULT_NULL_TYPE = "VARCHAR"
 # would need this pattern widened deliberately; that's a real tradeoff of
 # validating over escaping, not an oversight.
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# A type such as INTEGER or TIMESTAMP(6) WITH TIME ZONE.
+_SAFE_TYPE = re.compile(r"^[A-Z]+(\([0-9]+\))?( WITH TIME ZONE)?$")
 _MAX_IDENTIFIER_LENGTH = 128
 
 
@@ -259,6 +265,7 @@ def build_view_ddl(
     *,
     null_type: str = DEFAULT_NULL_TYPE,
     passthrough: tuple[str, ...] = (),
+    null_types: Mapping[str, str] | None = None,
 ) -> str:
     """`CREATE OR REPLACE VIEW lake.contract.<table>` selecting from
     `lake.alice.<table>`, per this module's docstring. Raises `ValueError`
@@ -282,6 +289,9 @@ def build_view_ddl(
     """
     _check_ident("table", table)
     _check_ident("null_type", null_type)
+    null_types = null_types or {}
+    if unsafe := [kind for kind in null_types.values() if not _SAFE_TYPE.match(kind)]:
+        raise ValueError(f"unsafe SQL type for a NULL column: {unsafe[0]!r}")
     for contract_name, dlt_name in columns.items():
         _check_ident("contract_name", contract_name)
         if dlt_name is not None:
@@ -292,9 +302,8 @@ def build_view_ddl(
     exprs: list[str] = []
     for contract_name, dlt_name in columns.items():
         if dlt_name is None:
-            exprs.append(
-                (f'CAST(NULL AS {null_type}) AS "{contract_name}"', "no dlt counterpart in the live schema")
-            )
+            kind = null_types.get(contract_name, null_type)
+            exprs.append((f'CAST(NULL AS {kind}) AS "{contract_name}"', "no dlt counterpart in the live schema"))
         else:
             exprs.append((f'"{dlt_name}" AS "{contract_name}"', None))
     for dlt_name in passthrough:
@@ -326,13 +335,15 @@ class _TableSpec:
     null_type: str = DEFAULT_NULL_TYPE
     #: the lake may be without the table: then there is no view, and nothing is wrong
     optional: bool = False
+    #: {contract field: Trino type} for columns that the lake may not have yet: NULL until then
+    later: Mapping[str, str] = field(default_factory=dict)
 
 
 # Declaration order drives apply_views()'s CREATE VIEW order (and therefore
 # run()'s per-table print order) -- job_info, trace, mon_jdls_parsed, matching
 # the brief's Interfaces line and pipeline.py's run_nightly() table order.
 TABLE_SPECS: dict[str, _TableSpec] = {
-    "job_info": _TableSpec(columns=JOB_INFO_COLUMNS, passthrough=JOB_INFO_PASSTHROUGH),
+    "job_info": _TableSpec(columns=JOB_INFO_COLUMNS, passthrough=JOB_INFO_PASSTHROUGH, later=JOB_INFO_LATER),
     "trace": _TableSpec(columns=TRACE_COLUMNS, passthrough=TRACE_PASSTHROUGH),
     "mon_jdls_parsed": _TableSpec(
         columns=MON_JDLS_PARSED_COLUMNS,
@@ -344,21 +355,33 @@ TABLE_SPECS: dict[str, _TableSpec] = {
 }
 
 
-def apply_views(client: TrinoClient, tables: Sequence[str] | None = None) -> list[str]:
+def _view_ddl(table: str, spec: _TableSpec) -> str:
+    return build_view_ddl(
+        table, spec.columns, null_type=spec.null_type, passthrough=spec.passthrough, null_types=spec.later
+    )
+
+
+def _as_far_as_there(table: str, not_yet: tuple[str, ...]) -> _TableSpec:
+    """The table's spec with the columns that the lake does not have yet as NULL; says so."""
+    spec = TABLE_SPECS[table]
+    if not not_yet:
+        return spec
+    print(f"{CATALOG}.{CONTRACT_SCHEMA}.{table} serves NULL for column(s) the lake does not have yet: [{', '.join(not_yet)}]")
+    return replace(spec, columns={name: None if column in not_yet else column for name, column in spec.columns.items()})
+
+
+def apply_views(client: TrinoClient, specs: Mapping[str, _TableSpec] | None = None) -> list[str]:
     """Idempotently (CREATE OR REPLACE) apply every contract view, after
     ensuring the `lake.contract` schema exists. Returns the list of
-    CREATE-VIEW DDL statements executed, for `tables` (all of `TABLE_SPECS`
+    CREATE-VIEW DDL statements executed, for `specs` (`TABLE_SPECS`
     without it), in that order (`client`
     is any object exposing `.run(sql)` -- a `TrinoClient` in production, a
     fake in tests, matching this repo's established Protocol-fake seam
     pattern, e.g. retention.py's `IcebergPresenceCatalog`)."""
     client.run(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.{CONTRACT_SCHEMA}")
     executed: list[str] = []
-    for table in TABLE_SPECS if tables is None else tables:
-        spec = TABLE_SPECS[table]
-        ddl = build_view_ddl(
-            table, spec.columns, null_type=spec.null_type, passthrough=spec.passthrough
-        )
+    for table, spec in (TABLE_SPECS if specs is None else specs).items():
+        ddl = _view_ddl(table, spec)
         client.run(ddl)
         executed.append(ddl)
     return executed
@@ -435,6 +458,7 @@ def plan_table(spec: _TableSpec, drift: "DriftResult", view_definition: str = ""
             columns={field: None if column in missing else column for field, column in spec.columns.items()},
             passthrough=tuple(column for column in spec.passthrough if column not in missing),
             null_type=spec.null_type,
+            later=spec.later,
         ),
         unseen=tuple(field for field, column in spec.columns.items() if column in missing),
         left_out=tuple(column for column in spec.passthrough if column in missing),
@@ -472,7 +496,7 @@ def apply_seen_columns(client: Any, strict: bool = False) -> int:
             if table in in_place or not _not_there_yet(table, exc):
                 plans.append(TablePlan(table, spec, broken=(f"{CATALOG}.{SOURCE_SCHEMA}.{table} does not exist",)))
             continue
-        plans.append(plan_table(spec, drift, in_place.get(table, "")))
+        plans.append(plan_table(_as_far_as_there(table, drift.not_yet), drift, in_place.get(table, "")))
         # The missing columns are reported below, by what they mean here.
         drift_results.append(replace(drift, missing_mapped_columns=()))
     any_jdl_drift = _report_drift(drift_results)
@@ -483,11 +507,7 @@ def apply_seen_columns(client: Any, strict: bool = False) -> int:
         if plan.broken:
             print(f"ERROR: {view} NOT applied, contract broken: {'; '.join(plan.broken)}", file=sys.stderr)
             continue
-        client.run(
-            build_view_ddl(
-                plan.table, plan.spec.columns, null_type=plan.spec.null_type, passthrough=plan.spec.passthrough
-            )
-        )
+        client.run(_view_ddl(plan.table, plan.spec))
         print(f"CONTRACT VIEW applied: {view}")
         if plan.unseen:
             print(
@@ -512,7 +532,7 @@ def apply_seen_columns(client: Any, strict: bool = False) -> int:
 # Drift detection (module docstring, "Drift detection -- the silent-NULL
 # trap"). Diffs `SHOW COLUMNS FROM lake.alice.<table>` against everything
 # TABLE_SPECS already accounts for; a live `jdl__*` column left over is
-# actionable drift, anything else is informational only.
+# actionable drift, anything else waits for somebody to decide.
 # --------------------------------------------------------------------------
 
 # dlt's own per-load metadata columns -- checked independently of any one
@@ -534,8 +554,8 @@ class DriftResult:
     """One table's `SHOW COLUMNS FROM lake.alice.<table>` diffed against
     everything this module currently accounts for. `unmapped_jdl_columns`
     and `missing_mapped_columns` are the actionable ones (contract_columns.py
-    needs regenerating); `other_unmapped_columns` is informational only --
-    never causes `--strict` to fail (module docstring).
+    needs regenerating); `other_unmapped_columns` wait for a decision, and never
+    cause `--strict` to fail (module docstring).
 
     `missing_mapped_columns` is the SUBTRACTIVE direction, added after the
     2026-07-13 production-data dress rehearsal: a mapped or passthrough
@@ -550,6 +570,8 @@ class DriftResult:
     unmapped_jdl_columns: tuple[tuple[str, str], ...] = ()
     other_unmapped_columns: tuple[tuple[str, str], ...] = ()
     missing_mapped_columns: tuple[str, ...] = ()
+    #: of `_TableSpec.later`: not in the lake yet, which is nothing wrong
+    not_yet: tuple[str, ...] = ()
 
     @property
     def has_jdl_drift(self) -> bool:
@@ -588,11 +610,13 @@ def check_table_drift(client: Any, table: str, spec: _TableSpec) -> DriftResult:
     # never referenced by build_view_ddl and so never belong here.
     ddl_referenced = [v for v in spec.columns.values() if v is not None] + list(spec.passthrough)
     missing = tuple(name for name in ddl_referenced if name not in live_names)
+    later = {spec.columns[name] for name in spec.later}
     return DriftResult(
         table=table,
         unmapped_jdl_columns=tuple(unmapped_jdl),
         other_unmapped_columns=tuple(other_unmapped),
-        missing_mapped_columns=missing,
+        missing_mapped_columns=tuple(name for name in missing if name not in later),
+        not_yet=tuple(name for name in missing if name in later),
     )
 
 
@@ -610,7 +634,7 @@ def check_drift(client: Any) -> list[DriftResult]:
 
 
 def _report_drift(results: list[DriftResult]) -> bool:
-    """Prints a `WARNING`/`INFO` line per table with unmapped live columns
+    """Prints a `WARNING` line per table with unmapped live columns
     (module docstring's exact message shape) to stderr. Returns True iff any
     table has actionable jdl__ drift -- the only condition `--strict` acts
     on."""
@@ -636,9 +660,9 @@ def _report_drift(results: list[DriftResult]) -> bool:
         if result.other_unmapped_columns:
             cols = ", ".join(f"{name}:{col_type}" for name, col_type in result.other_unmapped_columns)
             print(
-                f"INFO: unmapped non-jdl__ column(s) present live in "
-                f"{CATALOG}.{SOURCE_SCHEMA}.{result.table} (not contract drift, "
-                f"no action needed): [{cols}]",
+                f"WARNING: {CATALOG}.{CONTRACT_SCHEMA}.{result.table} does not serve column(s) that "
+                f"{CATALOG}.{SOURCE_SCHEMA}.{result.table} has: [{cols}]. Not drift, but somebody has to decide "
+                f"whether it should (contract_columns.py)",
                 file=sys.stderr,
             )
     return any_jdl_drift
@@ -699,7 +723,7 @@ def run(env: Mapping[str, str], strict: bool = False) -> int:
         )
         return 2
 
-    served = [result.table for result in drift_results]
+    served = {result.table: _as_far_as_there(result.table, result.not_yet) for result in drift_results}
     executed = apply_views(client, served)
     for table in served:
         print(f"CONTRACT VIEW applied: {CATALOG}.{CONTRACT_SCHEMA}.{table}")

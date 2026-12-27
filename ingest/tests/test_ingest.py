@@ -18,7 +18,7 @@ from pyiceberg.expressions import EqualTo
 
 from alice_ingest import lake as lake_tables
 from alice_ingest import pipeline, retention
-from alice_ingest.contract_columns import JOB_INFO_COLUMNS, TRACE_COLUMNS
+from alice_ingest.contract_columns import JOB_INFO_COLUMNS, JOB_INFO_LATER, TRACE_COLUMNS
 
 NOW = datetime(2026, 11, 20, 2, 0)
 JDL = '{\\"TTL\\": \\"%s\\"}'
@@ -701,6 +701,22 @@ def test_columns_that_job_info_gets_later_and_a_trace_that_is_replaced(landing, 
     assert retention.run(landing.env) == 0
     assert landing.rows("SELECT job_id FROM job_info UNION SELECT job_id FROM trace UNION SELECT job_id FROM mon_jdls") == []
     assert set(served(lake, "job_info")) == set(served(lake, "trace")) == set(served(lake, "mon_jdls_parsed")) == {1, 2, 3}
+
+
+def test_the_columns_that_job_info_gets_later_have_the_types_the_view_stands_in_for(landing, lake, monkeypatch):
+    """Else the view would change the type of a column on the night it arrives. And a job with them goes as any."""
+    landing.execute(
+        "ALTER TABLE job_info ADD COLUMN status_read_at timestamptz, ADD COLUMN trace_read_at timestamptz, "
+        "ADD COLUMN resubmissions integer, ADD COLUMN error_code integer, ADD COLUMN priority integer, ADD COLUMN price real"
+    )
+    add_job(landing, 1, last_update=NOW - timedelta(days=20))
+    landing.execute("UPDATE job_info SET resubmissions = 2, price = 100.1, trace_read_at = now()")
+    nightly(landing, lake)
+    lake_types = {f.name: str(f.field_type) for f in lake.catalog().load_table("alice.job_info").schema().fields}
+    in_trino = {"int": "INTEGER", "float": "REAL", "timestamptz": "TIMESTAMP(6) WITH TIME ZONE"}
+    assert {name: in_trino[lake_types[name]] for name in JOB_INFO_LATER} == JOB_INFO_LATER
+    assert retention.run(landing.env) == 0
+    assert landing.rows("SELECT job_id FROM job_info") == []
 
 
 def test_the_weekly_maintenance_commits_at_the_same_moment(landing, lake, monkeypatch):
