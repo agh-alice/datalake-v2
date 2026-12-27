@@ -52,7 +52,7 @@ class Stage(unittest.TestCase):
 
 
 class NewCollector(unittest.TestCase):
-    """Beside MLClient since 2026-12-25 (docs/runbooks/mlclient.md)."""
+    """In MLClient's place (docs/runbooks/mlclient.md)."""
 
     def test_production_has_it_on_kind_has_not_and_the_two_charts_agree(self):
         for env in r.ENVIRONMENTS:

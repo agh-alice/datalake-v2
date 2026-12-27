@@ -1,5 +1,5 @@
-# LandingWritesStalled while the job details fetcher is on (run by hack/tests/test_alert_rules.py against
-# the render of prod+fetcher). It writes ~240 rows a second at 120 requests, so rows say nothing about the collector.
+# LandingWritesStalled while MLClient runs beside the job details fetcher (run by hack/tests/test_alert_rules.py against
+# the renders of prod+fetcher and prod+mlclient-beside). The fetcher writes ~240 rows a second at 120 requests, so rows say nothing about the collector.
 rule_files: [rules.yaml]
 evaluation_interval: 1m
 tests:

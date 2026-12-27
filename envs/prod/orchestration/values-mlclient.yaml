@@ -1,6 +1,6 @@
-# MLClient as V1 runs it: with its own loops, from its own image, and without the fetcher. Not deployed by anything: the
-# environment `prod+mlclient` of hack/tests/_render.py, so that this state, the way back from the fetcher, is rendered and
-# checked by `make lint` whatever production has.
+# MLClient as V1 runs it: with its own loops, from its own image, and without the fetcher and without the new collector's
+# rows in job_info. Not deployed by anything: the environment `prod+mlclient` of hack/tests/_render.py, so that this state,
+# the way back from both, is rendered and checked by `make lint` whatever production has.
 cern-jobs-collector:
   mlclient:
     enabled: true

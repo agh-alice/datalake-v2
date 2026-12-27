@@ -399,7 +399,7 @@ collector's older JDBC driver out for 12 minutes. What each check really uses:
 | `lake-warehouse.sh verify --trino` | Trino's (AWS SDK for Java) | Trino |
 | `db-backups.sh try`, `chain` | Barman with boto3, in the plugin's image | the backups |
 | `db-backups.sh verify` | the running databases and their sidecars, then the bucket | the backups |
-| `mlclient.md` §6, `LandingWritesStalled` quiet | the collector's JDBC driver | the collector |
+| `make status` in cern-jobs-collector (`mlclient.md`), no `JobsCollector...` or `Landing...` alert | the programs' JDBC driver | the new collector, the fetcher |
 | nothing here | DuckDB | the ML users: try it before they get a key |
 
 ### 8.1 Ask Cyfronet first
@@ -548,9 +548,12 @@ before it touches the databases.
   kubectl -n datalake-storage get pod -l cnpg.io/podRole=instance \
     -o custom-columns='POD:.metadata.name,SIDECARS:.spec.initContainers[*].name'
   ```
-- Check that **the collector** came back: `last_update` in `mlclient.md` §6 is seconds
-  old. Its driver does not reconnect by itself; it is restarted after a minute without
-  new rows. `catalog` waits up to three minutes for its clients before it stops.
+- Check that **the programs** that write came back: `make status` in cern-jobs-collector
+  (`mlclient.md`): the newest report is seconds old, and no pod of the new collector has jobs
+  waiting. It keeps what it hears while the database is away and writes it afterwards: do
+  not restart it then. (MLClient, where it runs, does not reconnect by itself; it is
+  restarted after a minute without new rows.) `catalog` waits up to three minutes for its
+  clients before it stops.
 - Argo CD gives a sync up while a database is restarting. It tries again, and 9b is
   a new commit in any case: that is why these are two merges.
 - Rollback: `backups.enabled: false`. That restarts every instance once more.

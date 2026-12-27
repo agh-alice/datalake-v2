@@ -1,5 +1,5 @@
 # promtool unit tests for LandingWritesStalled and LandingFetchesStalled (run by hack/tests/test_alert_rules.py
-# against the production render). landing-1 is the primary, landing-2 a replica,
+# against the render of prod+mlclient, where MLClient runs). landing-1 is the primary, landing-2 a replica,
 # whose counters do not move.
 rule_files: [rules.yaml]
 evaluation_interval: 1m

@@ -1,3 +1,5 @@
 # The storage half of `prod+fetcher`: see the file of the same name in envs/prod/orchestration.
+mlclient:
+  running: true
 fetcher:
   enabled: true

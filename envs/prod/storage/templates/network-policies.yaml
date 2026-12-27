@@ -67,8 +67,10 @@ spec:
         {{- if eq $cluster $.Values.landingDb.name }}
         {{- include "datalake.np.trino" $ | nindent 8 }}
         {{- include "datalake.np.workflows" $ | nindent 8 }}
+        {{- if $.Values.mlclient.running }}
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
           podSelector: {matchLabels: {app: mlclient}}
+        {{- end }}
         {{- if $.Values.fetcher.enabled }}
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: datalake-orchestration}}
           podSelector: {matchLabels: {app: job-details-fetcher}}

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import yaml
 
-from _render import ENVIRONMENTS, of_kind, render
+from _render import ENVIRONMENTS, of_kind, render, values_of
 
 TESTS_DIR = Path(__file__).resolve().parent / "alert-rules"
 
@@ -94,8 +94,8 @@ class AlertRuleUnitTests(unittest.TestCase):
             self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
 
     def test_landing_writes_alert(self) -> None:
-        """A collector that hangs while its pod stays Running is noticed."""
-        groups = production_rule_groups("storage", sets=("fetcher.enabled=false",))  # with it: the test below
+        """An MLClient that hangs while its pod stays Running is noticed."""
+        groups = production_rule_groups("storage", "prod+mlclient")  # beside the fetcher: the test below
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": groups}, sort_keys=False))
             shutil.copy(TESTS_DIR / "landing-writes.test.yaml", Path(tmp, "landing-writes.test.yaml"))
@@ -103,10 +103,26 @@ class AlertRuleUnitTests(unittest.TestCase):
             self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
 
     def test_landing_writes_alert_beside_the_job_details_fetcher(self) -> None:
-        """The fetcher writes as many rows as the alert's threshold: a hanging collector has to show all the same."""
+        """The fetcher writes as many rows as the alert's threshold: a hanging MLClient has to show all the same."""
+        for env in ("prod+fetcher", "prod+mlclient-beside"):
+            with tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": production_rule_groups("storage", env)}, sort_keys=False))
+                shutil.copy(TESTS_DIR / "landing-writes-fetcher.test.yaml", Path(tmp, "test.yaml"))
+                result = subprocess.run([self.promtool, "test", "rules", "test.yaml"], cwd=tmp, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, env + result.stdout + result.stderr)
+
+    def test_landing_writes_alert_exists_only_where_mlclient_runs(self) -> None:
+        """It counts what MLClient does: without it, it would fire for good."""
+        for env in ENVIRONMENTS:
+            names = {rule["alert"] for group in production_rule_groups("storage", env) for rule in group["rules"]}
+            values = values_of("storage", ENVIRONMENTS[env]["storage"])
+            self.assertEqual("LandingWritesStalled" in names, values["mlclient"]["running"], env)
+            self.assertEqual("LandingFetchesStalled" in names, values["mlclient"]["enabled"], env)
+
+    def test_landing_fetches_alert_in_production(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": production_rule_groups("storage", "prod+fetcher")}, sort_keys=False))
-            shutil.copy(TESTS_DIR / "landing-writes-fetcher.test.yaml", Path(tmp, "test.yaml"))
+            Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": production_rule_groups("storage")}, sort_keys=False))
+            shutil.copy(TESTS_DIR / "landing-fetches.test.yaml", Path(tmp, "test.yaml"))
             result = subprocess.run([self.promtool, "test", "rules", "test.yaml"], cwd=tmp, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

@@ -149,6 +149,20 @@ class NetworkPolicies(unittest.TestCase):
         off = r.of_kind(r.render("storage", ("values.yaml",), ("collector.enabled=false",)), "NetworkPolicy")
         self.assertFalse(allowed(off, O, collector, S, self.landing, 5432), "off: no door for it")
 
+    def test_mlclients_door_is_open_only_where_it_runs(self):
+        for env in r.ENVIRONMENTS:
+            policies = [p for t in ("storage", "orchestration") for p in r.of_kind(r.render_env(env, t), "NetworkPolicy")]
+            if not policies:
+                continue
+            on = r.values_of("orchestration", r.ENVIRONMENTS[env]["orchestration"])["cern-jobs-collector"]["mlclient"]["enabled"]
+            self.assertEqual(allowed(policies, O, self.collector, S, self.landing, 5432), on, env)
+
+    def test_the_database_lets_in_who_runs_in_production(self):
+        """MLClient gone, the others have to stay."""
+        policies = [p for t in ("storage", "orchestration") for p in r.of_kind(r.render_env("prod", t), "NetworkPolicy")]
+        for src_ns, src in ((O, {"app": "job-details-fetcher"}), (O, {"app": "jobs-collector"}), (O, WORKFLOW), (C, self.trino), (O, HELPER)):
+            self.assertTrue(allowed(policies, src_ns, src, S, self.landing, 5432), src)
+
     def test_nobody_gets_more_than_they_need(self):
         for src_ns, src, dst_ns, dst, port, why in (
             (S, self.landing, S, self.catalog, 5432, "the two databases are separate"),

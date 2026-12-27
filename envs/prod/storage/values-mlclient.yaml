@@ -1,5 +1,6 @@
 # The storage half of `prod+mlclient`: see the file of the same name in envs/prod/orchestration.
 mlclient:
   enabled: true
+  running: true
 fetcher:
   enabled: false

@@ -1,0 +1,6 @@
+# MLClient beside the new collector, the fetcher asking and MLClient's own loops off: the way back from MLClient being off
+# (docs/runbooks/mlclient.md), and nothing but what is switched for it. Not deployed by anything: the environment
+# `prod+mlclient-beside` of hack/tests/_render.py, so that this state is rendered and checked by `make lint` too.
+cern-jobs-collector:
+  mlclient:
+    enabled: true
