@@ -1,6 +1,6 @@
 # Collecting the job data from CERN: what is where
 
-Two programs write what CERN knows about the jobs into the database `landing`: the **new collector** (that a job exists, and every change of its status) and the **job details fetcher** (its description, status and trace). **MLClient**, the inherited collector, **is switched off** ([below](#mlclient-is-off)). Since 2026-12-25 they live in a repository of their own.
+Two programs write what CERN knows about the jobs into the database `landing`: the **new collector** (that a job exists, and every change of its status) and the **job details fetcher** (its description, status and trace, and from the trace how its CPU, memory and disk use went). **MLClient**, the inherited collector, **is switched off** ([below](#mlclient-is-off)). Since 2026-12-25 they live in a repository of their own.
 
 **At night:**
 
@@ -37,6 +37,8 @@ Running since 25 December 2026, from the chart like the fetcher; nothing of it i
 | `job_counts`, since chart 0.3.0 | CERN's own counts of jobs by site, a set every two minutes: running, waiting, and how many started, ended or failed. Views by hour, day and set. **Never deleted,** because CERN keeps these numbers for some hours only: about 12 MB a day. Off with `COUNTS: "off"` in `cern-jobs-collector.collector.settings` |
 | `job_info`, since chart 0.6.0 | a row for every job that has started or ended on a machine, also those that MLClient never hears of (83% of the jobs under a minute). `last_update` is the last change of its status; `site` is that of its last run, NULL until its trace is read. `JOB_INFO: "off"` in the same place is possible only while MLClient runs: without a writer the chart refuses the fetcher. What changes for whoever reads the table: [decision 10 there](https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/decisions/0010-the-new-collector-writes-job-info.md) |
 
+The fetcher writes `mon_jdls`, `trace` and, since chart 0.7.0, **`trace_usage`: how each job's use of CPU, memory and disk went,** a row with every row of `trace`, lists with a value for each line that CERN's job agent writes every 10 minutes; empty lists where a trace has none. Some 0.6 GB a day. The units are in the comments on its columns; what `core_seconds` is and why `trace.walltime` is not the run time: [decision 11 there](https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/decisions/0011-the-course-of-cpu-memory-and-disk.md). Off with `cern-jobs-collector.fetcher.usage: false`. Its rows are never deleted by the fetcher, as the lake would not hear of it; they leave with their job, by the nightly's retention.
+
 What the counts mean is in the comments on the table's columns, and in [decision 7 there](https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/decisions/0007-cerns-counts-of-jobs.md). As CSV: `make counts` in cern-jobs-collector, for example with `SITE='*' RESOLUTION=1h`.
 
 **Another version of it** is another chart version and the digest of its image, `cern-jobs-collector.collector.image`, together. Its pods are replaced one after the other, and the one that is left hears everything meanwhile. The fetcher has an image of its own and is not restarted. Look at it afterwards: `make status NAMESPACE=datalake-orchestration KUBECONFIG=<yours>` in cern-jobs-collector.
@@ -58,25 +60,9 @@ Switched off by the change of 27 December 2026 that added this section (`git log
 
 **What is not there any more** ([decision 10](https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/decisions/0010-the-new-collector-writes-job-info.md)): the CPU use of each job over time (`monitor_s_*`), and a `last_update` that moves while a job runs. The tables that only MLClient wrote get no new rows, and nobody empties them any more: see below.
 
-### What MLClient leaves in the database
+### What MLClient left in the database
 
-Nineteen tables of MonALISA's library, 2.1 GB on 27 December 2026, nearly all of it in four: `monitor_s_3hour` and `monitor_s_10hour`, each with its `_backup_rrd`. Neither the ingest nor the views nor a tool of ours reads them. MLClient rotated them itself, some hours each; without it they stay as they are and do not grow.
-
-**Dropping them is a deletion, and the owner's to allow.** Not while MLClient runs. In `mon_data` on the primary of `landing`, as `mon_user`:
-
-```sql
-BEGIN;
-SET LOCAL lock_timeout = '2s';
-DROP TABLE IF EXISTS
-  monitor_s_3hour, monitor_s_3hour_backup_rrd, monitor_s_10hour, monitor_s_10hour_backup_rrd,
-  monitor_s_e_3hour, monitor_s_e_3hour_backup_rrd, monitor_ids, monitor_n_conf, monitor_tables, monitor_tables_onlinetime,
-  abping, abping_aliases, abping_aliases_extra, action_states, ban_farm, ban_ip, colors, hidden_sites, saved_bprevdata;
-COMMIT;
-```
-
-It names each table and has no `CASCADE`: if something hangs on one of them after all, it fails and nothing is dropped. The space is free at once. `job_info`, `mon_jdls`, `trace`, `site_names`, `job_status_changes` and `job_counts` are not MLClient's and are not in the list.
-
-For the way back nothing of this is needed: the library makes its tables anew when it starts, empty. What was in them is gone.
+Nineteen tables of MonALISA's library (`monitor_*`, `abping*` and others), which nothing of ours reads. **Dropped on 27 December 2026, 12:34 UTC, on the owner's word:** 2.4 GB. For the way back nothing of this is needed: the library makes its tables anew when it starts, empty. It rotated them itself within hours, so no history has gone with them.
 
 ### The way back
 
