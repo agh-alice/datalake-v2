@@ -230,6 +230,11 @@ waits another week). `ingest-nightly` is a 4-step DAG: `run-nightly` first, then
 has succeeded. A red step does not stop the others and turns the workflow red. A load that
 fails is tried twice more, after 5 and 10 minutes, unless it was killed for memory; all
 tries share the workflow's 6 hours.
+**A load of everything** (a restored `landing`, a new major version of PostgreSQL) takes longer
+than that on the worker nodes once 14 days are there: 15.3 million jobs took 3 h 38 min on the
+faster processors of `avx2-0`, about 6 to 7.5 h on a worker (2026-12-26). The workflow then turns
+red at its deadline and the next night goes on after the last slice: nothing to do. In a hurry,
+start `run-nightly` by hand.
 `ingest-maintenance` is a 2-step DAG: `run-maintenance` (pyiceberg) ->
 `run-trino-maintenance` (Trino physical GC), same hard-dependency shape.
 
@@ -418,6 +423,9 @@ at the collector (`job_info`'s newest `last_update` in `landing`).
 
 `COULD NOT BE MADE` (exit 3): Trino or `landing` did not answer, or `landing` has
 no job old enough to compare. It says nothing about the lake.
+
+**One red night after an outage of a collector, green the next: nothing to do.** It wrote
+rows with an older `last_update` after the load had read, and the next load brings them.
 
 ## 6. Reset procedure
 
