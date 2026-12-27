@@ -319,3 +319,58 @@ jobs with more than three lines, 27 December 2026: `ALICE::ORNL::ORNL` 74%, `ALI
   ORNL, 43% at UPB and 83% at UiB. Elsewhere that rule is a fair one; below it there is no gap to cut at (13% of the jobs of
   more than 10 minutes are above 1.5).
 - `walltime`, `maxrss`, `maxvirt`, disk and all times are not concerned.
+
+## 10. The history of every job's status
+
+`lake.alice.job_status_changes` (the view `lake.contract.job_status_changes` has the same names) has one row for every change
+of status of every job, also of jobs that never ran: `job_id`, `status_id`, `status` (as in `job_info`), `status_time`, `host`,
+`written_at`, `seq`. It begins on 25 December 2026, so a job from before has only its later steps. It is cut by the day of
+`status_time`: bound a query by it. `trace` has only a job's LAST run; this table has every one.
+
+The queries below are Trino's and have not yet been run there.
+
+**Core time lost in attempts that failed.** An attempt begins with `STARTED`; it is lost if an error, or being put back to
+`WAITING`, comes before the next one. The cores are those the job's last run asked for, which is not always what it got.
+
+```sql
+WITH marked AS (
+  SELECT job_id, status, status_time,
+         count_if(status = 'STARTED') OVER (PARTITION BY job_id ORDER BY status_time, seq) AS attempt
+  FROM lake.alice.job_status_changes
+), attempts AS (
+  SELECT job_id, min(status_time) FILTER (WHERE status = 'STARTED') AS started,
+         min(status_time) FILTER (WHERE status LIKE 'ERROR%' OR status IN ('WAITING', 'KILLED', 'EXPIRED', 'ZOMBIE')) AS lost
+  FROM marked WHERE attempt > 0 GROUP BY job_id, attempt
+)
+SELECT count(*) AS lost_attempts, sum(date_diff('second', a.started, a.lost) * t.requestedcpus) / 3600.0 AS core_hours
+FROM attempts a JOIN lake.alice.trace t ON t.job_id = a.job_id
+WHERE a.lost IS NOT NULL;
+```
+
+**How long jobs wait before they start.**
+
+```sql
+WITH jobs AS (
+  SELECT job_id, min(status_time) FILTER (WHERE status = 'WAITING') AS queued,
+         min(status_time) FILTER (WHERE status = 'STARTED') AS started
+  FROM lake.alice.job_status_changes GROUP BY job_id
+)
+SELECT date_trunc('day', started) AS day, count(*) AS jobs,
+       approx_percentile(date_diff('second', queued, started), 0.5) AS median_seconds,
+       approx_percentile(date_diff('second', queued, started), 0.95) AS p95_seconds
+FROM jobs WHERE queued < started GROUP BY 1 ORDER BY 1;
+```
+
+**Jobs that never ran**, among those first heard of after the history's first day.
+
+```sql
+SELECT status, count(*) AS jobs
+FROM (
+  SELECT job_id, max_by(status, status_time) AS status, bool_or(status = 'STARTED') AS ran
+  FROM lake.alice.job_status_changes GROUP BY job_id
+  HAVING min(status_time) >= TIMESTAMP '2026-12-26 00:00:00 UTC'
+)
+WHERE NOT ran AND (status LIKE 'ERROR%' OR status IN ('KILLED', 'EXPIRED', 'ZOMBIE'))
+GROUP BY status ORDER BY jobs DESC;
+```
+
