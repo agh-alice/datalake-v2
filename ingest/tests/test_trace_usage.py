@@ -51,6 +51,33 @@ def usage(lake):
     return {row["job_id"]: row for row in lake.rows("trace_usage")}
 
 
+OLD = NOW - timedelta(days=20)  # past retention
+# What a list can hold beside ordinary numbers: (a list of integers, a list of reals).
+ODD = {
+    "NULL among integers": ("{600,NULL}", "{99.7,1}"),
+    "NULL among reals": ("{600,1200}", "{99.7,NULL}"),
+    "NaN": ("{600,1200}", "{NaN,1}"),
+    "infinity": ("{600,1200}", "{Infinity,-Infinity}"),
+    "minus zero": ("{600,1200}", "{-0.0,1}"),
+    "the smallest and the largest": ("{600,2147483647}", "{1e-45,3.4028235e38}"),
+}
+
+
+def add_odd_jobs(landing):
+    """An old job for each of ODD, with its lists in every column."""
+    for job_id, (integers, reals) in enumerate(ODD.values(), start=1):
+        add_job(landing, job_id, last_update=OLD)
+        landing.execute(
+            "INSERT INTO trace_usage VALUES (%(job_id)s, %(i)s, %(i)s, %(r)s, %(r)s, %(r)s, %(r)s, %(r)s, %(i)s)",
+            {"job_id": job_id, "i": integers, "r": reals},
+        )
+
+
+def as_real(values):
+    """A list of reals as 32 bits have it; NaN as a word, which equals itself."""
+    return [v if v is None else "NaN" if math.isnan(v) else c_float(v).value for v in values]
+
+
 class TestLoad:
     def test_lists_reach_the_lake_and_a_replaced_row_is_replaced(self, usage_table, landing, lake, monkeypatch):
         monkeypatch.setitem(pipeline.SLICE_ROWS, "trace_usage", 2)
@@ -70,6 +97,31 @@ class TestLoad:
         nightly(landing, lake)
         assert len(lake.rows("trace_usage")) == 5
         assert usage(lake)[1]["run_seconds"] == [600, 1200, 1800, 2400]
+
+    def test_odd_values_in_the_lists_reach_the_lake(self, usage_table, landing, lake):
+        """One that could not be loaded would stop the night's load, and every one after it."""
+        add_odd_jobs(landing)
+        nightly(landing, lake)
+        served = usage(lake)
+        for row in landing.dicts("SELECT * FROM trace_usage"):
+            lists = served[row["job_id"]]
+            assert lists["run_seconds"] == row["run_seconds"]
+            assert as_real(lists["cpu_percent"]) == as_real(row["cpu_percent"])
+
+    def test_a_table_that_appears_during_the_load_is_read_that_night(self, landing, lake, monkeypatch):
+        """Or `check-freshness`, right after, would find its rows in landing and not in the lake."""
+        load = pipeline._load_table
+
+        def then_the_collector_comes(pipe, build, pg_url, env):
+            load(pipe, build, pg_url, env)
+            if build is pipeline.build_mon_jdls_resource:
+                landing.execute(DDL)
+                add_usage(landing, 1)
+
+        monkeypatch.setattr(pipeline, "_load_table", then_the_collector_comes)
+        add_job(landing, 1)
+        nightly(landing, lake)
+        assert set(usage(lake)) == {1}
 
     def test_the_table_in_the_lake(self, usage_table, landing, lake):
         add_job(landing, 1)
@@ -120,8 +172,6 @@ class TestLoad:
         nightly(landing, lake)
         assert set(usage(lake)) == {1}
 
-
-OLD = NOW - timedelta(days=20)
 TABLES = ("job_info", "trace", "mon_jdls", "trace_usage")
 
 
@@ -167,6 +217,25 @@ class TestRetention:
             assert retention.run(landing.env) == 0
         assert left(landing) == everywhere(1)
         assert f"1 differs in {change.split()[0]}" in caplog.text
+
+    def test_odd_values_are_equal_to_themselves(self, usage_table, landing, lake):
+        add_odd_jobs(landing)
+        nightly(landing, lake)
+        assert retention.run(landing.env) == 0
+        assert left(landing) == everywhere()
+
+    def test_a_wider_column_than_real_is_compared_as_it_is(self, usage_table, landing, lake):
+        """Taken for `real`, 100.1 would never equal itself, and 1e39 would equal infinity."""
+        self.old_jobs(landing, 1, 2, 3)
+        landing.execute("ALTER TABLE trace_usage ADD COLUMN wide double precision[]")
+        for job_id, wide in ((1, "{100.1}"), (2, "{Infinity}"), (3, "{1}")):
+            add_usage(landing, job_id)
+            landing.execute("UPDATE trace_usage SET wide = %s WHERE job_id = %s", (wide, job_id))
+        nightly(landing, lake)
+        landing.execute("UPDATE trace_usage SET wide = '{1e39}' WHERE job_id = 2")
+        landing.execute("UPDATE trace_usage SET wide = '{1.00000001}' WHERE job_id = 3")
+        assert retention.run(landing.env) == 0
+        assert left(landing) == everywhere(2, 3)
 
     def test_a_table_that_the_lake_has_not_loaded_holds_back(self, landing, lake, caplog):
         self.old_jobs(landing, 1, 2)
@@ -229,21 +298,22 @@ class TestRetention:
     @pytest.mark.parametrize(
         "ours, theirs, same",
         [
-            ([100.1, 0.5], [c_float(100.1).value, 0.5], True),
+            ([100.5, 0.5], [100.5, 0.5], True),
             ([math.nan, None, math.inf], [math.nan, None, math.inf], True),
+            ([-0.0], [0.0], True),
             ([], [], True),
-            ([100.1], [c_float(100.2).value], False),
-            ([100.1], [], False),
-            ([100.1], None, False),
+            ([600, 1200], [600, 1200], True),
+            ([600], [601], False),
+            ([100.1], [c_float(100.1).value], False),  # a `real` is read as 32 bits before it gets here
+            ([1e39], [math.inf], False),
+            ([100.5], [], False),
+            ([100.5], None, False),
             ([None], [0.0], False),
             ([1.0], [None], False),
             ([math.nan], [0.0], False),
-            ([600, 1200], [600, 1200], True),
-            ([600], [601], False),
-            ([1e39], [1.0], False),  # were the column ever wider than real: kept, not a crash
         ],
     )
-    def test_lists_are_compared_as_the_lake_has_them(self, ours, theirs, same):
+    def test_lists_are_compared_value_by_value(self, ours, theirs, same):
         assert retention.trace_differences({"lines": ours}, {"lines": theirs}) == ([] if same else ["lines"])
 
 

@@ -351,17 +351,11 @@ def load_iceberg_catalog(env: Mapping[str, str]):
 # names go to a log.
 # --------------------------------------------------------------------------
 
-def _same_item(landing, lake) -> bool:
-    """Two values of a list. A `real` of PostgreSQL comes as the shortest text that
-    names it, 100.1, where the lake has the 32 bits themselves, 100.0999984741211."""
-    if isinstance(landing, float) and isinstance(lake, float):
-        return lake == c_float(landing).value or (math.isnan(landing) and math.isnan(lake))
-    return _same(landing, lake)
-
-
 def _same(landing, lake) -> bool:
     if isinstance(landing, list):
-        return isinstance(lake, list) and len(landing) == len(lake) and all(map(_same_item, landing, lake))
+        return isinstance(lake, list) and len(landing) == len(lake) and all(map(_same, landing, lake))
+    if isinstance(landing, float) and math.isnan(landing):
+        return isinstance(lake, float) and math.isnan(lake)
     if isinstance(landing, Decimal):
         # decimal(38, 10) in the lake: pipeline.py, _storable_numbers
         if landing.is_nan():
@@ -461,6 +455,20 @@ class TableResult:
             done_kept=self.done_kept + other.done_kept,
             held=self.held | other.held,
         )
+
+
+def _read_real_as_32_bits(conn) -> None:
+    """A `real` comes as the shortest text that names it, 100.1, where the lake has its 32
+    bits, 100.0999984741211. On this connection `real` and `real[]` are read as those bits,
+    by their type: a `double precision` stays what it is."""
+    from psycopg2 import extensions
+
+    def read(text, cursor):
+        return None if text is None else c_float(float(text)).value
+
+    real = extensions.new_type((700,), "REAL", read)  # the two numbers: pg_type's float4 and _float4
+    extensions.register_type(real, conn)
+    extensions.register_type(extensions.new_array_type((1021,), "REAL[]", real), conn)
 
 
 def _tables(conn) -> tuple[str, ...]:
@@ -621,6 +629,7 @@ def _log_superseded_jdls(landing: Mapping[int, list[dict]], unverified: Mapping[
 
 def run_retention_pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dict[str, TableResult]:
     """The whole rule (module docstring) for every old job."""
+    _read_real_as_32_bits(conn)
     check_trace_plausibility(conn, cutoffs)
     tables = _tables(conn)
     job_ids = select_old_job_ids(conn, cutoffs, tables)
