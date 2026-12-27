@@ -340,24 +340,30 @@ of status of every job, also of jobs that never ran: `job_id`, `status_id`, `sta
 `written_at`, `seq`. It begins on 25 December 2026, so a job from before has only its later steps. It is cut by the day of
 `status_time`: bound a query by it. `trace` has only a job's LAST run; this table has every one.
 
-The queries below are Trino's and have not yet been run there.
+The queries below are Trino's. **Bound each by `status_time`, a few days at a time:** with months in the table they
+would not fit into Trino's memory. Change the dates.
 
-**Core time lost in attempts that failed.** An attempt begins with `STARTED`; it is lost if an error, or being put back to
-`WAITING`, comes before the next one. The cores are those the job's last run asked for, which is not always what it got.
+**Core time lost in attempts that failed, beside that of the attempts that ended well.** An attempt begins with
+`STARTED`; it is lost if it did not reach `DONE` and an error, or being put back to `WAITING`, comes before the next one. The cores are those the
+job's last run asked for, which is not always what it got. A `ZOMBIE`'s hours are too many: it is noticed late.
 
 ```sql
 WITH marked AS (
   SELECT job_id, status, status_time,
          count_if(status = 'STARTED') OVER (PARTITION BY job_id ORDER BY status_time, seq) AS attempt
   FROM lake.alice.job_status_changes
+  WHERE status_time >= TIMESTAMP '2026-12-26 00:00:00 UTC' AND status_time < TIMESTAMP '2026-12-28 00:00:00 UTC'
 ), attempts AS (
   SELECT job_id, min(status_time) FILTER (WHERE status = 'STARTED') AS started,
-         min(status_time) FILTER (WHERE status LIKE 'ERROR%' OR status IN ('WAITING', 'KILLED', 'EXPIRED', 'ZOMBIE')) AS lost
+         min(status_time) FILTER (WHERE status LIKE 'ERROR%' OR status IN ('WAITING', 'KILLED', 'EXPIRED', 'ZOMBIE')) AS lost,
+         min(status_time) FILTER (WHERE status IN ('DONE', 'DONE_WARN')) AS done
   FROM marked WHERE attempt > 0 GROUP BY job_id, attempt
 )
-SELECT count(*) AS lost_attempts, sum(date_diff('second', a.started, a.lost) * t.requestedcpus) / 3600.0 AS core_hours
+SELECT IF(a.done IS NULL, 'lost', 'ended DONE') AS attempts_that, count(*) AS attempts,
+       sum(date_diff('second', a.started, coalesce(a.done, a.lost)) * t.requestedcpus) / 3600.0 AS core_hours
 FROM attempts a JOIN lake.alice.trace t ON t.job_id = a.job_id
-WHERE a.lost IS NOT NULL;
+WHERE a.lost IS NOT NULL OR a.done IS NOT NULL
+GROUP BY 1;
 ```
 
 **How long jobs wait before they start.**
@@ -366,7 +372,9 @@ WHERE a.lost IS NOT NULL;
 WITH jobs AS (
   SELECT job_id, min(status_time) FILTER (WHERE status = 'WAITING') AS queued,
          min(status_time) FILTER (WHERE status = 'STARTED') AS started
-  FROM lake.alice.job_status_changes GROUP BY job_id
+  FROM lake.alice.job_status_changes
+  WHERE status_time >= TIMESTAMP '2026-12-26 00:00:00 UTC' AND status_time < TIMESTAMP '2026-12-28 00:00:00 UTC'
+  GROUP BY job_id
 )
 SELECT date_trunc('day', started) AS day, count(*) AS jobs,
        approx_percentile(date_diff('second', queued, started), 0.5) AS median_seconds,
@@ -374,16 +382,19 @@ SELECT date_trunc('day', started) AS day, count(*) AS jobs,
 FROM jobs WHERE queued < started GROUP BY 1 ORDER BY 1;
 ```
 
-**Jobs that never ran**, among those first heard of after the history's first day.
+**The jobs that the history knows and `job_info` does not,** by their last status in the time asked about. These are
+mostly jobs that still wait, and master jobs (`SPLIT`, later `DONE`), which never run themselves. Hardly any job ends
+without having started.
 
 ```sql
-SELECT status, count(*) AS jobs
-FROM (
-  SELECT job_id, max_by(status, status_time) AS status, bool_or(status = 'STARTED') AS ran
-  FROM lake.alice.job_status_changes GROUP BY job_id
-  HAVING min(status_time) >= TIMESTAMP '2026-12-26 00:00:00 UTC'
+WITH history AS (
+  SELECT job_id, max_by(status, status_time) AS status, bool_or(status = 'STARTED') AS started
+  FROM lake.alice.job_status_changes
+  WHERE status_time >= TIMESTAMP '2026-12-26 00:00:00 UTC' AND status_time < TIMESTAMP '2026-12-28 00:00:00 UTC'
+  GROUP BY job_id
 )
-WHERE NOT ran AND (status LIKE 'ERROR%' OR status IN ('KILLED', 'EXPIRED', 'ZOMBIE'))
-GROUP BY status ORDER BY jobs DESC;
+SELECT h.status, h.started, count(*) AS jobs
+FROM history h LEFT JOIN lake.alice.job_info j ON j.job_id = h.job_id
+WHERE j.job_id IS NULL
+GROUP BY 1, 2 ORDER BY jobs DESC;
 ```
-
