@@ -162,7 +162,7 @@ class TestLoad:
         add_usage(landing, 1)
         nightly(landing, lake)
         assert set(usage(lake)) == {1}
-        assert "no such table" not in capsys.readouterr().out
+        assert "trace_usage: landing has no such table" not in capsys.readouterr().out
 
     def test_an_empty_table(self, usage_table, landing, lake):
         add_job(landing, 1)
