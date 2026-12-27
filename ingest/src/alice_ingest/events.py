@@ -183,7 +183,7 @@ def _replace_day(catalog, table, events: Events, day: date, pg_url: str):
 def _load(env: Mapping[str, str], events: Events) -> None:
     import psycopg2
 
-    from alice_ingest import retention
+    from alice_ingest import pipeline, retention
 
     pg_url = env["PG_URL"]
     with contextlib.closing(psycopg2.connect(pg_url)) as conn:
@@ -194,7 +194,8 @@ def _load(env: Mapping[str, str], events: Events) -> None:
         table = lake.open_table(catalog, f"{DATASET_NAME}.{events.name}")
         since = None
         if events.back is not None and table is not None and (newest := newest_day(table)) is not None:
-            since = newest - timedelta(days=events.back)
+            # Not beyond today: one row stamped ahead would carry the window off the days that grow.
+            since = min(newest, pipeline._now().date()) - timedelta(days=events.back)
         found = landing_days(conn, events, since)
     replaced = 0
     for day, theirs in found.items():

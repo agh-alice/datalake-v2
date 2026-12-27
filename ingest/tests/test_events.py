@@ -273,6 +273,14 @@ class TestCounts:
         missing = counted(landing.dicts("SELECT * FROM job_counts")) - counted(lake.rows("job_counts"))
         assert [when for when, *_ in missing] == [day(5) + timedelta(hours=2)]
 
+    def test_a_count_stamped_ahead_does_not_carry_the_window_off(self, counts, landing, lake):
+        count(landing, day(0) + timedelta(hours=1))
+        count(landing, day(0) + timedelta(days=30), "a wild one")
+        nightly(landing, lake)
+        count(landing, day(1) + timedelta(hours=1), "late")
+        nightly(landing, lake)
+        assert self.everything(landing, lake)
+
     def test_nights_that_were_missed_are_made_up(self, counts, landing, lake):
         count(landing, day(9))
         nightly(landing, lake)
