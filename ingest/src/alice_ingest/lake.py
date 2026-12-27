@@ -1,4 +1,4 @@
-"""Rows of the three job tables in the lake, by job_id: find them, read them,
+"""Rows of the job tables in the lake, by job_id: find them, read them,
 replace them, without touching the rest of the table.
 
 pyiceberg can do all three with an `In` filter, and that is what made a night
@@ -29,16 +29,22 @@ KEY = "job_id"
 #   - files: the bucket should stay below 50,000 objects (Cyfronet's guide). At
 #     450 million ids a year (one million jobs a day) these widths make 2,700
 #     files of about 6 to 60 MB; at five times generation 1's traffic, 9,600.
+#     trace_usage adds 900 of about 100 MB (242 bytes a row in a file, at the
+#     15 lines a job has in the mean; measured 2026-12-27, made-up lines).
 #   - memory: replacing one row of a partition takes all of it, decoded. For
 #     50,000 new JDLs spread over 2 million ids of compacted partitions the
 #     process took 6.2 GiB at a width of 500,000 and 3.1 at 200,000 (measured
-#     2026-12-25, made-up JDLs). The other two tables are far narrower.
+#     2026-12-25, made-up JDLs). The other tables are far narrower: a partition
+#     of trace_usage is 220 MB decoded (552 bytes a row, measured 2026-12-27).
+#     It grows with the lines: a job of 1,100 lines, the most kept, has 35 KB.
 #   - partitions for Trino's OPTIMIZE, which opens at most 100 per writer: a week
 #     of JDLs has 35, the busiest so far 78 (calculated). Narrower would not fit.
+#     One `optimize` takes 2,000,000 ids (maintenance.py), so a width has to
+#     divide that: four partitions of trace_usage.
 #
 # It takes effect when a table is created. A table that exists can be given
 # another width at any time (docs/runbooks/ingestion-pipeline.md, section 8).
-PARTITION_WIDTH = {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 200_000}
+PARTITION_WIDTH = {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 200_000, "trace_usage": 500_000}
 
 
 def open_table(catalog, name: str):
