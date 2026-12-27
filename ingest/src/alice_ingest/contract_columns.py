@@ -233,6 +233,10 @@ TRACE_PASSTHROUGH: tuple[str, ...] = ()
 # writes into the trace. One row a job, written with its `trace` row. The lists of a row have one length
 # and order, a value for each line; they are empty where a trace has no such line. A trace without a
 # row was written before the fetcher kept this, or while it could not write the table. Identity mapping.
+#
+# The last lines of a course can repeat the measurement before: core_seconds, cpu_seconds, memory and disk
+# stand still while run_seconds goes on. So the cores a job used are the difference of core_seconds by
+# the difference of run_seconds between two lines that differ, and not to be read at the last line.
 # --------------------------------------------------------------------------
 TRACE_USAGE_COLUMNS: dict[str, str | None] = {
     "job_id": "job_id",
@@ -241,7 +245,8 @@ TRACE_USAGE_COLUMNS: dict[str, str | None] = {
     # CERN's own number: real time times the job's cores.
     "core_seconds": "core_seconds",
     # cpu_seconds in percent of core_seconds: of the job's own cores, 0 to about 100, a mean since the
-    # start. For one interval: the difference of cpu_seconds by the difference of core_seconds.
+    # start. For one interval: the difference of cpu_seconds by the difference of core_seconds, between
+    # two lines that differ (between two that repeat a measurement both are nothing).
     "cpu_percent": "cpu_percent",
     # CPU time since the start, all cores together, seconds.
     "cpu_seconds": "cpu_seconds",

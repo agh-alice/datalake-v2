@@ -292,11 +292,15 @@ a trace without a row was written before the fetcher kept them, or while it coul
 | `run_seconds` | real time since the start of the run, seconds |
 | `core_seconds` | CERN's own number: real time times the job's cores |
 | `cpu_seconds` | CPU time since the start, all cores together, seconds |
-| `cpu_percent` | `cpu_seconds` in percent of `core_seconds`: of the job's own cores, 0 to about 100, a mean since the start. For one interval: the difference of `cpu_seconds` by the difference of `core_seconds` |
+| `cpu_percent` | `cpu_seconds` in percent of `core_seconds`: of the job's own cores, 0 to about 100, a mean since the start. For one interval: the difference of `cpu_seconds` by the difference of `core_seconds`, between two lines that differ |
 | `memory_percent` | percent of the machine's memory |
 | `rss_mb` | the PSS (shared pages counted in proportion), MiB |
 | `virtual_mb` | the PSS plus swapped-out memory, MiB: not the size of the address space |
 | `disk_mb` | size of the job's working directory, MB |
+
+**The last lines of a course can repeat the measurement before:** `core_seconds`, `cpu_seconds`, memory and disk stand
+still while `run_seconds` goes on. So the cores a job used are the difference of `core_seconds` by the difference of
+`run_seconds` between two lines that differ, and not to be read at the last line.
 
 In `trace`: `maxrss` is the PSS and `maxvirt` the PSS plus swapped-out memory, as above. `walltime` is core-seconds; the real
 time that belongs to it is `finaltimestamp - startedtimestamp` (milliseconds), with the saving of the results
