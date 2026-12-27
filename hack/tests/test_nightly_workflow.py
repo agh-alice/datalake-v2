@@ -27,33 +27,33 @@ def templates():
 
 
 class Nightly(unittest.TestCase):
-    def test_only_the_load_is_tried_again_and_not_after_a_kill_for_memory(self):
+    def test_only_the_loads_are_tried_again_and_not_after_a_kill_for_memory(self):
         retried = {name: t["retryStrategy"] for name, t in templates().items() if "retryStrategy" in t}
-        self.assertEqual(
-            retried,
-            {
-                "run-nightly": {
-                    "limit": "2",
-                    "retryPolicy": "Always",
-                    "backoff": {"duration": "5m", "factor": "2"},
-                    "expression": '!(lastRetry.message matches "OOMKilled")',
-                }
-            },
-        )
+        the_same = {
+            "limit": "2",
+            "retryPolicy": "Always",
+            "backoff": {"duration": "5m", "factor": "2"},
+            "expression": '!(lastRetry.message matches "OOMKilled")',
+        }
+        self.assertEqual(retried, {"run-nightly": the_same, "run-events": the_same})
 
     def test_the_tries_share_one_deadline(self):
         self.assertEqual(nightly()["workflowSpec"]["activeDeadlineSeconds"], 21600)
-        self.assertEqual([name for name, t in templates().items() if "activeDeadlineSeconds" in t], [])
+        # But the history's: the check waits for it, and a hang there would take the check with it. A step's
+        # deadline is one try's (its pod's), and three of them fit the shared one.
+        own = {name: t["activeDeadlineSeconds"] for name, t in templates().items() if "activeDeadlineSeconds" in t}
+        self.assertEqual(own, {"run-events": 3600})
 
     def test_a_red_retention_stops_neither_the_check_nor_the_views(self):
         dag = templates()["main"]["dag"]
         self.assertEqual(
-            {t["name"]: t.get("dependencies", []) for t in dag["tasks"]},
+            {t["name"]: t.get("depends", "") for t in dag["tasks"]},
             {
-                "run-nightly": [],
-                "run-retention": ["run-nightly"],
-                "check-freshness": ["run-nightly"],
-                "apply-views": ["run-nightly"],
+                "run-nightly": "",
+                "run-events": "run-nightly",
+                "run-retention": "run-nightly",
+                "check-freshness": "run-nightly && (run-events || run-events.Failed || run-events.Errored)",
+                "apply-views": "run-nightly",
             },
         )
         # Argo's default starts nothing new once any task has failed.
