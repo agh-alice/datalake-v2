@@ -85,7 +85,7 @@ unseen="$(yq -r .ingest.allowUnseenFields envs/prod/orchestration/values.yaml)"
 memory="$(yq -r .ingest.resources.nightly.limits.memory envs/prod/orchestration/values.yaml)"
 disk="$(yq -r '.ingest.resources.nightly.limits["ephemeral-storage"]' envs/prod/orchestration/values.yaml)"
 lake="s3://$(yq -r .ingest.settings.S3_BUCKET envs/prod/orchestration/values.yaml)"
-# Where the nightly runs, too: Trino's node and the control plane have less free disk (values.yaml). Kind has no pools.
+# On the workers: the control plane has less free disk, and only the real night shares Trino's node (values.yaml). Kind has no pools.
 selector="{pool: $(yq -r .ingest.nodeSelector.pool envs/prod/orchestration/values.yaml)}"
 case "$(kubectl config current-context)" in kind-*) selector="{}" ;; esac
 settings=""

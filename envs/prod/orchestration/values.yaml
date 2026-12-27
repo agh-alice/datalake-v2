@@ -262,7 +262,7 @@ ingest:
           preference:
             matchExpressions: [{key: cpu, operator: In, values: [x86-64-v3]}]
   # CPU + memory requests/limits per DAG step (templates/ingest-cronworkflows.yaml).
-  # Measured (docs/runbooks/ingestion-pipeline.md, section 8):
+  # Measured:
   #   nightly    about 13 minutes on a worker; peak 3.2 GiB with partitions of 200,000 ids,
   #              3.7 after a failover (2026-12-27)
   #   retention  about 10 minutes; peak 2.1 GiB (2026-12-23, on partitions of 500,000)
