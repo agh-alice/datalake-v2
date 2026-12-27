@@ -305,3 +305,14 @@ still while `run_seconds` goes on. So the cores a job used are the difference of
 In `trace`: `maxrss` is the PSS and `maxvirt` the PSS plus swapped-out memory, as above. `walltime` is core-seconds; the real
 time that belongs to it is `finaltimestamp - startedtimestamp` (milliseconds), with the saving of the results
 (`savingtimestamp - startedtimestamp` ends where the saving begins).
+
+**CPU time does not start at 0 in every job, so some of it is not the job's.** CERN's numbers, kept as they come. Of 3.4
+million DONE jobs (22 to 27 December 2026) 2.8% have a `trace.cputime` of more than twice `walltime`, up to 4,669 times;
+by site: UPB 40%, ORNL 18%, GSI 13%. `cpuefficiency` and `aliencpuefficiency` follow from it.
+
+- **From `trace_usage`: take differences between lines, never the last value.** Last value less first value: 112 of 25,443
+  jobs are left above twice their core time, instead of 626.
+- **From `trace` alone it cannot be repaired.** For a model leave out jobs with `cputime > 2 * walltime` (`walltime > 0`).
+  Below that there is no gap to cut at: 13% of the jobs of more than 10 minutes are above 1.5, 26% of those with 2 cores;
+  programs may well use more than the cores they asked for (supposed, not checked).
+- `walltime`, `maxrss` and `maxvirt` are not concerned.

@@ -424,6 +424,9 @@ quiet a day longer:
 | `jobs_older_in_lake` | the lake has an earlier `last_update` of the job than `landing` |
 | `first_missing_job`, `first_older_job`, ... | the smallest `job_id` of each thing found, to look at |
 
+**In Trino `landing.public.trace_usage` has only `job_id`:** the connector leaves the lists out, without an error. So a
+comparison of its contents with the lake cannot be made there; retention compares them, and the check asks for `job_id` only.
+
 The usual cause of either is a lake that has gone back: a restored catalogue, or a
 table rolled back to an earlier snapshot. The ingest reads on from where it was,
 so no night repairs it by itself. Run a nightly with `INGEST_REREAD_SINCE` set to
