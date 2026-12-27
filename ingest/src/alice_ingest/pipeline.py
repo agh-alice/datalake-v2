@@ -663,10 +663,26 @@ def _upsert_hints(lake_table: str) -> dict:
     )
 
 
+# Memory to sort and join in, for the load's own sessions. With it a night's
+# queries took 246 s instead of 261 and wrote no temporary files, instead of
+# 4.2 GB (14 days of rows). Not for the whole server: 20 of Trino's joins at once
+# had it killed for memory, and the load asks one query at a time. Not for
+# retention: its selection of old jobs took 133 s with it, 76 without.
+_WORK_MEM = "work_mem=1GB"
+
+
+def _with_work_mem(pg_url: str) -> str:
+    """The address for the two tables that connectorx reads. Both connectorx and
+    the engine that cuts the slices take `options` from it. Written as one word:
+    a space would be rendered as `+`, which connectorx does not read as a space."""
+    address = sa.make_url(pg_url).update_query_dict({"options": f"--{_WORK_MEM}"})
+    return address.render_as_string(hide_password=False)
+
+
 def _build_arrow_source(pg_url: str, table: str, env: Mapping[str, str], through: _Pass, shape):
     """connectorx backend (fast, columnar): a whole slice as one Arrow table."""
     return sql_database(
-        credentials=pg_url,
+        credentials=_with_work_mem(pg_url),
         # Without it dlt reflects the whole schema, which has some twenty tables
         # of the collector's own library in it.
         table_names=[table],
@@ -701,7 +717,7 @@ def build_trace_source(pg_url: str, env: Mapping[str, str] | None = None, throug
 # some 50 minutes (calculated from 7.8 MB/s) instead of 77 s (trial of 2026-12-25,
 # 15 million JDLs). Set here and not in the database, where the ingest shares its
 # role with the collector. The other two tables do not go through a cursor.
-_PLAN_FOR_ALL_ROWS = {"connect_args": {"options": "-c cursor_tuple_fraction=1"}}
+_PLAN_FOR_ALL_ROWS = {"connect_args": {"options": f"-c cursor_tuple_fraction=1 -c {_WORK_MEM}"}}
 
 
 def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None, through: _Pass | None = None):
