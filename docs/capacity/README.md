@@ -33,7 +33,7 @@ hack/capacity.py --all-details --add-table samples=500,150
 
 | | today | 3x V1 | 5x V1 | 5x today |
 |---|---|---|---|---|
-| `landing`, disk for 14 days of rows | 39 of 70 GB | 90 of 55 GB | 149 of 38 GB | 197 of 33 GB |
+| `landing`, disk for 14 days of rows | 39 of 70 GB | 90 of 54 GB | 149 of 37 GB | 197 of 32 GB |
 | full, after the nightly ingest stops | 14 days | 0 days | 0 days | 0 days |
 | S3 refuses the backups: `wal-guard` gives them up after | 25 hours | 0 hours | 0 hours | 0 hours |
 | ... the 15 GB that are free then would last | 10 hours | 5 hours | 3 hours | 2 hours |
@@ -45,12 +45,31 @@ hack/capacity.py --all-details --add-table samples=500,150
 | questions to CERN a second (peaks), of 114 | 22 (31) | 51 (71) | 84 (118) | 111 (156) |
 | nightly with retention, of 6 hours (the first after a failover) | 0.8 (1.7) | 1.8 (3.8) | 3.0 (6.3) | 4.0 (8.4) |
 | a replica that is away is lost after | 15 hours | 7 hours | 4 hours | 3 hours |
-| S3, files in the backup bucket | 29,000 | 65,000 | 109,000 | 147,000 |
+| S3, files in the backup bucket | 30,000 | 65,000 | 109,000 | 148,000 |
 | S3, database backups, of 2 TB for everything | 0.4 TB | 1.0 TB | 1.7 TB | 2.2 TB |
 | S3, the lake, per year | 0.1 TB | 0.2 TB | 0.4 TB | 0.5 TB |
 
 All [C], from `docs/capacity/model.yaml`; `hack/capacity.py` with the options above adds what to do. Sizes and hours go by the average, processors and connections by the peak. Questions to CERN by both: in peaks jobs
 wait, but an average above nine tenths of the ceiling leaves no room to catch up.
+
+## In full size, 26 and 27 December 2026
+
+Tried, not calculated, with `landing` holding 14 days (15.3 million jobs), the ingest as it is since 2026-12-27 and the real S3, on a machine with the processor of `avx2-0` and the database nodes
+(Intel, 3.2 GHz). The worker nodes have an older one (AMD, 2.3 GHz) and need about twice the time: one busy processor does nearly all of the work.
+
+| | jobs | Intel [M] | on a worker [C] | memory [M] | its own disk [M] |
+|---|---|---|---|---|---|
+| the highest day since 2018 plus 20% | 2.63 million ended | 41 min | 1.4 hours | 3.0 GiB | 0.7 GB |
+| ... and a failover before it: three days again | 4.71 million | 1.4 hours | 3 hours | 3.7 GiB | 1.2 GB |
+| an empty lake, filled from 5 days | 4.49 million | 1 hour | 2.1 hours | 1.6 GiB | 1.1 GB |
+| everything again, 14 days (code of before) | 15.29 million | 3.6 hours | 6.2 to 7.6 hours, more than the 6 a night has: it goes on the next night | 2.1 GiB | 3.0 GB |
+| retention, each job compared before it goes | 1.47 million | 24 min | 0.9 hours, 480 jobs a second | 3.1 GiB | |
+
+Nothing was missing or double in any of them. With 14 days in `landing` a night takes 2.5 minutes more than with a few: noting its position and cutting the slices 70 s, the first slice 74 s [M].
+
+**The database under the collector's load,** 2026-12-27, with the settings of that day and a nightly beside it [M]: at 2,180 changes a second, ten times the highest hour since 2018, the primary uses 1.2 of 8
+processors (1.0 to 1.1 without), writes 1.2 MB/s of change log, and the copies are 0.2 s behind. The heaviest minute the new collector can make, 2 million waiting changes at once after 20 minutes without a
+database: 2.1 processors, 7.2 MB/s. At that load it keeps 15 minutes in memory, then it drops and counts what it drops; at the rate of these days, 40 to 60 changes a second, it is 9 to 14 hours [C].
 
 ## What each kind of growth hits
 
