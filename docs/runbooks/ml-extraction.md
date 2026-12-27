@@ -305,3 +305,17 @@ still while `run_seconds` goes on. So the cores a job used are the difference of
 In `trace`: `maxrss` is the PSS and `maxvirt` the PSS plus swapped-out memory, as above. `walltime` is core-seconds; the real
 time that belongs to it is `finaltimestamp - startedtimestamp` (milliseconds), with the saving of the results
 (`savingtimestamp - startedtimestamp` ends where the saving begins).
+
+**At four sites the CPU time of many jobs begins with that of an EARLIER job on the same machine,** an error in CERN's job
+agent (a control group that is used again without its counter going back to 0). The raw numbers are kept as they come. Of the
+jobs with more than three lines, 27 December 2026: `ALICE::ORNL::ORNL` 74%, `ALICE::UPB::LCG` 63%, `ALICE::UiB::SLURM` 36%,
+`ALICE::GSI::GSI` 10%; none seen elsewhere.
+
+- **With `trace_usage`:** the job's own CPU time is `cpu_seconds[n] - cpu_seconds[1]`, the last value less the first. The
+  jobs concerned are those with `cpu_seconds[1] > 60 + 2 * core_seconds[1]`; `cpu_percent` is of no use there.
+- **With `trace` alone** (`cputime`, `cpuefficiency`, `aliencpuefficiency`; all there is for traces from before 27 December
+  2026, 15:43 UTC) it cannot be repaired: **leave these columns out for the four sites.** Leaving out only what looks
+  impossible is not enough: `cputime > 2 * walltime` finds 2.8% of all DONE jobs, but misses 64% of those concerned at
+  ORNL, 43% at UPB and 83% at UiB. Elsewhere that rule is a fair one; below it there is no gap to cut at (13% of the jobs of
+  more than 10 minutes are above 1.5).
+- `walltime`, `maxrss`, `maxvirt`, disk and all times are not concerned.
