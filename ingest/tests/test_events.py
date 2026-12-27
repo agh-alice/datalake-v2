@@ -7,11 +7,12 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
+from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.expressions import EqualTo
 from test_completeness import Trino, check, job
 from test_ingest import NOW, add_job, clock, nightly  # noqa: F401  (clock: autouse)
 
-from alice_ingest import events
+from alice_ingest import events, pipeline
 
 TODAY = NOW.replace(tzinfo=timezone.utc, hour=0)
 # As the collector makes it (cern-jobs-collector, src/JobStatusTable.java).
@@ -53,6 +54,12 @@ def change(landing, job_id: int, when: datetime, status: str = "RUNNING", status
     )
 
 
+def load(landing, lake, code=0):
+    """A night: the jobs' tables, then the history's own step."""
+    nightly(landing, lake)
+    assert pipeline.run_events(landing.env) == code
+
+
 def held(rows) -> set:
     """What tells two rows apart, and what they say."""
     return {(r["job_id"], r["status_time"].astimezone(timezone.utc), r["status_id"], r["status"], r["seq"]) for r in rows}
@@ -82,7 +89,7 @@ class TestHistory:
         change(landing, 2, day(2), "KILLED", 20, None)  # a job that never ran, at the very start of a day
         change(landing, 3, day(1) - timedelta(milliseconds=1), "WAITING")  # and one at the very end
         change(landing, 3, day(0) + timedelta(hours=1), "STARTED")
-        nightly(landing, lake)
+        load(landing, lake)
         assert in_lake(lake) == in_landing(landing)
         assert {found: len(paths) for found, paths in files(lake).items()} == {
             day(2).date(): 1, day(1).date(): 1, day(0).date(): 1
@@ -93,12 +100,12 @@ class TestHistory:
     def test_a_day_that_has_not_changed_is_left_alone(self, history, landing, lake, capsys):
         change(landing, 1, day(2) + timedelta(hours=1))
         change(landing, 1, day(0) + timedelta(hours=1), "DONE")
-        nightly(landing, lake)
+        load(landing, lake)
         before = files(lake)
         capsys.readouterr()
 
         change(landing, 2, day(0) + timedelta(hours=2))
-        nightly(landing, lake)
+        load(landing, lake)
         out = capsys.readouterr().out
         assert "EVENTS table=job_status_changes days_in_landing=2 days_replaced=1\n" in out
         after = files(lake)
@@ -108,9 +115,9 @@ class TestHistory:
 
     def test_a_row_that_comes_late_for_a_day_that_is_over(self, history, landing, lake):
         change(landing, 1, day(2) + timedelta(hours=1))
-        nightly(landing, lake)
+        load(landing, lake)
         change(landing, 2, day(2) + timedelta(hours=23))
-        nightly(landing, lake)
+        load(landing, lake)
         assert in_lake(lake) == in_landing(landing)
         assert len(lake.rows("job_status_changes")) == 2
 
@@ -119,57 +126,57 @@ class TestHistory:
         """After a failover `landing` can lack rows that the lake has, and get new ones of the same day."""
         for job_id in (1, 2, 3):
             change(landing, job_id, day(1) + timedelta(hours=job_id))
-        nightly(landing, lake)
+        load(landing, lake)
         all_of_them = in_landing(landing)
         landing.execute("DELETE FROM job_status_changes WHERE job_id IN (2, 3)")
         for job_id in range(10, 10 + new):
             change(landing, job_id, day(1) + timedelta(hours=job_id))
         capsys.readouterr()
-        nightly(landing, lake)
+        load(landing, lake)
         assert in_lake(lake) == all_of_them | in_landing(landing)
         assert len(lake.rows("job_status_changes")) == 3 + new  # none twice
         assert f"day={day(1).date()} rows={1 + new} kept_from_lake=2\n" in capsys.readouterr().out
 
     def test_a_row_written_again_under_a_new_number_replaces_its_old_one(self, history, landing, lake):
         change(landing, 1, day(1))
-        nightly(landing, lake)
+        load(landing, lake)
         landing.execute("UPDATE job_status_changes SET seq = 1000")  # what a failover does, by inserting it anew
-        nightly(landing, lake)
+        load(landing, lake)
         assert in_lake(lake) == in_landing(landing)
         assert [r["seq"] for r in lake.rows("job_status_changes")] == [1000]
 
     def test_a_number_given_twice_does_not_hide_another_row(self, history, landing, lake):
         """`landing` commits without waiting for the disk: after a crash a sequence can give a number again."""
         change(landing, 1, day(1))
-        nightly(landing, lake)
+        load(landing, lake)
         landing.execute("UPDATE job_status_changes SET job_id = 2")  # as many rows, the same numbers
-        nightly(landing, lake)
+        load(landing, lake)
         assert {r["job_id"] for r in lake.rows("job_status_changes")} == {1, 2}
 
     def test_a_day_dropped_in_landing_stays_and_a_late_row_joins_it(self, history, landing, lake):
         for job_id in (1, 2):
             change(landing, job_id, day(3) + timedelta(hours=job_id))
         change(landing, 1, day(0))
-        nightly(landing, lake)
+        load(landing, lake)
         whole = in_lake(lake)
         landing.execute(f"DROP TABLE job_status_changes_{day(3):%Y%m%d}")
-        nightly(landing, lake)
+        load(landing, lake)
         assert in_lake(lake) == whole
 
         partition(landing, day(3))  # made anew by the collector for a row that comes late
         change(landing, 3, day(3) + timedelta(hours=5))
-        nightly(landing, lake)
+        load(landing, lake)
         assert {r["job_id"] for r in lake.rows("job_status_changes")} == {1, 2, 3}
         assert len(lake.rows("job_status_changes")) == 4
 
     def test_a_column_that_comes_later(self, history, landing, lake):
         change(landing, 1, day(2))
-        nightly(landing, lake)
+        load(landing, lake)
         before = files(lake)
         landing.execute("ALTER TABLE job_status_changes ADD COLUMN note text")
         change(landing, 2, day(0))
         landing.execute("UPDATE job_status_changes SET note = 'new' WHERE job_id = 2")
-        nightly(landing, lake)
+        load(landing, lake)
         assert {r["job_id"]: r["note"] for r in lake.rows("job_status_changes")} == {1: None, 2: "new"}
         assert files(lake)[day(2).date()] == before[day(2).date()]  # not different because of it
 
@@ -177,9 +184,9 @@ class TestHistory:
         monkeypatch.setattr(events, "FILE_ROWS", 2)
         for job_id in range(1, 8):
             change(landing, job_id, day(1) + timedelta(hours=3 * job_id))
-        nightly(landing, lake)
+        load(landing, lake)
         assert in_lake(lake) == in_landing(landing)
-        assert len(files(lake)[day(1).date()]) == 4
+        assert len(files(lake)[day(1).date()]) == 3  # four stretches of the day; the first has one row and waits
 
     def test_a_run_that_dies_between_two_days_is_made_up(self, history, landing, lake, monkeypatch):
         change(landing, 1, day(2))
@@ -193,30 +200,148 @@ class TestHistory:
             return replace(*args)
 
         monkeypatch.setattr(events, "_replace_day", dies_at_the_second)
-        nightly(landing, lake)
+        load(landing, lake, code=1)
         assert {r["job_id"] for r in lake.rows("job_status_changes")} == {1}
         monkeypatch.setattr(events, "_replace_day", replace)
-        nightly(landing, lake)
+        load(landing, lake)
         assert in_lake(lake) == in_landing(landing)
 
     def test_without_the_table_in_landing(self, landing, lake, capsys):
         add_job(landing, 1)
-        nightly(landing, lake)
+        load(landing, lake)
         assert "EVENTS table=job_status_changes: landing has no such table (yet)\n" in capsys.readouterr().out
         assert lake.rows("job_status_changes") == []
 
-    def test_a_fault_in_the_history_stops_nothing_else(self, history, landing, lake, monkeypatch, capsys):
+    def test_the_night_does_not_load_the_history(self, history, landing, lake, capsys):
+        """Its own step: a kill for memory or a hang there cannot stop retention or the views."""
+        add_job(landing, 1)
+        change(landing, 1, day(0))
+        nightly(landing, lake)
+        assert lake.rows("job_status_changes") == []
+        assert "EVENTS" not in capsys.readouterr().out
+
+    def test_a_fault_turns_its_step_red(self, history, landing, lake, monkeypatch, capsys):
         def broken(*args):
             raise OSError("no such luck")
 
         monkeypatch.setattr(events, "_read_landing", broken)
-        add_job(landing, 1)
         change(landing, 1, day(0))
-        nightly(landing, lake)  # succeeds: retention, the check and the views come after it
-        assert {r["job_id"] for r in lake.rows("job_info")} == {1}
+        load(landing, lake, code=1)
+        assert "EVENTS table=job_status_changes FAILED: OSError: no such luck" in capsys.readouterr().out
+
+    def test_it_runs_beside_retention_and_never_twice(self, history, landing, lake):
+        change(landing, 1, day(1))
+        nightly(landing, lake)
+        with pipeline.exclusive_run(landing.env["PG_URL"]):  # what a nightly and retention hold
+            assert pipeline.run_events(landing.env) == 0
+        with pipeline.exclusive_run(landing.env["PG_URL"], pipeline.EVENTS_LOCK_KEY):
+            with pytest.raises(SystemExit):
+                pipeline.run_events(landing.env)
+
+    def test_its_connections_give_up_on_a_server_that_is_gone(self, history, landing, lake, monkeypatch):
+        import connectorx
+        import psycopg2
+
+        change(landing, 1, day(1))
+        nightly(landing, lake)
+        seen, connect, read = [], psycopg2.connect, connectorx.read_sql
+        monkeypatch.setattr(psycopg2, "connect", lambda *a, **kw: (seen.extend(a), connect(*a, **kw))[1])
+        monkeypatch.setattr(connectorx, "read_sql", lambda url, *a, **kw: (seen.append(url), read(url, *a, **kw))[1])
+        assert pipeline.run_events(landing.env) == 0
+        assert len(seen) >= 3  # the lock, the count, the rows
+        for url in seen[1:]:  # the lock's connection is retention's too, and has its own keepalives
+            assert "connect_timeout=" in url and "keepalives_idle=" in url, url
+        assert in_lake(lake) == in_landing(landing)
+
+    def test_a_number_given_again_to_the_same_job_is_seen(self, history, landing, lake):
+        change(landing, 1, day(1), "STARTED", 5)
+        load(landing, lake)
+        landing.execute("UPDATE job_status_changes SET status_id = 10, status = 'RUNNING', "
+                        "status_time = status_time + interval '1 minute'")  # lost, and the number used again
+        load(landing, lake)
+        assert sorted(r["status"] for r in lake.rows("job_status_changes")) == ["RUNNING", "STARTED"]
+
+    @pytest.mark.parametrize("in_the_lake", [False, True], ids=["a day new to the lake", "a day it has"])
+    def test_a_second_writer_and_a_new_column_do_not_double_a_day(
+        self, history, landing, lake, monkeypatch, in_the_lake
+    ):
+        """After a failover the new primary knows nothing of the lock, and two runs can write. For a day
+        that the lake has, pyiceberg itself refuses to remove files that are gone; for a new one there is
+        nothing to remove, and only the snapshot tells."""
+        (kind,) = events.TABLES[:1]
+        change(landing, 3, day(2))  # so that the table is there
+        if in_the_lake:
+            change(landing, 1, day(1))
+        load(landing, lake)
+        if not in_the_lake:
+            change(landing, 1, day(1))
+        change(landing, 2, day(1) + timedelta(hours=1))
+        portions = events._portions
+
+        def meanwhile(*args):
+            monkeypatch.setattr(events, "_portions", portions)
+            events._load(landing.env, kind)  # the other run commits after this one has planned
+            landing.execute("ALTER TABLE job_status_changes ADD COLUMN note text")  # and the schema is refreshed
+            yield from portions(*args)
+
+        monkeypatch.setattr(events, "_portions", meanwhile)
+        with pytest.raises(CommitFailedException):
+            events._load(landing.env, kind)
+        assert sorted(r["job_id"] for r in lake.rows("job_status_changes")) == [1, 2, 3]
+
+    def test_a_column_added_while_a_day_is_read(self, history, landing, lake, monkeypatch):
+        monkeypatch.setattr(events, "FILE_ROWS", 2)
+        for job_id, hour in ((1, 1), (2, 13), (3, 14), (4, 15)):
+            change(landing, job_id, day(1) + timedelta(hours=hour))
+        read, added = events._read_landing, []
+
+        def adds_a_column_after_the_first_rows(*args):
+            rows = read(*args)
+            if rows.num_rows and not added:
+                landing.execute("ALTER TABLE job_status_changes ADD COLUMN note text")
+                added.append(True)
+            return rows
+
+        monkeypatch.setattr(events, "_read_landing", adds_a_column_after_the_first_rows)
+        load(landing, lake)
+        assert in_lake(lake) == in_landing(landing)
+
+    def test_a_day_dropped_between_counting_and_reading_is_not_counted(
+        self, history, landing, lake, monkeypatch, capsys
+    ):
+        change(landing, 1, day(1))
+        load(landing, lake)
+        change(landing, 2, day(1) + timedelta(hours=1))
+        monkeypatch.setattr(events, "_portions", lambda *args: iter(()))
+        capsys.readouterr()
+        load(landing, lake)
         out = capsys.readouterr().out
-        assert "EVENTS table=job_status_changes FAILED: OSError: no such luck" in out
-        assert lake.rows("job_status_changes") == []
+        assert "days_replaced=0\n" in out and " day=" not in out
+
+    @pytest.mark.parametrize("file_rows, pieces", [(1_000_000, 1), (2, 2)])
+    def test_a_day_is_read_in_as_many_pieces_as_its_rows_ask_for(
+        self, history, landing, lake, monkeypatch, file_rows, pieces
+    ):
+        """There is no index on the time, so every piece reads the whole day."""
+        monkeypatch.setattr(events, "FILE_ROWS", file_rows)
+        for job_id, hour in ((1, 1), (2, 13), (3, 23)):
+            change(landing, job_id, day(1) + timedelta(hours=hour))
+        read, asked = events._read_landing, []
+        monkeypatch.setattr(events, "_read_landing", lambda *args: (asked.append(args), read(*args))[1])
+        load(landing, lake)
+        assert len(asked) == pieces
+        assert in_lake(lake) == in_landing(landing)
+
+    def test_the_files_are_written_to_their_day_without_being_cut_again(self, history, landing, lake, monkeypatch):
+        def cut(*args, **kwargs):
+            raise AssertionError("pyiceberg splits the rows by partition again, with two more copies")
+
+        monkeypatch.setattr("pyiceberg.io.pyarrow._dataframe_to_data_files", cut)
+        change(landing, 1, day(2))
+        change(landing, 2, day(1) + timedelta(hours=23, minutes=59))
+        load(landing, lake)
+        assert set(files(lake)) == {day(2).date(), day(1).date()}
+        assert in_lake(lake) == in_landing(landing)
 
 
 class TestCheck:
@@ -234,7 +359,7 @@ class TestCheck:
             change(landing, job_id, day(1) + timedelta(hours=job_id), "DONE", 15)
         change(landing, 4, day(0) + timedelta(hours=1))
         job(landing, 1)  # for the rest of the check to be content
-        nightly(landing, lake)
+        load(landing, lake)
 
     def remove(self, lake, job_id):
         lake.catalog().load_table("alice.job_status_changes").delete(EqualTo("job_id", job_id))
@@ -269,11 +394,19 @@ class TestCheck:
         out = capsys.readouterr().out
         assert f"day={day(2).date()} rows_landing=2 rows_lake=3 keys_lacking=0\n" in out
 
-    def test_more_rows_in_the_lake_and_a_hole_all_the_same(self, night, landing, trino, monkeypatch, capsys):
+    @pytest.mark.parametrize("file_rows, joins", [(1_000_000, 1), (1, 2)])
+    def test_more_rows_in_the_lake_and_a_hole_all_the_same(
+        self, night, landing, trino, monkeypatch, capsys, file_rows, joins
+    ):
+        """The keys are compared in pieces: a day of millions of rows in one join takes Trino's memory."""
+        monkeypatch.setattr(events, "FILE_ROWS", file_rows)
+        asked, run = [], trino.run
+        trino.run = lambda sql: (asked.append(sql), run(sql))[1]
         landing.execute("DELETE FROM job_status_changes WHERE job_id IN (2, 3) AND status_id = 10")
         change(landing, 5, day(2) + timedelta(hours=5))  # of before the night, and not in the lake
         assert check(trino, monkeypatch) == 1
         assert f"day={day(2).date()} rows_landing=2 rows_lake=3 keys_lacking=1\n" in capsys.readouterr().out
+        assert len([sql for sql in asked if "LEFT JOIN lake.alice.job_status_changes" in sql]) == joins
 
     def test_the_lake_is_asked_only_about_the_days_landing_has(self, night, landing, trino, monkeypatch):
         """The history in the lake grows for good."""

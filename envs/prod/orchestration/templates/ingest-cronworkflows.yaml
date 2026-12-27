@@ -40,6 +40,17 @@ affinity: {{- toYaml . | nindent 2 }}
 {{- include "datalake.ingest.onWorkers" . }}
 {{- end }}
 {{- end }}
+{{- /* A second try goes on where the first stopped and costs little; a lost night costs a day. Not
+after a kill for memory: the next try would meet the same rows. By the reason and not by exit code 137,
+which is any SIGKILL: dlt holds SIGTERM back, so a drained pod can end with it, too. All tries share the
+workflow's activeDeadlineSeconds. */}}
+{{- define "datalake.ingest.retry" -}}
+retryStrategy:
+  limit: "2"
+  retryPolicy: Always
+  backoff: {duration: 5m, factor: "2"}
+  expression: '!(lastRetry.message matches "OOMKilled")'
+{{- end }}
 {{- if .Values.ingest.enabled }}
 ---
 apiVersion: argoproj.io/v1alpha1
@@ -64,37 +75,33 @@ spec:
     # values.yaml's ingest.activeDeadlineSeconds comment.
     activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.nightly }}
     templates:
-      # Every step waits for the load alone. Retention stays red for as long as it holds
-      # back a single job, and that must not stop the check or the views; a red step of
-      # any kind still turns the Workflow red (WorkflowFailed). failFast off: by default
-      # nothing new starts once a task has failed.
+      # Every step waits for the load alone; the check also for the history, however that
+      # ends, or a history still being loaded would be called missing. Retention stays red
+      # for as long as it holds back a single job, and that must not stop the check or the
+      # views; a red step of any kind still turns the Workflow red (WorkflowFailed). failFast
+      # off: by default nothing new starts once a task has failed.
       - name: main
         dag:
           failFast: false
           tasks:
             - name: run-nightly
               template: run-nightly
+            - name: run-events
+              template: run-events
+              depends: run-nightly
             - name: run-retention
               template: run-retention
-              dependencies: [run-nightly]
+              depends: run-nightly
             - name: check-freshness
               template: check-freshness
-              dependencies: [run-nightly]
+              depends: run-nightly && (run-events || run-events.Failed || run-events.Errored)
             # Every night, so that a broken contract is noticed, and because during the
             # first weeks columns are still appearing (values.yaml, `ingest.allowUnseenFields`).
             - name: apply-views
               template: apply-views
-              dependencies: [run-nightly]
+              depends: run-nightly
       - name: run-nightly
-        # A second try goes on where the first stopped and costs little; a lost night costs a
-        # day. Not after a kill for memory: the next try would meet the same rows. By the
-        # reason and not by exit code 137, which is any SIGKILL: dlt holds SIGTERM back, so
-        # a drained pod can end with it, too. All tries share activeDeadlineSeconds.
-        retryStrategy:
-          limit: "2"
-          retryPolicy: Always
-          backoff: {duration: 5m, factor: "2"}
-          expression: '!(lastRetry.message matches "OOMKilled")'
+        {{- include "datalake.ingest.retry" . | nindent 8 }}
         {{- include "datalake.ingest.loadPlacement" . | nindent 8 }}
         container:
           image: {{ .Values.images.ingest }}
@@ -105,6 +112,21 @@ spec:
             {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
             - {name: RETENTION_DAYS, value: {{ .Values.ingest.retentionDays | quote }}}
           args: ["run-nightly"]
+          resources:
+            {{- toYaml .Values.ingest.resources.nightly | nindent 12 }}
+      # The history of statuses and CERN's counts (events.py), where the load runs and with its limits.
+      - name: run-events
+        {{- include "datalake.ingest.retry" . | nindent 8 }}
+        activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.events }}
+        {{- include "datalake.ingest.loadPlacement" . | nindent 8 }}
+        container:
+          image: {{ .Values.images.ingest }}
+          envFrom:
+            - secretRef: {name: ingest-env}
+          env:
+            {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
+          args: ["run-events"]
           resources:
             {{- toYaml .Values.ingest.resources.nightly | nindent 12 }}
       - name: run-retention

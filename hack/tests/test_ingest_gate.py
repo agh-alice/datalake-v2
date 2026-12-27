@@ -101,14 +101,14 @@ class IngestGate(unittest.TestCase):
             for template in spec["templates"]:
                 if "container" not in template:
                     continue
-                if name == "ingest-nightly" and template["name"] in ("run-nightly", "run-retention"):
+                if name == "ingest-nightly" and template["name"] in ("run-nightly", "run-events", "run-retention"):
                     seen.add(template["name"])
                     self.assertEqual(r.pools(template, spec), {"workers", "avx2"}, template["name"])
                     preferred = template["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
                     self.assertEqual([p["preference"]["matchExpressions"] for p in preferred], [faster])
                 else:
                     self.assertEqual(r.pools(template, spec), {"workers"}, (name, template["name"]))
-        self.assertEqual(seen, {"run-nightly", "run-retention"})
+        self.assertEqual(seen, {"run-nightly", "run-events", "run-retention"})
         # hack/try-ingest.sh reads it for its own pods.
         self.assertEqual(r.values_of("orchestration", ["values.yaml"])["ingest"]["nodeSelector"], {"pool": "workers"})
 
@@ -126,6 +126,26 @@ class IngestGate(unittest.TestCase):
                        if d["metadata"]["name"] == "ingest-nightly")
         step = next(t["container"] for t in nightly["spec"]["workflowSpec"]["templates"] if t["name"] == "run-nightly")
         self.assertEqual(step["resources"]["limits"], {"memory": "12Gi", "ephemeral-storage": "12Gi"})
+
+    def test_the_history_has_a_step_of_its_own(self):
+        """A kill for memory or a hang there stops neither retention nor the views; the check waits for
+        it, however it ends, so that a history still being loaded is not called missing."""
+        nightly = next(d for d in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow")
+                       if d["metadata"]["name"] == "ingest-nightly")
+        spec = nightly["spec"]["workflowSpec"]
+        templates = {t["name"]: t for t in spec["templates"]}
+        tasks = {t["name"]: t for t in templates["main"]["dag"]["tasks"]}
+        self.assertFalse([t for t in tasks.values() if "dependencies" in t])  # Argo does not take both in one DAG
+        for name in ("run-events", "run-retention", "apply-views"):
+            self.assertEqual(tasks[name]["depends"], "run-nightly", name)
+        self.assertEqual(tasks["check-freshness"]["depends"],
+                         "run-nightly && (run-events || run-events.Failed || run-events.Errored)")
+        load, history = templates["run-nightly"], templates["run-events"]
+        for part in ("retryStrategy", "affinity"):
+            self.assertEqual(history[part], load[part], part)
+        self.assertEqual(history["container"]["resources"], load["container"]["resources"])
+        self.assertEqual(history["container"]["args"], ["run-events"])
+        self.assertLess(history["activeDeadlineSeconds"] * 3, spec["activeDeadlineSeconds"])  # all its tries fit
 
     def test_the_check_is_told_when_the_night_began(self):
         """What has to be in the lake is what was quiet before this night, and a lake that
@@ -169,7 +189,7 @@ class Settings(unittest.TestCase):
 
     def test_every_step_has_all_of_them(self):
         for env in ("prod", "kind"):
-            self.assertEqual(len(steps(env)), 7, env)
+            self.assertEqual(len(steps(env)), 8, env)
             for name, container, given in steps(env):
                 self.assertEqual({k for k in SETTINGS if given.get(k)}, SETTINGS, (env, name))
                 self.assertEqual(container["envFrom"], [{"secretRef": {"name": "ingest-env"}}], (env, name))

@@ -254,6 +254,9 @@ ingest:
     nightly: 21600
     sitesonar: 21600
     maintenance: 3600
+    # One try of the history's step (run-events): a day of 3.6 million rows took 32 s (2026-12-27),
+    # so two weeks of them are minutes. It bounds what the check waits for when that step hangs.
+    events: 3600
   retentionDays: "14"
   # The worker nodes: Trino's node (avx2-0) and the control plane have no taint. Of
   # the ingest only the nightly's load and retention may leave them, below.

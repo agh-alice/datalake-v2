@@ -8,14 +8,18 @@ over it, are compared with the lake's, and the days that differ are replaced as 
 whole, each in one commit. A run that is killed, a second run, rows that come
 late and a failover all end the same, without a position to keep.
 
+The load is a step of its own in the nightly (`run-events`), after the jobs' tables:
+a kill for memory or a hang here stops neither retention nor the views, and the
+step is tried again.
+
 Where the lake has rows of a day that `landing` lacks, by their key, they stay:
 after a failover `landing` can have lost rows, and gets new ones of the same day
 later. The lake only ever grows.
 
-The sum is over `seq` and `job_id`. `seq` alone would do if a number were never
-given twice; `landing` commits without waiting for the disk, and after a crash
-or a failover a sequence can give one again (PostgreSQL, "Sequence Manipulation
-Functions").
+The sum is over `seq`, `job_id` and `status_id`. `seq` alone would do if a number
+were never given twice; `landing` commits without waiting for the disk, and after
+a crash or a failover a sequence can give one again (PostgreSQL, "Sequence
+Manipulation Functions").
 """
 
 from __future__ import annotations
@@ -23,10 +27,13 @@ from __future__ import annotations
 import contextlib
 import itertools
 import logging
+import math
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Iterator, Mapping
+
+import sqlalchemy as sa
 
 from alice_ingest import lake
 from alice_ingest.pipeline import DATASET_NAME, has_table
@@ -46,12 +53,20 @@ class Events:
     checksum: tuple[str, ...]
 
 
-TABLES = (Events("job_status_changes", "status_time", ("job_id", "status_time", "status_id"), ("seq", "job_id")),)
+TABLES = (Events("job_status_changes", "status_time", ("job_id", "status_time", "status_id"), ("seq", "job_id", "status_id")),)
 
-# A day is read from `landing` an hour at a time, and written in files of about this
-# many rows: today's days have 2.4 million, a peak one five times that.
-PORTION = timedelta(hours=1)
+# A day is read from `landing` in pieces, and written in files, of about this many
+# rows: today's days have up to 3.6 million, a peak one several times that.
 FILE_ROWS = 1_000_000
+
+
+# Connections that give up on a server that is gone, so that the step ends and is tried
+# again. Both libpq and connectorx's client know these names.
+_BOUNDS = {"connect_timeout": "10", "keepalives": "1", "keepalives_idle": "30", "keepalives_interval": "10"}
+
+
+def _bounded(pg_url: str) -> str:
+    return sa.make_url(pg_url).update_query_dict(_BOUNDS).render_as_string(hide_password=False)
 
 
 def _span(day: date) -> tuple[datetime, datetime]:
@@ -97,22 +112,28 @@ def _read_landing(pg_url: str, events: Events, start: datetime, end: datetime):
     return connectorx.read_sql(pg_url, query, return_type="arrow", protocol="binary")
 
 
-def _portions(pg_url: str, events: Events, day: date) -> Iterator:
+def _cut(day: date, rows: int) -> list[tuple[datetime, datetime]]:
+    """The day in as many equal times as its `rows` ask for, FILE_ROWS each in the mean,
+    and no more: there is no index on the time, so each piece reads the whole day."""
+    start, end = _span(day)
+    pieces = max(1, math.ceil(rows / FILE_ROWS))
+    return list(itertools.pairwise(start + (end - start) * i / pieces for i in range(pieces + 1)))
+
+
+def _portions(pg_url: str, events: Events, day: date, rows: int) -> Iterator:
     """`landing`'s rows of a day, in Arrow tables of about FILE_ROWS."""
     import pyarrow as pa
 
-    at, end = _span(day)
+    end = _span(day)[1]
     held: list = []
-    while at < end:
-        rows = _read_landing(pg_url, events, at, at + PORTION)
-        at += PORTION
-        if rows.num_rows:
-            held.append(rows)
-        if held and (at >= end or sum(part.num_rows for part in held) >= FILE_ROWS):
-            yield pa.concat_tables(held)
+    for at, until in _cut(day, rows):
+        found = _read_landing(pg_url, events, at, until)
+        if found.num_rows:
+            held.append(found)
+        if held and (until == end or sum(part.num_rows for part in held) >= FILE_ROWS):
+            # A column can be added while the day is read: the earlier rows lack it.
+            yield pa.concat_tables(held, promote_options="default")
             held = []
-    if held:
-        yield pa.concat_tables(held)
 
 
 def _create(catalog, events: Events, schema):
@@ -127,34 +148,48 @@ def _create(catalog, events: Events, schema):
     return catalog.load_table(name)
 
 
-def _replace_day(catalog, table, events: Events, day: date, pg_url: str):
+def _snapshot_id(table) -> int | None:
+    snapshot = table.current_snapshot() if table is not None else None
+    return snapshot.snapshot_id if snapshot else None
+
+
+def _replace_day(catalog, table, events: Events, day: date, count: int, pg_url: str):
     """One commit: the lake's day is now `landing`'s rows, and those of its own that
-    `landing` lacks. Returns (the table, rows from landing, rows kept)."""
+    `landing` lacks. `count`: the rows `landing` had when they were counted. Returns
+    (the table, rows from landing, rows kept)."""
     import pyarrow as pa
+    from pyiceberg.exceptions import CommitFailedException
 
     commit, numbers = uuid.uuid4(), itertools.count()
+    number = (day - date(1970, 1, 1)).days  # the partition's value
     new_files, keys, rows, kept = [], [], 0, 0
+    planned = _snapshot_id(table)
     old = list(table.scan(row_filter=_of_day(events, day)).plan_files()) if table is not None else []
-    for part in _portions(pg_url, events, day):
+    for part in _portions(pg_url, events, day, count):
         if table is None:
             table = _create(catalog, events, part.schema)
         if set(part.schema.names) - set(table.schema().column_names):  # a column that came later
             with table.update_schema() as update:
                 update.union_by_name(part.schema)
-        keys.append(part.select(list(events.key)))
+        if old:
+            keys.append(part.select(list(events.key)))
         rows += part.num_rows
-        new_files += lake._write_files(table, None, part, commit, numbers)
-    if not keys:
+        new_files += lake._write_files(table, number, part, commit, numbers)
+    if not rows:
         return table, 0, 0  # dropped since it was counted: the lake keeps what it has
+    if _snapshot_id(table) != planned:
+        # A schema update reads the table anew, and the swap would then go on top of what
+        # another writer has committed since: with nothing to remove, the day would double.
+        raise CommitFailedException("somebody else has changed the table since it was read")
 
-    theirs = pa.concat_tables(keys)
+    theirs = pa.concat_tables(keys) if old else None
     for task in old:
         mine = lake.read_file(table, task, events.key).select(list(events.key))
         lacking = mine.join(theirs.cast(mine.schema), keys=list(events.key), join_type="left anti")
         if lacking.num_rows:  # rare: the whole file is read for them
             stay = lake.read_file(table, task).join(lacking, keys=list(events.key), join_type="left semi")
             kept += stay.num_rows
-            new_files += lake._write_files(table, None, stay, commit, numbers)
+            new_files += lake._write_files(table, number, stay, commit, numbers)
     lake.swap_files(table, [task.file for task in old], new_files)
     return table, rows, kept
 
@@ -164,8 +199,9 @@ def _load(env: Mapping[str, str], events: Events) -> None:
 
     from alice_ingest import retention
 
-    pg_url = env["PG_URL"]
+    pg_url = _bounded(env["PG_URL"])
     with contextlib.closing(psycopg2.connect(pg_url)) as conn:
+        conn.autocommit = True  # or a transaction stays open while the lake is read
         if not has_table(conn, events.name):
             print(f"EVENTS table={events.name}: landing has no such table (yet)")
             return
@@ -175,22 +211,25 @@ def _load(env: Mapping[str, str], events: Events) -> None:
     replaced = 0
     for day, theirs in found.items():
         if lake_day(table, events, day) != theirs:
-            table, rows, kept = _replace_day(catalog, table, events, day, pg_url)
-            print(f"EVENTS table={events.name} day={day} rows={rows} kept_from_lake={kept}")
-            replaced += 1
+            table, rows, kept = _replace_day(catalog, table, events, day, theirs[0], pg_url)
+            if rows:
+                print(f"EVENTS table={events.name} day={day} rows={rows} kept_from_lake={kept}")
+                replaced += 1
     print(f"EVENTS table={events.name} days_in_landing={len(found)} days_replaced={replaced}")
 
 
-def load_all(env: Mapping[str, str]) -> None:
-    """After the jobs' tables. A fault here is a line in the log and the check's
-    business (`check-freshness`), not a failed night: retention, the check and
-    the views come after the load."""
+def load_all(env: Mapping[str, str]) -> int:
+    """Every table is tried, and 1 comes back when one failed: the step is then red,
+    and is tried again."""
+    failed = 0
     for events in TABLES:
         try:
             _load(env, events)
-        except Exception as exc:  # whatever it is: it is said, and the night goes on
+        except Exception as exc:  # whatever it is: it is said, and the next table is tried
             logger.exception("EVENTS table=%s", events.name)
             print(f"EVENTS table={events.name} FAILED: {type(exc).__name__}: {str(exc)[:500]}")
+            failed = 1
+    return failed
 
 
 # --------------------------------------------------------------------------
@@ -281,7 +320,7 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
         if held < rows or (held == rows and held_total != total):
             lacking.append(day)
         elif held > rows:  # as after a failover; the line must not hide a hole
-            keys = _keys_lacking(client, events, day, before)
+            keys = _keys_lacking(client, events, day, before, rows)
             more.append((day, rows, held, keys))
             if keys:
                 lacking.append(day)
@@ -295,16 +334,20 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
     )
 
 
-def _keys_lacking(client, events: Events, day: date, before: datetime) -> int:
-    start, end = _span(day)
+def _keys_lacking(client, events: Events, day: date, before: datetime, rows: int) -> int:
+    """How many rows of `landing`'s day the lake lacks by their key. In pieces: Trino
+    holds the lake's side of the join in memory."""
     column, keys = f'"{events.day_column}"', ", ".join(f'"{key}"' for key in events.key)
-    landing = _in_landing(
-        f"SELECT {keys} FROM {events.name} WHERE {column} >= {_landing_time(start)} AND {column} < {_landing_time(end)} "
-        f"AND written_at < {_landing_time(before)}"
-    )
     same = " AND ".join(f'l."{key}" = p."{key}"' for key in events.key)
-    ((lacking,),) = client.run(
-        f"SELECT count(*) FROM ({landing}) p LEFT JOIN {CATALOG}.{SOURCE_SCHEMA}.{events.name} l ON {same} "
-        f'AND l.{column} >= {_trino_time(start)} AND l.{column} < {_trino_time(end)} WHERE l."{events.key[0]}" IS NULL'
-    )
+    lacking = 0
+    for start, end in _cut(day, rows):
+        landing = _in_landing(
+            f"SELECT {keys} FROM {events.name} WHERE {column} >= {_landing_time(start)} "
+            f"AND {column} < {_landing_time(end)} AND written_at < {_landing_time(before)}"
+        )
+        ((found,),) = client.run(
+            f"SELECT count(*) FROM ({landing}) p LEFT JOIN {CATALOG}.{SOURCE_SCHEMA}.{events.name} l ON {same} "
+            f'AND l.{column} >= {_trino_time(start)} AND l.{column} < {_trino_time(end)} WHERE l."{events.key[0]}" IS NULL'
+        )
+        lacking += found
     return lacking
