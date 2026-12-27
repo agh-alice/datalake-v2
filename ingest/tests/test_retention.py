@@ -589,6 +589,32 @@ class TestTracePlausibilityGuard:
         assert "RETENTION ABORT: implausible trace timestamps" in capsys.readouterr().out
 
 
+class TestAFewOddJobsAreNoRedNight:
+    """One job that can never be verified would turn every night red for good, and a red
+    night would mean nothing any more. The held back rows stay all the same."""
+
+    def night(self, landing, monkeypatch, odd: int) -> int:
+        """`run-retention` with `odd` old jobs that the lake lacks and three that it has."""
+        for job_id in range(1, odd + 4):
+            add_job(landing, job_id)
+        lake = FakeLake.copy_of(landing)
+        for table in lake.tables.values():
+            for job_id in range(1, odd + 1):
+                del table[job_id]
+        monkeypatch.setattr(retention, "IcebergLake", lambda catalog: lake)
+        monkeypatch.setattr(retention, "load_iceberg_catalog", lambda env: None)
+        monkeypatch.setattr(retention, "_now", lambda: NOW.replace(tzinfo=timezone.utc))
+        return retention.run(landing.env)
+
+    @pytest.mark.parametrize("odd, code", [(0, 0), (1, 0), (100, 0), (101, 1)])
+    def test_only_more_than_a_hundred_held_back_jobs_fail_the_night(self, landing, monkeypatch, capsys, odd, code):
+        assert self.night(landing, monkeypatch, odd) == code
+        assert left(landing) == everywhere(*range(1, odd + 1))
+        # one line, jobs and not their rows in three tables, a few of them to look at
+        first = " job_ids=" + ",".join(str(job_id) for job_id in range(1, min(odd, 10) + 1)) if odd else ""
+        assert f"RETENTION held_back={odd} allowed=100{first}\n" in capsys.readouterr().out
+
+
 class TestSqlDiscipline:
     """No value is ever formatted into SQL ("that's a gen-1 disease")."""
 
@@ -836,9 +862,10 @@ class TestTableResultAndSummary:
     def test_exit_code_zero_when_no_unverified(self):
         assert exit_code(TableResult(kept=0, deleted=5, unverified=0)) == 0
 
-    def test_exit_code_nonzero_when_unverified_present(self):
-        # The alarm signal (Task 5): any unverified row must fail the job.
-        assert exit_code(TableResult(kept=2, deleted=5, unverified=2)) == 1
+    def test_exit_code_goes_by_the_number_of_jobs_held_back(self):
+        held = lambda n: TableResult(kept=n, deleted=5, unverified=n, held=frozenset(range(n)))  # noqa: E731
+        assert exit_code(held(100)) == 0
+        assert exit_code(held(101)) == 1
 
     def test_tables_map_to_the_names_dlt_writes(self):
         assert retention.LAKE_TABLES == {

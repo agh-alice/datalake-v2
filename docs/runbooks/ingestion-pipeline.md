@@ -330,12 +330,14 @@ rows are deleted together, when the job has been quiet for `RETENTION_DAYS`, the
 lake holds every one of them **with the values they have in PostgreSQL now**, and
 none has changed since they were compared.
 
-`run-retention` exits non-zero whenever an old job was held back. It then
-raises `WorkflowFailed`. The summary line, printed on
-every run:
+`run-retention` exits non-zero when more than 100 old jobs are held back
+(`retention.py`, `HELD_BACK_ALLOWED`), and on an abort (5c); it then raises
+`WorkflowFailed`. A few stay held back without a red night, so look at the number
+now and then. The summary lines, printed on every run:
 
 ```
 RETENTION kept=<n> deleted=<n> unverified=<n>
+RETENTION held_back=<jobs> allowed=100 job_ids=<the ten smallest>
 ```
 
 with a `RETENTION table=<name> ...` line per table above it. `unverified` counts
@@ -365,15 +367,16 @@ What to do:
    datalake-orchestration get workflow -l workflows.argoproj.io/cron-workflow=
    ingest-nightly`)? If not, that is the cause. Fix it; the rows wait.
 2. If it has, the nightly missed these rows. It reads them again by itself once
-   retention has refused them for two days, and the alert then clears. To repair
+   retention has refused them for two days. To repair
    them at once, run a nightly with `INGEST_REREAD_SINCE` (`backfill.md`).
 3. If they are still held back after that, nothing repairs them by itself. Either
    the lake cannot hold them as they are (a `trace` number outside
    `decimal(38, 10)`), or the trace has a timestamp that cannot be one (0, for
    example; it is never deleted), or ingest has a bug. Look at one job on both
-   sides. **Until somebody decides about such a job, retention exits 1 every
-   night and the workflow is red.** The check and the views run all the same,
-   and the other jobs are still deleted.
+   sides. **Such a job stays held back until somebody decides about it.** Up to
+   100 of them do not turn the night red; the other jobs are still deleted. A job
+   that the lake lacks altogether is still a red night: `check-freshness` finds it
+   (5d).
 4. **Never delete the held-back rows by hand.** They are the only correct copy.
 
 A warning `older, different JDL, superseded by the last one` is not an error: the

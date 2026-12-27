@@ -312,8 +312,8 @@ def test_no_single_row_stops_the_nightly_or_gets_lost(landing, lake):
     assert [rows[6][f"jdl__{c}"] for c in "tmniz"] == ["true", "[true,0,1.0,null]", "NaN", "[NaN,-Infinity]", "1e-07"]
     assert (rows[7]["jdl_parse_ok"], rows[7]["full_jdl_raw"]) == (True, jdls[7])
 
-    # 2 and 3: the lake has no way to hold these numbers, so they stay.
-    assert retention.run(landing.env) == 1
+    # 2 and 3: the lake has no way to hold these numbers, so they stay. Two odd jobs are no red night.
+    assert retention.run(landing.env) == 0
     for table in ("job_info", "trace", "mon_jdls"):
         assert [r[0] for r in landing.rows(f"SELECT job_id FROM {table} ORDER BY 1")] == [2, 3]
 
@@ -360,7 +360,7 @@ def test_freezing_rows_changes_nothing(landing, lake):
 
     retention.find_unverified = freeze_before_the_delete
     try:
-        assert retention.run(landing.env) == 1  # job 2 is not in the lake
+        assert retention.run(landing.env) == 0  # job 2 is not in the lake: held back, no red night for one
     finally:
         retention.find_unverified = drop
     assert landing.rows("SELECT job_id FROM job_info UNION SELECT job_id FROM mon_jdls") == [(2,)]
@@ -777,13 +777,14 @@ class TestTheLakeKnowsMore:
         assert retention.run(landing.env) == 0
         assert landing.rows("SELECT count(*) FROM job_info") == [(0,)]
 
-    def test_retention_notices_a_status_the_nightly_has_missed(self, landing, lake, monkeypatch):
+    def test_retention_notices_a_status_the_nightly_has_missed(self, landing, lake, monkeypatch, capsys):
         """The same job, with the last nightly missing."""
         add_job(landing, 1, status="ERROR_E")
         nightly(landing, lake)
         landing.execute("UPDATE job_info SET status = 'ZOMBIE'")
         monkeypatch.setattr(retention, "_now", lambda: (NOW + timedelta(days=20)).replace(tzinfo=timezone.utc))
-        assert retention.run(landing.env) == 1
+        assert retention.run(landing.env) == 0
+        assert "RETENTION held_back=1 allowed=100 job_ids=1" in capsys.readouterr().out
         assert landing.rows("SELECT status FROM job_info") == [("ZOMBIE",)]
 
     def test_only_rows_that_may_need_it_are_looked_up(self, landing, lake, monkeypatch):
