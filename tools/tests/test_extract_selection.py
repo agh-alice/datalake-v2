@@ -77,7 +77,7 @@ class TestExtraction(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
 
-    def run_tool(self, *argv, lake=ALL, view_of=None):
+    def run_tool(self, *argv, lake=ALL, view_of=None, token="t"):
         """(exit code, what was said, the manifest, {table: its rows as tuples})"""
         con = lake_of(lake)
         there = [{"name": name} for name in lake]
@@ -96,8 +96,9 @@ class TestExtraction(unittest.TestCase):
 
         said, warned = io.StringIO(), io.StringIO()
         output = self.directory / str(len(list(self.directory.iterdir())))
-        args = ["--output-dir", str(output), "--catalog-uri", "http://catalogue", "--token", "t", *argv]
-        with mock.patch.object(etd, "connect_catalog", lambda _args: con), \
+        args = ["--output-dir", str(output), "--catalog-uri", "http://catalogue", *argv]
+        with mock.patch.dict(os.environ, {"ALICE_CATALOG_TOKEN": token} if token else {}), \
+                mock.patch.object(etd, "connect_catalog", lambda _args: con), \
                 mock.patch.object(etd, "_rest_get_json", catalogue), \
                 mock.patch.object(etd, "get_snapshot_id", lambda _con, _table: 7), \
                 contextlib.redirect_stdout(said), contextlib.redirect_stderr(warned):
@@ -180,6 +181,16 @@ class TestExtraction(unittest.TestCase):
         self.assertEqual(len(self.warned.strip().splitlines()), 1, self.warned)
         self.assertIn("job_info, trace, mon_jdls_parsed, trace_usage", self.warned)
         self.assertIn("apply-views", manifest["tables"]["trace"]["fallback_reason"])
+
+    def test_neither_the_key_nor_the_token_is_in_the_manifest_or_the_output(self):
+        secrets = {"AWS_ACCESS_KEY_ID": "Planted-id-4Kd", "AWS_SECRET_ACCESS_KEY": "Planted-secret-7x9Q",
+                   "ALICE_CATALOG_TOKEN": "Planted-token-2Pm"}
+        with mock.patch.dict(os.environ, secrets):
+            code, said, manifest, _rows = self.run_tool("--s3-endpoint", "http://s3.example:9000", token=None)
+        self.assertEqual(code, 0)
+        everything = said + self.warned + json.dumps(manifest)
+        for value in secrets.values():
+            self.assertNotIn(value, everything)
 
     def test_a_table_that_is_asked_for_by_name_has_to_be_there(self):
         with self.assertRaisesRegex(RuntimeError, "trace_usage"):

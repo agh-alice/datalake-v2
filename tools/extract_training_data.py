@@ -76,7 +76,7 @@ vended credentials, `SELECT * FROM lake.alice.job_info` failed with
 `IOException: Could not resolve hostname error for HTTP GET to
 'http://minio.minio.svc:9000/warehouse/...'`.
 
-Fix (this script's `--s3-endpoint`/`--s3-access-key`/`--s3-secret-key`):
+Fix (this script's `--s3-endpoint` with an S3 key of its own):
 create your OWN `TYPE S3` secret pointed at a reachable endpoint (a
 port-forwarded MinIO, or cyfronet's real object-storage endpoint if it
 differs from what vended credentials would report) and set
@@ -137,7 +137,9 @@ from.
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
+import os
 import re
 import sys
 import urllib.error
@@ -146,7 +148,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 
 
@@ -178,6 +180,8 @@ TABLES: dict[str, Table] = {
     "site_sonar": Table("Site Sonar's tests of worker nodes; not collected at present", by_job=False, optional=True),
 }
 DEFAULT_TABLES = tuple(name for name, table in TABLES.items() if table.default)
+# The names the AWS tools give an S3 key. For the catalogue's token there is no usual one.
+ACCESS_KEY_ENV, SECRET_KEY_ENV, TOKEN_ENV = "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "ALICE_CATALOG_TOKEN"
 CATALOG_NAME = "lake"
 CONTRACT_SCHEMA = "contract"
 SOURCE_SCHEMA = "alice"
@@ -194,6 +198,7 @@ REST_TIMEOUT_SECONDS = 10.0
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="extract_training_data.py",
+        allow_abbrev=False,  # or a shortened option is printed back with its value
         description=(
             "Extract ALICE datalake tables to Parquet via DuckDB's Iceberg "
             "REST-catalog reader (replacement for alice_data_downloader.py's "
@@ -224,8 +229,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--token",
-        required=True,
-        help="Bearer token for the catalog. kind/dev Lakekeeper accepts any non-empty string.",
+        help=f"the catalogue's Bearer token. Taken from {TOKEN_ENV}; on the command line only for kind, "
+        "whose Lakekeeper accepts any text",
     )
     parser.add_argument(
         "--warehouse",
@@ -243,8 +248,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "-- vended credentials (DuckDB's own default) are then correct on their own."
         ),
     )
-    parser.add_argument("--s3-access-key", default=None, help="S3 access key. Required with --s3-endpoint.")
-    parser.add_argument("--s3-secret-key", default=None, help="S3 secret key. Required with --s3-endpoint.")
+    parser.add_argument(
+        "--s3-key-file",
+        help="the S3 key for --s3-endpoint in an AWS credentials file ([default] aws_access_key_id, "
+        f"aws_secret_access_key) that you alone can read. Without it: {ACCESS_KEY_ENV} and {SECRET_KEY_ENV}",
+    )
+    parser.add_argument("--s3-access-key", help=f"only for kind: others can read it there. Else {ACCESS_KEY_ENV}")
+    parser.add_argument("--s3-secret-key", help=f"only for kind: others can read it there. Else {SECRET_KEY_ENV}")
     parser.add_argument(
         "--s3-region",
         default="us-east-1",
@@ -295,7 +305,7 @@ def validate_args(args: argparse.Namespace) -> list[str]:
         errors.append(f"--from-day {from_day} is after --to-day {to_day}")
 
     if args.s3_endpoint and not (args.s3_access_key and args.s3_secret_key):
-        errors.append("--s3-access-key and --s3-secret-key are required when --s3-endpoint is given")
+        errors.append(f"no S3 key for --s3-endpoint: set {ACCESS_KEY_ENV} and {SECRET_KEY_ENV}, or give --s3-key-file")
     if not args.s3_endpoint and (args.s3_access_key or args.s3_secret_key):
         errors.append(
             "--s3-access-key/--s3-secret-key have no effect without --s3-endpoint "
@@ -305,12 +315,64 @@ def validate_args(args: argparse.Namespace) -> list[str]:
     return errors
 
 
-def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+def read_key_file(path: str) -> tuple[str, str]:
+    """The key of an AWS credentials file's [default] section. Refused when others may read the file, as
+    ssh refuses such a key. None of its lines goes into an error: configparser's own errors quote them."""
+    if os.stat(path).st_mode & 0o077:
+        raise ValueError(f"{path}: others may read it; chmod 600 it")
+    found = configparser.ConfigParser(interpolation=None)  # a % in a key is a %
+    try:
+        with open(path, encoding="utf-8") as lines:
+            found.read_file(lines)
+        return found["default"]["aws_access_key_id"], found["default"]["aws_secret_access_key"]
+    except (configparser.Error, KeyError, UnicodeDecodeError):
+        raise ValueError(
+            f"{path}: not an AWS credentials file: [default] with aws_access_key_id and aws_secret_access_key"
+        ) from None
+
+
+def take_credentials(args: argparse.Namespace, environ: Mapping[str, str]) -> list[str]:
+    """Fills in the token and, where there is an endpoint, the S3 key: from the command line, else the key
+    file, else the environment. Returns what is wrong, never with a value in it."""
+    errors = []
+    args.token = args.token or environ.get(TOKEN_ENV)
+    if not args.token:
+        errors.append(f"no catalogue token: set {TOKEN_ENV}")
+    if not args.s3_endpoint:  # a key in the environment is then somebody else's business
+        if args.s3_key_file:
+            errors.append("--s3-key-file has no effect without --s3-endpoint")
+        return errors
+    access, secret = environ.get(ACCESS_KEY_ENV), environ.get(SECRET_KEY_ENV)
+    if args.s3_key_file:
+        try:
+            access, secret = read_key_file(args.s3_key_file)
+        except (OSError, ValueError) as exc:
+            return [*errors, f"--s3-key-file: {exc}"]
+    args.s3_access_key = args.s3_access_key or access
+    args.s3_secret_key = args.s3_secret_key or secret
+    return errors
+
+
+def parse_args(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None) -> argparse.Namespace:
     parser = build_arg_parser()
-    args = parser.parse_args(argv)
-    errors = validate_args(args)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        # argparse would print what it does not know, and a misspelt option can carry a key with it.
+        named = [part.split("=", 1)[0] for part in unknown if part.startswith("--")]
+        parser.error("unrecognized arguments " + " ".join(named) + " (values are not shown)")
+    on_the_line = [
+        flag for flag, value in (("--token", args.token), ("--s3-access-key", args.s3_access_key),
+                                 ("--s3-secret-key", args.s3_secret_key)) if value is not None
+    ]
+    errors = take_credentials(args, os.environ if environ is None else environ) + validate_args(args)
     if errors:
         parser.error("; ".join(errors))
+    if on_the_line:
+        print(
+            f"WARNING: {', '.join(on_the_line)} on the command line is read by others on this machine (ps) and "
+            "stays in the shell's history: use the environment or --s3-key-file; the options are for kind",
+            file=sys.stderr,
+        )
     return args
 
 

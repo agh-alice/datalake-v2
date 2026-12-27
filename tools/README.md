@@ -20,12 +20,16 @@ the redesign repo's `research/2026-07-12_ml-consumer-data-contract.md`).
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install duckdb==2.0.1   # on a CPU without AVX2: duckdb==1.5.6, see below
+read -rs ALICE_CATALOG_TOKEN && export ALICE_CATALOG_TOKEN
 python extract_training_data.py \
   --output-dir ./training-data \
   --catalog-uri http://<lakekeeper-host>:8181/catalog \
-  --token <bearer-token> \
   --warehouse default
 ```
+
+No key or token on the command line: the token comes from `ALICE_CATALOG_TOKEN`, and an S3 key (with `--s3-endpoint`) from
+`--s3-key-file`, an AWS credentials file that only you can read, or from `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY`. **Our S3 key is not given to students or anybody else.**
 
 DuckDB 2.0.1 ends with `Illegal instruction` on a CPU without AVX2, our own
 `workers-*` nodes among them; in a pod choose `nodeSelector: {cpu: x86-64-v3}`. 1.5.6

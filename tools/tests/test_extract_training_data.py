@@ -91,7 +91,7 @@ class TestValidateArgs(unittest.TestCase):
 
     def test_s3_endpoint_without_keys_is_invalid(self):
         errors = etd.validate_args(self._args(s3_endpoint="127.0.0.1:19000"))
-        self.assertTrue(any("--s3-access-key and --s3-secret-key are required" in e for e in errors))
+        self.assertTrue(any("no S3 key for --s3-endpoint" in e for e in errors))
 
     def test_s3_endpoint_with_both_keys_is_valid(self):
         errors = etd.validate_args(
@@ -129,6 +129,7 @@ class TestParseArgs(unittest.TestCase):
         self.assertEqual(args.warehouse, "default")
         self.assertIsNone(args.s3_endpoint)
 
+    @mock.patch.dict("os.environ", {}, clear=True)
     def test_s3_override_without_keys_exits(self):
         with self.assertRaises(SystemExit):
             etd.parse_args(
