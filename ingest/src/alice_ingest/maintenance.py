@@ -297,7 +297,9 @@ above.
 from __future__ import annotations
 
 import logging
+import math
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Mapping
@@ -312,6 +314,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAINTENANCE_OLDER_THAN_DAYS = "7"
 DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD = "7d"
+# job_ids one `optimize` covers: 10 partitions of the descriptions, 1 of job_info or trace. Trino's
+# memory goes with the partitions written at once (28 to 45 MB each) and the rewritten files read
+# (75 MB each), not with rows: 10 partitions took 0.8 to 1.1 GB, 40 took 1.6, 81 failed at 2.4 (2026-12-26).
+OPTIMIZE_STRETCH = 2_000_000
 CORE_FRESHNESS_TABLES = ("job_info", "trace", "mon_jdls_parsed")
 DEFAULT_FRESHNESS_MAX_AGE_HOURS = "26"
 
@@ -469,11 +475,93 @@ def _trino_files_count(client, table: str) -> int:
     return int(rows[0][0])
 
 
+def _width(table, spec) -> int | None:
+    """How many job_ids a partition of this spec of the (pyiceberg) table holds; None when
+    the spec does not cut by job_id."""
+    from pyiceberg.transforms import TruncateTransform
+
+    job_id = next((field.field_id for field in table.schema().fields if field.name == "job_id"), None)
+    cuts = (f.transform for f in spec.fields if f.source_id == job_id and isinstance(f.transform, TruncateTransform))
+    return next((cut.width for cut in cuts), None)
+
+
+def _ranges(files: list[tuple], current: int, width: int) -> list[tuple[int, int, int]]:
+    """The ranges of job_id that get an `optimize` each, as (low, high, partitions written).
+    The one place where the edges are computed.
+
+    `files`: (spec_id, lowest job_id, width, number of files) of each partition; `current` is
+    the spec the table writes now, `width` its width. The ranges lie on a fixed grid of
+    OPTIMIZE_STRETCH, widened to the edges of every width that has files: Trino takes a WHERE
+    only there (`canEnforceColumnConstraintInSpecs`). A stretch gets a statement when it has a
+    partition with more than one file or a file of an older width. In the second case Trino
+    rewrites every file it reads there, the lone ones too."""
+    step = math.lcm(OPTIMIZE_STRETCH, width, *(w for _, _, w, _ in files))
+    stretches: dict[int, list] = {}
+    for file in files:
+        stretches.setdefault(file[1] // step * step, []).append(file)
+    ranges = []
+    for low, found in sorted(stretches.items()):
+        old = any(spec != current for spec, *_ in found)
+        written = {
+            partition
+            for _, start, w, count in found
+            if old or count > 1
+            for partition in range(start // width, (start + w - 1) // width + 1)
+        }
+        if written:
+            ranges.append((low, low + step, len(written)))
+    return ranges
+
+
+def _optimize(client, catalog, table: str, failed: list[str]) -> None:
+    """Trino's `optimize` of one table, in ranges of job_id so that no statement takes on more
+    than a node's memory allows. A table that is not cut by job_id (and any table, without a
+    catalogue to ask) gets one statement for all of it."""
+    qualified = f"{CATALOG}.{SOURCE_SCHEMA}.{table}"
+    iceberg = catalog.load_table(f"{DATASET_NAME}.{table}") if catalog is not None else None
+    width = None if iceberg is None else _width(iceberg, iceberg.spec())
+    files = []
+    if width is not None:
+        # "$files" and not "$partitions": only it says which spec, and so which width, a partition has.
+        for spec_id, partition, count in client.run(
+            f'SELECT spec_id, partition, count(*) FROM {CATALOG}.{SOURCE_SCHEMA}."{table}$files" GROUP BY 1, 2'
+        ):
+            of_spec = _width(iceberg, iceberg.specs()[spec_id])
+            if of_spec is None:
+                print(f"TRINO MAINTENANCE table={table} has files that are not cut by job_id: optimize takes all of it")
+                width = None
+                break
+            # one field of the partition for each width the table has had; this spec's is set
+            start = next(value for value in partition if value is not None)
+            files.append((spec_id, start, of_spec, count))
+    if width is None:
+        _go_on(failed, "TRINO MAINTENANCE", f"{table} optimize", client.run, f"ALTER TABLE {qualified} EXECUTE optimize")
+        return
+    for low, high, partitions in _ranges(files, iceberg.spec().spec_id, width):
+        before = sum(count for _, start, _, count in files if low <= start < high)
+        statement = f"ALTER TABLE {qualified} EXECUTE optimize WHERE job_id >= {low} AND job_id < {high}"
+        began = time.monotonic()
+        answer = _go_on(failed, "TRINO MAINTENANCE", f"{table} optimize job_id {low}..{high}", client.run, statement)
+        took = time.monotonic() - began
+        metrics = dict(answer or [])
+        if answer is None:
+            after = "failed"
+        elif metrics:
+            after = before - metrics["rewritten_data_files_count"] + metrics["added_data_files_count"]
+        else:
+            after = "unknown"
+        print(
+            f"TRINO MAINTENANCE table={table} job_id={low}..{high} partitions={partitions} "
+            f"files_before={before} files_after={after} seconds={took:.0f}"
+        )
+
+
 def run_trino_table_maintenance(
     client,
     table: str,
     retention_threshold: str = DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD,
     failed: list[str] | None = None,
+    catalog=None,
 ) -> TrinoMaintenanceResult:
     """Runs the verified `optimize` -> `expire_snapshots` -> `remove_orphan_
     files` sequence on ONE table (module docstring, "Trino 476 procedure
@@ -484,8 +572,8 @@ def run_trino_table_maintenance(
     qualified = f"{CATALOG}.{SOURCE_SCHEMA}.{table}"
     keep = f"retention_threshold => '{retention_threshold}'"
     files_before = _go_on(failed, "TRINO MAINTENANCE", f"{table} count", _trino_files_count, client, table)
+    _go_on(failed, "TRINO MAINTENANCE", f"{table} optimize", _optimize, client, catalog, table, failed)
     for name, call in (
-        ("optimize", "optimize"),
         ("expire_snapshots", f"expire_snapshots({keep})"),
         ("remove_orphan_files", f"remove_orphan_files({keep})"),
     ):
@@ -509,13 +597,16 @@ def run_trino_maintenance(
     tables: list[str],
     retention_threshold: str = DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD,
     failed: list[str] | None = None,
+    catalog=None,
 ) -> list[TrinoMaintenanceResult]:
     """Runs `run_trino_table_maintenance()` over every table, in sorted
     order, printing a per-table summary line as it goes (brief, Step 2:
     "with per-table summary lines")."""
     results = []
     for table in sorted(tables):
-        result = run_trino_table_maintenance(client, table, retention_threshold=retention_threshold, failed=failed)
+        result = run_trino_table_maintenance(
+            client, table, retention_threshold=retention_threshold, failed=failed, catalog=catalog
+        )
         print(format_trino_maintenance_summary(result))
         results.append(result)
     return results
@@ -671,7 +762,9 @@ def run_trino(env: Mapping[str, str] | None = None) -> int:
         return 0
 
     failed: list[str] = []
-    results = run_trino_maintenance(client, tables, retention_threshold=retention_threshold, failed=failed)
+    # Only for the widths of the partitions. Without it each table gets one `optimize` for all of it.
+    catalog = _go_on(failed, "TRINO MAINTENANCE", "catalogue", load_iceberg_catalog, env)
+    results = run_trino_maintenance(client, tables, retention_threshold=retention_threshold, failed=failed, catalog=catalog)
     total_removed = sum(result.files_removed for result in results)
     print(f"TRINO MAINTENANCE tables={len(results)} total_files_removed={total_removed}")
     return _end("TRINO MAINTENANCE", list(dict.fromkeys(failed)))
