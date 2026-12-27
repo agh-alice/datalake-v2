@@ -59,6 +59,18 @@ class LandingRoRole(unittest.TestCase):
             self.assertEqual([(d["secretKey"], d["remoteRef"]["key"], d["remoteRef"]["property"]) for d in es["spec"]["data"]],
                              [("password", "landing-ro", "password")])
 
+    def test_the_role_may_connect_also_to_a_database_made_anew(self):
+        # CloudNativePG 1.31 revokes CONNECT from PUBLIC on what it creates; pg_read_all_data does not connect.
+        for env in r.ENVIRONMENTS:
+            docs = r.render_env(env, "storage")
+            landing = [c for c in r.of_kind(docs, "Cluster") if r.bootstrap(c)["database"] == "mon_data"][0]
+            databases = [d for d in r.of_kind(docs, "Database") if d["spec"]["cluster"]["name"] == landing["metadata"]["name"]]
+            self.assertEqual(len(databases), 1, env)
+            spec = databases[0]["spec"]
+            self.assertEqual((spec["name"], spec["owner"]), (r.bootstrap(landing)["database"], r.bootstrap(landing)["owner"]), env)
+            self.assertEqual(spec["databaseReclaimPolicy"], "retain", env)  # taking the object away must not drop the data
+            self.assertIn({"name": self.role(env)["name"], "type": "grant"}, spec["permissions"]["connect"], env)
+
     def test_trino_keeps_its_own_copy_in_the_compute_namespace(self):
         for env in r.ENVIRONMENTS:
             es = [d for d in r.of_kind(r.render_env(env, "compute"), "ExternalSecret") if d["metadata"]["name"] == "landing-ro"]

@@ -57,6 +57,12 @@ class Off(unittest.TestCase):
         # Directories, stops and recoveries come and go without a change here.
         self.assertIs(r.values_of("storage", ["values.yaml"])["backups"]["enabled"], True)
 
+    def test_no_database_is_in_a_vault_yet(self):
+        # What a vault has taken stays locked for its days, whoever wants it gone: the move changes this line too, on
+        # purpose (docs/runbooks/backup-vaults.md). Stops and recoveries do not.
+        backups = r.values_of("storage", ["values.yaml"])["backups"]
+        self.assertEqual((backups["landing"]["bucket"], backups["catalog"]["bucket"]), ("", ""))
+
     def test_off_renders_nothing_of_it(self):
         for env in set(r.ENVIRONMENTS) - {ON}:
             docs = r.render("storage", tuple(r.ENVIRONMENTS[env]["storage"]), ("backups.enabled=false",))

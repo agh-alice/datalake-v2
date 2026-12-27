@@ -9,6 +9,7 @@ from decimal import Decimal
 
 import local_stack
 import pytest
+import requests
 from dlt.sources.sql_database.helpers import engine_from_credentials
 from hostile import hostile_jdls
 from pyiceberg.expressions import EqualTo
@@ -98,7 +99,7 @@ def test_layout_of_the_tables(landing, lake):
     would only get slower and slower."""
     add_job(landing, 1)
     nightly(landing, lake)
-    for name, width in {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 500_000}.items():
+    for name, width in {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 200_000}.items():
         table = lake.catalog().load_table(f"alice.{name}")
         (field,) = table.spec().fields
         assert (table.schema().find_column_name(field.source_id), str(field.transform)) == ("job_id", f"truncate[{width}]")
@@ -186,6 +187,85 @@ def test_a_bare_row_does_not_erase_what_was_fetched_before(landing, lake, monkey
     unchanged = {"jdl_set": True, "trace_set": True, "last_update": NOW, "site": "CERN"}
     assert rows[1] == {"status": "DONE", "job_submit_timestamp": 1790000000, **unchanged}
     assert rows[2] == {"status": "DONE", "job_submit_timestamp": 7, **unchanged}
+
+
+def test_no_submit_time_does_not_replace_a_good_one(landing, lake, monkeypatch):
+    """The fetcher writes 0 when CERN gives no submit time (collector/src/Rows.java). A job that
+    comes back after retention had one in the lake: it stays, and retention takes 0 for unknown."""
+    add_job(landing, 1, status="ERROR_V")
+    nightly(landing, lake)
+    landing.execute("DELETE FROM job_info; DELETE FROM trace; DELETE FROM mon_jdls")
+    landing.execute("INSERT INTO job_info VALUES (1, false, false, 'RUNNING', 0, %s, 'CERN')", (NOW,))
+    nightly(landing, lake)
+    assert served(lake, "job_info", "job_submit_timestamp") == {1: 1790000000}
+
+    later = lambda: (NOW + timedelta(days=15)).replace(tzinfo=timezone.utc)  # noqa: E731
+    monkeypatch.setattr(pipeline, "_now", later)
+    monkeypatch.setattr(retention, "_now", later)
+    assert retention.run(landing.env) == 0
+    assert landing.rows("SELECT job_id FROM job_info") == []
+
+
+def test_a_done_of_the_lake_that_overrides_another_status_is_counted(landing, lake, monkeypatch, capsys):
+    """The rule rests on the collector never writing a status after DONE. Kept without a word,
+    a collector that does would leave the lake wrong and nobody would know."""
+    kept = "STATUS: DONE of the lake kept over another status for %d job(s)"
+    add_job(landing, 1)
+    add_job(landing, 2, status="RUNNING")
+    nightly(landing, lake)
+    assert kept % 0 in capsys.readouterr().out
+
+    landing.execute("UPDATE job_info SET status = 'ERROR_E' WHERE job_id = 1")
+    landing.execute("UPDATE job_info SET status = 'DONE' WHERE job_id = 2")  # the ordinary way: not counted
+    nightly(landing, lake)
+    assert served(lake, "job_info", "status") == {1: "DONE", 2: "DONE"}
+    assert kept % 1 in capsys.readouterr().out
+
+    later = lambda: (NOW + timedelta(days=15)).replace(tzinfo=timezone.utc)  # noqa: E731
+    monkeypatch.setattr(pipeline, "_now", later)
+    monkeypatch.setattr(retention, "_now", later)
+    assert retention.run(landing.env) == 0  # and it deletes the row, as before
+    assert kept % 1 in capsys.readouterr().out
+
+
+def test_a_night_in_which_dlt_merges_by_itself_fails(landing, lake, monkeypatch):
+    """Ours is put in place of dlt's merge by name. Were dlt to call another function one day, the
+    load would go on with dlt's own: slow with every night, and without an error."""
+    from dlt.common.libs import pyiceberg as dlt_pyiceberg
+
+    def somebody_elses(table, data, schema, load_table_name):
+        pass
+
+    somebody_elses.in_one_commit = True  # so that ours is not put in its place
+    monkeypatch.setattr(dlt_pyiceberg, "merge_iceberg_table", somebody_elses)
+    add_job(landing, 1)
+    with pytest.raises(RuntimeError, match="without lake.replace_rows"):
+        nightly(landing, lake)
+
+
+def test_a_commit_that_lands_and_times_out_is_not_made_twice(landing, lake, monkeypatch):
+    """What the request timeouts can bring: the catalogue commits, the answer comes too late,
+    and the load is tried again."""
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    commit, lost = SqlCatalog.commit_table, []
+
+    def commit_table(self, table, requirements, updates):
+        done = commit(self, table, requirements, updates)
+        if any(update.action == "add-snapshot" for update in updates) and len(lost) < 3:
+            lost.append(table.name())
+            raise requests.exceptions.ReadTimeout("the answer came too late")
+        return done
+
+    add_job(landing, 1)
+    nightly(landing, lake)
+    monkeypatch.setattr(SqlCatalog, "commit_table", commit_table)
+    add_job(landing, 2)
+    landing.execute("UPDATE job_info SET status = 'KILLED' WHERE job_id = 1")
+    nightly(landing, lake)
+    assert lost
+    for table in ("job_info", "trace", "mon_jdls_parsed"):
+        assert sorted(row["job_id"] for row in lake.rows(table)) == [1, 2], table
 
 
 def test_no_single_row_stops_the_nightly_or_gets_lost(landing, lake):
@@ -460,9 +540,50 @@ class TestSlices:
             assert state["unfinished"]["up_to"] == 4
         engine.dispose()
 
+    def test_the_jdls_are_read_by_a_plan_for_all_of_them(self, landing, lake, monkeypatch):
+        """Not for the first tenth, as PostgreSQL plans a cursor (pipeline.py, `_PLAN_FOR_ALL_ROWS`)."""
+        add_job(landing, 1)
+        begin, sessions = pipeline._Pass.begin, {}
+
+        def noted(self, table, conn, *args):
+            sessions[table] = conn.exec_driver_sql("SHOW cursor_tuple_fraction").scalar()
+            return begin(self, table, conn, *args)
+
+        monkeypatch.setattr(pipeline._Pass, "begin", noted)
+        nightly(landing, lake)
+        assert sessions["mon_jdls"] == "1"
+        assert set(served(lake, "mon_jdls_parsed")) == {1}
+
     def test_a_slice_that_was_never_read_is_not_taken_for_loaded(self):
         with pytest.raises(RuntimeError, match="without reading"):
             pipeline._Pass().loaded()
+
+
+def test_columns_that_job_info_gets_later_and_a_trace_that_is_replaced(landing, lake):
+    """The job details fetcher notes when it asked (`status_read_at`, `trace_read_at`), and asks again for the trace of a
+    job that has run once more. The columns come while the lake has rows, first NULL everywhere; and retention, which
+    compares every column, deletes the jobs in the end."""
+    old = NOW - timedelta(days=20)
+    for job_id in (1, 2):
+        add_job(landing, job_id, last_update=old)
+    nightly(landing, lake)
+    landing.execute("ALTER TABLE job_info ADD COLUMN status_read_at timestamptz, ADD COLUMN trace_read_at timestamptz")
+    add_job(landing, 3, last_update=old)
+    nightly(landing, lake)
+    assert served(lake, "job_info") == {1: 1, 2: 2, 3: 3}
+
+    asked = datetime(2026, 11, 20, 1, 2, 3, 456789, tzinfo=timezone.utc)
+    landing.execute("UPDATE job_info SET status_read_at = %s, trace_read_at = %s WHERE job_id = 1", (asked, asked))
+    landing.execute("UPDATE trace SET walltime = 777, laststatuschangetimestamp = 1790000009000 WHERE job_id = 1")
+    nightly(landing, lake)
+    for column in ("status_read_at", "trace_read_at"):
+        assert served(lake, "job_info", column) == {1: asked, 2: None, 3: None}
+    assert served(lake, "trace", "walltime") == {1: 777, 2: None, 3: None}
+    assert served(lake, "job_info", "status") == {1: "DONE", 2: "DONE", 3: "DONE"}
+
+    assert retention.run(landing.env) == 0
+    assert landing.rows("SELECT job_id FROM job_info UNION SELECT job_id FROM trace UNION SELECT job_id FROM mon_jdls") == []
+    assert set(served(lake, "job_info")) == set(served(lake, "trace")) == set(served(lake, "mon_jdls_parsed")) == {1, 2, 3}
 
 
 def test_the_weekly_maintenance_commits_at_the_same_moment(landing, lake, monkeypatch):

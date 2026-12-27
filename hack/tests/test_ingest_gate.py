@@ -89,6 +89,15 @@ class IngestGate(unittest.TestCase):
                             self.assertLessEqual(int(limit), 30, env)
                             self.assertIs(workflow["spec"]["suspend"], env == "prod", "values.yaml says why")
 
+    def test_the_check_is_told_when_the_night_began(self):
+        """What has to be in the lake is what was quiet before this night, and a lake that
+        has gone back cannot be asked when that was (ingest/.../completeness.py). Argo puts
+        the workflow's creation time in, RFC 3339, the same for every try."""
+        docs = r.render_env("prod", "orchestration")
+        nightly = next(d for d in r.of_kind(docs, "CronWorkflow") if d["metadata"]["name"] == "ingest-nightly")
+        step = next(t["container"] for t in nightly["spec"]["workflowSpec"]["templates"] if t["name"] == "check-freshness")
+        self.assertIn({"name": "NIGHT_BEGAN", "value": "{{workflow.creationTimestamp}}"}, step["env"])
+
     def test_the_retention_in_git_is_the_one_that_counts(self):
         """Until 2026-12-22 it came from a hand-made Secret, and the value in Git did nothing."""
         for step in ("run-nightly", "run-retention"):

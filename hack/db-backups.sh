@@ -24,6 +24,11 @@
 #                                             Barman leaves there after a failover
 #   hack/db-backups.sh chain [<directory>]    what is in the bucket, and up to where each
 #                                             base backup can be restored
+#   hack/db-backups.sh originals <directory> <new-directory>
+#                                             a vault whose current files cannot be used: every
+#                                             file as Barman left it, into a new directory
+#                                             of `backups.bucket` (docs/runbooks/
+#                                             backup-vaults.md)
 #
 # <database>: landing or catalog. Uses the current kubectl context; what should be is
 # `backups` in envs/prod/storage/values.yaml of this checkout, so be on current main.
@@ -41,11 +46,11 @@ VALUES=envs/prod/storage/values.yaml
 NS=datalake-storage
 STORE=objectstore.barmancloud.cnpg.io
 
-usage() { sed -n '5,29s/^# \{0,3\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '5,34s/^# \{0,3\}//p' "$0" >&2; exit 2; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 k() { kubectl -n "$NS" "$@"; }
 
-command="${1:-}" database="" cluster="" directory="" why="" print="" delete=""
+command="${1:-}" database="" cluster="" directory="" why="" print="" delete="" into=""
 case "$command" in
   try) [ "$#" -le 2 ] || usage; [ "${2:-}" = "" ] || [ "$2" = --print ] || usage; print="${2:-}" ;;
   status) [ "$#" -eq 1 ] || usage ;;
@@ -54,6 +59,7 @@ case "$command" in
   stop) [ "$#" -eq 3 ] && [ -n "$3" ] || usage; database="$2" why="$3" ;;
   start) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || usage; database="$2" directory="${3:-}" ;;
   old-wal) [ "$#" -ge 2 ] && [ "$#" -le 3 ] || usage; [ "${3:-}" = "" ] || [ "$3" = --delete ] || usage; directory="$2" delete="${3:-}" ;;
+  originals) [ "$#" -ge 3 ] && [ "$#" -le 4 ] || usage; [ "${4:-}" = "" ] || [ "$4" = --print ] || usage; directory="$2" into="$3" print="${4:-}" ;;
   *) usage ;;
 esac
 case "$database" in ""|landing|catalog) ;; *) usage ;; esac
@@ -296,7 +302,10 @@ start() {
   is_stopped "$store" || fail "$cluster is not stopped: it uses $store. To see what it does: hack/db-backups.sh status"
   until="$(note "$cluster" good-until)" reason="$(note "$cluster" why)"
   # Before anything is changed: does S3 really take files, with the key of the backups?
-  ( bucket_pod try ) || fail "S3 does not take files yet. The stop stays, and the database goes on"
+  local where
+  where="$(bucket_of_database "$database")"
+  ( bucket_pod try "" "" "$where" ) ||
+    fail "S3 does not take files yet. The stop stays, and the database goes on"
   new="$(python3 hack/next_directory.py "$database" "$used" "${until:-unknown}" "${reason:-S3 refused writes}" "$directory")"
   cat <<TEXT
 $VALUES now closes $used and gives $database the directory $new. Next:
@@ -308,8 +317,30 @@ TEXT
 # -- pods that look into the bucket -------------------------------------------
 
 endpoint="" region="" bucket=""
-bucket_pod() { # bucket_pod {try|chain|old-wal} [<directory> [<WAL file it has to reach>]]
-  endpoint="$(setting endpoint 'a-z0-9:/.-')" region="$(setting region 'a-z0-9-')" bucket="$(setting bucket 'a-z0-9.-')"
+# Each database has its bucket (backups.<database>.bucket, or backups.bucket), and a closed directory the one it was
+# written to (its entry's `bucket`, or backups.bucket).
+bucket_of_database() { # bucket_of_database <landing|catalog>
+  local own
+  own="$(yq -r ".backups.$1.bucket // \"\"" "$VALUES")"
+  if [ -n "$own" ]; then printf '%s' "$own"; else setting bucket 'a-z0-9.-'; fi
+}
+bucket_of_directory() { # bucket_of_directory <directory>
+  local database noted
+  [[ "$1" =~ ^[a-z0-9-]+$ ]] || fail "no directory: $1"
+  for database in landing catalog; do
+    [ "$(yq -r ".backups.$database.directory" "$VALUES")" != "$1" ] || { bucket_of_database "$database"; return; }
+    noted="$(yq -r "(.backups.$database.closed // [])[] | select(.directory == \"$1\") | .bucket // \"\"" "$VALUES")"
+    [ -z "$noted" ] || { printf '%s' "$noted"; return; }
+  done
+  setting bucket 'a-z0-9.-'
+}
+bucket_pod() { # bucket_pod {try|chain|old-wal|originals} [<directory> [<WAL file it has to reach> [<bucket>]]]
+  endpoint="$(setting endpoint 'a-z0-9:/.-')" region="$(setting region 'a-z0-9-')"
+  if [ -n "${4:-}" ]; then bucket="$4"
+  elif [ -n "${2:-}" ]; then bucket="$(bucket_of_directory "$2")"
+  else bucket="$(setting bucket 'a-z0-9.-')"; fi
+  [[ "$bucket" =~ ^[a-z0-9.-]+$ ]] || fail "no bucket for ${2:-the backups}"
+  target="$(setting bucket 'a-z0-9.-')"
   # shellcheck disable=SC2034 # read by hack/lib/s3-pod.sh
   S3_POD_TITLE=db-backups S3_POD_KEY=db-backup-s3
   pod_command="$1" pod_directory="${2:-}" pod_reaches="${3:-}"
@@ -330,6 +361,8 @@ s3_pod_container() {
             - {name: DIRECTORY, value: "$pod_directory"}
             - {name: REACHES, value: "$pod_reaches"}
             - {name: DELETE, value: "$delete"}
+            - {name: TARGET_BUCKET, value: "$target"}
+            - {name: INTO, value: "$into"}
             # The same three as in templates/db-backups.yaml.
             - {name: AWS_DEFAULT_REGION, value: "$region"}
             - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
@@ -416,12 +449,34 @@ verify() {
 }
 
 case "$command" in
-  try) bucket_pod try ;;
-  chain) bucket_pod chain "$directory" ;;
+  try) # every bucket a database writes to, each once
+    first="$(bucket_of_database landing)" second="$(bucket_of_database catalog)"
+    ( bucket_pod try "" "" "$first" )
+    [ "$second" = "$first" ] || ( bucket_pod try "" "" "$second" ) ;;
+  chain)
+    if [ -n "$directory" ]; then bucket_pod chain "$directory"
+    else
+      ( bucket_pod chain ) # everything in backups.bucket
+      for database in landing catalog; do # and what a database writes to a bucket of its own
+        used="$(yq -r ".backups.$database.directory" "$VALUES")"
+        if [ -n "$used" ] && [ "$(bucket_of_directory "$used")" != "$(setting bucket 'a-z0-9.-')" ]; then
+          ( bucket_pod chain "$used" )
+        fi
+      done
+    fi ;;
   status) status ;;
   stop) stop ;;
   start) start ;;
   unblock) unblock ;;
   old-wal) bucket_pod old-wal "$directory" ;;
+  originals)
+    [[ "$into" =~ ^[a-z0-9-]+$ ]] || fail "no directory: $into"
+    # Read first, look second. Piped into `grep -q` under pipefail, yq can die of a broken pipe after grep has found the
+    # name, and the check then passes; a yq that fails must not pass it either.
+    taken="$(yq -r '.backups.landing.directory, .backups.catalog.directory, ((.backups.landing.closed // [])[] | .directory), ((.backups.catalog.closed // [])[] | .directory)' "$VALUES")" || fail "cannot read $VALUES"
+    ! grep -qx -- "$into" <<<"$taken" || fail "$into is a directory a database has or had: take a new name"
+    # Every file of every base backup and the change log is copied: hundreds of GB take longer than the usual 15 minutes.
+    S3_POD_DEADLINE=43200
+    bucket_pod originals "$directory" ;;
   verify) verify ;;
 esac

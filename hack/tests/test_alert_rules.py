@@ -74,6 +74,17 @@ class AlertRuleUnitTests(unittest.TestCase):
         names = {rule["alert"] for group in production_rule_groups("orchestration") for rule in group["rules"]}
         self.assertNotIn("SiteSonarStale", names)
 
+    def test_backup_vaults(self) -> None:
+        # Both databases moved to their vaults, as they will be; before that the alerts are not there (test_backup_vaults.py).
+        groups = production_rule_groups("storage", sets=("backups.catalog.bucket=alice-platform-vault", "backups.catalog.directory=catalog-x",
+                                                         "backups.landing.bucket=alice-datalake-v2-vault-landing",
+                                                         "backups.landing.directory=landing-x"))
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": groups}, sort_keys=False))
+            shutil.copy(TESTS_DIR / "backup-vaults.test.yaml", Path(tmp, "backup-vaults.test.yaml"))
+            test = subprocess.run([self.promtool, "test", "rules", "backup-vaults.test.yaml"], cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
+
     def test_disk_forecast(self) -> None:
         groups = production_rule_groups("storage")
         with tempfile.TemporaryDirectory() as tmp:

@@ -121,41 +121,55 @@ landingDb:
   # the first sync (not verifiable from this repo).
   storageSize: 100Gi
   storageClass: cinder-perf
-  # 100, not 60: the live gen-1 collector was measured holding up to 43
-  # connections at once (median 10, p95 42; 2026-12-22), and ingest, retention,
-  # Trino and the metrics exporter share this database with it. Still far from
-  # E6's connection storm, which came from many collectors, not from this.
-  maxConnections: "100"
-  # Memory: request 4Gi / limit 8Gi per instance -- the July brief's figure
-  # ("mon-data CNPG x3: request 4 GiB / limit 8 GiB each (shared_buffers
-  # 2 GiB) -- the working set is ~10 GB total data; generous"). Plan 5 had
-  # landed at half of that (2Gi/4Gi) while leaving PostgreSQL on container
-  # defaults; the two belong together: the parameters below are sized from
-  # THIS limit, and hack/tests/test_postgres_sizing.py fails if
-  # shared_buffers is not comfortably below it in ANY environment (a
-  # PostgreSQL whose shared_buffers approaches its memory limit is
-  # OOM-killed or refuses to start, and CNPG then loops on it). CPU: no
-  # limit, per this repo's convention (templates/echo-receiver.yaml).
-  # 3 x 8Gi limit = 24Gi, plus the catalog DB's 2 x 1Gi: confirm against the
-  # storage tier's memory quota (not verifiable from this repo).
+  # 250, as the people from CERN set it on generation 1. The collector was measured holding up
+  # to 43 at once, a second one comes at twice today's rate, and at 100 the trial of 2026-12-25
+  # ran out ("remaining connection slots are reserved") as soon as two loads overlapped. Allowing
+  # 250 costs nothing measurable (with 95 in use, at five times today's load, in turns with 100).
+  # ONE WAY: every restore and every replica needs at least as many as the change log says, or it
+  # stops for good with "recovery has paused". Going back takes the primary first (the operator
+  # does that), and a restore to a moment before that still needs 250.
+  maxConnections: "250"
+  # Memory per instance: 20Gi of a node's 31. PostgreSQL's processes need well under 1 GiB,
+  # the rest is `shared_buffers` and the page cache, which counts against the limit: with 8Gi
+  # it was full (8.3 of 8.6 GB). Measured with 14 days of rows on 2026-12-25, this change and
+  # effective_cache_size alone, median of three rounds: a nightly's queries take 295 s instead of
+  # 438 after a restart, 393 instead of 469 beside five times today's load. Writes: no difference.
+  # The request is smaller than the limit on purpose. It must not be below `shared_buffers`
+  # (the operator refuses that), and it has to fit TWICE on a node: a lost database is restored
+  # beside the old one (hack/recover_database.py). No CPU limit, per this repo's convention.
   resources:
-    requests: {cpu: 500m, memory: 4Gi}
-    limits: {memory: 8Gi}
+    requests: {cpu: 500m, memory: 9Gi}
+    limits: {memory: 20Gi}
+  # `inPlace`: memory and CPU change while the instances run, nothing restarts (CloudNativePG
+  # 1.31; a SMALLER memory limit still restarts them). Empty: not set.
+  resourcesUpdateStrategy: inPlace
+  # `supervised` only for an interruption done by hand (docs/runbooks/bootstrap-cyfronet.md, 8.11):
+  # changes that need a restart then stop before the primary and wait for a person, and so does
+  # every new image.
+  primaryUpdateStrategy: unsupervised
   # PostgreSQL tuning -- NEVER container defaults again (owner history,
   # 2026-07-12: gen-1 ran on defaults until a CERN-assisted rescue; the
   # brief calls the CR's bare max_connections "the exact mistake repeated
-  # declaratively"). Rationale per parameter, all sized from the 8Gi limit
-  # above; every value MUST be a string (an unquoted `off` is YAML boolean
+  # declaratively"). Rationale per parameter; every value MUST be a string (an unquoted `off` is YAML boolean
   # false and would reach PostgreSQL as "false" -- the template fails the
   # render on a non-string) and every size MUST carry a unit (bare numbers
   # mean 8kB blocks / kB / MB depending on the parameter).
-  #   shared_buffers          25% of the limit (the brief: "2 GiB at the 8 GiB limit")
-  #   effective_cache_size    62.5% of the limit (brief: 60-75%); planner hint only, allocates nothing
-  #   work_mem                16MB (brief: 16-64MB). Per sort, per connection: 100 connections
-  #                           x 16MB, doubled for hash nodes, is ~3GB; gen-1's 1GB was sized for the
-  #                           monolithic ETL's giant sorts and is a foot-gun here
-  #   max_wal_size            4GB (brief: 2-4GB), with checkpoint_completion_target 0.9: fewer,
-  #                           smoother checkpoints under the sustained update load
+  #   shared_buffers          8 GB, CERN's value on generation 1, 40% of the limit. Against 2 GB, both with
+  #                           20Gi: a nightly's queries take 261 instead of 287 s, beside five times today's
+  #                           load 361 instead of 391; right after a restart 301 instead of 296, no gain while
+  #                           it is empty. Writes equally fast (14 days of rows, three rounds, 2026-12-25)
+  #   effective_cache_size    75% of the limit (brief: 60-75%); planner hint only, allocates nothing
+  #   work_mem                64MB, NOT CERN's 1GB: allowed per sort and connection, twice that for a hash,
+  #                           and nothing limits how many sort at once. 20 joins from Trino, which CERN did
+  #                           not have, with 1GB each: the pod was killed for memory, the database gone for
+  #                           29 s. With 64MB they take 2.2 GB in all, and one alone is as fast. Only the
+  #                           nightly gains from 1GB (329 instead of 361 s beside five times today's load), so
+  #                           the ingest is to ask for it in its own connection (on a copy, 2026-12-26)
+  #   effective_io_concurrency  20, CERN's value. The same as the default of 16; 64 reads a large table
+  #                           12% faster beside five times today's load, and writes are 5% slower
+  #   max_wal_size            4GB, NOT CERN's 1GB: that writes 10% more change log at five times today's
+  #                           load, 23% more with a nightly in it, and checkpoints write two to four times
+  #                           the pages. The collector's writes are equally fast (2026-12-25 and 26)
   #   wal_compression         lz4, for the full page images: the change log was 40 to 48
   #                           GB a day, about half of it full page images (2026-12-23)
   #   checkpoint_timeout      30min, not 5: a page is logged whole once after each
@@ -174,12 +188,10 @@ landingDb:
   #   synchronous_commit     "off" -- landing DB ONLY, deliberate; see the comment on the
   #                           Cluster itself (templates/landing-db.yaml)
   parameters:
-    shared_buffers: "2GB"
-    effective_cache_size: "5GB"
-    # 16MB, the brief's floor, since the connection limit went from 60 to 100:
-    # PostgreSQL lets one hash join or aggregate take twice this, and a query
-    # can have several. The collector's upserts need almost none.
-    work_mem: "16MB"
+    shared_buffers: "8GB"
+    effective_cache_size: "15GB"
+    work_mem: "64MB"
+    effective_io_concurrency: "20"
     max_wal_size: "4GB"
     wal_compression: "lz4"
     checkpoint_timeout: "30min"
@@ -197,6 +209,9 @@ landingDb:
     synchronous_commit: "off"
     autovacuum_max_workers: "6"
     autovacuum_vacuum_scale_factor: "0.05"
+    # Each vacuum from 10 seconds on is a line in the log: with the default of 10 minutes there
+    # was none after 1.47 million jobs were deleted on a copy (2026-12-26).
+    log_autovacuum_min_duration: "10s"
     # Caps the WAL a replication slot may pin. Unlimited by default: a replica
     # that stays down would make the primary keep WAL until its 100Gi volume is
     # full, and cinder-perf cannot expand. Past the cap the primary keeps
@@ -245,17 +260,25 @@ backups:
   endpoint: https://s3p.cloud.cyfronet.pl
   region: us-east-1
   bucket: alice-datalake-v2-db-backups  # created 2026-12-22, versioned, old versions kept 7 days
+  # The vaults a database may be moved to (`bucket` below; docs/runbooks/backup-vaults.md), and the days their default
+  # retention locks what is written (scripts/s3-vault.sh in the platform repository, where the buckets are made).
+  vaultDays:
+    alice-platform-vault: 30
+    alice-datalake-v2-vault-landing: 7
   # Per database:
   #   directory   where in the bucket its WAL and base backups go now. Empty: nowhere;
   #               PostgreSQL throws its WAL away, as it does today. The second switch,
   #               after `enabled`, in a merge of its own; changing it restarts nothing.
-  #   closed      the directories that are finished: {directory, until, why}. ONE
+  #   closed      the directories that are finished: {directory, until, why}, and `bucket`
+  #               when it is not backups.bucket. ONE
   #               DIRECTORY IS ONE UNBROKEN CHAIN: after any interruption the next one
   #               gets a new name, and the render fails if an old one is used again. A
   #               restore from a directory with a gap would stop at the gap, without an
   #               error, and miss everything after it.
   #   restoreFrom one of `closed`. A Cluster that does not exist yet is then created
   #               from its newest backup instead of empty (hack/recover_database.py).
+  #   restoreUntil  "" replays the whole change log; a time (UTC, 2027-01-03T11:00:00Z) stops
+  #               the recovery there, before a leak or a wrong write (--target-time).
   #   schedule    six fields, seconds first (CloudNativePG's format), in UTC.
   #   retention   the recovery window in days: any moment in it can be restored.
   #   waitingWal  WALArchivingFailing also fires when more 16 MB files than this
@@ -266,10 +289,12 @@ backups:
   #               hold what is written until the space is back, at the latest one
   #               checkpoint after the stop: at five times today's load 8 GB in an hour.
   landing:
+    bucket: ""  # where its backups go; empty: backups.bucket. A move is a new directory (hack/next_directory.py)
     directory: landing-19
     closed:
       - {directory: landing, until: "2026-12-25T05:14Z", why: "PostgreSQL 16: only an image of 16 can start from it"}
     restoreFrom: ""
+    restoreUntil: ""
     schedule: "0 30 0 * * *"
     # Everything in it can be fetched from JAliEn again and is moved to the lake
     # after 14 days; a base backup is a full copy. Hence one week, not a month.
@@ -277,12 +302,14 @@ backups:
     waitingWal: 64
     stopBelowGB: 15
   catalog:
+    bucket: ""
     directory: catalog-b-19
     closed:
       - {directory: catalog, until: "2026-12-23T02:25Z", why: "rehearsal: a lost catalog, brought back with a larger volume"}
       - {directory: catalog-b, until: "2026-12-23T17:24Z", why: "ends before Lakekeeper 0.15 changes the schema: the way back to 0.12.2"}
       - {directory: catalog-b-2, until: "2026-12-24T03:43Z", why: "PostgreSQL 16: only an image of 16 can start from it"}
     restoreFrom: catalog
+    restoreUntil: ""
     schedule: "0 15 0 * * *"
     # Small, and the only record of which files make up the lake's tables. Dropped
     # tables keep their files as long (global.lake.softDeleteDays, compute chart).

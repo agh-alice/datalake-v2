@@ -194,7 +194,7 @@ class AllowUnseen(unittest.TestCase):
 
 
 class Nightly(unittest.TestCase):
-    def test_the_nightly_applies_the_views_last(self):
+    def test_the_nightly_applies_the_views(self):
         container = self.container()
         self.assertEqual(container["args"], ["apply-views"])
 
@@ -213,7 +213,7 @@ class Nightly(unittest.TestCase):
         (nightly,) = [d for d in r.of_kind(docs, "CronWorkflow") if d["metadata"]["name"] == "ingest-nightly"]
         templates = {t["name"]: t for t in nightly["spec"]["workflowSpec"]["templates"]}
         tasks = templates["main"]["dag"]["tasks"]
-        self.assertEqual(tasks[-1], {"name": "apply-views", "template": "apply-views", "dependencies": ["check-freshness"]})
+        self.assertEqual(tasks[-1], {"name": "apply-views", "template": "apply-views", "dependencies": ["run-nightly"]})
         self.assertNotIn("apply-views", [d for t in tasks for d in t.get("dependencies", [])])
         return templates["apply-views"]["container"]
 

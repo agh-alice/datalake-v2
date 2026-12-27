@@ -48,10 +48,10 @@ from alice_ingest.contract_columns import (  # noqa: E402
 
 SEED_FIXTURE_SH = REPO_ROOT / "hack" / "seed-fixture.sh"
 
-# The two fields contract_columns.py maps to `dlt_name=None` (module
-# docstring: "production truly never populates them") -- must never show
-# up as auto-derived, and must not silently become hand-authored either.
-NONE_MAPPED_FIELDS = {"HardBins", "MasterResubmitThreshold"}
+# The field contract_columns.py maps to `dlt_name=None` (no job has had it) --
+# must never show up as auto-derived, and must not silently become
+# hand-authored either.
+NONE_MAPPED_FIELDS = {"MasterResubmitThreshold"}
 
 # MON_JDLS_PARSED_PASSTHROUGH entries that are NOT jdl__-prefixed JDL
 # fields -- landing-table columns / parser bookkeeping / dlt metadata
@@ -197,7 +197,7 @@ class TestDeriveKeys(unittest.TestCase):
         self.assertEqual(set(self.keys) & jff.HAND_AUTHORED, set())
 
     def test_excludes_none_mapped_fields(self):
-        # HardBins/MasterResubmitThreshold: deliberately excluded
+        # MasterResubmitThreshold: deliberately excluded
         # (docstring "Field selection", third bullet) -- production never
         # populates them; seeding them would fabricate additive drift.
         self.assertEqual(set(self.keys) & NONE_MAPPED_FIELDS, set())
@@ -238,9 +238,9 @@ class TestDeriveKeys(unittest.TestCase):
         jdl_passthrough = {n for n in MON_JDLS_PARSED_PASSTHROUGH if n.startswith("jdl__")}
         self.assertEqual(len(self.keys), len(mapped_with_dlt_name | jdl_passthrough))
         # And the grand total (auto-derived + hand-authored) should match
-        # the fixture's own documented total (seed-fixture.sh's "102 total
+        # the fixture's own documented total (seed-fixture.sh's "103 total
         # top-level JDL keys" comment, main()'s own stderr summary line).
-        self.assertEqual(len(self.keys) + len(jff.HAND_AUTHORED), 102)
+        self.assertEqual(len(self.keys) + len(jff.HAND_AUTHORED), 103)
 
     def test_every_key_is_a_safe_bare_identifier(self):
         # Every derived key gets single-quoted straight into SQL

@@ -35,6 +35,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -459,6 +460,25 @@ class TestRunTrinoMaintenance:
         assert "TRINO MAINTENANCE table=trace files_before=2 files_after=2 files_removed=0" in out
 
 
+class _NotCut:
+    """A catalogue whose tables are not cut into partitions: `optimize` then takes each whole. These
+    tests are about which statements run at all; the portions are in test_compaction.py."""
+
+    def load_table(self, name):
+        from pyiceberg.partitioning import PartitionSpec
+        from pyiceberg.schema import Schema
+
+        return SimpleNamespace(spec=PartitionSpec, schema=Schema)
+
+
+@pytest.fixture
+def uncut_tables(monkeypatch):
+    import alice_ingest.maintenance as maintenance_module
+
+    monkeypatch.setattr(maintenance_module, "load_iceberg_catalog", lambda env: _NotCut())
+
+
+@pytest.mark.usefixtures("uncut_tables")
 class TestRunTrino:
     def test_requires_trino_uri_env_var(self):
         with pytest.raises(SystemExit, match="TRINO_URI"):
@@ -515,6 +535,63 @@ class TestRunTrino:
         )
 
         assert exit_code == 0
+
+
+@pytest.mark.usefixtures("uncut_tables")
+class TestMaintenanceGoesOn:
+    """One table or one statement that fails must not stop the rest: a compaction that
+    cannot be made would otherwise stop the clean-up, too, week after week."""
+
+    def test_trino_runs_every_statement_of_every_table_and_names_what_failed(self, monkeypatch, capsys):
+        import alice_ingest.maintenance as maintenance_module
+        import requests
+
+        statements = {
+            table: [
+                f"ALTER TABLE lake.alice.{table} EXECUTE optimize",
+                f"ALTER TABLE lake.alice.{table} EXECUTE expire_snapshots(retention_threshold => '7d')",
+                f"ALTER TABLE lake.alice.{table} EXECUTE remove_orphan_files(retention_threshold => '7d')",
+            ]
+            for table in ("job_info", "trace")
+        }
+        responses = {sql: [[]] for each in statements.values() for sql in each}
+        responses[statements["job_info"][0]] = [TrinoQueryError("Exceeded limit of 100 open writers for partitions")]
+        responses[statements["trace"][1]] = [requests.exceptions.ConnectionError("refused")]
+        responses["SHOW TABLES FROM lake.alice"] = [[["job_info"], ["trace"]]]
+        responses['SELECT count(*) FROM lake.alice."job_info$files"'] = [[[5]], [[5]]]
+        responses['SELECT count(*) FROM lake.alice."trace$files"'] = [TrinoQueryError("no metadata"), [[2]]]
+        client = ScriptedTrinoClient(responses)
+        monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
+
+        exit_code = run_trino({"TRINO_URI": "http://trino.trino.svc:8080"})
+
+        assert exit_code == 1
+        assert [s for s in client.statements if s.startswith("ALTER")] == statements["job_info"] + statements["trace"]
+        out = capsys.readouterr().out
+        assert "TRINO MAINTENANCE FAILED: job_info optimize, trace count, trace expire_snapshots" in out
+        assert "Exceeded limit of 100 open writers" in out
+
+    def test_one_table_whose_snapshots_do_not_expire_does_not_stop_the_others(self, monkeypatch, capsys):
+        import alice_ingest.maintenance as maintenance_module
+
+        catalog = FakeCatalog({name: FakeTable(name, [OLD]) for name in ("alice.job_info", "alice.trace")})
+        load = catalog.load_table
+
+        def load_table(identifier):
+            if identifier == "alice.job_info":
+                raise RuntimeError("commit failed")
+            return load(identifier)
+
+        catalog.load_table = load_table
+        monkeypatch.setattr(maintenance_module, "load_iceberg_catalog", lambda env: catalog)
+
+        exit_code = run({})
+
+        assert exit_code == 1
+        out = capsys.readouterr().out
+        assert "MAINTENANCE table=alice.trace" in out
+        assert "MAINTENANCE FAILED: alice.job_info" in out
+        assert "commit failed" in out
 
 
 # ---------------------------------------------------------------------------
@@ -784,6 +861,24 @@ class TestFormatFreshnessSummary:
         assert line == "FRESHNESS table=job_info status=MISSING"
 
 
+def _rows_and_completeness_are_fine(now=NOW):
+    """What `check-freshness` asks besides the commits (test_completeness.py has the answers
+    of a real database)."""
+    from alice_ingest.completeness import TABLES, portions_query, questions, quiet_before
+    from alice_ingest.maintenance import newest_row_query
+
+    before = quiet_before({}, now)
+    job_info, trace, mon_jdls = questions(before, 0).values()
+    return {
+        newest_row_query("job_info", now): [[["2026-07-13 02:00:00.000000"]]],
+        newest_row_query("trace", now): [[[int((now - timedelta(hours=1)).timestamp() * 1000)]]],
+        **{portions_query(table, before): [[[0]]] for table in TABLES},
+        job_info: [[[5, 0, 0, None, None]]],
+        trace: [[[5, 0, None]]],
+        mon_jdls: [[[5, 0, None]]],
+    }
+
+
 class TestRunFreshnessCheck:
     def test_requires_trino_uri_env_var(self):
         with pytest.raises(SystemExit, match="TRINO_URI"):
@@ -792,14 +887,13 @@ class TestRunFreshnessCheck:
     def test_all_fresh_exits_zero(self, monkeypatch, capsys):
         import alice_ingest.maintenance as maintenance_module
 
-        client = ScriptedTrinoClient(
-            {
-                f'SELECT max(committed_at) FROM lake.alice."{t}$snapshots" WHERE operation <> \'replace\'': [
-                    [["2026-07-13 02:00:00.000 UTC"]]
-                ]
-                for t in CORE_FRESHNESS_TABLES
-            }
-        )
+        commits = {
+            f'SELECT max(committed_at) FROM lake.alice."{t}$snapshots" WHERE operation <> \'replace\'': [
+                [["2026-07-13 02:00:00.000 UTC"]]
+            ]
+            for t in CORE_FRESHNESS_TABLES
+        }
+        client = ScriptedTrinoClient({**_rows_and_completeness_are_fine(), **commits})
         monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
 
         exit_code = run_freshness_check({"TRINO_URI": "http://trino.trino.svc:8080"}, now=NOW)
@@ -821,7 +915,7 @@ class TestRunFreshnessCheck:
         responses['SELECT max(committed_at) FROM lake.alice."trace$snapshots" WHERE operation <> \'replace\''] = [
             [["2026-07-10 00:00:00.000 UTC"]]
         ]
-        client = ScriptedTrinoClient(responses)
+        client = ScriptedTrinoClient({**_rows_and_completeness_are_fine(), **responses})
         monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
 
         exit_code = run_freshness_check({"TRINO_URI": "http://trino.trino.svc:8080"}, now=NOW)
@@ -846,7 +940,7 @@ class TestRunFreshnessCheck:
                 "'errorName': 'TABLE_NOT_FOUND'}"
             )
         ]
-        client = ScriptedTrinoClient(responses)
+        client = ScriptedTrinoClient({**_rows_and_completeness_are_fine(), **responses})
         monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
 
         exit_code = run_freshness_check({"TRINO_URI": "http://trino.trino.svc:8080"}, now=NOW)
@@ -865,7 +959,7 @@ class TestRunFreshnessCheck:
             ]
             for t in CORE_FRESHNESS_TABLES
         }
-        client = ScriptedTrinoClient(responses)
+        client = ScriptedTrinoClient({**_rows_and_completeness_are_fine(), **responses})
         monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
 
         exit_code = run_freshness_check(
@@ -877,14 +971,13 @@ class TestRunFreshnessCheck:
     def test_default_now_comes_from_the_now_seam_when_not_injected(self, monkeypatch, capsys):
         import alice_ingest.maintenance as maintenance_module
 
-        client = ScriptedTrinoClient(
-            {
-                f'SELECT max(committed_at) FROM lake.alice."{t}$snapshots" WHERE operation <> \'replace\'': [
-                    [["2026-07-13 02:00:00.000 UTC"]]
-                ]
-                for t in CORE_FRESHNESS_TABLES
-            }
-        )
+        commits = {
+            f'SELECT max(committed_at) FROM lake.alice."{t}$snapshots" WHERE operation <> \'replace\'': [
+                [["2026-07-13 02:00:00.000 UTC"]]
+            ]
+            for t in CORE_FRESHNESS_TABLES
+        }
+        client = ScriptedTrinoClient({**_rows_and_completeness_are_fine(), **commits})
         monkeypatch.setattr(maintenance_module, "TrinoClient", lambda base_uri: client)
         monkeypatch.setattr(maintenance_module, "_now", lambda: NOW)
 
