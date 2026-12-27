@@ -143,10 +143,10 @@ landingDb:
   # `inPlace`: memory and CPU change while the instances run, nothing restarts (CloudNativePG
   # 1.31; a SMALLER memory limit still restarts them). Empty: not set.
   resourcesUpdateStrategy: inPlace
-  # `supervised` ONLY FOR THE DAYS OF docs/runbooks/bootstrap-cyfronet.md, 8.11: changes that
-  # need a restart then stop before the primary and wait for a person. Back to `unsupervised`
-  # after that, or the next new image waits, too.
-  primaryUpdateStrategy: supervised
+  # `supervised` only for an interruption done by hand (docs/runbooks/bootstrap-cyfronet.md, 8.11):
+  # changes that need a restart then stop before the primary and wait for a person, and so does
+  # every new image.
+  primaryUpdateStrategy: unsupervised
   # PostgreSQL tuning -- NEVER container defaults again (owner history,
   # 2026-07-12: gen-1 ran on defaults until a CERN-assisted rescue; the
   # brief calls the CR's bare max_connections "the exact mistake repeated
