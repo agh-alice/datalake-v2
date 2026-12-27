@@ -10,10 +10,10 @@ tables:
   job_info: {now: 10.7, v1: 8.1, bytes: 108}  # `now`: average of the first 21 hours, to 2026-12-23 10:22
   mon_jdls: {now: 5.2, v1: 3.1, bytes: 1987}  # the job description: 80% of all bytes
   trace: {now: 4.7, v1: 3.0, bytes: 249}
-  # A row with every row of trace. 2026-12-27, made-up rows of 15 lines: 724 bytes in PostgreSQL, 242 in Parquet with zstd
-  # (numbers pack poorly, so seven times the share the other tables have). Not measured on the cluster, and the made-up
-  # numbers are random: real series go up smoothly and will likely pack better.
-  trace_usage: {now: 4.7, v1: 3.0, bytes: 724, lake_bytes: 242}
+  # The course of each job's CPU, memory and disk, one row with every row of trace. `bytes`: measured on PostgreSQL 16 with
+  # made-up courses of 16.4 lines in the mean, 2026-12-27; 162 real traces of that day had 15.5. `lake_bytes`: Parquet with
+  # zstd, made-up rows of random numbers, so likely high; not measured on the cluster.
+  trace_usage: {now: 4.7, v1: 3.0, bytes: 779, lake_bytes: 242}
 
 # Job events: nearly all are updates of a row that exists. They cost no space in
 # the tables, but every one is written to the change log (WAL).

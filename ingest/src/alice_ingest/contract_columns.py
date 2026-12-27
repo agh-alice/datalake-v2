@@ -172,7 +172,7 @@ When either WARNING appears, regenerate this file:
   6. Update this module's test companion, `ingest/tests/test_views.py`'s
      `TestContractColumnsInvariants` (mapped/nulled counts, any new
      column-specific invariant) -- the counts in this docstring (currently
-     `65 mapped` incl. job_id, `2 NULLed`, `44 passthrough`) and in those
+     `66 mapped` incl. job_id, `1 NULLed`, `43 passthrough`) and in those
      tests will both be stale after any regeneration and must move
      together.
 """
@@ -350,14 +350,19 @@ MON_JDLS_PARSED_NULL_TYPE = "VARCHAR"
 
 # Live dlt columns with NO contract counterpart at all -- passed straight
 # through under their own dlt names, in a trailing section after every
-# contract column (brief, Step 2). `lpmjobtypeid`/`full_jdl` are landing-
-# table/pipeline artifacts (production ground truth: mon_jdls's own 3
+# contract column (brief, Step 2). `full_jdl` is a landing-
+# table/pipeline artifact (production ground truth: mon_jdls's own 3
 # PostgreSQL columns are job_id/lpmjobtypeid/full_jdl -- see pipeline.py's
 # module docstring); `jdl_parse_ok`/`full_jdl_raw` are `parse_jdl`'s own
 # bookkeeping (jdl.py; full_jdl_raw is hint-declared in pipeline.py since
 # the dress rehearsal, so it exists even when every JDL parses); `_dlt_
 # load_id`/`_dlt_id` are dlt's own metadata columns. None of these appear
 # in the ML consumer's dtypes contract.
+#
+# Not here: `landing`'s column `lpmjobtypeid`, which holds the same as the JDL's
+# own `LPMJobTypeID` above (all 3,556,634 rows that have it, 2026-12-27). Trino
+# takes no notice of case, so with both in the view every query that named one
+# ended with "Column 'lpmjobtypeid' is ambiguous". The lake table keeps it.
 #
 # The `jdl__*` entries below are REAL production JDL fields outside the
 # 66-key dtypes contract, discovered by the 2026-07-13 dress rehearsal's
@@ -371,7 +376,6 @@ MON_JDLS_PARSED_NULL_TYPE = "VARCHAR"
 # LPM fields the contract simply never included (distinct from
 # LPMPassName, which IS contract-mapped above).
 MON_JDLS_PARSED_PASSTHROUGH: tuple[str, ...] = (
-    "lpmjobtypeid",
     "full_jdl",
     "jdl_parse_ok",
     "full_jdl_raw",
