@@ -501,8 +501,9 @@ DLT_METADATA_COLUMNS: tuple[str, ...] = ("_dlt_load_id", "_dlt_id")
 # `lake.alice.*` tables without ever belonging in the ML consumer's dtypes
 # contract (contract_columns.py's MON_JDLS_PARSED_PASSTHROUGH comment).
 # Listed again here, independent of any one table's passthrough tuple, for
-# the same reason as DLT_METADATA_COLUMNS above.
-KNOWN_NON_CONTRACT_HELPERS: tuple[str, ...] = ("jdl_parse_ok", "full_jdl_raw", "full_jdl")
+# the same reason as DLT_METADATA_COLUMNS above. `lpmjobtypeid` is left out of the
+# view on purpose (contract_columns.py).
+KNOWN_NON_CONTRACT_HELPERS: tuple[str, ...] = ("jdl_parse_ok", "full_jdl_raw", "full_jdl", "lpmjobtypeid")
 
 
 @dataclass(frozen=True)
