@@ -149,11 +149,12 @@ combination).
 
 The columns come out under the names that the training library uses (`LPMPassName`, `TTL`, `Packages`, ...), those of
 the views `lake.contract.*` that `alice-ingest apply-views` publishes. **DuckDB cannot run these views as they are:** 1.5
-reads no Iceberg views, and 2.x only one that carries SQL in its own dialect (`no SQL representation with dialect
-'duckdb'`), while ours are written by Trino. A second representation cannot be added beside Trino's: its `CREATE OR
-REPLACE VIEW` writes only its own, and Iceberg refuses a replace that drops a dialect
+reads no Iceberg views (seen), and 2.x only one that carries SQL in its own dialect (`no SQL representation with dialect
+'duckdb'`, seen), while ours are written by Trino. A second representation beside Trino's would not help 1.5, and by the
+sources would break `apply-views`: Trino's `CREATE OR REPLACE VIEW` writes only its own, and Iceberg refuses a replace
+that drops a dialect
 ([`replace.drop-dialect.allowed`](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/view/ViewProperties.java),
-false by default). So the tool reads the view's SQL from the catalogue (`GET .../namespaces/contract/views/<table>`, the
+false by default; not tried on our Trino). So the tool reads the view's SQL from the catalogue (`GET .../namespaces/contract/views/<table>`, the
 current version) and has DuckDB run it.
 
 A table without a view (`job_counts`, `site_names`, `site_sonar`) is taken from `lake.alice` under its own names, and so

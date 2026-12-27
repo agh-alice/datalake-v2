@@ -2,13 +2,16 @@
 in memory where the lake is attached. Needs duckdb (the tool's one dependency); skipped without it.
 
 Run with: python -m unittest discover -s tools/tests
+CI sets REQUIRE_DUCKDB=1: a test that would be skipped there fails instead.
 """
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -29,6 +32,8 @@ try:  # the ingest's own, for the SQL of its views; needs `requests`
     from alice_ingest import views
 except ImportError:
     views = None
+if os.environ.get("REQUIRE_DUCKDB") and (duckdb is None or views is None):
+    raise ImportError("REQUIRE_DUCKDB is set, and duckdb or the ingest's views cannot be imported")
 
 # job_id: the job's last event (UTC). 2 is at the first moment of a day, 3 at its last.
 JOBS = {
@@ -185,9 +190,14 @@ class TestExtraction(unittest.TestCase):
 class TestEveryViewRunsInDuckDB(unittest.TestCase):
     """The SQL of the views is Trino's; the tool hands it to DuckDB."""
 
-    def run_view(self, table, columns, spec):
-        ddl = views.build_view_ddl(table, columns, null_type=spec.null_type, passthrough=spec.passthrough)
-        sql = ddl.split(" AS\n", 1)[1]
+    def statements(self):
+        """The views as `apply-views` itself would send them to Trino."""
+        sent = []
+        views.apply_views(mock.Mock(run=sent.append))
+        return {s.split()[4].rsplit(".", 1)[1]: s.split(" AS\n", 1)[1]
+                for s in sent if s.startswith("CREATE OR REPLACE VIEW")}
+
+    def run_view(self, table, columns, spec, sql):
         con = duckdb.connect()
         con.execute("ATTACH ':memory:' AS lake")
         con.execute("CREATE SCHEMA lake.alice")
@@ -196,11 +206,19 @@ class TestEveryViewRunsInDuckDB(unittest.TestCase):
         return [d[0] for d in con.execute(f"SELECT * FROM (\n{etd.in_duckdbs_words(sql)}\n) LIMIT 0").description]
 
     def test_each_view_and_each_with_nothing_but_nulls(self):
-        for table, spec in views.TABLE_SPECS.items():
-            nulls = {name: column if name == "job_id" else None for name, column in spec.columns.items()}
-            for columns in (spec.columns, nulls):
-                with self.subTest(table=table, nulls=columns is nulls):
-                    self.assertGreaterEqual(len(self.run_view(table, columns, spec)), len(columns))
+        nothing = {
+            table: dataclasses.replace(spec, columns={
+                name: column if name == "job_id" else None for name, column in spec.columns.items()})
+            for table, spec in views.TABLE_SPECS.items()
+        }
+        for specs in (dict(views.TABLE_SPECS), nothing):
+            with mock.patch.dict(views.TABLE_SPECS, specs):
+                statements = self.statements()
+            self.assertEqual(set(statements), set(specs))
+            for table, spec in specs.items():
+                with self.subTest(table=table, nulls=specs is nothing):
+                    served = self.run_view(table, spec.columns, spec, statements[table])
+                    self.assertGreaterEqual(len(served), len(spec.columns))
 
     def test_the_types_that_duckdb_names_otherwise(self):
         sql = ('SELECT CAST(null AS array(real)) "a", CAST(NULL AS ARRAY(INTEGER)) AS "b", '

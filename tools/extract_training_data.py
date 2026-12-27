@@ -110,9 +110,10 @@ The contract's column names: the views' own SQL
 uses (`LPMPassName`, `TTL`), written by `alice-ingest apply-views` through
 Trino (ingest/src/alice_ingest/views.py). DuckDB cannot run them as views: 1.5
 reads none (`Table with name job_info does not exist!`), 2.x only one with a
-representation in its own dialect. A second representation cannot be added:
-Trino's `CREATE OR REPLACE VIEW` writes its own alone, and Iceberg refuses a
-replace that drops a dialect (`replace.drop-dialect.allowed`, false by default).
+representation in its own dialect. A second representation beside Trino's would
+not help 1.5, and by their sources would break `apply-views`: Trino's `CREATE OR
+REPLACE VIEW` writes its own alone, and Iceberg refuses a replace that drops a
+dialect (`replace.drop-dialect.allowed`, false by default; not tried here).
 
 So the view's SQL is read from the catalogue (the current version's `trino`
 representation) and run by DuckDB. It is a plain `SELECT "a" "b", ... FROM
