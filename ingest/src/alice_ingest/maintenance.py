@@ -245,7 +245,8 @@ RetentionUnverifiedRows' annotation in datalake-alerts.yaml).
 A commit is not enough. A night writes its last rows anew even when nothing has
 arrived (pipeline.py, XID_SAFETY_MARGIN), so the newest ROW of job_info and trace
 has to be that young, too. And a table can be fresh with a hole in it: the step
-then asks `landing` whether the lake has what it has to have (completeness.py).
+then asks `landing` whether the lake has what it has to have (completeness.py),
+and the lake whether the newest job descriptions say anything (descriptions.py).
 
 Exit codes: 1, something is stale or missing; 3, a question could not be asked
 (Trino or `landing` away), so nothing is known.
@@ -314,7 +315,7 @@ from typing import Mapping
 
 import requests
 
-from alice_ingest import completeness, events
+from alice_ingest import completeness, descriptions, events
 from alice_ingest.pipeline import DATASET_NAME
 from alice_ingest.retention import load_iceberg_catalog
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoClient, TrinoQueryError
@@ -953,6 +954,29 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
                 bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
     except (*away, ValueError) as exc:
         not_asked.append(f"completeness: {str(exc)[:500]}")
+
+    # Of its own: it reads only the lake, and can answer when landing is away.
+    try:
+        found = descriptions.ask(client)
+        print(found.summary())
+        bad += [f"{fault} (docs/runbooks/ingestion-pipeline.md, 5d)" for fault in found.faults]
+    except away as exc:
+        not_asked.append(f"descriptions: {str(exc)[:500]}")
+
+    for kind in events.TABLES:
+        try:
+            found = events.ask(client, kind, completeness.quiet_before(env, now))
+            if found is None:
+                print(f"EVENTS table={kind.name}: landing has no such table (yet)")
+                continue
+            print("\n".join(found.lines()))
+            if found.lacking:
+                bad.append(
+                    f"the lake lacks rows of {kind.name} for {len(found.lacking)} day(s), the first "
+                    f"{found.lacking[0]} (docs/runbooks/ingestion-pipeline.md, 5d)"
+                )
+        except (*away, ValueError) as exc:
+            not_asked.append(f"{kind.name}: {str(exc)[:500]}")
 
     for line in not_asked:
         print(f"CHECK NOT MADE, {line}")

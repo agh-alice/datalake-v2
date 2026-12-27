@@ -30,7 +30,8 @@ dropped_tables:
   # The new collector's list of every change (KEEP_DAYS). 04:00 to 11:30 UTC on 2026-12-25, a quiet day: 43 a second, 59 in
   # the busiest hour. `v1` ASSUMED: as many changes for a job as here. `bytes`: 3.46 million rows in 611 MB on 2026-12-25 and
   # 1.65 million in 282 MB on 2026-12-26, a quiet day with 29 changes a second.
-  job_status_changes: {now: 43, v1: 33, bytes: 185, days: 7}
+  # `lake_bytes`: the lake keeps every one of its rows for good. 12 bytes a row in Parquet with zstd, made-up rows, 2026-12-27.
+  job_status_changes: {now: 43, v1: 33, bytes: 185, days: 14, lake_bytes: 12}  # days: 7 until 2026-12-27
 # Not in the model, because it goes by the clock and not by jobs: `job_counts`, CERN's own counts, 49,940 rows a day of 208
 # bytes, 10.4 MB a day or 3.8 GB a year, nothing deleted (24 hours to 2026-12-26, 15:47 UTC).
 

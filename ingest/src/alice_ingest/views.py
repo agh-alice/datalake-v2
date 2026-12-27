@@ -166,6 +166,7 @@ import requests
 from alice_ingest.contract_columns import (
     JOB_INFO_COLUMNS,
     JOB_INFO_PASSTHROUGH,
+    JOB_STATUS_CHANGES_COLUMNS,
     MON_JDLS_PARSED_COLUMNS,
     MON_JDLS_PARSED_NULL_TYPE,
     MON_JDLS_PARSED_PASSTHROUGH,
@@ -341,6 +342,8 @@ TABLE_SPECS: dict[str, _TableSpec] = {
     ),
     # The lake has it once `landing` does (pipeline.py, USAGE_TABLE).
     "trace_usage": _TableSpec(columns=TRACE_USAGE_COLUMNS, optional=True),
+    # And job_status_changes likewise (events.py).
+    "job_status_changes": _TableSpec(columns=JOB_STATUS_CHANGES_COLUMNS, optional=True),
 }
 
 

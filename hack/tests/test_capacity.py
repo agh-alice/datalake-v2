@@ -58,15 +58,23 @@ class Capacity(unittest.TestCase):
         more = own["now"] * (own["lake_bytes"] - own["bytes"] * MODEL["lake_bytes_per_db_byte"])
         self.assertAlmostEqual(a_year(MODEL) - a_year(shared), more * MODEL["lake_overhead"] * 86400 * 365 / 1e9)
 
+    def test_what_landing_drops_and_the_lake_keeps_grows_the_lake(self):
+        one = MODEL["dropped_tables"]["job_status_changes"]
+        without = {**MODEL, "dropped_tables": {"job_status_changes": {k: v for k, v in one.items() if k != "lake_bytes"}}}
+        today = argparse.Namespace(v1x=None, today=None, add_field=[], add_table=[], all_details=False)
+        a_year = lambda model: capacity.forecast(model, LIMIT, capacity.load(model, today), True)["lake_per_year"]  # noqa: E731
+        more = one["now"] * one["lake_bytes"] * MODEL["lake_overhead"] * 86400 * 365 / 1e9
+        self.assertAlmostEqual(a_year(MODEL) - a_year(without), more)
+
     def test_a_table_that_drops_its_days_takes_space_but_no_night(self):
-        """About 43 rows a second for 7 days: some 5 GB for good."""
+        """About 43 rows a second for 14 days: some 10 GB for good."""
         none = capacity.forecast({**MODEL, "dropped_tables": {}}, LIMIT, capacity.load({**MODEL, "dropped_tables": {}}, argparse.Namespace(
             v1x=None, today=None, add_field=[], add_table=[], all_details=False)), True)
         with_it = forecast()
         one = MODEL["dropped_tables"]["job_status_changes"]
         self.assertAlmostEqual(none["room"] - with_it["room"], one["now"] * one["bytes"] * one["days"] * 86400 / 1e9)
         self.assertGreater(with_it["wal"], none["wal"])
-        for same in ("per_day", "tables", "nightly_hours", "lake_per_year"):
+        for same in ("per_day", "tables", "nightly_hours"):  # not the lake: it keeps what `lake_bytes` says
             self.assertEqual(with_it[same], none[same], same)
 
     def test_a_new_table_takes_time_at_night(self):
