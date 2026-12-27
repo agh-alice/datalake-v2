@@ -606,6 +606,14 @@ def _known_live_rows(spec) -> list[list]:
 
 
 class TestCheckTableDrift:
+    def test_a_column_left_out_on_purpose_is_not_reported_as_new(self):
+        from alice_ingest.views import TABLE_SPECS, check_table_drift
+
+        spec = TABLE_SPECS["mon_jdls_parsed"]
+        live = _known_live_rows(spec) + [["lpmjobtypeid", "varchar", "", None]]
+        drift = check_table_drift(FakeShowColumnsClient({"mon_jdls_parsed": live}), "mon_jdls_parsed", spec)
+        assert drift.other_unmapped_columns == ()
+
     def test_no_drift_when_live_columns_are_all_known(self):
         from alice_ingest.views import TABLE_SPECS, check_table_drift
 
@@ -923,12 +931,3 @@ class TestRunSubtractiveDrift:
 
         assert exit_code == 0
         assert any(s.startswith("CREATE OR REPLACE VIEW") for s in factory.recorded)
-
-
-def test_a_column_left_out_on_purpose_is_not_reported_as_new():
-    from alice_ingest.views import TABLE_SPECS, check_table_drift
-
-    spec = TABLE_SPECS["mon_jdls_parsed"]
-    live = _known_live_rows(spec) + [["lpmjobtypeid", "varchar", "", None]]
-    drift = check_table_drift(FakeShowColumnsClient({"mon_jdls_parsed": live}), "mon_jdls_parsed", spec)
-    assert drift.other_unmapped_columns == ()
