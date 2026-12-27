@@ -56,7 +56,27 @@ Switched off by the change of 27 December 2026 that added this section (`git log
 
 **Do not switch `mlclient.enabled` off in the storage chart.** The user's password would go back to that of `landing-app`, and the fetcher and the new collector could not log in.
 
-**What is not there any more** ([decision 10](https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/decisions/0010-the-new-collector-writes-job-info.md)): the CPU use of each job over time (`monitor_s_*`), and a `last_update` that moves while a job runs. The tables that only MLClient wrote (`monitor_s_*`, `abping*` and the like, some 2.8 GB) get no new rows and can be dropped by hand.
+**What is not there any more** ([decision 10](https://github.com/agh-alice/cern-jobs-collector/blob/main/docs/decisions/0010-the-new-collector-writes-job-info.md)): the CPU use of each job over time (`monitor_s_*`), and a `last_update` that moves while a job runs. The tables that only MLClient wrote get no new rows, and nobody empties them any more: see below.
+
+### What MLClient leaves in the database
+
+Nineteen tables of MonALISA's library, 2.1 GB on 27 December 2026, nearly all of it in four: `monitor_s_3hour` and `monitor_s_10hour`, each with its `_backup_rrd`. Neither the ingest nor the views nor a tool of ours reads them. MLClient rotated them itself, some hours each; without it they stay as they are and do not grow.
+
+**Dropping them is a deletion, and the owner's to allow.** Not while MLClient runs. In `mon_data` on the primary of `landing`, as `mon_user`:
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+DROP TABLE IF EXISTS
+  monitor_s_3hour, monitor_s_3hour_backup_rrd, monitor_s_10hour, monitor_s_10hour_backup_rrd,
+  monitor_s_e_3hour, monitor_s_e_3hour_backup_rrd, monitor_ids, monitor_n_conf, monitor_tables, monitor_tables_onlinetime,
+  abping, abping_aliases, abping_aliases_extra, action_states, ban_farm, ban_ip, colors, hidden_sites, saved_bprevdata;
+COMMIT;
+```
+
+It names each table and has no `CASCADE`: if something hangs on one of them after all, it fails and nothing is dropped. The space is free at once. `job_info`, `mon_jdls`, `trace`, `site_names`, `job_status_changes` and `job_counts` are not MLClient's and are not in the list.
+
+For the way back nothing of this is needed: the library makes its tables anew when it starts, empty. What was in them is gone.
 
 ### The way back
 
