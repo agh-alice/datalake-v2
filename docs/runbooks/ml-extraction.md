@@ -319,3 +319,16 @@ jobs with more than three lines, 27 December 2026: `ALICE::ORNL::ORNL` 74%, `ALI
   ORNL, 43% at UPB and 83% at UiB. Elsewhere that rule is a fair one; below it there is no gap to cut at (13% of the jobs of
   more than 10 minutes are above 1.5).
 - `walltime`, `maxrss`, `maxvirt`, disk and all times are not concerned.
+
+## 9. Units of the times and of the memory numbers
+
+| column | unit |
+|---|---|
+| `job_info.job_submit_timestamp` | **seconds** since 1970; 0 where CERN gave none |
+| `trace.startedtimestamp`, `runningtimestamp`, `savingtimestamp`, `finaltimestamp`, `laststatuschangetimestamp` | **milliseconds** since 1970 |
+| `job_info.last_update` | a timestamp without a time zone; it is UTC |
+| `job_info.status_read_at`, `trace_read_at` | timestamps with a time zone (in `lake.alice.job_info`, not in the contract view) |
+| `trace.maxrss`, `maxvirt` | **bytes** |
+| `trace_usage` (section 8) | memory in **MiB** (`rss_mb`, `virtual_mb`): a `maxrss` of 1,048,576 is an `rss_mb` of 1. `disk_mb` in MB |
+
+They stay as they are, seconds beside milliseconds: the training library relies on them.
