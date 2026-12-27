@@ -10,6 +10,7 @@ from decimal import Decimal
 import local_stack
 import pytest
 import requests
+from dlt.extract.resource import DltResource
 from dlt.sources.sql_database.helpers import engine_from_credentials
 from hostile import hostile_jdls
 from pyiceberg.expressions import EqualTo
@@ -379,6 +380,75 @@ def test_a_transaction_open_while_the_nightly_reads(landing, lake):
     writer.close()
     nightly(landing, lake)
     assert served(lake, "job_info", "status") == {1: "DONE", 2: "DONE"}
+
+
+class TestSiteMayBeUnknown:
+    """`job_info.site` was NOT NULL until the new collector made rows of jobs whose site is not
+    known yet. dlt copies that into the lake's table and into a schema of its own, and refuses
+    any change of it: the load has to get past both, whichever comes first."""
+
+    @pytest.fixture
+    def from_before(self, landing, lake, monkeypatch):
+        """A lake that was loaded by the program of then."""
+        hints = DltResource.apply_hints
+        with monkeypatch.context() as then:
+            then.setattr(pipeline, "_let_site_be_unknown", lambda _: None)
+            then.setattr(
+                DltResource, "apply_hints", lambda self, *a, columns=None, **k: hints(self, *a, **k) if self.name == "job_info"
+                else hints(self, *a, columns=columns, **k)
+            )
+            add_job(landing, 1)
+            nightly(landing, lake)
+        assert self.required(lake)
+
+    def required(self, lake) -> bool:
+        return lake.catalog().load_table("alice.job_info").schema().find_field("site").required
+
+    def job_without_site(self, landing, job_id):
+        add_job(landing, job_id)
+        landing.execute("ALTER TABLE job_info ALTER COLUMN site DROP NOT NULL")
+        landing.execute("UPDATE job_info SET site = NULL WHERE job_id = %s", (job_id,))
+
+    def sites(self, lake) -> dict:
+        return served(lake, "job_info", "site")
+
+    def test_in_a_new_lake(self, landing, lake):
+        add_job(landing, 1)
+        nightly(landing, lake)  # landing still says NOT NULL
+        assert not self.required(lake)
+        self.job_without_site(landing, 2)
+        nightly(landing, lake)
+        assert self.sites(lake) == {1: "CERN", 2: None}
+
+    def test_in_a_lake_from_before(self, from_before, landing, lake):
+        add_job(landing, 2)
+        nightly(landing, lake)  # landing still says NOT NULL
+        self.job_without_site(landing, 3)
+        nightly(landing, lake)
+        assert self.sites(lake) == {1: "CERN", 2: "CERN", 3: None}
+        landing.execute("UPDATE job_info SET site = 'FZK_HTC' WHERE job_id = 3")  # its trace has been read
+        nightly(landing, lake)
+        assert self.sites(lake)[3] == "FZK_HTC"
+
+    def test_in_a_lake_from_before_when_landing_was_changed_first(self, from_before, landing, lake):
+        self.job_without_site(landing, 2)
+        nightly(landing, lake)
+        assert self.sites(lake) == {1: "CERN", 2: None}
+
+    def test_retention_waits_for_the_site(self, landing, lake):
+        old = NOW - timedelta(days=20)
+        for job_id in (1, 2):
+            self.job_without_site(landing, job_id)
+            landing.execute("UPDATE job_info SET last_update = %s WHERE job_id = %s", (old, job_id))
+        old_ms = int(old.replace(tzinfo=timezone.utc).timestamp() * 1000)
+        landing.execute("UPDATE trace SET laststatuschangetimestamp = %s", (old_ms,))
+        nightly(landing, lake)
+        landing.execute("UPDATE job_info SET site = 'FZK_HTC' WHERE job_id = 2")
+        retention.run(landing.env)
+        assert [row["job_id"] for row in landing.dicts("SELECT job_id FROM job_info")] == [2]
+        nightly(landing, lake)
+        retention.run(landing.env)
+        assert not landing.dicts("SELECT job_id FROM job_info")
 
 
 class TestSlices:
