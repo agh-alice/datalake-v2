@@ -79,8 +79,6 @@ class IngestGate(unittest.TestCase):
             for workflow in r.of_kind(r.render_env(env, "orchestration"), "CronWorkflow"):
                 if workflow["metadata"]["name"] not in CRON_NAMES:
                     continue
-                if env == "prod":
-                    self.assertEqual(workflow["spec"]["workflowSpec"]["nodeSelector"], {"pool": "workers"})
                 for template in workflow["spec"]["workflowSpec"]["templates"]:
                     if step := template.get("container"):
                         self.assertIn("ephemeral-storage", step["resources"]["limits"], (env, template["name"]))
@@ -88,6 +86,46 @@ class IngestGate(unittest.TestCase):
                             limit = {e["name"]: e["value"] for e in step["env"]}["SITESONAR_LIMIT"]
                             self.assertLessEqual(int(limit), 30, env)
                             self.assertIs(workflow["spec"]["suspend"], env == "prod", "values.yaml says why")
+
+    def test_where_the_steps_run(self):
+        """The load and retention, one busy processor each, prefer the faster node outside
+        the workers (avx2-0); without it they run on a worker. Everything else stays on the
+        workers. Nothing lands on the databases' nodes or the control plane, which has no
+        taint."""
+        faster = [{"key": "cpu", "operator": "In", "values": ["x86-64-v3"]}]
+        seen = set()
+        for workflow in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow"):
+            name, spec = workflow["metadata"]["name"], workflow["spec"]["workflowSpec"]
+            if name not in CRON_NAMES:
+                continue
+            for template in spec["templates"]:
+                if "container" not in template:
+                    continue
+                if name == "ingest-nightly" and template["name"] in ("run-nightly", "run-retention"):
+                    seen.add(template["name"])
+                    self.assertEqual(r.pools(template, spec), {"workers", "avx2"}, template["name"])
+                    preferred = template["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
+                    self.assertEqual([p["preference"]["matchExpressions"] for p in preferred], [faster])
+                else:
+                    self.assertEqual(r.pools(template, spec), {"workers"}, (name, template["name"]))
+        self.assertEqual(seen, {"run-nightly", "run-retention"})
+        # hack/try-ingest.sh reads it for its own pods.
+        self.assertEqual(r.values_of("orchestration", ["values.yaml"])["ingest"]["nodeSelector"], {"pool": "workers"})
+
+    def test_kind_has_no_pools_and_asks_for_none(self):
+        for workflow in r.of_kind(r.render_env("kind", "orchestration"), "CronWorkflow"):
+            spec = workflow["spec"]["workflowSpec"]
+            for part in [spec, *spec["templates"]]:
+                self.assertNotIn("nodeSelector", part, workflow["metadata"]["name"])
+                self.assertNotIn("affinity", part, workflow["metadata"]["name"])
+
+    def test_the_loads_limits_fit_the_faster_node(self):
+        """avx2-0 had 24.8 GiB of disk free (2026-12-27); a load of everything wrote 3.0 GB at
+        the most, and took 3.7 GiB of memory at the peak (values.yaml)."""
+        nightly = next(d for d in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow")
+                       if d["metadata"]["name"] == "ingest-nightly")
+        step = next(t["container"] for t in nightly["spec"]["workflowSpec"]["templates"] if t["name"] == "run-nightly")
+        self.assertEqual(step["resources"]["limits"], {"memory": "12Gi", "ephemeral-storage": "12Gi"})
 
     def test_the_check_is_told_when_the_night_began(self):
         """What has to be in the lake is what was quiet before this night, and a lake that

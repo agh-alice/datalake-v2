@@ -26,6 +26,20 @@ reject. hack/lake-warehouse.sh checks the warehouse with the same two settings. 
 - {name: {{ $name }}, value: {{ $value | quote }}}
 {{- end }}
 {{- end }}
+{{- /* Where a step of the nightly runs, said at each step: Argo adds a workflow's nodeSelector to a
+template's affinity, so with one for the whole workflow the load could never leave the workers. */}}
+{{- define "datalake.ingest.onWorkers" -}}
+{{- with .Values.ingest.nodeSelector -}}
+nodeSelector: {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end }}
+{{- define "datalake.ingest.loadPlacement" -}}
+{{- with .Values.ingest.loadAffinity -}}
+affinity: {{- toYaml . | nindent 2 }}
+{{- else -}}
+{{- include "datalake.ingest.onWorkers" . }}
+{{- end }}
+{{- end }}
 {{- if .Values.ingest.enabled }}
 ---
 apiVersion: argoproj.io/v1alpha1
@@ -42,9 +56,6 @@ spec:
   failedJobsHistoryLimit: 7
   workflowSpec:
     serviceAccountName: pipeline-runner
-    {{- with .Values.ingest.nodeSelector }}
-    nodeSelector: {{- toYaml . | nindent 6 }}
-    {{- end }}
     entrypoint: main
     ttlStrategy: {secondsAfterSuccess: 604800, secondsAfterFailure: 604800}
     # Final-review N5: a stuck run-nightly/run-retention pod previously had
@@ -84,6 +95,7 @@ spec:
           retryPolicy: Always
           backoff: {duration: 5m, factor: "2"}
           expression: '!(lastRetry.message matches "OOMKilled")'
+        {{- include "datalake.ingest.loadPlacement" . | nindent 8 }}
         container:
           image: {{ .Values.images.ingest }}
           envFrom:
@@ -96,6 +108,7 @@ spec:
           resources:
             {{- toYaml .Values.ingest.resources.nightly | nindent 12 }}
       - name: run-retention
+        {{- include "datalake.ingest.loadPlacement" . | nindent 8 }}
         container:
           image: {{ .Values.images.ingest }}
           envFrom:
@@ -108,6 +121,7 @@ spec:
           resources:
             {{- toYaml .Values.ingest.resources.retention | nindent 12 }}
       - name: check-freshness
+        {{- include "datalake.ingest.onWorkers" . | nindent 8 }}
         container:
           image: {{ .Values.images.ingest }}
           envFrom:
@@ -121,6 +135,7 @@ spec:
           resources:
             {{- toYaml .Values.ingest.resources.freshness | nindent 12 }}
       - name: apply-views
+        {{- include "datalake.ingest.onWorkers" . | nindent 8 }}
         container:
           image: {{ .Values.images.ingest }}
           envFrom:

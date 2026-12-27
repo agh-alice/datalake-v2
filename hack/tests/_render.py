@@ -121,6 +121,24 @@ def of_kind(docs, kind: str) -> list[dict]:
     return [d for d in docs if d.get("kind") == kind]
 
 
+def pools(pod: dict, workflow: dict | None = None) -> set[str] | None:
+    """The node pools a pod may land in; None: any. `pod` is a pod's spec, or a template of
+    the Workflow whose spec is `workflow`: Argo 4.1 lets a template's nodeSelector replace
+    the workflow's, and its affinity the workflow's affinity, but neither replaces the
+    other, so both hold (addSchedulingConstraints, workflow/controller/workflowpod.go)."""
+    selector = pod.get("nodeSelector") or (workflow or {}).get("nodeSelector") or {}
+    affinity = pod.get("affinity") or (workflow or {}).get("affinity") or {}
+    allowed = {selector["pool"]} if "pool" in selector else None
+    required = affinity.get("nodeAffinity", {}).get("requiredDuringSchedulingIgnoredDuringExecution")
+    if required:
+        (term,) = required["nodeSelectorTerms"]  # several would be alternatives: not read here
+        for wanted in term["matchExpressions"]:
+            if wanted["key"] == "pool":
+                assert wanted["operator"] == "In", wanted
+                allowed = set(wanted["values"]) if allowed is None else allowed & set(wanted["values"])
+    return allowed
+
+
 def bootstrap(cluster: dict) -> dict:
     """Database and owner of a CNPG Cluster: made empty, or from a backup after a
     recovery (hack/recover_database.py)."""

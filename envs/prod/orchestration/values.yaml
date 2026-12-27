@@ -245,16 +245,27 @@ ingest:
     sitesonar: 21600
     maintenance: 3600
   retentionDays: "14"
-  # Only on the worker nodes: Trino's node and the control plane have no taint, and
-  # less free disk than one step may use.
+  # The worker nodes: Trino's node (avx2-0) and the control plane have no taint. Of
+  # the ingest only the nightly's load and retention may leave them, below.
   nodeSelector: {pool: workers}
+  # The load and retention are one busy processor each. avx2-0 (Intel, 3.2 GHz) needs
+  # half the time of a worker (AMD Opteron 6276): 33 against 68 s a slice (2026-12-27).
+  # They go there when they can and onto a worker when not; never to the databases'
+  # nodes or the control plane. null: like the other steps (kind).
+  loadAffinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions: [{key: pool, operator: In, values: [workers, avx2]}]
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions: [{key: cpu, operator: In, values: [x86-64-v3]}]
   # CPU + memory requests/limits per DAG step (templates/ingest-cronworkflows.yaml).
-  # Measured 2026-12-22 and 23 with rows of production's size (docs/runbooks/
-  # ingestion-pipeline.md, section 8):
-  #   nightly    about 13 minutes; peak 1 GiB. When it has to replace rows in a full
-  #              partition that Trino has compacted: 3.7 GiB for one, 5.9 for seven
-  #              in one slice, 5.0 in a whole nightly
-  #   retention  about 10 minutes; peak 2.1 GiB on such partitions
+  # Measured (docs/runbooks/ingestion-pipeline.md, section 8):
+  #   nightly    about 13 minutes on a worker; peak 3.2 GiB with partitions of 200,000 ids,
+  #              3.7 after a failover (2026-12-27)
+  #   retention  about 10 minutes; peak 2.1 GiB (2026-12-23, on partitions of 500,000)
   # One CPU each: the long parts, parsing and comparing JDLs, use one. There is no
   # CPU limit, so the rest (Parquet) takes what the node has. Both peaks follow the
   # fullest partition of mon_jdls_parsed (lake.py, PARTITION_WIDTH), not the
@@ -262,21 +273,15 @@ ingest:
   # and concurrencyPolicy: Forbid. The other steps are lighter. The worst case at
   # one moment (nightly + sitesonar + trino-maintenance) is well under the
   # orchestration tier's 8 CPU / 16Gi agreed quota.
-  # The nightly's limit is twice its worst measured case on purpose: at today's rate
-  # a partition of JDLs is full after 13 hours, so compacted ones exist from the
-  # first weekly maintenance on; real JDLs have more fields than the test's; and a
-  # run that is killed for memory is killed again every night, and retention never
-  # runs. Lower it again once PARTITION_WIDTH is smaller (docs/capacity/README.md).
-  # 16 instead of 12 since 2026-12-27, for the first nightly after the first weekly
-  # maintenance (28 December) and the load of the new lake. Measured on 14 days of real
-  # rows, compacted by Trino: 7.1 GiB with two full partitions in one slice; production's
-  # nights reach four, so about 8. Back to 12 with partitions of 200,000 ids (#78).
-  # Disk: a run writes what it loads to its node first. Without a limit it could
-  # fill the node and take the collector down with it. A nightly uses about 0.2 GB.
+  # The nightly's memory limit is far above its worst measured case on purpose: a run
+  # that is killed for memory is killed again every night, and retention never runs.
+  # Disk: a run writes what it loads to its node first. Without a limit it could fill
+  # the node and take what else is there down with it. An ordinary night uses about
+  # 0.2 GB, a load of everything 3.0 at the most; avx2-0 had 24.8 GiB free (2026-12-27).
   resources:
     nightly:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
-      limits: {memory: 16Gi, ephemeral-storage: 20Gi}
+      limits: {memory: 12Gi, ephemeral-storage: 12Gi}
     retention:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
       limits: {memory: 8Gi, ephemeral-storage: 5Gi}
