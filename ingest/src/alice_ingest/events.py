@@ -81,7 +81,7 @@ def _of_day(events: Events, day: date):
 def landing_days(conn, events: Events, since: date | None = None) -> dict[date, tuple[int, int]]:
     """{day: (rows, sum)} of what `landing` has, from `since` on. `conn`: psycopg2."""
     total = " + ".join(events.checksum) or "0"
-    column = events.day_column
+    column = f'"{events.day_column}"'
     where = "" if since is None else f" WHERE {column} >= '{_span(since)[0].isoformat()}'"
     with conn.cursor() as cur:
         cur.execute(
@@ -113,7 +113,7 @@ def _read_landing(pg_url: str, events: Events, start: datetime, end: datetime):
     """The rows of `[start, end)` as one Arrow table."""
     import connectorx
 
-    column = events.day_column
+    column = f'"{events.day_column}"'  # quoted: a day column can be called as a word of SQL is (`at`)
     query = f"SELECT * FROM {events.name} WHERE {column} >= '{start.isoformat()}' AND {column} < '{end.isoformat()}'"
     return connectorx.read_sql(pg_url, query, return_type="arrow", protocol="binary")
 
@@ -300,7 +300,7 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
         return None
     before = before.replace(tzinfo=timezone.utc)
     running = _span(before.date())[0]
-    column, total = events.day_column, " + ".join(events.checksum) or "0"
+    column, total = f'"{events.day_column}"', " + ".join(events.checksum) or "0"
     lake_table = f"{CATALOG}.{SOURCE_SCHEMA}.{events.name}"
     day_of = f"CAST({column} AT TIME ZONE 'UTC' AS date)"
     first = None if events.back is None else running - timedelta(days=events.back)
@@ -316,16 +316,18 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
             f"WHERE written_at < {_landing_time(before)} AND {over(_landing_time)} GROUP BY 1"
         )
     )
-    try:
-        theirs = client.run(
-            f"SELECT {day_of}, count(*), sum({total}) FROM {lake_table} "
-            f"WHERE written_at < {_trino_time(before)} AND {over(_trino_time)} GROUP BY 1"
-        )
-    except TrinoQueryError as exc:
-        if not _is_missing_table(exc):  # landing's is there, so it is the lake's
-            raise
-        theirs = []
     ours = {_day(day): (rows, total) for day, rows, total in ours}
+    theirs = []
+    if ours:
+        since = _trino_time(_span(min(ours))[0])  # the history in the lake grows for good
+        try:
+            theirs = client.run(
+                f"SELECT {day_of}, count(*), sum({total}) FROM {lake_table} WHERE written_at < {_trino_time(before)} "
+                f"AND {over(_trino_time)} AND {column} >= {since} GROUP BY 1"
+            )
+        except TrinoQueryError as exc:
+            if not _is_missing_table(exc):  # landing's is there, so it is the lake's
+                raise
     theirs = {_day(day): (rows, total) for day, rows, total in theirs}
 
     lacking, more = [], []
@@ -350,14 +352,14 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
 
 def _keys_lacking(client, events: Events, day: date, before: datetime) -> int:
     start, end = _span(day)
-    column, keys = events.day_column, ", ".join(events.key)
+    column, keys = f'"{events.day_column}"', ", ".join(f'"{key}"' for key in events.key)
     landing = _in_landing(
         f"SELECT {keys} FROM {events.name} WHERE {column} >= {_landing_time(start)} AND {column} < {_landing_time(end)} "
         f"AND written_at < {_landing_time(before)}"
     )
-    same = " AND ".join(f"l.{key} = p.{key}" for key in events.key)
+    same = " AND ".join(f'l."{key}" = p."{key}"' for key in events.key)
     ((lacking,),) = client.run(
         f"SELECT count(*) FROM ({landing}) p LEFT JOIN {CATALOG}.{SOURCE_SCHEMA}.{events.name} l ON {same} "
-        f"AND l.{column} >= {_trino_time(start)} AND l.{column} < {_trino_time(end)} WHERE l.{events.key[0]} IS NULL"
+        f'AND l.{column} >= {_trino_time(start)} AND l.{column} < {_trino_time(end)} WHERE l."{events.key[0]}" IS NULL'
     )
     return lacking
