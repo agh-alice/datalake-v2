@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "615f00994fd9978b2bf8f33a89df11db7cf9d08e",
+  "drySha": "31256857a8bf5e492aa381aef88811cdd045fb3f",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T02:43:57Z",
-  "subject": "Merge: landing: 8 GB shared_buffers and 250 connections, as at CERN (PR #89)",
-  "body": "feat: landing takes over CERN's shared_buffers and max_connections\n"
+  "date": "2026-12-27T03:06:17Z",
+  "subject": "Merge: the databases' backups can move into a locked bucket (switched off) (PR #81)",
+  "body": "feat: database backups into locked vaults, recovery to a moment (gates off)\n"
 }
