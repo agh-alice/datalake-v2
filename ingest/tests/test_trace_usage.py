@@ -11,10 +11,12 @@ from ctypes import c_float
 from datetime import timedelta
 
 import pytest
+from test_completeness import NIGHT, Trino, check, job, old_job
 from test_ingest import NOW, add_job, clock, nightly  # noqa: F401  (clock: autouse)
 from test_retention import CUTOFFS, FakeLake
 
 from alice_ingest import pipeline, retention
+from alice_ingest.views import TrinoQueryError
 
 # As the collector's chart makes it (cern-jobs-collector, files/job-tables.sql).
 DDL = """CREATE TABLE trace_usage (
@@ -243,3 +245,69 @@ class TestRetention:
     )
     def test_lists_are_compared_as_the_lake_has_them(self, ours, theirs, same):
         assert retention.trace_differences({"lines": ours}, {"lines": theirs}) == ([] if same else ["lines"])
+
+
+class TestCheckFreshness:
+    """`check-freshness` asks for trace_usage as it does for trace: dated by the job, a day longer."""
+
+    @pytest.fixture
+    def trino(self, landing, lake):
+        return Trino(landing, lake)
+
+    def test_what_is_there_is_counted(self, usage_table, landing, lake, trino, monkeypatch, capsys):
+        old_job(landing, 1)
+        add_usage(landing, 1, lines=0)
+        job(landing, 2)  # quiet for less than a day: not asked about
+        add_usage(landing, 2)
+        nightly(landing, lake)
+        assert check(trino, monkeypatch) == 0
+        out = capsys.readouterr().out
+        assert "COMPLETENESS table=trace_usage rows=1 rows_missing=0\n" in out
+
+    def test_a_row_that_the_lake_lacks_fails_the_check(self, usage_table, landing, lake, trino, monkeypatch, capsys):
+        for job_id in (1, 2, 3):
+            old_job(landing, job_id)
+            add_usage(landing, job_id)
+        job(landing, 4)
+        nightly(landing, lake)
+        lake.catalog().load_table("alice.trace_usage").delete("job_id = 2")
+        lake.catalog().load_table("alice.trace_usage").delete("job_id = 3")
+        landing.execute("DELETE FROM job_info WHERE job_id = 3")  # without a job: by the trace's own time
+        assert check(trino, monkeypatch) == 1
+        out = capsys.readouterr().out
+        assert "COMPLETENESS table=trace_usage rows=3 rows_missing=2 first_missing=2\n" in out
+        assert "FRESHNESS CHECK FAILED: the lake does not have what landing has" in out
+
+    def test_without_the_table_nothing_is_asked_and_nothing_is_wrong(self, landing, lake, trino, monkeypatch, capsys):
+        old_job(landing, 1)
+        job(landing, 2)
+        nightly(landing, lake)
+        capsys.readouterr()
+        assert check(trino, monkeypatch) == 0
+        out = capsys.readouterr().out
+        assert "table=trace_usage" not in out
+        assert "trace_usage: landing has no such table (yet)" in out
+
+    @pytest.mark.parametrize("lacking, code", [(False, 3), (True, 1)])
+    def test_a_read_right_that_is_not_there(
+        self, usage_table, landing, lake, trino, monkeypatch, capsys, lacking, code
+    ):
+        """It could not be asked, and says nothing about what the other three show."""
+        old_job(landing, 1)
+        add_usage(landing, 1)
+        job(landing, 2)
+        nightly(landing, lake)
+        if lacking:
+            lake.catalog().load_table("alice.job_info").delete("job_id = 1")
+        run = trino.run
+
+        def denied(sql):
+            if "landing.public.trace_usage" in sql:
+                raise TrinoQueryError("{'errorName': 'PERMISSION_DENIED', 'message': 'permission denied for table trace_usage'}")
+            return run(sql)
+
+        trino.run = denied
+        assert check(trino, monkeypatch) == code
+        out = capsys.readouterr().out
+        assert "CHECK NOT MADE, completeness: " in out and "trace_usage" in out
+        assert f"jobs=2 jobs_missing={int(lacking)}" in out

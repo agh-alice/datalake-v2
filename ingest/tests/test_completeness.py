@@ -19,7 +19,12 @@ from alice_ingest.views import TrinoQueryError
 NIGHT = NOW.replace(tzinfo=timezone.utc)  # 02:00, when the workflow of a night is created
 QUIET_BEFORE = NOW - timedelta(minutes=15)
 ENV = {"TRINO_URI": "http://trino:8080", "NIGHT_BEGAN": "2026-11-20T02:00:00Z"}
-COLUMNS = {"job_info": ("last_update", "timestamp"), "trace": ("laststatuschangetimestamp", "bigint"), "mon_jdls_parsed": None}
+COLUMNS = {
+    "job_info": ("last_update", "timestamp"),
+    "trace": ("laststatuschangetimestamp", "bigint"),
+    "mon_jdls_parsed": None,
+    "trace_usage": None,
+}
 
 
 class Trino:
@@ -32,12 +37,14 @@ class Trino:
         landing.execute("CREATE OR REPLACE AGGREGATE count_if(boolean) (SFUNC = count_if_step, STYPE = bigint, INITCOND = '0')")
 
     def copy_the_lake(self):
-        state = [self.lake.catalog().load_table(f"alice.{t}").current_snapshot().snapshot_id for t in COLUMNS]
+        catalog = self.lake.catalog()
+        tables = {t: c for t, c in COLUMNS.items() if t != "trace_usage" or catalog.table_exists(f"alice.{t}")}
+        state = [catalog.load_table(f"alice.{t}").current_snapshot().snapshot_id for t in tables]
         if state == self.copied:
             return
         self.copied = state
         self.landing.execute("DROP SCHEMA IF EXISTS lake_alice CASCADE; CREATE SCHEMA lake_alice")
-        for table, column in COLUMNS.items():
+        for table, column in tables.items():
             names = ["job_id", *([column[0]] if column else [])]
             types = ["bigint", *([column[1]] if column else [])]
             self.landing.execute(
@@ -58,7 +65,8 @@ class Trino:
 
     def run(self, sql):
         self.copy_the_lake()
-        rows = self.landing.rows(sql.replace("landing.public.", "public.").replace("lake.alice.", "lake_alice."))
+        sql = sql.replace("landing.public.", "public.").replace("landing.information_schema.", "information_schema.")
+        rows = self.landing.rows(sql.replace("lake.alice.", "lake_alice."))
         return [[_as_trino_says_it(value) for value in row] for row in rows]
 
 

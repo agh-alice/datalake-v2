@@ -932,12 +932,22 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
         not_asked.append(f"freshness: {str(exc)[:500]}")
 
     try:
-        answer = completeness.ask(client, completeness.quiet_before(env, now))
+        before = completeness.quiet_before(env, now)
+        answer = completeness.ask(client, before)
         print(answer.summary())
-        if answer.lacking:
+        lacking = answer.lacking
+        if lacking:
             bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
         elif not answer.jobs:
             not_asked.append("completeness: landing has no job old enough to be asked about, nothing was compared")
+        # After the others have had their say, so that a failure here hides nothing of theirs.
+        usage = completeness.ask_usage(client, before)
+        if usage is None:
+            print(f"FRESHNESS {completeness.USAGE}: landing has no such table (yet)")
+        else:
+            print(usage.summary())
+            if usage.missing and not lacking:
+                bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
     except (*away, ValueError) as exc:
         not_asked.append(f"completeness: {str(exc)[:500]}")
 
