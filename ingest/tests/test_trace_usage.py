@@ -103,6 +103,21 @@ class TestLoad:
             assert lists["run_seconds"] == row["run_seconds"]
             assert as_real(lists["cpu_percent"]) == as_real(row["cpu_percent"])
 
+    def test_a_table_that_appears_during_the_load_is_read_that_night(self, landing, lake, monkeypatch):
+        """Or `check-freshness`, right after, would find its rows in landing and not in the lake."""
+        load = pipeline._load_table
+
+        def then_the_collector_comes(pipe, build, pg_url, env):
+            load(pipe, build, pg_url, env)
+            if build is pipeline.build_mon_jdls_resource:
+                landing.execute(DDL)
+                add_usage(landing, 1)
+
+        monkeypatch.setattr(pipeline, "_load_table", then_the_collector_comes)
+        add_job(landing, 1)
+        nightly(landing, lake)
+        assert set(usage(lake)) == {1}
+
     def test_the_table_in_the_lake(self, usage_table, landing, lake):
         add_job(landing, 1)
         add_usage(landing, 1)
