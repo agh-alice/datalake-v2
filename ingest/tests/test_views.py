@@ -492,7 +492,7 @@ class TestApplyViews:
         apply_views(client)
 
         view_statements = client.statements[1:]
-        assert len(view_statements) == len(TABLE_SPECS) == 3
+        assert len(view_statements) == len(TABLE_SPECS) == 4
         for table in TABLE_SPECS:
             assert any(
                 stmt.startswith(f"CREATE OR REPLACE VIEW lake.contract.{table} AS")
@@ -549,7 +549,8 @@ class TestRun:
         assert "CONTRACT VIEW applied: lake.contract.job_info" in out
         assert "CONTRACT VIEW applied: lake.contract.trace" in out
         assert "CONTRACT VIEW applied: lake.contract.mon_jdls_parsed" in out
-        assert "apply-views: 3 view(s) applied" in out
+        assert "CONTRACT VIEW applied: lake.contract.trace_usage" in out
+        assert "apply-views: 4 view(s) applied" in out
         assert "WARNING" not in capsys.readouterr().err
 
 
@@ -910,3 +911,61 @@ class TestRunSubtractiveDrift:
 
         assert exit_code == 0
         assert any(s.startswith("CREATE OR REPLACE VIEW") for s in factory.recorded)
+
+
+# ---------------------------------------------------------------------------
+# trace_usage: the lake has it only once `landing` does, and until then there is
+# nothing to serve and nothing wrong.
+# ---------------------------------------------------------------------------
+
+
+class TestATableThatTheLakeDoesNotHaveYet:
+    def client(self, monkeypatch, missing):
+        from alice_ingest import views
+
+        statements = []
+
+        class Client:
+            def __init__(self, base_uri=None):
+                pass
+
+            def run(self, sql, poll_interval=1.0):
+                statements.append(sql)
+                for table, spec in views.TABLE_SPECS.items():
+                    if sql == f"SHOW COLUMNS FROM lake.alice.{table}":
+                        if table == missing:
+                            raise views.TrinoQueryError(f"TABLE_NOT_FOUND: Table 'lake.alice.{table}' does not exist")
+                        return _known_live_rows(spec)
+                return []
+
+        monkeypatch.setattr(views, "TrinoClient", Client)
+        return statements
+
+    @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_the_other_views_are_applied_and_the_run_succeeds(self, monkeypatch, capsys, env, strict):
+        from alice_ingest.views import run
+
+        statements = self.client(monkeypatch, "trace_usage")
+        assert run({"TRINO_URI": "http://trino:8080", **env}, strict=strict) == 0
+        views = [s.split()[4] for s in statements if s.startswith("CREATE OR REPLACE VIEW")]
+        assert views == ["lake.contract.job_info", "lake.contract.trace", "lake.contract.mon_jdls_parsed"]
+        out = capsys.readouterr().out
+        assert "no view lake.contract.trace_usage: lake.alice.trace_usage does not exist (yet)" in out
+
+    def test_any_other_table_that_is_missing_still_fails(self, monkeypatch):
+        from alice_ingest.views import TrinoQueryError, run
+
+        self.client(monkeypatch, "trace")
+        with pytest.raises(TrinoQueryError):
+            run({"TRINO_URI": "http://trino:8080"})
+        assert run({"TRINO_URI": "http://trino:8080", "APPLY_VIEWS_ALLOW_UNSEEN": "true"}) == 2
+
+    def test_the_view_serves_the_names_as_they_are(self):
+        from alice_ingest.views import TABLE_SPECS
+
+        columns = TABLE_SPECS["trace_usage"].columns
+        assert list(columns) == list(columns.values()) == [
+            "job_id", "run_seconds", "core_seconds", "cpu_percent", "cpu_seconds", "memory_percent", "rss_mb",
+            "virtual_mb", "disk_mb",
+        ]

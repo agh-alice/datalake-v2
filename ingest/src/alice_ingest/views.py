@@ -94,7 +94,7 @@ some future dlt-internal helper column that was never going to be a
 contract field regardless (brief: "never strict-fails").
 
 `run()` calls `check_drift()` once, after `apply_views()` has applied all
-three views, and prints one line per table with actionable drift:
+the views, and prints one line per table with actionable drift:
 `WARNING: unmapped jdl__ columns present live in lake.alice.<table>
 (contract regeneration needed): [name:type, ...]` to stderr -- INCLUDING
 each column's live TYPE (so a future non-varchar arrival, e.g. `bigint`
@@ -102,7 +102,7 @@ where every column mapped today is `varchar`, is visible without a second
 query). Informational-only columns print as `INFO: ...` to stderr and never
 affect the exit code. On kind today this prints nothing: the fixture's 12
 live `jdl__*` columns are all mapped, so `check_drift()` finds zero
-actionable drift on any of the three tables -- the warning path only fires
+actionable drift on any table -- the warning path only fires
 on real drift (verified live, this task).
 
 `--strict` (CLI: `alice-ingest apply-views --strict`, wired through
@@ -120,6 +120,12 @@ When a value does not fit a column's type, dlt can put it into a second column,
 `<column>__v_<type>`. The view would go on serving the first one, with NULL for
 every row whose value went to the second. So a variant of a column the views use
 is a broken contract in every mode: no view is touched, exit code 2.
+
+A table that may not be there
+--------------------------------------------------------------------------
+The lake has `trace_usage` once `landing` does, and `landing` can be without it.
+Where the lake does not have it there is no view for it, in either mode, and
+nothing is wrong.
 
 First use: columns nobody has seen yet
 --------------------------------------------------------------------------
@@ -153,7 +159,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import requests
 
@@ -165,6 +171,7 @@ from alice_ingest.contract_columns import (
     MON_JDLS_PARSED_PASSTHROUGH,
     TRACE_COLUMNS,
     TRACE_PASSTHROUGH,
+    TRACE_USAGE_COLUMNS,
 )
 
 CATALOG = "lake"
@@ -317,6 +324,8 @@ class _TableSpec:
     columns: Mapping[str, str | None]
     passthrough: tuple[str, ...] = ()
     null_type: str = DEFAULT_NULL_TYPE
+    #: the lake may be without the table: then there is no view, and nothing is wrong
+    optional: bool = False
 
 
 # Declaration order drives apply_views()'s CREATE VIEW order (and therefore
@@ -330,19 +339,23 @@ TABLE_SPECS: dict[str, _TableSpec] = {
         passthrough=MON_JDLS_PARSED_PASSTHROUGH,
         null_type=MON_JDLS_PARSED_NULL_TYPE,
     ),
+    # The lake has it once `landing` does (pipeline.py, USAGE_TABLE).
+    "trace_usage": _TableSpec(columns=TRACE_USAGE_COLUMNS, optional=True),
 }
 
 
-def apply_views(client: TrinoClient) -> list[str]:
+def apply_views(client: TrinoClient, tables: Sequence[str] | None = None) -> list[str]:
     """Idempotently (CREATE OR REPLACE) apply every contract view, after
     ensuring the `lake.contract` schema exists. Returns the list of
-    CREATE-VIEW DDL statements executed, in `TABLE_SPECS` order (`client`
+    CREATE-VIEW DDL statements executed, for `tables` (all of `TABLE_SPECS`
+    without it), in that order (`client`
     is any object exposing `.run(sql)` -- a `TrinoClient` in production, a
     fake in tests, matching this repo's established Protocol-fake seam
     pattern, e.g. retention.py's `IcebergPresenceCatalog`)."""
     client.run(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.{CONTRACT_SCHEMA}")
     executed: list[str] = []
-    for table, spec in TABLE_SPECS.items():
+    for table in TABLE_SPECS if tables is None else tables:
+        spec = TABLE_SPECS[table]
         ddl = build_view_ddl(
             table, spec.columns, null_type=spec.null_type, passthrough=spec.passthrough
         )
@@ -433,6 +446,14 @@ def _is_missing_table(error: TrinoQueryError) -> bool:
     return any(name in str(error) for name in ("TABLE_NOT_FOUND", "SCHEMA_NOT_FOUND"))
 
 
+def _not_there_yet(table: str, error: TrinoQueryError) -> bool:
+    """An optional table that the lake does not have; says so."""
+    if not (TABLE_SPECS[table].optional and _is_missing_table(error)):
+        return False
+    print(f"no view {CATALOG}.{CONTRACT_SCHEMA}.{table}: {CATALOG}.{SOURCE_SCHEMA}.{table} does not exist (yet)")
+    return True
+
+
 def apply_seen_columns(client: Any, strict: bool = False) -> int:
     """`run()` with APPLY_VIEWS_ALLOW_UNSEEN=true; returns the exit code."""
     plans: list[TablePlan] = []
@@ -447,7 +468,8 @@ def apply_seen_columns(client: Any, strict: bool = False) -> int:
         except TrinoQueryError as exc:
             if not _is_missing_table(exc):
                 raise
-            plans.append(TablePlan(table, spec, broken=(f"{CATALOG}.{SOURCE_SCHEMA}.{table} does not exist",)))
+            if not _not_there_yet(table, exc):
+                plans.append(TablePlan(table, spec, broken=(f"{CATALOG}.{SOURCE_SCHEMA}.{table} does not exist",)))
             continue
         plans.append(plan_table(spec, drift, in_place.get(table, "")))
         # The missing columns are reported below, by what they mean here.
@@ -573,8 +595,16 @@ def check_table_drift(client: Any, table: str, spec: _TableSpec) -> DriftResult:
 
 
 def check_drift(client: Any) -> list[DriftResult]:
-    """One `DriftResult` per `TABLE_SPECS` entry, in declaration order."""
-    return [check_table_drift(client, table, spec) for table, spec in TABLE_SPECS.items()]
+    """One `DriftResult` per `TABLE_SPECS` entry, in declaration order; none for
+    an optional table that is not there."""
+    results = []
+    for table, spec in TABLE_SPECS.items():
+        try:
+            results.append(check_table_drift(client, table, spec))
+        except TrinoQueryError as exc:
+            if not _not_there_yet(table, exc):
+                raise
+    return results
 
 
 def _report_drift(results: list[DriftResult]) -> bool:
@@ -667,8 +697,9 @@ def run(env: Mapping[str, str], strict: bool = False) -> int:
         )
         return 2
 
-    executed = apply_views(client)
-    for table in TABLE_SPECS:
+    served = [result.table for result in drift_results]
+    executed = apply_views(client, served)
+    for table in served:
         print(f"CONTRACT VIEW applied: {CATALOG}.{CONTRACT_SCHEMA}.{table}")
     print(f"apply-views: {len(executed)} view(s) applied")
 
