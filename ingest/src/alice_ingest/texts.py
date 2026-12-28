@@ -29,7 +29,7 @@ from alice_ingest import events, pipeline
 from alice_ingest.descriptions import NEWEST_IDS, RED_AT_LEAST, RED_SHARE
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_missing_table
 
-# The fetcher keeps at most 128 KiB (131,072 bytes) of a text, shortening a longer one in its middle. This
+# The fetcher keeps at most 512 KiB (524,288 bytes) of a text, shortening a longer one in its middle. This
 # guards the memory and is wider, so that a change there does not make rows refused here.
 LIMIT = 1024 * 1024
 # What of a slice is held as Python strings at a time. A string with one emoji takes four bytes for every
@@ -69,16 +69,18 @@ def unpacked(packed: bytes, words: bytes | None, md5: str) -> tuple[str, int]:
         raise ValueError("not UTF-8") from None
 
 
-def _read(url: str, wanted: str):
-    """The packed rows of one slice, in the order of job_id, as one Arrow table."""
+def _read(url: str, wanted: str, most: int | None):
+    """The packed rows of one slice, in the order of job_id, as one Arrow table; `most`: so many at the most."""
     import connectorx
 
     query = f"SELECT job_id, dictionary, packed, md5 FROM {pipeline.TEXT_TABLE} WHERE {wanted} ORDER BY job_id"
+    query += f" LIMIT {most}" if most else ""
     return connectorx.read_sql(url, query, return_type="arrow", protocol="binary")
 
 
 def _plain_rows(batch, words: Mapping[int, bytes], through):
-    """The rows of a slice as the lake has them. Ends the slice early when it holds SLICE_BYTES."""
+    """The rows of a slice as the lake has them. Ends the slice early when it holds SLICE_BYTES, and when
+    only `through.most` rows of it were read; and tells what the next one has to read."""
     import pyarrow as pa
 
     job_ids, strings, chunks, refused, held, as_strings, last = [], [], [], [], 0, 0, None
@@ -88,10 +90,12 @@ def _plain_rows(batch, words: Mapping[int, bytes], through):
         strings.clear()
 
     columns = [batch.column(name).to_pylist() for name in ("job_id", "dictionary", "packed", "md5")]
+    seen = 0
     for job_id, dictionary, packed, md5 in zip(*columns):
         if held >= SLICE_BYTES:
             through.cut_short(last)
             break
+        seen += 1
         last = job_id
         try:
             text, size = unpacked(packed, words.get(dictionary), md5)
@@ -104,6 +108,12 @@ def _plain_rows(batch, words: Mapping[int, bytes], through):
         if as_strings >= BYTES_AS_STRINGS:
             into_arrow()
             as_strings = 0
+    else:
+        if batch.num_rows == through.most:  # as many as were asked for: the slice may go on
+            through.cut_short(last)
+    # As many as fill a slice, by the mean of these, or what is read and not unpacked would be read again for
+    # every slice. All, where none could be unpacked: they would else go by in small bites.
+    through.most = SLICE_BYTES * seen // held + 1 if held else None
     if strings:
         into_arrow()
     if refused:
@@ -125,7 +135,7 @@ def build_source(pg_url: str, env: Mapping[str, str], through):
         try:
             with engine.connect() as conn:
                 wanted = through.begin(pipeline.TEXT_TABLE, conn, dlt.current.resource_state(), env)
-                batch = _read(url, wanted)
+                batch = _read(url, wanted, through.most)
                 numbers = batch.column("dictionary").unique().to_pylist()
                 rows = conn.execute(
                     sa.text("SELECT dictionary, words FROM trace_text_dictionary WHERE dictionary = ANY(:numbers)"),

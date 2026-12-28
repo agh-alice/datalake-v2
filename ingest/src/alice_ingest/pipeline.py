@@ -502,6 +502,8 @@ class _Pass:
         self._state: dict | None = None
         self._noted: dict | None = None
         self._live: dict | None = None
+        #: rows the next slice reads at the most, where the last one's texts told (texts.py)
+        self.most: int | None = None
 
     def begin(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
         """SQL condition for the rows of the next slice. Puts into `state` what

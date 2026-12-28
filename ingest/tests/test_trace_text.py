@@ -131,7 +131,7 @@ class TestAStepOfItsOwn:
 
         before = commits("job_info"), commits("trace_text")
         read, batches = texts._read, []
-        monkeypatch.setattr(texts, "_read", lambda url, wanted: batches.append(read(url, wanted)) or batches[-1])
+        monkeypatch.setattr(texts, "_read", lambda *asked: batches.append(read(*asked)) or batches[-1])
         night(landing, lake)
         assert sum(batch.num_rows for batch in batches) == 0
         assert (commits("job_info"), commits("trace_text")) == before
@@ -278,10 +278,21 @@ def test_the_texts_go_into_arrow_a_part_at_a_time(monkeypatch):
         "packed": pa.array([packed(text) for text in plain], pa.binary()),
         "md5": pa.array([hashlib.md5(text).hexdigest() for text in plain]),
     })
-    found = texts._plain_rows(batch, {1: WORDS}, through=None)
+    found = texts._plain_rows(batch, {1: WORDS}, pipeline._Pass())
     assert [len(chunk) for chunk in found["text"].chunks] == [2] * 5
     assert found["text"].to_pylist() == [text.decode() for text in plain]
     assert found["job_id"].to_pylist() == list(range(10))
+
+
+def test_a_round_in_which_nothing_unpacks_is_followed_by_all_that_is_planned():
+    """A few rows at a time, as long texts had told it, a stretch of broken ones would take for ever."""
+    import pyarrow as pa
+
+    through = pipeline._Pass()
+    through.most = 3
+    batch = pa.table({"job_id": [1], "dictionary": [1], "packed": pa.array([b"broken"], pa.binary()), "md5": ["0" * 32]})
+    texts._plain_rows(batch, {1: WORDS}, through)
+    assert through.most is None
 
 
 def test_no_transaction_stays_open_while_a_slice_is_read(text_table, landing, lake, monkeypatch):
@@ -290,12 +301,12 @@ def test_no_transaction_stays_open_while_a_slice_is_read(text_table, landing, la
     add_text(landing, 1)
     read, states = texts._read, []
 
-    def watched(url, wanted):
+    def watched(url, wanted, most):
         states.extend(landing.rows(
             "SELECT state FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
         ))
         assert "connect_timeout=10" in url and "keepalives_idle=30" in url
-        return read(url, wanted)
+        return read(url, wanted, most)
 
     monkeypatch.setattr(texts, "_read", watched)
     night(landing, lake)
@@ -348,11 +359,21 @@ class TestSlicesBoundedByBytes:
         night(landing, lake)
         assert set(in_lake(lake)) == set(range(1, 12))
 
+    def test_after_a_slice_that_ended_early_only_what_fills_one_is_read(self, jobs, landing, lake, monkeypatch):
+        """Else a flood of texts that pack to little is read from `landing` again for every slice of them."""
+        monkeypatch.setattr(texts, "SLICE_BYTES", 2500)  # three rows of these
+        read, rows = texts._read, []
+        monkeypatch.setattr(texts, "_read", lambda *args: rows.append(read(*args)) or rows[-1])
+        nightly(landing, lake)
+        texts_step(landing, lake)
+        assert set(in_lake(lake)) == set(range(1, 11))
+        assert [batch.num_rows for batch in rows] == [10, 3, 3, 1]
+
     def test_by_what_is_read_from_landing(self, jobs, landing, lake, monkeypatch):
         (size,) = landing.rows("SELECT max(octet_length(packed)) FROM trace_text")[0]
         monkeypatch.setitem(pipeline.PACKED_SLICE_BYTES, "trace_text", 3 * size)
         read, asked = texts._read, []
-        monkeypatch.setattr(texts, "_read", lambda url, wanted: asked.append(read(url, wanted)) or asked[-1])
+        monkeypatch.setattr(texts, "_read", lambda *args: asked.append(read(*args)) or asked[-1])
         night(landing, lake)
         assert set(in_lake(lake)) == set(range(1, 11))
         assert len(asked) >= 3 and max(batch.num_rows for batch in asked) <= 4
@@ -400,7 +421,7 @@ class TestOnlyWhatWasWrittenIsReadAgain:
             add_text(landing, job_id)
         night(landing, lake)
         read, batches = texts._read, []
-        monkeypatch.setattr(texts, "_read", lambda url, wanted: batches.append(read(url, wanted)) or batches[-1])
+        monkeypatch.setattr(texts, "_read", lambda *asked: batches.append(read(*asked)) or batches[-1])
 
         def rows_read() -> int:
             batches.clear()

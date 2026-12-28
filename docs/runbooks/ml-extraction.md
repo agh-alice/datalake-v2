@@ -20,7 +20,7 @@ All of them are taken the same way; an example for each is in section 11. `job_i
 | `trace` | a job: what its last run used | what a model is to predict: elapsed time, CPU time, memory | yes |
 | `mon_jdls_parsed` | a job: its description (JDL), a column a field | what is known before a job runs: the features | yes |
 | `trace_usage` | a job: lists of CPU, memory and disk over its last run (section 8) | how use changes while a job runs; the peak | yes, once the lake has it |
-| `trace_text` | a job: the text of its trace, without what is kept elsewhere | finding an error message; what happened in a run | no: large, about 7 KB a job, at most 128 KiB |
+| `trace_text` | a job: the text of its trace, without what is kept elsewhere | finding an error message; what happened in a run | no: large, about 7 KB a job, at most 512 KiB |
 | `job_status_changes` | a change of a job's status (section 10) | waiting times, failures and repeated attempts, jobs that never ran | no |
 | `job_counts` | a site in a minute: CERN's count of jobs running and waiting | how busy a site was | no |
 | `site_names` | a name that a trace gives a site, and the site | joining `job_counts` with `trace` | no |
@@ -504,8 +504,10 @@ SELECT job_id, text FROM lake.alice.trace_text
 WHERE text NOT LIKE 'text withheld: %' AND text <> 'text not kept: could not be made';
 ```
 
-An empty `text` means that nothing of the trace is left beside the lines kept elsewhere. A trace longer than 128 KiB
-is shortened in its middle, with a line `text shortened: N bytes are left out here`.
+An empty `text` means that nothing of the trace is left beside the lines kept elsewhere. A trace longer than 512 KiB
+is shortened in its middle, with a line `text shortened: N bytes are left out here`. The longest texts are those of the
+jobs with the most runs, which have what every run did: of 9,785 real texts 15 had 310 to 354 KB, jobs that CERN had
+put back 24 to 26 times.
 
 **`job_status_changes`: how many jobs needed how many attempts.**
 
