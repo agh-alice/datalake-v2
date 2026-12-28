@@ -200,12 +200,13 @@ class Reader:
         if self._kept is None:
             rows = read_file(self._table, task)
             return _plain(rows.filter(_is_one_of(rows, self._wanted)))
-        kept = []
-        for batch in batches_of(self._table, task):
-            piece = pa.Table.from_batches([batch])
-            kept.append(self._kept(piece.filter(_is_one_of(piece, self._wanted))))
-        # No batch at all: every row of the file has been deleted.
-        return pa.concat_tables(kept) if kept else self._kept(self._table.schema().as_arrow().empty_table())
+        kept = [self._kept(pa.Table.from_batches([batch])) for batch in batches_of(self._table, task)]
+        if not kept:  # no batch at all: every row of the file has been deleted
+            kept = [self._kept(self._table.schema().as_arrow().empty_table())]
+        # Once for the file, not batch by batch: Arrow hashes the wanted ids anew at every call, 107 ms
+        # for 800,000 of them, five minutes for a file of 200,000 rows.
+        rows = pa.concat_tables(kept)
+        return rows.filter(_is_one_of(rows, self._wanted))
 
 
 def latest(table, column: str):

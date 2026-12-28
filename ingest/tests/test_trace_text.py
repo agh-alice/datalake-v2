@@ -653,5 +653,19 @@ class TestLongTextsAreReadAFewAtATime:
         assert found.to_pylist() == [{"job_id": 4, "md5": hashlib.md5(b"the trace of job 4").hexdigest()}]
         assert [kept.schema.names for kept in reader._read.values()] == [["job_id", "md5"]]
 
+    def test_retention_looks_for_its_jobs_once_a_file(self, table, monkeypatch):
+        """Arrow hashes the ids it looks for anew at every call: batch by batch that is minutes for a file."""
+        monkeypatch.setattr(lake_tables, "FEW_ROWS", 3)
+        is_one_of, asked = lake_tables._is_one_of, []
+
+        def counted(rows, job_ids):
+            asked.append((rows.num_rows, len(job_ids)))
+            return is_one_of(rows, job_ids)
+
+        monkeypatch.setattr(lake_tables, "_is_one_of", counted)
+        reader = lake_tables.Reader(table, range(1, 11), kept=retention._md5_for_text)
+        list(reader.rows([4]))
+        assert asked == [(10, 10), (10, 1)]  # the file against all of them, then the lookup
+
     def test_the_files_have_few_rows_to_a_page(self, table):
         assert table.properties["write.parquet.page-row-limit"] == str(lake_tables.FEW_ROWS)
