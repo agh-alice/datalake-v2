@@ -4,11 +4,14 @@ A row comes with every row of `trace`, is replaced as a whole, and `landing` can
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
+import json
 import logging
 import zlib
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
@@ -22,9 +25,9 @@ from test_trace_usage import add_usage, usage_table  # noqa: F401  (usage_table:
 from alice_ingest import lake as lake_tables
 from alice_ingest import pipeline, retention, texts
 
-# As the brief of the collector has them.
+# As the collector makes them (cern-jobs-collector, job-tables.sql), but for the default of made_at.
 DDL = """CREATE TABLE trace_text_dictionary (
-  dictionary integer PRIMARY KEY, words bytea NOT NULL, made_at timestamptz NOT NULL DEFAULT now()
+  dictionary integer PRIMARY KEY, words bytea NOT NULL, made_at timestamptz NOT NULL DEFAULT now(), packed_mean real
 );
 CREATE TABLE trace_text (
   job_id bigint PRIMARY KEY, dictionary integer NOT NULL REFERENCES trace_text_dictionary,
@@ -43,6 +46,9 @@ ODD = {
     "the word NULL": "NULL",
 }
 OLD = NOW - timedelta(days=20)  # past retention
+# Made-up texts as the fetcher packs them, with its Java: the file is cern-jobs-collector's tests/trace_text_pairs.json,
+# which its tests read too.
+PAIRS = json.loads((Path(__file__).parent / "fixtures" / "trace_text_pairs.json").read_text())
 
 
 def packed(plain: bytes, words: bytes = WORDS) -> bytes:
@@ -235,6 +241,31 @@ class TestLoad:
         add_text(landing, 1)
         night(landing, lake)
         assert set(in_lake(lake)) == {1}
+
+
+def of_pair(case) -> str:
+    return case["text"] if "text" in case else case["unit"] * case["times"] + case["end"]
+
+
+class TestWhatTheFetcherPacks:
+    @pytest.mark.parametrize("case", PAIRS["cases"], ids=lambda case: case["name"])
+    def test_is_unpacked(self, case):
+        words = base64.b64decode(PAIRS["words"])
+        found = texts.unpacked(base64.b64decode(case["packed"]), words, case["md5"])
+        assert found == (of_pair(case), case["bytes"])
+
+    def test_reaches_the_lake_and_leaves_landing(self, text_table, landing, lake):
+        landing.execute(
+            "INSERT INTO trace_text_dictionary (dictionary, words) VALUES (7, %s)", (base64.b64decode(PAIRS["words"]),)
+        )
+        cases = dict(enumerate(PAIRS["cases"], start=1))
+        old_jobs(landing, *cases)
+        for job_id, case in cases.items():
+            add_row(landing, job_id, base64.b64decode(case["packed"]), case["md5"], dictionary=7)
+        night(landing, lake)
+        assert in_lake(lake) == {job_id: of_pair(case) for job_id, case in cases.items()}
+        assert retention.run(landing.env) == 0
+        assert left(landing) == left(landing, "job_info") == []
 
 
 class TestSlicesBoundedByBytes:
