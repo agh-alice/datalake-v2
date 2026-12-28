@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "7d106f091e9e3356121f80b5db3b79a9907edad6",
+  "drySha": "a281a5ecc4c7e01111a951d969bc419d21c91e38",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-28T03:14:21Z",
-  "subject": "Merge: the ingest image with the history of statuses (PR #123)",
-  "body": "chore: the ingest image with the status history\n"
+  "date": "2026-12-28T03:36:18Z",
+  "subject": "Merge: job_info: started anew how often, error, priority, price (PR #124)",
+  "body": "What CERN's queue says of a job besides its status (0.8.0)\n"
 }
