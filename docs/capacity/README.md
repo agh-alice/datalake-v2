@@ -69,8 +69,9 @@ that does not add up over the years, so they have a line of their own.
 
 1. **Now: 14 days,** the owner's decision of 12 July 2026. `landing` is then the second copy of everything the lake has:
    on 27 December that made it possible to load the lake anew within an hour. The first deletion comes on 6 January 2027, 02:00 UTC.
-2. **Proposed to the owner: 12 days on 8 January 2027, 10 on 10 January,** once the ordinary deletions of the 6th and
-   the 7th have been seen; no answer yet. Fourteen no longer fit when the texts are fourteen days old: 68 of 65 GB. With
+2. **12 days from the night of 8 January 2027, 10 from the night of the 10th** (the owner, 28 December: "yes. If we don't
+   lose anything, of course"): each step only when the deletions before it have been seen to be clean, with a verified base
+   backup before it. Fourteen no longer fit when the texts are fourteen days old: 68 of 65 GB. With
    twelve it is 58, and a nightly may stand still for 2 days; with ten 48, and 4.6 days, over a long weekend. Each of the
    two nights deletes three days of jobs, some 2.5 million: about an hour [C].
 3. **When a week brings more than 12 jobs a second as a mean: 7 days; more than 16: 5.** It is one line in
