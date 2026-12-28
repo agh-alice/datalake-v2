@@ -4,6 +4,7 @@ step itself is run here, on a small repository, as GitHub runs it on a pull requ
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -52,6 +53,11 @@ class WhenTheIngestsTestsRun(unittest.TestCase):
         ):
             self.assertTrue(needed(name), name)
             self.assertTrue(needed(DIGEST, name), name)  # one is enough
+
+    def test_the_ingests_tests_read_nothing_that_is_left_out(self):
+        left_out = re.compile(r"""values[\w-]*\.yaml|Chart\.(yaml|lock)|["']docs["']|AGENTS\.md""")
+        for path in (ROOT / "ingest/tests").rglob("*.py"):
+            self.assertIsNone(left_out.search(path.read_text()), path)
 
     def test_when_in_doubt(self):
         self.assertTrue(needed())  # nothing changed: something is odd
