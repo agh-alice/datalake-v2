@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "ca8e43830e11565829d680e71c778cca7cdea042",
+  "drySha": "58817399b686947645de1c0e7d914276f2d279c2",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-28T13:34:12Z",
-  "subject": "Merge: the text of each job's trace goes into the lake, in a step of its own (PR #128)",
-  "body": "feat: the text of each job's trace into the lake, unpacked, in a step of its own\n"
+  "date": "2026-12-28T13:40:09Z",
+  "subject": "Merge: the lake's old versions are an amount, not a factor on a year (PR #133)",
+  "body": "fix: the lake's old versions are an amount, not a factor on a year\n"
 }
