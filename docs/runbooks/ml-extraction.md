@@ -349,6 +349,10 @@ of status of every job, also of jobs that never ran: `job_id`, `status_id`, `sta
 `written_at`, `seq`. It begins on 25 December 2026, so a job from before has only its later steps. It is cut by the day of
 `status_time`: bound a query by it. `trace` has only a job's LAST run; this table has every one.
 
+**`KILLED` is not in it:** CERN's stream does not send it (0 of 11 million changes, 28 December 2026). A job killed while it
+ran ends here with `RUNNING`, as if it went on for ever. `job_info.status` has it: join that before counting what still runs,
+or what an attempt has cost.
+
 The queries below are Trino's. **Bound each by `status_time`, a few days at a time:** with months in the table they
 would not fit into Trino's memory. Change the dates.
 
@@ -424,6 +428,12 @@ with the saving of the results in it, as a TTL must have. Computing alone is `sa
 `walltime / requestedcpus` is the first of the two: within 10% of it for 95.7% of 3.4 million `DONE` jobs, for 99.5% of
 those above an hour and 74.2% of those under ten minutes, and it does not hold for jobs that asked for 64 cores
 (measured on the lake, 27 December 2026).
+
+**The end of a killed job is estimated.** Since 28 December 2026, 17:32 UTC, a job that CERN kills while it runs has its row
+in `trace`, too, and `finaltimestamp` is then the time of the last line of its trace, up to some ten minutes before the true
+end. Such a row has `savingtimestamp <= 0` (or `laststatuschangetimestamp < finaltimestamp`, if it was killed while saving,
+not seen yet); no ordinary row has either. Of 28 December there are 3,249. They are no finished runs: a model trained on
+`status = 'DONE'` does not meet them, and one that wants them has to treat their time as "at least so long".
 
 **`job_info`: how the jobs of a day ended.**
 
