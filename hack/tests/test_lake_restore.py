@@ -282,6 +282,15 @@ class Table(unittest.TestCase):
         self.assertEqual(self.catalog.registered, [{"name": "job_info", "metadata-location": self.at("00002-b"), "overwrite": True}])
         self.assertEqual(self.catalog.tables["trace"], "s3://lake/warehouse/alice/trace/metadata/1.metadata.json")
 
+    def test_the_texts_are_loaded_again_by_their_own_step(self):
+        was = "warehouse/alice/trace_text/metadata"
+        text = json.dumps({"last-updated-ms": int(START.timestamp() * 1000), "table-uuid": "t1"}).encode()
+        self.s3.write(f"{was}/00001-a.metadata.json", text)
+        self.catalog.tables["trace_text"] = f"s3://lake/{was}/00009-z.metadata.json"
+        out = self.restore(8, "alice.trace_text")
+        self.assertIn(" run-texts\n", out)
+        self.assertNotIn("run-nightly", out)
+
     def test_a_packed_metadata_file_is_read(self):
         self.restore(1)
         self.assertEqual(self.catalog.tables["job_info"], self.at("00001-a.gz"))

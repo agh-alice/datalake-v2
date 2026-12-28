@@ -5,15 +5,16 @@ decision 2026-07-12; content check added 2026-12-22).
 The rule
 --------
 A job leaves the landing database as a whole or not at all. Its rows in
-`job_info`, `trace`, `mon_jdls` and `trace_usage` (where `landing` has that
-table; a job need not have a row there) are deleted, in one transaction, when
+`job_info`, `trace`, `mon_jdls`, `trace_usage` and `trace_text` (where `landing`
+has these two; a job need not have a row there) are deleted, in one transaction, when
 ALL of this holds:
 
   1. OLD. `job_info.last_update` is more than RETENTION_DAYS ago, and so is the
      trace's own `laststatuschangetimestamp` if it has one.
   2. IN THE LAKE, WITH THE SAME CONTENT. For each of the job's rows the lake has
      exactly one row, and its values are the ones in PostgreSQL now: every
-     column of `job_info`, `trace` and `trace_usage`, every field of the JDL.
+     column of `job_info`, `trace` and `trace_usage`, every field of the JDL, and
+     the text of `trace_text` by its MD5, which `landing` keeps beside it packed.
      (Details, and the cases in which the lake may know more, in
      `job_info_differences`, `trace_differences`, which `trace_usage` goes by,
      too, and `jdl_differences`.) Of several JDL rows, the one
@@ -44,7 +45,7 @@ retained away usually is, one that has merely not arrived yet would be new, and
 its job_id among the highest. (Old jobs do not count, or a single one that is
 held back for ever would keep all later orphans for ever.) Should a late parent
 have a lower job_id all the same, nothing is lost: the JDL is only deleted once
-the lake has it. A row of `trace_usage` without a job and a trace (something
+the lake has it. A row of `trace_usage` or `trace_text` without a job and a trace (something
 deleted them without it) counts as a JDL does.
 
 `laststatuschangetimestamp` is epoch MILLISECONDS (research/2026-07-12_ml-
@@ -67,6 +68,7 @@ aborted (the alerting signal, datalake-alerts.yaml), else 0.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import math
 import os
@@ -82,6 +84,8 @@ from alice_ingest.pipeline import (
     DEFAULT_RETENTION_DAYS,
     NEWEST_JDL_FIRST,
     NO_SEQ,
+    OPTIONAL_TABLES,
+    TEXT_TABLE,
     USAGE_TABLE,
     _require_env,
     done_kept_line,
@@ -101,14 +105,14 @@ logger = logging.getLogger(__name__)
 # A module-level variable so tests can make it small.
 BATCH_SIZE = 2_000
 
-# The tables every landing database has. USAGE_TABLE comes on top where it is (`_tables`).
+# The tables every landing database has. OPTIONAL_TABLES come on top where they are (`_tables`).
 LANDING_TABLES = ("job_info", "trace", "mon_jdls")
 # mon_jdls -> mon_jdls_parsed mirrors pipeline.py's table_name hint.
 LAKE_TABLES = {
     "job_info": "alice.job_info",
     "trace": "alice.trace",
     "mon_jdls": "alice.mon_jdls_parsed",
-    USAGE_TABLE: f"alice.{USAGE_TABLE}",
+    **{table: f"alice.{table}" for table in OPTIONAL_TABLES},
 }
 
 
@@ -139,16 +143,24 @@ WHERE NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = o.job_id)
        OR (t.laststatuschangetimestamp IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM mon_jdls m WHERE m.job_id = o.job_id)))
 """
-# The rows of trace_usage that have neither a job nor a trace. Bounded by job_id, so
-# that the primary key finds them without reading the table.
-_OLD_USAGE_ALONE = """UNION
-SELECT u.job_id FROM trace_usage u
+# The rows of an optional table that have neither a job nor a trace. Bounded by job_id,
+# so that the primary key finds them without reading the table.
+_ALONE = {
+    table: f"""UNION
+SELECT u.job_id FROM {table} u
 WHERE u.job_id < (SELECT COALESCE(MIN(job_id), 0) FROM job_info WHERE last_update >= %(naive)s)
   AND NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = u.job_id)
   AND NOT EXISTS (SELECT 1 FROM trace t WHERE t.job_id = u.job_id)
 """
-_OLD_JOBS_SQL = _OLD_JOBS + "ORDER BY job_id"
-_OLD_JOBS_AND_USAGE_SQL = _OLD_JOBS + _OLD_USAGE_ALONE + "ORDER BY job_id"
+    for table in OPTIONAL_TABLES
+}
+
+
+def _old_jobs_sql(tables: Sequence[str]) -> str:
+    """Rule 1 where `landing` has these tables."""
+    return _OLD_JOBS + "".join(_ALONE[table] for table in tables if table in _ALONE) + "ORDER BY job_id"
+
+
 
 # The rows of a batch, each with the identity of its row version (rule 3).
 _ROWS_SQL = {
@@ -160,6 +172,9 @@ _ROWS_SQL = {
     "FROM mon_jdls WHERE job_id = ANY(%s) ORDER BY job_id, " + NEWEST_JDL_FIRST,
     "trace_usage": "SELECT ctid::text AS row_ctid, xmin::text AS row_xmin, trace_usage.* "
     "FROM trace_usage WHERE job_id = ANY(%s)",
+    # Not the packed text: its MD5 is what is compared.
+    "trace_text": "SELECT ctid::text AS row_ctid, xmin::text AS row_xmin, job_id, md5 "
+    "FROM trace_text WHERE job_id = ANY(%s)",
 }
 
 # Rule 3. The age is asked again as well; the row version already implies it.
@@ -177,9 +192,12 @@ _DELETE_SQL = {
     "mon_jdls": "DELETE FROM mon_jdls d USING unnest(%(ctids)s::tid[], %(xmins)s::xid[]) AS v(c, x) "
     "WHERE d.ctid = v.c AND d.xmin = v.x "
     "AND NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = d.job_id)",
-    "trace_usage": "DELETE FROM trace_usage d USING unnest(%(ctids)s::tid[], %(xmins)s::xid[]) AS v(c, x) "
-    "WHERE d.ctid = v.c AND d.xmin = v.x "
-    "AND NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = d.job_id)",
+    **{
+        table: f"DELETE FROM {table} d USING unnest(%(ctids)s::tid[], %(xmins)s::xid[]) AS v(c, x) "
+        "WHERE d.ctid = v.c AND d.xmin = v.x "
+        "AND NOT EXISTS (SELECT 1 FROM job_info j WHERE j.job_id = d.job_id)"
+        for table in OPTIONAL_TABLES
+    },
 }
 # The jobs of the batch that still have a row, table by table.
 _LEFT_SQL = {table: f"SELECT job_id FROM {table} WHERE job_id = ANY(%(job_ids)s)" for table in _DELETE_SQL}
@@ -325,7 +343,8 @@ class IcebergLake:
     def rows(self, landing_table: str, job_ids: Sequence[int]) -> Mapping[int, list[dict]]:
         if landing_table not in self._tables:
             table = lake_tables.open_table(self._catalog, LAKE_TABLES[landing_table])
-            self._tables[landing_table] = lake_tables.Reader(table, self._expected)
+            kept = _md5_for_text if landing_table == TEXT_TABLE else None
+            self._tables[landing_table] = lake_tables.Reader(table, self._expected, kept)
         by_job: dict[int, list[dict]] = {}
         for found in self._tables[landing_table].rows(job_ids):
             for row in _as_dicts(found):
@@ -393,6 +412,22 @@ def trace_differences(landing: Mapping, lake: Mapping) -> list[str]:
     return [name for name, value in landing.items() if not _same(value, lake.get(name))]
 
 
+def text_differences(landing: Mapping, lake: Mapping) -> list[str]:
+    """`landing` has the text packed, and beside it the MD5 of the plain one, which the lake's has to have."""
+    same = landing["md5"] is not None and lake.get("md5") == landing["md5"]  # none is equal to none otherwise
+    return [] if same else ["text"]
+
+
+def _md5_for_text(rows):
+    """What retention holds of the lake's texts, all at once for a day of jobs: their MD5, for
+    `text_differences`. The text itself is let go."""
+    import pyarrow as pa
+
+    texts = rows["text"].cast(pa.large_binary()).to_pylist()
+    sums = [None if text is None else hashlib.md5(text, usedforsecurity=False).hexdigest() for text in texts]
+    return pa.table({"job_id": rows["job_id"], "md5": pa.array(sums, pa.string())})
+
+
 def jdl_differences(landing: Mapping, lake: Mapping) -> list[str]:
     """Nothing in the JDL is missing from the lake's row, and nothing in that
     row is left over from another JDL. Works from the JSON document itself,
@@ -427,6 +462,7 @@ _DIFFERENCES = {
     "trace": trace_differences,
     "mon_jdls": jdl_differences,
     USAGE_TABLE: trace_differences,  # every column, too
+    TEXT_TABLE: text_differences,
 }
 
 
@@ -474,13 +510,13 @@ def _read_real_as_32_bits(conn) -> None:
 def _tables(conn) -> tuple[str, ...]:
     """The landing tables of this run. Asked once: a table that appears meanwhile
     is the next run's."""
-    return LANDING_TABLES + ((USAGE_TABLE,) if has_table(conn, USAGE_TABLE) else ())
+    return LANDING_TABLES + tuple(table for table in OPTIONAL_TABLES if has_table(conn, table))
 
 
 def select_old_job_ids(conn, cutoffs: Mapping[str, datetime], tables: Sequence[str] = LANDING_TABLES) -> list[int]:
     """Rule 1."""
     with conn.cursor() as cur:
-        cur.execute(_OLD_JOBS_AND_USAGE_SQL if USAGE_TABLE in tables else _OLD_JOBS_SQL, _bounds(cutoffs))
+        cur.execute(_old_jobs_sql(tables), _bounds(cutoffs))
         return [row[0] for row in cur.fetchall()]
 
 
@@ -695,8 +731,9 @@ def run(env: Mapping[str, str] | None = None) -> int:
             print(str(exc))
             return 1
 
-    if USAGE_TABLE not in results:
-        print(f"RETENTION {USAGE_TABLE}: landing has no such table (yet)")
+    for table in OPTIONAL_TABLES:
+        if table not in results:
+            print(f"RETENTION {table}: landing has no such table (yet)")
     total = TableResult(kept=0, deleted=0, unverified=0)
     for table, result in results.items():
         print(

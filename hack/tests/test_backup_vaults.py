@@ -161,6 +161,7 @@ class Tools(unittest.TestCase):
                     mock.patch("sys.stdout", io.StringIO()) as out:
                 self.assertEqual(recover_database.main(["catalog", *args]), 0)
             self.assertIn(f"    hack/try-ingest.sh -e {line}\n", out.getvalue())
+            self.assertIn(f"    hack/try-ingest.sh -e {line.replace('run-nightly', 'run-texts')}\n", out.getvalue())
 
     def test_a_moment_written_otherwise_is_refused_before_anything_changes(self):
         before = self.values.read_text()

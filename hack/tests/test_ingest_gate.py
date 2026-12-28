@@ -71,6 +71,11 @@ class IngestGate(unittest.TestCase):
             start[name] = int(hour) * 3600 + int(minute) * 60
         latest_end = start["ingest-nightly"] + workflows["ingest-nightly"]["workflowSpec"]["activeDeadlineSeconds"]
         self.assertLessEqual(latest_end, start["ingest-maintenance"])
+        # `trace_text` comes before `trace_usage`, so an hour was not sure to reach the second. It is
+        # over before the next night begins.
+        deadline = workflows["ingest-maintenance"]["workflowSpec"]["activeDeadlineSeconds"]
+        self.assertEqual(deadline, 14400)
+        self.assertLessEqual(start["ingest-maintenance"] + deadline, 24 * 3600 + start["ingest-nightly"])
 
     def test_no_step_can_fill_its_node(self):
         """A run writes what it loads to the node's disk first, and the collector
@@ -101,14 +106,16 @@ class IngestGate(unittest.TestCase):
             for template in spec["templates"]:
                 if "container" not in template:
                     continue
-                if name == "ingest-nightly" and template["name"] in ("run-nightly", "run-events", "run-retention"):
+                if name == "ingest-nightly" and template["name"] in (
+                    "run-nightly", "run-events", "run-texts", "run-retention",
+                ):
                     seen.add(template["name"])
                     self.assertEqual(r.pools(template, spec), {"workers", "avx2"}, template["name"])
                     preferred = template["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
                     self.assertEqual([p["preference"]["matchExpressions"] for p in preferred], [faster])
                 else:
                     self.assertEqual(r.pools(template, spec), {"workers"}, (name, template["name"]))
-        self.assertEqual(seen, {"run-nightly", "run-events", "run-retention"})
+        self.assertEqual(seen, {"run-nightly", "run-events", "run-texts", "run-retention"})
         # hack/try-ingest.sh reads it for its own pods.
         self.assertEqual(r.values_of("orchestration", ["values.yaml"])["ingest"]["nodeSelector"], {"pool": "workers"})
 
@@ -127,39 +134,50 @@ class IngestGate(unittest.TestCase):
         step = next(t["container"] for t in nightly["spec"]["workflowSpec"]["templates"] if t["name"] == "run-nightly")
         self.assertEqual(step["resources"]["limits"], {"memory": "12Gi", "ephemeral-storage": "12Gi"})
 
-    def test_what_runs_beside_each_other_fits_the_faster_node(self):
-        """run-events and run-retention run at the same time, and Trino is on avx2-0: 31 GiB of memory,
-        and 24.8 GiB of disk free (2026-12-27)."""
+    def test_what_runs_on_the_faster_node_fits_it(self):
+        """run-events, run-texts and run-retention, one after the other (below), and Trino is on avx2-0:
+        31 GiB of memory, and 24.8 GiB of disk free (2026-12-27)."""
         nightly = next(d for d in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow")
                        if d["metadata"]["name"] == "ingest-nightly")
         limits = {t["name"]: t["container"]["resources"]["limits"]
                   for t in nightly["spec"]["workflowSpec"]["templates"] if "container" in t}
         trino = r.values_of("compute", ["values.yaml"])["trino"]["coordinator"]["resources"]["limits"]["memory"]
         gib = lambda quantity: int(quantity.removesuffix("Gi"))
-        beside = [limits["run-events"], limits["run-retention"]]
-        self.assertLessEqual(sum(gib(one["memory"]) for one in beside) + gib(trino), 31 - 4)  # 4 for the node itself
-        self.assertLessEqual(sum(gib(one["ephemeral-storage"]) for one in beside), 24)
+        for name in ("run-events", "run-texts", "run-retention"):
+            self.assertLessEqual(gib(limits[name]["memory"]) + gib(trino), 31 - 4, name)  # 4 for the node itself
+            self.assertLessEqual(gib(limits[name]["ephemeral-storage"]), 24, name)
         self.assertEqual(limits["run-events"], {"memory": "6Gi", "ephemeral-storage": "5Gi"})
+        self.assertEqual(limits["run-texts"], {"memory": "6Gi", "ephemeral-storage": "5Gi"})
 
-    def test_the_history_has_a_step_of_its_own(self):
-        """A kill for memory or a hang there stops neither retention nor the views; the check waits for
-        it, however it ends, so that a history still being loaded is not called missing."""
+    def test_the_history_and_the_texts_have_steps_of_their_own(self):
+        """A kill for memory or a hang there stops neither retention nor the views. One after the other,
+        however each ends: the history, the texts, then retention, which would else hold a job for a text
+        that is only an hour late. The check waits for both loads, so that nothing still being loaded is
+        called missing."""
         nightly = next(d for d in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow")
                        if d["metadata"]["name"] == "ingest-nightly")
         spec = nightly["spec"]["workflowSpec"]
         templates = {t["name"]: t for t in spec["templates"]}
         tasks = {t["name"]: t for t in templates["main"]["dag"]["tasks"]}
         self.assertFalse([t for t in tasks.values() if "dependencies" in t])  # Argo does not take both in one DAG
-        for name in ("run-events", "run-retention", "apply-views"):
+        for name in ("run-events", "apply-views"):
             self.assertEqual(tasks[name]["depends"], "run-nightly", name)
-        self.assertEqual(tasks["check-freshness"]["depends"],
-                         "run-nightly && (run-events || run-events.Failed || run-events.Errored)")
-        load, history = templates["run-nightly"], templates["run-events"]
-        for part in ("retryStrategy", "affinity"):
-            self.assertEqual(history[part], load[part], part)
-        self.assertEqual(history["container"]["resources"]["requests"], load["container"]["resources"]["requests"])
-        self.assertEqual(history["container"]["args"], ["run-events"])
-        self.assertLess(history["activeDeadlineSeconds"] * 3, spec["activeDeadlineSeconds"])  # all its tries fit
+        events = "(run-events || run-events.Failed || run-events.Errored)"
+        texts = "(run-texts || run-texts.Failed || run-texts.Errored)"
+        self.assertEqual(tasks["run-texts"]["depends"], f"run-nightly && {events}")
+        self.assertEqual(tasks["run-retention"]["depends"], f"run-nightly && {texts}")
+        self.assertEqual(tasks["check-freshness"]["depends"], f"run-nightly && {events} && {texts}")
+        load = templates["run-nightly"]
+        for name in ("run-events", "run-texts"):
+            step = templates[name]
+            for part in ("retryStrategy", "affinity"):
+                self.assertEqual(step[part], load[part], (name, part))
+            self.assertEqual(step["container"]["resources"]["requests"], load["container"]["resources"]["requests"])
+            self.assertEqual(step["container"]["args"], [name])
+        # The texts wait for the history, and the check for both: every try of the two, with the 5 and 10 minutes
+        # between them, inside what the whole night has.
+        tries = sum(3 * templates[name]["activeDeadlineSeconds"] + 300 + 600 for name in ("run-events", "run-texts"))
+        self.assertLess(tries, spec["activeDeadlineSeconds"])
 
     def test_the_check_is_told_when_the_night_began(self):
         """What has to be in the lake is what was quiet before this night, and a lake that
@@ -172,7 +190,7 @@ class IngestGate(unittest.TestCase):
 
     def test_the_retention_in_git_is_the_one_that_counts(self):
         """Until 2026-12-22 it came from a hand-made Secret, and the value in Git did nothing."""
-        for step in ("run-nightly", "run-retention"):
+        for step in ("run-nightly", "run-texts", "run-retention"):
             docs = r.render("orchestration", ("values.yaml",), ("ingest.retentionDays=7",))
             nightly = next(d for d in r.of_kind(docs, "CronWorkflow") if d["metadata"]["name"] == "ingest-nightly")
             container = next(t["container"] for t in nightly["spec"]["workflowSpec"]["templates"] if t["name"] == step)
@@ -203,7 +221,7 @@ class Settings(unittest.TestCase):
 
     def test_every_step_has_all_of_them(self):
         for env in ("prod", "kind"):
-            self.assertEqual(len(steps(env)), 8, env)
+            self.assertEqual(len(steps(env)), 9, env)
             for name, container, given in steps(env):
                 self.assertEqual({k for k in SETTINGS if given.get(k)}, SETTINGS, (env, name))
                 self.assertEqual(container["envFrom"], [{"secretRef": {"name": "ingest-env"}}], (env, name))

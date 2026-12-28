@@ -620,12 +620,17 @@ class TestSqlDiscipline:
 
     @pytest.mark.parametrize(
         "sql",
-        [retention._OLD_JOBS_SQL, retention._OLD_JOBS_AND_USAGE_SQL, *retention._ROWS_SQL.values(), *retention._DELETE_SQL.values()],
+        [
+            retention._old_jobs_sql(()),
+            retention._old_jobs_sql(("trace_usage", "trace_text")),
+            *retention._ROWS_SQL.values(),
+            *retention._DELETE_SQL.values(),
+        ],
     )
     def test_statements_are_fixed_and_parameterized(self, sql):
         assert "%" in sql and "{" not in sql and "}" not in sql
 
-    @pytest.mark.parametrize("table", ["job_info", "trace", "mon_jdls", "trace_usage"])
+    @pytest.mark.parametrize("table", ["job_info", "trace", "mon_jdls", "trace_usage", "trace_text"])
     def test_every_delete_names_the_row_version_it_compared(self, table):
         assert "d.ctid = v.c AND d.xmin = v.x" in retention._DELETE_SQL[table]
 
@@ -874,4 +879,5 @@ class TestTableResultAndSummary:
             "trace": "alice.trace",
             "mon_jdls": "alice.mon_jdls_parsed",
             "trace_usage": "alice.trace_usage",
+            "trace_text": "alice.trace_text",
         }

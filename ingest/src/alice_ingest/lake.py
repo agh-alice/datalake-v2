@@ -16,6 +16,7 @@ row in it.
 from __future__ import annotations
 
 import itertools
+import math
 import uuid
 from bisect import bisect_left
 from datetime import datetime, timedelta
@@ -36,15 +37,35 @@ KEY = "job_id"
 #     process took 6.2 GiB at a width of 500,000 and 3.1 at 200,000 (measured
 #     2026-12-25, made-up JDLs). The other tables are far narrower: a partition
 #     of trace_usage is 220 MB decoded (552 bytes a row, measured 2026-12-27).
+#     A partition of trace_text is 1.4 GB decoded at 200,000 (6,949 bytes a text
+#     in the mean, 549 real ones), and more where long traces lie together:
+#     READ_BY_PARTS.
 #     It grows with the lines: a job of 1,100 lines, the most kept, has 35 KB.
 #   - partitions for Trino's OPTIMIZE, which opens at most 100 per writer: a week
 #     of JDLs has 35, the busiest so far 78 (calculated). Narrower would not fit.
 #     One `optimize` takes 2,000,000 ids (maintenance.py), so a width has to
-#     divide that: four partitions of trace_usage.
+#     divide that: four partitions of trace_usage, ten of trace_text.
 #
 # It takes effect when a table is created. A table that exists can be given
 # another width at any time (docs/runbooks/ingestion-pipeline.md, section 8).
-PARTITION_WIDTH = {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 200_000, "trace_usage": 500_000}
+PARTITION_WIDTH = {
+    "job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 200_000,
+    "trace_usage": 500_000, "trace_text": 200_000,
+}
+# Anybody on the Grid writes into the texts of these tables, and they can be long: their files are read a few rows
+# at a time, and rewritten so that only about REWRITE_BYTES of one is decoded, whatever is in it; a load that no
+# memory is enough for would hold every job in `landing` back. pyiceberg reads a data file whole:
+# `ArrowScan.to_record_batches` makes a list of its batches, and Arrow's dataset scanner under it decodes a row
+# group at once (774 MB for 400 MB of long texts, 2026-12-28); apache/iceberg-python#3046, which would have
+# streamed, was closed unmerged.
+READ_BY_PARTS = frozenset({"trace_text"})
+# Rows read at a time, and rows to a page in such a table's files: a page is decoded as a whole, and pyiceberg
+# puts 20,000 rows into one (with them the same read took 952 MB, with 64 rows 54). Costs 1% of space.
+FEW_ROWS = 64
+REWRITE_BYTES = 400_000_000
+# Columns that keep 64-bit offsets: one batch of long texts can hold more than 32 bits
+# count (2 GiB, at 16 KB a text in the mean), and narrowing it then fails.
+_WIDE = frozenset({"text"})
 
 
 def open_table(catalog, name: str):
@@ -90,11 +111,39 @@ def read_file(table, task, columns: Sequence[str] = ("*",)):
 
     schema = table.schema() if "*" in columns else table.schema().select(*columns)
     rows = ArrowScan(table.metadata, table.io, schema, AlwaysTrue()).to_table([task])
-    # What is read here decides what a new file will have in place of this one,
-    # and what retention deletes. So not on trust.
-    if not task.delete_files and rows.num_rows != task.file.record_count:
-        raise OSError(f"{task.file.file_path}: read {rows.num_rows} rows, it has {task.file.record_count}")
+    if not task.delete_files:
+        _all_read(task, rows.num_rows)
     return rows
+
+
+def _all_read(task, rows: int) -> None:
+    # What is read of a file decides what a new one will have in its place, and what
+    # retention deletes. So not on trust.
+    if rows != task.file.record_count:
+        raise OSError(f"{task.file.file_path}: read {rows} rows, it has {task.file.record_count}")
+
+
+def batches_of(table, task) -> Iterator:
+    """The rows of one data file in record batches, as many as it has or an error. For READ_BY_PARTS a few at a
+    time, where that needs nothing of pyiceberg's: the file has the table's columns by their field ids, and no
+    delete files. Anything else is read as by `read_file`."""
+    if table.name()[-1] in READ_BY_PARTS and not task.delete_files:
+        import pyarrow.parquet as pq
+
+        columns = {str(field.field_id).encode(): field.name for field in table.schema().fields}
+        with table.io.new_input(task.file.file_path).open() as source:
+            file = pq.ParquetFile(source, buffer_size=8 << 20)
+            found = {(f.metadata or {}).get(b"PARQUET:field_id"): f.name for f in file.schema_arrow}
+            if found == columns and len(file.schema_arrow) == len(columns):
+                read = 0
+                for batch in file.iter_batches(FEW_ROWS):
+                    read += batch.num_rows
+                    yield batch
+                _all_read(task, read)
+                return
+    batches = read_file(table, task).to_batches()
+    while batches:
+        yield batches.pop(0)  # let go as they are used
 
 
 def _is_one_of(rows, job_ids):
@@ -119,12 +168,14 @@ def read_rows(table, job_ids: Sequence[int], columns: Sequence[str] = ("*",)) ->
 class Reader:
     """`read_rows` for many lookups in ascending order: `job_ids` are all the
     jobs that will be asked for. Each file is read once; what it has of these
-    jobs is kept until the lookups have gone past it."""
+    jobs is kept until the lookups have gone past it. `kept`: what is kept of
+    those rows, when not all; the file is then read by `batches_of`, and each
+    batch is reduced before the next is read."""
 
-    def __init__(self, table, job_ids: Sequence[int]):
+    def __init__(self, table, job_ids: Sequence[int], kept=None):
         import pyarrow as pa
 
-        self._table = table
+        self._table, self._kept = table, kept
         job_ids = sorted(job_ids)
         self._wanted = pa.array(job_ids, pa.int64())
         self._tasks = files_with(table, job_ids) if table is not None else []
@@ -140,10 +191,23 @@ class Reader:
         self._read = {path: rows for path, rows in self._read.items() if path in paths}
         for task in overlapping:
             if (rows := self._read.get(task.file.file_path)) is None:
-                rows = read_file(self._table, task)
-                rows = self._read[task.file.file_path] = _plain(rows.filter(_is_one_of(rows, self._wanted)))
+                rows = self._read[task.file.file_path] = self._of_the_wanted(task)
             if (found := rows.filter(_is_one_of(rows, wanted))).num_rows:
                 yield found
+
+    def _of_the_wanted(self, task):
+        import pyarrow as pa
+
+        if self._kept is None:
+            rows = read_file(self._table, task)
+            return _plain(rows.filter(_is_one_of(rows, self._wanted)))
+        kept = [self._kept(pa.Table.from_batches([batch])) for batch in batches_of(self._table, task)]
+        if not kept:  # no batch at all: every row of the file has been deleted
+            kept = [self._kept(self._table.schema().as_arrow().empty_table())]
+        # Once for the file, not batch by batch: Arrow hashes the wanted ids anew at every call, 107 ms for
+        # 800,000 of them (timed by itself, 2026-12-28): some five minutes for a file of 200,000 rows.
+        rows = pa.concat_tables(kept)
+        return rows.filter(_is_one_of(rows, self._wanted))
 
 
 def latest(table, column: str):
@@ -166,7 +230,8 @@ def replace_rows(table, data) -> None:
 
     Files in the lake cannot be changed, so a file with rows that go is replaced
     by one without them. Partition by partition, so that no more than one is in
-    memory. If the process dies before the commit, the files it has written are
+    memory; of READ_BY_PARTS no more than REWRITE_BYTES of one, in several
+    files. If the process dies before the commit, the files it has written are
     never referred to; the weekly maintenance removes them (`remove_orphan_files`)."""
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -181,21 +246,34 @@ def replace_rows(table, data) -> None:
     data, given = _plain(data), pa.array(job_ids, pa.int64())
 
     old_files, new_files, commit, numbers = [], [], uuid.uuid4(), itertools.count()
+    at_most = REWRITE_BYTES if table.name()[-1] in READ_BY_PARTS else math.inf
     for part, rows, tasks in _by_partition(table, data, files_with(table, job_ids)):
+        held = sum(piece.nbytes for piece in rows)
         for task in tasks:
             if pc.any(_is_one_of(read_file(table, task, (KEY,)), given)).as_py():
                 old_files.append(task.file)
                 # Piece by piece: a partition can be a gigabyte, and this copies.
-                pieces = read_file(table, task).to_batches()
-                while pieces:
-                    rows.append(_without(pieces.pop(0), given))
+                for batch in batches_of(table, task):
+                    rows.append(_without(batch, given))
+                    del batch  # or the last one is still held while the next partition is read
+                    held += rows[-1].nbytes
+                    if held >= at_most:
+                        new_files += _write_together(table, part, rows, commit, numbers)
+                        held = 0
         if rows:
-            merged = pa.concat_tables(rows, promote_options="default")
-            rows.clear()
-            new_files += _write_files(table, part, merged, commit, numbers)
-            del merged  # or it is still held while the next partition is read
+            new_files += _write_together(table, part, rows, commit, numbers)
 
     swap_files(table, old_files, new_files)
+
+
+def _write_together(table, part, pieces: list, commit: uuid.UUID, numbers) -> list:
+    """The rows of `pieces` as new files; the list is emptied, or they would be held
+    while the files are written and what follows is read."""
+    import pyarrow as pa
+
+    merged = pa.concat_tables(pieces, promote_options="default")
+    pieces.clear()
+    return _write_files(table, part, merged, commit, numbers)
 
 
 def swap_files(table, old_files: list, new_files: list) -> None:
@@ -220,11 +298,16 @@ def _without(batch, job_ids):
 
 def _plain(rows):
     """Strings with 32-bit offsets, whatever they came with: with a hundred
-    columns, most of them empty, the offsets are a good part of the memory."""
+    columns, most of them empty, the offsets are a good part of the memory.
+    Except `_WIDE`, which get 64-bit ones."""
     import pyarrow as pa
 
-    large = pa.types.is_large_string
-    return rows.cast(pa.schema([f.with_type(pa.string()) if large(f.type) else f for f in rows.schema]))
+    def narrowed(field):
+        if field.name in _WIDE:
+            return field.with_type(pa.large_string())
+        return field.with_type(pa.string()) if pa.types.is_large_string(field.type) else field
+
+    return rows.cast(pa.schema([narrowed(f) for f in rows.schema]))
 
 
 def _by_partition(table, data, tasks) -> Iterator[tuple[object, list, list]]:

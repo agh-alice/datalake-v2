@@ -45,7 +45,7 @@ No table has a column that says when a row was written:
     the source's own `laststatuschangetimestamp`, which may be older than ones
     already read, or NULL.
   - `mon_jdls` has no timestamp, and JDLs do not arrive in `job_id` order.
-  - `trace_usage` has no timestamp either. A row is written with its `trace` row.
+  - `trace_usage` and `trace_text` have no timestamp either. A row is written with its `trace` row.
 
 PostgreSQL itself does record it. Every inserted or updated row version carries
 the transaction that wrote it (`xmin`), and transaction ids only go up. So a
@@ -164,7 +164,12 @@ REREAD_GRACE_DAYS = 2
 # (a commit in the lake, dlt's bookkeeping), and its rows are held in memory:
 # 50,000 JDLs of 3.9 KB are 200 MB, 500,000 rows of trace_usage 280 MB (15 lines
 # a job), of the other two far less.
-SLICE_ROWS = {"job_info": 500_000, "trace": 500_000, "mon_jdls": 50_000, "trace_usage": 500_000}
+SLICE_ROWS = {
+    "job_info": 500_000, "trace": 500_000, "mon_jdls": 50_000, "trace_usage": 500_000, "trace_text": 50_000,
+}
+# Beside the rows, the bytes of the column `packed` that a slice of trace_text reads at the most (texts.py, which
+# bounds what they unpack to). 50,000 ordinary rows are 40 MB.
+PACKED_SLICE_BYTES = {"trace_text": 100_000_000}
 
 # (connect, read) in seconds for every request to the catalogue. pyiceberg 0.12.0 sends
 # them without any, and a catalogue that takes a request and says nothing held a step
@@ -237,9 +242,11 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-# The course of each job's CPU, memory and disk. The collector makes the table,
-# and `landing` can be without it: this image may be there first.
+# The course of each job's CPU, memory and disk, and the text of its trace. The collector
+# makes these tables, and `landing` can be without them: this image may be there first.
 USAGE_TABLE = "trace_usage"
+TEXT_TABLE = "trace_text"
+OPTIONAL_TABLES = (USAGE_TABLE, TEXT_TABLE)
 
 
 def has_table(conn, table: str) -> bool:
@@ -493,6 +500,10 @@ class _Pass:
         self.latest_event = None
         self._bounds: list[int] | None = None
         self._state: dict | None = None
+        self._noted: dict | None = None
+        self._live: dict | None = None
+        #: rows the next slice reads at the most, where the last one's texts told (texts.py)
+        self.most: int | None = None
 
     def begin(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
         """SQL condition for the rows of the next slice. Puts into `state` what
@@ -524,6 +535,7 @@ class _Pass:
             logger.info("%s: %d slice(s)", table, len(self._bounds) + 1)
         up_to = next((bound for bound in self._bounds if after is None or bound > after), None)
 
+        self._noted, self._live = noted, state  # for a slice that ends early (`cut_short`)
         self.done = up_to is None
         if up_to is None:
             # Not bounded above: a job that has appeared since is read, too.
@@ -533,6 +545,16 @@ class _Pass:
             state["unfinished"] = {"position": noted, "up_to": up_to}
         return _slice(table, wanted, after, up_to)
 
+    def cut_short(self, last: int) -> None:
+        """The slice ends at `last` after all, and what follows is the next one's. Before the load is
+        done: what `begin` has put into the state is put right."""
+        if (before := self._state.get("landing_position")) is None:
+            self._live.pop("landing_position", None)
+        else:
+            self._live["landing_position"] = before
+        self._live["unfinished"] = {"position": self._noted, "up_to": last}
+        self.done = False
+
     def loaded(self) -> None:
         if self._state is None:
             raise RuntimeError("alice-ingest: dlt has completed a load without reading the landing table")
@@ -541,9 +563,14 @@ class _Pass:
 
 def _last_of_each_slice(table: str, wanted: str):
     """SQL for the last job_id of each slice but the last one."""
+    ends, sizes = f"n % {SLICE_ROWS[table]} = 0", ""
+    if most := PACKED_SLICE_BYTES.get(table):  # and where the bytes so far pass another `most` of them
+        ends = f"({ends} OR held / {most} > (held - own) / {most})"
+        sizes = ", sum(octet_length(packed)) OVER (ORDER BY job_id) AS held, octet_length(packed) AS own"
     return sa.text(
-        "SELECT job_id FROM (SELECT job_id, row_number() OVER (ORDER BY job_id) AS n, count(*) OVER () AS total "
-        f"FROM {table} WHERE {wanted}) numbered WHERE n % {SLICE_ROWS[table]} = 0 AND n < total ORDER BY job_id"
+        "SELECT job_id FROM (SELECT job_id, row_number() OVER (ORDER BY job_id) AS n, "
+        f"count(*) OVER () AS total{sizes} FROM {table} WHERE {wanted}) numbered "
+        f"WHERE {ends} AND n < total ORDER BY job_id"
     )
 
 
@@ -672,7 +699,10 @@ def _upsert_hints(lake_table: str) -> dict:
         additional_table_hints={
             # Both only take effect when dlt creates the table: lake.py.
             PARTITION_HINT: [iceberg_partition.truncate(lake.PARTITION_WIDTH[lake_table], "job_id").to_dict()],
-            TABLE_PROPERTIES_HINT: {"commit.manifest-merge.enabled": "true"},
+            TABLE_PROPERTIES_HINT: {
+                "commit.manifest-merge.enabled": "true",
+                **({"write.parquet.page-row-limit": str(lake.FEW_ROWS)} if lake_table in lake.READ_BY_PARTS else {}),
+            },
         },
     )
 
@@ -847,8 +877,10 @@ def _load_job_tables_in_one_commit() -> None:
 
 # Any number, as long as nothing else on the landing database uses it.
 _LOCK_KEY = 0x616C696365  # "alice"
-# The history's own: its step runs beside retention, and writes other tables.
+# The history's own and the texts' own: they write other tables, so a load of them by hand need not wait
+# for a nightly or a retention.
 EVENTS_LOCK_KEY = _LOCK_KEY + 1
+TEXTS_LOCK_KEY = _LOCK_KEY + 2
 
 
 @contextlib.contextmanager
@@ -896,9 +928,39 @@ def run_events(env: Mapping[str, str] | None = None) -> int:
         return events.load_all(env)
 
 
-def _load_all_tables(env: Mapping[str, str]) -> int:
+def run_texts(env: Mapping[str, str] | None = None) -> int:
+    """`trace_text` (texts.py), in a step of its own after the history's: it is the largest table, and anybody
+    on the Grid writes into it. Loaded by a pipeline of dlt's of its own, so that its position and schema are
+    apart from the nightly's in the same dataset: dlt keeps the position by the pipeline's name, and the
+    schema by the schema's, which for a resource run by itself is that name too."""
+    env = env if env is not None else os.environ
+    _check_required_env(env)
+    configure_dlt(env)
+    # dlt keeps each slice's loaded files until the run ends: of 10 GB of texts 1.1 GB, and the step's disk is
+    # 5 Gi. What the check of the merge reads of them, dlt has gathered before it removes them.
+    dlt.config["load.delete_completed_jobs"] = True
+    _load_job_tables_in_one_commit()
+    from alice_ingest import texts  # it imports from here
+
+    with exclusive_run(env["PG_URL"], TEXTS_LOCK_KEY, "another load of the texts is going on"):
+        pipeline = dlt.pipeline(pipeline_name="alice_ingest_texts", destination="filesystem", dataset_name=DATASET_NAME)
+        _load_if_there(pipeline, TEXT_TABLE, texts.build_source, env["PG_URL"], env)
+    return 0
+
+
+def _load_if_there(pipeline, table: str, build, pg_url: str, env: Mapping[str, str]) -> None:
+    """One of the tables that `landing` can be without."""
     import psycopg2
 
+    with contextlib.closing(psycopg2.connect(pg_url)) as conn:
+        there = has_table(conn, table)
+    if there:
+        _load_table(pipeline, build, pg_url, env)
+    else:
+        print(f"{table}: landing has no such table (yet), nothing to load")
+
+
+def _load_all_tables(env: Mapping[str, str]) -> int:
     pg_url = env["PG_URL"]
 
     pipeline = dlt.pipeline(
@@ -915,12 +977,7 @@ def _load_all_tables(env: Mapping[str, str]) -> int:
         _load_table(pipeline, build, pg_url, env)
     # Asked only now: the three take long, and a table that appears meanwhile has to be in
     # the lake tonight, or the check that follows finds rows in landing that the lake lacks.
-    with contextlib.closing(psycopg2.connect(pg_url)) as conn:
-        usage_there = has_table(conn, USAGE_TABLE)
-    if usage_there:
-        _load_table(pipeline, build_trace_usage_source, pg_url, env)
-    else:
-        print(f"{USAGE_TABLE}: landing has no such table (yet), nothing to load")
+    _load_if_there(pipeline, USAGE_TABLE, build_trace_usage_source, pg_url, env)
     _remove_old_load_records(pipeline)
     return 0
 
@@ -1073,6 +1130,7 @@ def run_check_freshness(env: Mapping[str, str] | None = None) -> int:
 _COMMANDS = {
     "run-nightly": run_nightly,
     "run-events": run_events,
+    "run-texts": run_texts,
     "run-sitesonar": run_sitesonar,
     "run-retention": run_retention,
     "run-maintenance": run_maintenance,

@@ -157,7 +157,7 @@ are kept as long: what is older does not come back this way, and the table would
 3. Close it. The script has printed this command, with the time you gave less one day:
 
    ```bash
-   hack/try-ingest.sh -e INGEST_REREAD_SINCE=2027-01-02T11:00 run-nightly
+   hack/try-ingest.sh -e INGEST_REREAD_SINCE=2027-01-02T11:00 run-nightly   # for `trace_text`: run-texts
    hack/try-ingest.sh apply-views
    ```
 

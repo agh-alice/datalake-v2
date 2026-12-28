@@ -16,7 +16,7 @@ design doc (`deliverables/2026-07-12-datalake-v2-design.md`, section 4,
 ```mermaid
 flowchart LR
     subgraph landing-db [landing-db namespace: PG landing DB]
-        PG[(mon_data:\njob_info, trace, mon_jdls, trace_usage, job_status_changes, job_counts, site_names)]
+        PG[(mon_data:\njob_info, trace, mon_jdls, trace_usage, trace_text, job_status_changes, job_counts, site_names)]
     end
     subgraph external [external]
         SS[alimonitor.cern.ch\nSite Sonar .out.xz dumps]
@@ -27,6 +27,7 @@ flowchart LR
         CW3[CronWorkflow\ningest-maintenance\n12:00 Sunday]
         RN["run-nightly\n(job_info, trace, mon_jdls, trace_usage)"]
         RE["run-events\n(job_status_changes, job_counts, site_names)"]
+        RT["run-texts\n(trace_text)"]
         RS[run-sitesonar]
         RR[run-retention]
         CF[check-freshness]
@@ -45,15 +46,16 @@ flowchart LR
     end
 
     PG -->|connectorx / sqlalchemy\nvia dlt sql_database| RN
+    PG -->|connectorx| RT
     PG -->|read-only, landing_ro role| TR
     SS -->|HTTP, dlt resource| RS
-    CW1 --> RN --> RR
-    RN --> RE --> CF
-    RN --> CF
+    CW1 --> RN --> RE --> RT --> RR
+    RT --> CF
     CW2 --> RS
     CW3 --> RM --> RTM
     RN -->|dlt destination=filesystem\ntable_format=iceberg| LK
     RS --> LK
+    RT -->|dlt, as run-nightly| LK
     RM -->|expire_snapshots| LK
     RR -->|pyiceberg REST scan\npresence check| LK
     RTM -->|OPTIMIZE, expire_snapshots,\nremove_orphan_files| LK
@@ -147,7 +149,7 @@ For a run by hand only (`docs/runbooks/backfill.md`):
 
 | Var | Effect | Format |
 |---|---|---|
-| `INGEST_REREAD_SINCE` | this `run-nightly` also re-reads every row of jobs with `last_update` at or after this time | ISO date/date-time, **naive**, e.g. `2026-12-15` or `2026-12-15T06:00:00` |
+| `INGEST_REREAD_SINCE` | this `run-nightly` or `run-texts` also re-reads every row of jobs with `last_update` at or after this time | ISO date/date-time, **naive**, e.g. `2026-12-15` or `2026-12-15T06:00:00` |
 
 ## 3. Running each subcommand manually
 
@@ -200,7 +202,14 @@ Commands:
   `landing`'s is empty: the lake keeps what it has. A table that
   fails is a line
   `EVENTS table=... FAILED`, the others are still tried, and the step ends red.
-  It takes a lock of its own, so it runs beside `run-retention`.
+  It takes a lock of its own.
+- `run-texts` -- `trace_text`, the text of each job's trace: `landing` keeps it
+  packed, the lake has it plain (`texts.py`). Sliced and read by transaction as
+  `run-nightly`'s tables, by a dlt pipeline of its own (`alice_ingest_texts`). A
+  row that cannot be unpacked or has another MD5 is not loaded: a line
+  `TEXT table=trace_text not_loaded=...` names the jobs, and the check shows them
+  as missing. Its slices are bounded by bytes as well as rows, and end early
+  where the texts are long. It takes a lock of its own.
 - `run-sitesonar [--limit N]` -- Site Sonar HTTP scrape -> `site_sonar`
   table. `--limit N` caps fetching to the N most-recent `.out.xz` files
   (bounded probe use; omit for the real nightly run, which uses the
@@ -237,14 +246,17 @@ The scheduled `CronWorkflow`s (`envs/prod/orchestration/templates/ingest-cronwor
 run `run-nightly`/`run-sitesonar`/`run-maintenance` on
 `.Values.ingest.schedules.{nightly,sitesonar,maintenance}` (kind/default:
 `02:00`, `03:00`, Sunday `12:00`: maintenance gives way to a running nightly, silently, and
-waits another week). `ingest-nightly` is a 5-step DAG: `run-nightly` first; once it has
-succeeded, `run-events`, `run-retention` and `apply-views` beside each other; and
-`check-freshness` once `run-events` has ended, however it ended. A red step does not stop the
-others and turns the workflow red. A load that fails (`run-nightly`, `run-events`) is tried
-twice more, after 5 and 10 minutes, unless it was killed for memory; all tries share the
-workflow's 6 hours, and one try of `run-events` has an hour and 6 GiB of memory. On the first night after the
-history is new, its view appears a night later: the views do not wait for it.
-The load and retention prefer `avx2-0`, whose processor is twice as fast as a worker's.
+waits another week). `ingest-nightly` is a 6-step DAG: `run-nightly` first; once it has
+succeeded, `run-events` and `apply-views` beside each other; then `run-texts` once
+`run-events` has ended, however it ended, and `run-retention` once `run-texts` has, however
+it ended (after the texts, or it would hold an old job for a text that is an hour late; and
+one after the other, they fit the node beside Trino); and `check-freshness` once both loads
+have ended. A red step does not stop the others and turns the workflow red. A load that fails (`run-nightly`, `run-events`,
+`run-texts`) is tried twice more, after 5 and 10 minutes, unless it was killed for memory;
+all tries share the workflow's 6 hours. One try of `run-events` has 20 minutes, one of
+`run-texts` an hour, each 6 GiB of memory. On the first night after the history or the texts are new, their
+views appear a night later: the views do not wait for them.
+The loads and retention prefer `avx2-0`, whose processor is twice as fast as a worker's.
 **A load of everything** (a restored `landing`, a new major version of PostgreSQL) takes longer
 than that deadline on a worker once 14 days are there: 15.3 million jobs took 3 h 38 min on
 `avx2-0`, about 6 to 7.5 h on a worker (2026-12-26). The workflow then turns
@@ -270,7 +282,8 @@ warehouse/lakekeeper-warehouse`):
 ```
 s3://warehouse/lakekeeper-warehouse/alice/
   _dlt_loads/            one <schema_name>__<load_id>.jsonl per pipeline.run() call
-  _dlt_pipeline_state/   one <pipeline_name>__<load_id>__<schema_hash>.jsonl per run --
+  _dlt_pipeline_state/   one <pipeline_name>__<load_id>__<schema_hash>.jsonl per run, of
+                          `run-nightly`'s pipeline and of `run-texts`' --
                           THIS is the incremental watermark: the most recent file
                           holds, per table, the landing database's transaction id
                           (`landing_position`) from which the next run reads on
@@ -282,6 +295,7 @@ s3://warehouse/lakekeeper-warehouse/alice/
   job_info/               } real Iceberg table dirs (data/ + metadata/),
   trace/                  } created/committed via the Lakekeeper REST catalog --
   trace_usage/            } these ARE visible to pyiceberg/Lakekeeper, unlike
+  trace_text/             }
   mon_jdls_parsed/        } everything above this line
   job_status_changes/     } (written by pyiceberg alone, cut by day; no dlt state)
   job_counts/             }
@@ -298,7 +312,8 @@ something there changes the row.
 resources (job_info/trace/trace_usage via `sql_database`, mon_jdls via `sql_table`
 carries schema name `sql_database` in the `_dlt_loads`/`_dlt_version`
 filenames -- both land under the same `alice_ingest_nightly` pipeline
-state) and `alice_ingest_sitesonar` for `run-sitesonar`.
+state), `alice_ingest_texts` for `run-texts` and `alice_ingest_sitesonar` for
+`run-sitesonar`.
 
 **This matters operationally**: dropping the Iceberg tables/namespace via
 the catalog API (`purge_table`/`drop_namespace`) does **not** reset the
@@ -349,9 +364,24 @@ What to do:
 
 The rule (`retention.py`'s module docstring has the details): a job leaves the
 landing database as a whole or not at all. Its `job_info`, `trace`, `mon_jdls`
-and `trace_usage` rows are deleted together (a job need not have the last), when the job has been quiet for `RETENTION_DAYS`, the
+`trace_usage` and `trace_text` rows are deleted together (a job need not have the last two), when the job has been quiet for `RETENTION_DAYS`, the
 lake holds every one of them **with the values they have in PostgreSQL now**, and
 none has changed since they were compared.
+
+**When the texts hold everything back and `landing`'s disk fills.** A job leaves as a whole, so a `run-texts`
+that fails night after night keeps every job whose text the lake lacks: `RETENTION table=trace_text` shows them
+as unverified, and `landing` grows. Repair the step (its log; its memory and deadline in `values.yaml`). If the
+disk does not wait, empty the table in `landing`:
+
+```sql
+SET lock_timeout = '5s';
+TRUNCATE trace_text;  -- the texts the lake does not have yet are lost for good
+```
+
+`TRUNCATE` waits for whoever is reading the table, and every later statement on it waits behind the `TRUNCATE`,
+the fetcher's writes too: hence the timeout. When it runs out, try again.
+A job need not have a row there, so the next `run-retention` lets the jobs go, with all else of theirs that the
+lake holds. `trace_text_dictionary` stays.
 
 `run-retention` exits non-zero when more than 100 old jobs are held back
 (`retention.py`, `HELD_BACK_ALLOWED`), and on an abort (5c); it then raises
@@ -391,7 +421,8 @@ What to do:
    ingest-nightly`)? If not, that is the cause. Fix it; the rows wait.
 2. If it has, the nightly missed these rows. It reads them again by itself once
    retention has refused them for two days. To repair
-   them at once, run a nightly with `INGEST_REREAD_SINCE` (`backfill.md`).
+   them at once, run a nightly with `INGEST_REREAD_SINCE` (`backfill.md`); for
+   `trace_text`, `run-texts`.
 3. If they are still held back after that, nothing repairs them by itself. Either
    the lake cannot hold them as they are (a `trace` number outside
    `decimal(38, 10)`), or the trace has a timestamp that cannot be one (0, for
@@ -436,16 +467,23 @@ quiet a day longer:
 |---|---|
 | `jobs_missing`, `traces_missing`, `jdls_missing` | rows of `landing` that the lake does not have |
 | `table=trace_usage rows_missing` | the same for `trace_usage`, which has a line of its own and is dated as traces are |
+| `table=trace_text rows_missing` | the same for `trace_text`. Rows that cannot be unpacked stay missing: `run-texts`' `TEXT ... not_loaded` lines say why |
 | `jobs_older_in_lake` | the lake has an earlier `last_update` of the job than `landing` |
 | `first_missing_job`, `first_older_job`, ... | the smallest `job_id` of each thing found, to look at |
 
 **In Trino `landing.public.trace_usage` has only `job_id`:** the connector leaves the lists out, without an error. So a
 comparison of its contents with the lake cannot be made there; retention compares them, and the check asks for `job_id` only.
 
+**A text that is refused stays refused:** its job is read again every night once it is overdue, the check stays red
+and retention keeps the job, until the row in `landing` is written anew with a text that unpacks to its MD5. The
+`TEXT table=trace_text not_loaded=...` lines of `run-texts` name the jobs and say why. To let one job go without
+its text: `DELETE FROM trace_text WHERE job_id = <id>;` in `landing`; the check is green again and retention takes
+the job. Many such rows (only a fault of the fetcher makes them) slow every night, as each is read again.
+
 The usual cause of either is a lake that has gone back: a restored catalogue, or a
 table rolled back to an earlier snapshot. The ingest reads on from where it was,
 so no night repairs it by itself. Run a nightly with `INGEST_REREAD_SINCE` set to
-before that moment (`backfill.md`, section 2), then the check again. Retention
+before that moment (`backfill.md`, section 2; `run-texts` the same way for `trace_text`), then the check again. Retention
 keeps what the lake lacks, so nothing is lost while `landing` has the rows.
 
 **Rows that are there and say nothing** have a line of their own, printed every night:
@@ -459,6 +497,12 @@ What to look at: `full_jdl_raw` in the lake has the whole text of one that canno
 `full_jdl` has any of them for as long as the row is there (14 days). If the parser is at fault, mend it
 (`jdl.py`) and read the rows again while `landing` has them (`INGEST_REREAD_SINCE`, `backfill.md`). If the
 descriptions come like that from CERN, it is the collector's matter.
+
+**Texts that are not a job's** have a line of their own: `TEXTS newest_ids=2000000 texts=<n> withheld=<n>
+not_made=<n>`, with a few `job_id`s of each. The fetcher writes `text withheld: <kind>` instead of a text in which
+its search still finds something after the mask, and `text not kept: could not be made` where it could not make
+one. Red above 1% of the newest texts and more than 10, each of the two by itself, as for the descriptions. Both
+are the collector's matter: a mask that no longer works, traces of a new shape, or a fault of the fetcher.
 
 **The tables of events** (`job_status_changes`, `job_counts`): `EVENTS table=... days=<n> rows_landing=<n>
 rows_lake=<n> days_lacking=<n>`. Every day of `landing` that is over, as far as it was written before the night
@@ -508,7 +552,7 @@ absent` / `0 object(s)` if there's nothing left to wipe.
 
 ## 7. Idempotency guarantees
 
-**`job_info`, `trace`, `mon_jdls_parsed` and `trace_usage`** use
+**`job_info`, `trace`, `mon_jdls_parsed`, `trace_usage` and `trace_text`** use
 `write_disposition={"disposition": "merge", "strategy": "upsert"}` on
 `primary_key="job_id"`: one row per job, whatever is read twice replaces itself.
 A run that fails or is killed leaves the watermark where it was; the next one
@@ -526,7 +570,8 @@ starts (and by MLClient's, where it runs: `mlclient.md`); without it `run-nightl
 `run-retention` refuse to start.
 
 Only one nightly or retention runs at a time, also when one is started by hand:
-a second one exits at once with `another nightly or retention is running`.
+a second one exits at once with `another nightly or retention is running`. `run-events` and
+`run-texts` each have a lock of their own.
 
 **`site_sonar` is the one exception** (final-review N4 -- this section
 previously and incorrectly claimed "every table" uses merge/upsert;
@@ -580,6 +625,21 @@ up and 113 MB/s down for one stream). **Check it against the first real nights.*
 rows suggest 0.36 ms more of retention for each job that has one, to read the
 lists and compare them; its load has not been timed.
 
+`trace_text` has a step of its own (`run-texts`) and is in none of them either.
+Made-up texts, all in one partition, a VM's local disk (2026-12-28); time and
+peak memory of the whole process:
+
+| | 200,000 texts of 7 KB | 100,000 texts of 100 KB |
+|---|---|---|
+| first load | 80 s, 1.5 GiB | 330 s, 1.9 GiB |
+| 500 of them written again, the partition in one file | 24 s, 0.8 GiB | 52 s, 1.1 GiB |
+| `run-retention` over all these jobs: reading their texts from the lake, and its peak | 15 s, 0.6 GiB | 41 s, 0.6 GiB |
+
+A file of texts is read 64 rows at a time and written anew in parts (`lake.py`,
+`READ_BY_PARTS`), so the memory goes with the slice and not with what the lake
+holds. What Trino's `optimize` writes was read so, too: 1.2 GB of texts in one
+file took 390 MB, against 3.2 GB when read whole (real Trino, 12,000 made-up texts).
+
 A slice makes 5 or 6 small writes one after the other (manifest list, one or two
 manifests, `metadata.json` written by Lakekeeper, dlt's state and load record),
 about 20 small reads and HEAD requests, and five calls to Lakekeeper.
@@ -608,13 +668,14 @@ maintenance there is one file per partition:
 |---|---|---|
 | data files per year, compacted (about 6 to 60 MB each) | 2,700 | 9,600 |
 | ... and of `trace_usage` (about 100 MB each) | 900 | 3,200 |
+| ... and of `trace_text` (about 120 MB each) | 2,250 | 8,000 |
 | ... and of `job_status_changes` (about 3 a day, never compacted) | 1,100 | 4,000 |
 | ... and of `job_counts` (1 a day) | 370 | 370 |
 | data files waiting for compaction and expiry (three weeks of nights) | 1,500 | 4,700 |
 | manifests, manifest lists, `metadata.json` (three weeks) | 1,400 | 3,300 |
-| dlt's records (30 days) and state | 700 | 1,400 |
+| dlt's records (30 days) and state (at most 100 files a pipeline) | 1,000 | 2,200 |
 
-So about 8,700 objects after a year today, and 26,000 at five times gen-1. This
+So about 11,000 objects after a year today, and 35,000 at five times gen-1. This
 depends on `ingest-maintenance`: without it, five times gen-1 passes 50,000
 within the first half year.
 

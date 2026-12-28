@@ -785,6 +785,7 @@ the scheduled one (02:00 UTC):
 # INGEST_REREAD_SINCE: the moment recovered to, LESS ONE DAY. UTC, written without Z. Recovered to the end of the log:
 # the time the database was lost. `recover_database.py catalog` prints the line with the value filled in.
 hack/try-ingest.sh -e INGEST_REREAD_SINCE=2027-01-02T11:00:00 run-nightly
+hack/try-ingest.sh -e INGEST_REREAD_SINCE=2027-01-02T11:00:00 run-texts
 ```
 
 If no nightly had succeeded in the day before that moment, count from the last one that
@@ -922,7 +923,7 @@ It makes a new Cluster with two new volumes of 10 GB, as in 8.6, and a minute an
 later the old Lakekeeper has its old database. Commits to the lake from after the change are
 gone from the catalog, but dlt's own record of what it has loaded is not in the catalog and
 does not go back. So if a nightly has run in between:
-`hack/try-ingest.sh -e INGEST_REREAD_SINCE=<a day before the change> run-nightly`.
+`hack/try-ingest.sh -e INGEST_REREAD_SINCE=<a day before the change> run-nightly`, and the same with `run-texts`.
 
 **0.12.2 to 0.15.3**, tried on a copy on 2026-12-23: the rows of all tables that describe the
 lake unchanged (`warehouse`, `task` and `task_log` get new columns; those were not compared

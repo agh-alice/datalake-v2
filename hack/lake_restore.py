@@ -172,8 +172,9 @@ def restore_table(s3, warehouse: lake_warehouse.Warehouse, name: str, at: dt.dat
     print(f"{name} is back at {wanted.rsplit('/', 1)[1]}; before: {now.rsplit('/', 1)[-1] or 'not to be read in the catalog'}")
     # How far the ingest has read stands in the bucket, not in the table: it believes that it is done. A day earlier than
     # the time asked for, because `last_update` is the collector's, and details of a job arrive up to a day after it.
+    step = "run-texts" if table == "trace_text" else "run-nightly"  # the texts have a step of their own
     print(f"""NOT DONE YET. {name} now lacks what was loaded since {at:%Y-%m-%dT%H:%M}, and no nightly will notice. Load it again:
-  hack/try-ingest.sh -e INGEST_REREAD_SINCE={at - dt.timedelta(days=1):%Y-%m-%dT%H:%M} run-nightly
+  hack/try-ingest.sh -e INGEST_REREAD_SINCE={at - dt.timedelta(days=1):%Y-%m-%dT%H:%M} {step}
 It brings back what `landing` still has, the last 14 days. Older rows do not come back.""")
 
 

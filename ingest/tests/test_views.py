@@ -336,7 +336,7 @@ class TestBuildViewDdlIdentifierValidation:
         with pytest.raises(ValueError):
             build_view_ddl("mon_jdls_parsed", {"TTL": "jdl__ttl", 'Bad"Name': "jdl__bad"})
 
-    @pytest.mark.parametrize("table_name", ["job_info", "trace", "mon_jdls_parsed", "trace_usage", "job_status_changes"])
+    @pytest.mark.parametrize("table_name", ["job_info", "trace", "mon_jdls_parsed", "trace_usage", "job_status_changes", "trace_text"])
     def test_every_real_table_spec_identifier_passes_validation(self, table_name):
         # The validator must accept every identifier this repo's real,
         # production-regenerated mapping actually contains -- a pattern
@@ -505,7 +505,7 @@ class TestApplyViews:
         apply_views(client)
 
         view_statements = client.statements[1:]
-        assert len(view_statements) == len(TABLE_SPECS) == 5
+        assert len(view_statements) == len(TABLE_SPECS) == 6
         for table in TABLE_SPECS:
             assert any(
                 stmt.startswith(f"CREATE OR REPLACE VIEW lake.contract.{table} AS")
@@ -564,7 +564,7 @@ class TestRun:
         assert "CONTRACT VIEW applied: lake.contract.mon_jdls_parsed" in out
         assert "CONTRACT VIEW applied: lake.contract.trace_usage" in out
         assert "CONTRACT VIEW applied: lake.contract.job_status_changes" in out
-        assert "apply-views: 5 view(s) applied" in out
+        assert "apply-views: 6 view(s) applied" in out
         assert "WARNING" not in capsys.readouterr().err
 
 
@@ -966,25 +966,27 @@ class TestATableThatTheLakeDoesNotHaveYet:
 
     @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
     @pytest.mark.parametrize("strict", [False, True])
-    def test_the_other_views_are_applied_and_the_run_succeeds(self, monkeypatch, capsys, env, strict):
-        from alice_ingest.views import run
+    @pytest.mark.parametrize("missing", ["trace_usage", "trace_text"])
+    def test_the_other_views_are_applied_and_the_run_succeeds(self, monkeypatch, capsys, env, strict, missing):
+        from alice_ingest.views import TABLE_SPECS, run
 
-        statements = self.client(monkeypatch, "trace_usage")
+        statements = self.client(monkeypatch, missing)
         assert run({"TRINO_URI": "http://trino:8080", **env}, strict=strict) == 0
         views = [s.split()[4] for s in statements if s.startswith("CREATE OR REPLACE VIEW")]
-        assert views == [f"lake.contract.{table}" for table in ("job_info", "trace", "mon_jdls_parsed", "job_status_changes")]
+        assert views == [f"lake.contract.{table}" for table in TABLE_SPECS if table != missing]
         out = capsys.readouterr().out
-        assert "no view lake.contract.trace_usage: lake.alice.trace_usage does not exist (yet)" in out
+        assert f"no view lake.contract.{missing}: lake.alice.{missing} does not exist (yet)" in out
 
     def test_a_table_that_is_gone_from_under_its_view_is_not_one_that_has_not_come(self, monkeypatch, capsys):
-        from alice_ingest.views import run
+        from alice_ingest.views import TABLE_SPECS, run
 
         statements = self.client(monkeypatch, "trace_usage", in_place=["trace_usage"])
         assert run({"TRINO_URI": "http://trino:8080", "APPLY_VIEWS_ALLOW_UNSEEN": "true"}) == 2
         said = capsys.readouterr()
         assert "lake.contract.trace_usage NOT applied, contract broken: lake.alice.trace_usage does not exist" in said.err
         assert "(yet)" not in said.out
-        assert len([s for s in statements if s.startswith("CREATE OR REPLACE VIEW")]) == 4  # the others all the same
+        others = len(TABLE_SPECS) - 1  # all the same
+        assert len([s for s in statements if s.startswith("CREATE OR REPLACE VIEW")]) == others
 
     def test_any_other_table_that_is_missing_still_fails(self, monkeypatch):
         from alice_ingest.views import TrinoQueryError, run

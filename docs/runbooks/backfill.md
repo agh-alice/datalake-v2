@@ -49,6 +49,7 @@ zone`, and a value with an offset would be shifted silently, so it is refused.
 
 ```bash
 hack/try-ingest.sh -e INGEST_REREAD_SINCE=2026-12-15 run-nightly
+hack/try-ingest.sh -e INGEST_REREAD_SINCE=2026-12-15 run-texts    # `trace_text` has a step of its own
 ```
 
 This runs the source of your checkout: be on the commit that is deployed, unless you mean
@@ -57,7 +58,8 @@ variables from `templates/ingest-cronworkflows.yaml`: Cyfronet's S3 refuses uplo
 without them.)
 
 It refuses to start while another nightly or a retention is running (a lock in
-the landing database, released when that run ends, however it ends).
+the landing database, released when that run ends, however it ends); `run-texts`
+while another `run-texts` is.
 
 Choose the shortest window that covers the problem. JDLs are the slow part:
 about 900 a second (`ingestion-pipeline.md` section 8).
