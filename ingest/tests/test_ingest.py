@@ -192,7 +192,7 @@ def test_a_bare_row_does_not_erase_what_was_fetched_before(landing, lake, monkey
 
 
 def test_no_submit_time_does_not_replace_a_good_one(landing, lake, monkeypatch):
-    """The fetcher writes 0 when CERN gives no submit time (collector/src/Rows.java). A job that
+    """The fetcher writes 0 when CERN gives no submit time (src/Rows.java in cern-jobs-collector). A job that
     comes back after retention had one in the lake: it stays, and retention takes 0 for unknown."""
     add_job(landing, 1, status="ERROR_V")
     nightly(landing, lake)
