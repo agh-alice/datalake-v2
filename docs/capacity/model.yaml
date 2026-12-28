@@ -8,18 +8,22 @@ measured: "2026-12-28: the first 24 hours without MLClient (27 December 12:38 to
 jobs_per_s: {now: 9.5, busy: 23.4, v1: 8.1}
 peak_over_average: 1.4         # 14 to 15 new jobs a second in busy hours, 10.7 on average, 22 December 2026. Sizes go by the average; processors, connections and questions by the peak
 
-# Bytes a row takes in PostgreSQL, indexes and TOAST included, one row a job. `lake_bytes`: what a row takes in the lake, for
-# a table that `lake_bytes_per_db_byte` does not fit. `packed`: it is compressed already, no backup makes it smaller.
+# Bytes a row takes in PostgreSQL, indexes and TOAST included, one row a job. `lake_bytes`: what a row takes in the lake
+# (job_info, mon_jdls, trace: the real lake, 2026-12-23). `packed`: it is compressed already, no backup makes it smaller.
+# `rewritten_days`: a night writes anew every partition of the lake that holds a changed row, so this many days of the
+# table's rows: 10, 6 and 1.6 million job ids of job_info, trace and the descriptions, what one day's changes reached on
+# 2026-12-25, at 0.92 million ids a day.
 tables:
-  job_info: {bytes: 145}
-  mon_jdls: {bytes: 2112}      # the job description: nearly half of all bytes
-  trace: {bytes: 243}
+  job_info: {bytes: 145, lake_bytes: 11, rewritten_days: 10.8}
+  mon_jdls: {bytes: 2112, lake_bytes: 52, rewritten_days: 1.7}  # the job description: nearly half of all bytes
+  trace: {bytes: 243, lake_bytes: 42, rewritten_days: 6.5}
   # The course of each job's CPU, memory and disk. 701 without the three lists of peaks (598,339 rows); a row with them has
   # 194 bytes more (collector's agent, 28 December 2026). `lake_bytes`: made-up rows of random numbers, 27 December, so likely high.
-  trace_usage: {bytes: 900, lake_bytes: 242}
+  trace_usage: {bytes: 900, lake_bytes: 242, rewritten_days: 6.5}  # written with trace
   # The text of each trace without the lines we have already, packed with a dictionary (deflate). NOT LIVE YET (28 December
   # 2026). 1,121 bytes on 583 real texts, 670 in the lake: collector's and pipeline's agents, 27 December.
-  trace_text: {bytes: 1120, lake_bytes: 670, packed: true}
+  # Written with trace, in partitions of 200,000 ids: the traces a night writes over lie in 10 of them, at the most.
+  trace_text: {bytes: 1120, lake_bytes: 670, packed: true, rewritten_days: 2.2}
 
 # Rows of job_info and trace that are written over, 67.5 a second at 7.9 jobs. No space in the tables, but change log.
 updates_per_job: 8.5
@@ -31,12 +35,15 @@ wal_bytes_per_update: 1170     # 11.0 GB of change log a day (cnpg_collector_wal
 # rows. `days` is what they keep.
 dropped_tables:
   # Every change of status of every job (KEEP_DAYS). 40.3 a second at 7.9 jobs. `lake_bytes`: 9.4 million real rows in 90 MB.
-  job_status_changes: {rows_per_job: 5.1, bytes: 178, days: 14, lake_bytes: 9.6}
+  # `rewritten_days`: a night writes anew the days that have changed; a day is written in part and then whole. ASSUMED.
+  job_status_changes: {rows_per_job: 5.1, bytes: 178, days: 14, lake_bytes: 9.6, rewritten_days: 1}
 # By the clock and not by jobs: `job_counts`, CERN's own counts, 49,940 rows a day of 208 bytes, nothing deleted: 3.8 GB a year.
 by_the_clock_gb_per_year: 3.8
 
-lake_bytes_per_db_byte: 0.045  # 2026-12-23, the real lake: a job takes 11 + 52 + 42 bytes there (job_info, JDL, trace), 2,344 in PostgreSQL
-lake_overhead: 3               # ASSUMED: old snapshots, small files, metadata
+# For a table without `lake_bytes`. 2026-12-23, the real lake: a job takes 11 + 52 + 42 bytes there, 2,344 in PostgreSQL.
+# A year's growth has no factor: replaced files are removed after some days (hack/capacity.py, limits). Not counted:
+# manifests and table metadata, about 50 small files a night, size not measured.
+lake_bytes_per_db_byte: 0.045
 base_backup_ratio: 0.16        # 1.7 to 2.0 GB for a database of 11 to 12 GB, 27 and 28 December 2026
 wal_ratio: 0.46                # 370 files of 28 December 2026: 2.8 GB; until then 0.33 to 0.36, MLClient's updates packed better
 table_bloat: 1.3               # ASSUMED: space of deleted rows not reused yet. To be seen from 6 January 2027 on, when retention first deletes
