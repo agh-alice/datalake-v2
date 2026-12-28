@@ -69,15 +69,15 @@ files go to S3 by themselves.
 
 How much time there is, with 14 days of rows in `landing` and nothing else wrong:
 
-| | today | 5x V1, 4 days of rows | 5x today, 3 days of rows |
+| | mean of the last year, 10 days of rows | the same, 14 days | busiest week since 2018 plus 20%, 5 days |
 |---|---|---|---|
-| `landing`: `wal-guard` gives the backups up after | 25 hours, 37 GB waiting | 2.7 hours, 15 GB | 1.8 hours, 13 GB |
-| free at that moment, and how long that would last | 15 GB, 10 hours | 15 GB, 2.8 hours | 15 GB, 2.0 hours |
+| `landing`: `wal-guard` gives the backups up after | 38 hours | 7 hours | at once |
+| free at that moment, and how long that would last | 15 GB, 24 hours | 15 GB, 24 hours | less than 15 GB, 10 hours at most |
 | `catalog`: `wal-guard` gives the backups up after | 39 hours or more, 8 GB waiting | the same, while it writes less than 16 MB in 5 minutes | the same |
 | free at that moment | 2 GB, 10 hours | | |
 
-(`hack/capacity.py`, 2026-12-25; with 2 days of `job_status_changes` at five times the load. There only a larger volume or fewer days
-of rows give more time; the mark itself is one hour or two.)
+(`hack/capacity.py --days 10`, 2026-12-28, with the texts of the traces, once the days are full. Only fewer days of rows or a larger
+volume give more time: `docs/capacity/README.md`, "`landing`'s disk: the plan".)
 
 **`wal-guard`** looks every five minutes. Below the mark (`backups.<db>.stopBelowGB`), and
 only if files are really waiting, it does what `hack/db-backups.sh stop <db> "why"` does,

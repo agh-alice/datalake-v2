@@ -21,26 +21,24 @@ days) removes all of it, locked or not.
 
 ## How much is held
 
-GB, calculated **[C]** with `hack/capacity.py` and `docs/capacity/model.yaml` as of 2026-12-25 and their assumptions
-**[G]** (a base backup compresses like the change log, to 0.37). "Locked" is what nobody can free; "held" counts against
-the grant's 2 TB. Each column assumes the days of rows that fit `landing`'s disk at that load (`docs/capacity/README.md`,
-"What to do").
+GB, calculated **[C]** with `hack/capacity.py` and `docs/capacity/model.yaml` as of 2026-12-28, from measured sizes: a base
+backup takes 0.16 of the database, the change log 0.46 of its size, the packed texts of the traces are not made smaller.
+"Locked" is what nobody can free; "held" counts against the grant's 2 TB.
 
-| | today, 14 days of rows (from about 8 January) | 3x V1, 7 days | 5x V1, 4 days | 5x today, 3 days |
+| | mean of the last year, 10 days of rows | busiest week plus 20%, 5 days | the same, 10 days (larger volumes) | 5x V1, 10 days (larger volumes) |
 |---|---|---|---|---|
-| `vault-landing`: a day adds (base backup + change log) | 31 (18 + 13) | 55 (26 + 29) | 75 (26 + 48) | 92 (27 + 65) |
-| `vault-landing`: locked (7 days) | 220 | 380 | 520 | 650 |
-| `vault-landing`: held (9 days) | 280 | 490 | 670 | 830 |
+| `vault-landing`: a day adds (base backup + change log) | 25 (17 + 8) | 42 (23 + 19) | 60 (42 + 19) | 104 (72 + 32) |
+| `vault-landing`: locked (7 days) | 170 | 290 | 420 | 730 |
+| `vault-landing`: held (9 days) | 220 | 380 | 540 | 940 |
 | `alice-platform-vault`: etcd snapshots (71 MB, six a day) [M], hub, states, catalog | 15 | 15 | 15 | 15 |
-| **held together** | **300** | **510** | **690** | **850** |
+| **held together** | **240** | **390** | **560** | **950** |
 
 Nine days: Barman's window of 7 days keeps 8 base backups and their change log, and what it then removes stays one day
-more. The capacity guide's 0.4 TB for database backups is the ordinary bucket, which keeps old versions for 7 days, not
-one. Measured today **[M]**: `landing`'s base backup is 1.2 GB only because the database is young; its change log is
-about 15 GB a day.
+more. The capacity guide's figure for database backups is the ordinary bucket, which keeps old versions for 7 days, not
+one. Measured on 28 December 2026 **[M]**: `landing`'s base backup 1.7 GB, for 6 days of rows; its change log 11 GB a day, 5 on S3.
 
-**If this S3 does not remove hidden versions by the lifecycle rules** (not seen yet), `vault-landing` grows by what a day
-adds, for good: the grant would be full in about two months today, three weeks at 5x today. Versions whose lock has ended
+**If this S3 did not remove hidden versions by the lifecycle rules** (it did in a trial bucket on 26 December 2026; the real lake's
+first ones are due on 11 January 2027), `vault-landing` would grow by what a day adds, for good: the grant would be full in under three months. Versions whose lock has ended
 can then be removed by hand (`rclone backend cleanup-hidden`, `--dry-run` first; not tried on a locked bucket). Never
 after a suspected leak: then the hidden versions are the good ones.
 

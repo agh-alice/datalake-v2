@@ -1,75 +1,64 @@
-# Inputs of the capacity model (hack/capacity.py, docs/capacity/README.md): only
-# what was MEASURED or ASSUMED. Limits are read from the charts, not repeated here.
-# Refresh the measurements with `hack/capacity.py measure` and update the date.
-measured: "2026-12-22, three to four hours after the collector's start; V1 from 26 Apr to 10 May 2026"
+# Inputs of the capacity model (hack/capacity.py, docs/capacity/README.md): only what was MEASURED or ASSUMED. Limits are
+# read from the charts, not repeated here. Refresh with `hack/capacity.py measure` and update the date.
+measured: "2026-12-28: the first 24 hours without MLClient (27 December 12:38 to 28 December 12:38 UTC, a Sunday and a Monday over Christmas)"
 
-# New rows per second and what one row costs in PostgreSQL (indexes included).
-# `lake_bytes`: what a row takes in the lake, for a table that `lake_bytes_per_db_byte` does not fit.
-# Rates: `now` = V2, `v1` = the old system. The planning target is 5x v1.
+# Everything goes by the job: since 27 December 2026 each one has its row, its description, its trace and its course.
+# `now`: the mean of the last year in ALICE's own statistics, 820,000 a day; the 24 hours above had 7.9 a second. `busy`: the
+# busiest week since 2018 (19.5, February 2020) plus 20%. `v1`: generation 1, 26 April to 10 May 2026; the target is five times it.
+jobs_per_s: {now: 9.5, busy: 23.4, v1: 8.1}
+peak_over_average: 1.4         # 14 to 15 new jobs a second in busy hours, 10.7 on average, 22 December 2026. Sizes go by the average; processors, connections and questions by the peak
+
+# Bytes a row takes in PostgreSQL, indexes and TOAST included, one row a job. `lake_bytes`: what a row takes in the lake, for
+# a table that `lake_bytes_per_db_byte` does not fit. `packed`: it is compressed already, no backup makes it smaller.
 tables:
-  job_info: {now: 10.7, v1: 8.1, bytes: 108}  # `now`: average of the first 21 hours, to 2026-12-23 10:22
-  mon_jdls: {now: 5.2, v1: 3.1, bytes: 1987}  # the job description: 80% of all bytes
-  trace: {now: 4.7, v1: 3.0, bytes: 249}
-  # The course of each job's CPU, memory and disk, one row with every row of trace. `bytes`: measured on PostgreSQL 16 with
-  # made-up courses of 16.4 lines in the mean, 2026-12-27; 162 real traces of that day had 15.5. `lake_bytes`: Parquet with
-  # zstd, made-up rows of random numbers, so likely high; not measured on the cluster.
-  trace_usage: {now: 4.7, v1: 3.0, bytes: 779, lake_bytes: 242}
+  job_info: {bytes: 145}
+  mon_jdls: {bytes: 2112}      # the job description: nearly half of all bytes
+  trace: {bytes: 243}
+  # The course of each job's CPU, memory and disk. 701 without the three lists of peaks (598,339 rows); a row with them has
+  # 194 bytes more (collector's agent, 28 December 2026). `lake_bytes`: made-up rows of random numbers, 27 December, so likely high.
+  trace_usage: {bytes: 900, lake_bytes: 242}
+  # The text of each trace without the lines we have already, packed with a dictionary (deflate). NOT LIVE YET (28 December
+  # 2026). 1,121 bytes on 583 real texts, 670 in the lake: collector's and pipeline's agents, 27 December.
+  trace_text: {bytes: 1120, lake_bytes: 670, packed: true}
 
-# Job events: nearly all are updates of a row that exists. They cost no space in
-# the tables, but every one is written to the change log (WAL).
-events_per_s: {now: 750, v1: 550}
-peak_over_average: 1.4         # 14 to 15 new jobs a second in busy hours, 10.7 on average. Sizes go by the average; processors, connections and questions by the peak
-wal_bytes_per_event: 480       # 623 over the first 21 hours (35.3 GB, 56.6 million events, everything the collector writes), less 25 for new rows
-                               # (next line), times 0.81 for `wal_compression: lz4` and 30-minute checkpoints: 394 against 488 in whole intervals at
-                               # 2,850 events/s, 2026-12-23. The real database in the first two hours with both: 440 to 490, the fetcher's rows included
+# Rows of job_info and trace that are written over, 67.5 a second at 7.9 jobs. No space in the tables, but change log.
+updates_per_job: 8.5
 wal_bytes_per_new_byte: 1.5    # ASSUMED: a new row is logged with its index entries
+wal_bytes_per_update: 1170     # 11.0 GB of change log a day (cnpg_collector_wal_bytes, 27 December 13:45 to 28 December 12:38 UTC) less the line above.
+                               # So much because updates are few and spread: nearly each is the first on its page since a checkpoint, and brings the whole page
 
-# Tables that drop their old days themselves, one partition a day: they take space and change log, but no nightly, no lake,
-# and no dead rows. `days` is what they keep.
+# Tables that drop their old days themselves, one partition a day: space and change log, but no part of retention and no dead
+# rows. `days` is what they keep.
 dropped_tables:
-  # The new collector's list of every change (KEEP_DAYS). 04:00 to 11:30 UTC on 2026-12-25, a quiet day: 43 a second, 59 in
-  # the busiest hour. `v1` ASSUMED: as many changes for a job as here. `bytes`: 3.46 million rows in 611 MB on 2026-12-25 and
-  # 1.65 million in 282 MB on 2026-12-26, a quiet day with 29 changes a second.
-  # `lake_bytes`: the lake keeps every one of its rows for good. 12 bytes a row in Parquet with zstd, made-up rows, 2026-12-27.
-  job_status_changes: {now: 43, v1: 33, bytes: 185, days: 14, lake_bytes: 12}  # days: 7 until 2026-12-27
-# Not in the model, because it goes by the clock and not by jobs: `job_counts`, CERN's own counts, 49,940 rows a day of 208
-# bytes, 10.4 MB a day or 3.8 GB a year, nothing deleted (24 hours to 2026-12-26, 15:47 UTC).
-
-# The collector's own MonALISA tables (`monitor_*`, the CPU use of every job): rotated every few hours, so no growth, but
-# they go up and down between 1.0 and 4.75 GB (22 to 25 December 2026, every ten minutes). The disk has to hold the most.
-monalisa_gb: {now: 4.75, v1: 4.75}  # `v1` assumed equal; not measured there. ASSUMED to grow with the load
+  # Every change of status of every job (KEEP_DAYS). 40.3 a second at 7.9 jobs. `lake_bytes`: 9.4 million real rows in 90 MB.
+  job_status_changes: {rows_per_job: 5.1, bytes: 178, days: 14, lake_bytes: 9.6}
+# By the clock and not by jobs: `job_counts`, CERN's own counts, 49,940 rows a day of 208 bytes, nothing deleted: 3.8 GB a year.
+by_the_clock_gb_per_year: 3.8
 
 lake_bytes_per_db_byte: 0.045  # 2026-12-23, the real lake: a job takes 11 + 52 + 42 bytes there (job_info, JDL, trace), 2,344 in PostgreSQL
 lake_overhead: 3               # ASSUMED: old snapshots, small files, metadata
-gzip_ratio: 0.37               # 250 files of the test with lz4 inside: 6.2 of 16.8 MB (without lz4 0.34 to 0.36); ASSUMED to hold for base backups too
-table_bloat: 1.3               # ASSUMED: space of deleted rows not reused yet
+base_backup_ratio: 0.16        # 1.7 to 2.0 GB for a database of 11 to 12 GB, 27 and 28 December 2026
+wal_ratio: 0.46                # 370 files of 28 December 2026: 2.8 GB; until then 0.33 to 0.36, MLClient's updates packed better
+table_bloat: 1.3               # ASSUMED: space of deleted rows not reused yet. To be seen from 6 January 2027 on, when retention first deletes
 
-collector:                     # one MLClient
-  connections: 43              # highest seen
-  details_per_s: 6             # JDLs a second; one connection to JAliEn is the limit. Fewer than there are
-                               # new jobs: a queue, hours long and growing (evening of 2026-12-22)
-  jalien_requests_per_s: 18
-  events_per_s: 2300           # 2,300 to 3,000 was its best on 2026-12-23, before its freezes were removed; not tried since
+collector:                     # two of them, both hear everything (cern-jobs-collector); one row a change, whoever is first
+  connections: 2               # one each
+  changes_per_s: 2180          # tried on 27 December 2026 with 1.2 of 8 processors of the database; not its limit
+fetcher:                       # docs/runbooks/job-details-fetcher.md
+  connections: 3
+  requests_per_job: 2.12       # 16.8 a second at 7.9 jobs: 7.9 descriptions, 8.8 traces, 0.1 lists of statuses
+  max_requests_per_s: 114      # 114.3 measured at a limit of 120 as a mean, over 8 connections, 48 ms per answer (2026-12-23, from 17:02); in peaks it may ask 200
 
-fetcher:                       # docs/runbooks/job-details-fetcher.md; takes the place of the collector's own loops
-  connections: 3               # to the database
-  requests_per_job: 2.08       # 3,777 requests, 2026-12-23
-  max_requests_per_s: 114      # 114.3 measured at a limit of 120, the most the program allows, over 8 connections, 48 ms per answer (2026-12-23, from 17:02)
-
-# Load test of 2026-12-23 with made-up data (docs/capacity/README.md, "Limits").
-database_cpu_ms_per_event: 0.97  # first 21 hours: 0.72 CPUs at 738 events/s, everything included. Load test: 0.96 at 570/s, 0.89 at 2,870/s
-xids_per_event: 1.46           # the real landing: 112.8 million transaction ids in 29 hours at 740 events/s. The test: 1.40
-nightly_s_per_1000_jdls: 1.64  # 82 s per slice of 50,000 while the database is under load, 66 s without: one process parses them all
-nightly_s_per_1000_rows: 0.032 # any other table: 3.55 million traces in 113 s, 3.84 million job_info in 120 s. Loading only
-retention_s_per_1000_jobs: 1.77 # 419,595 jobs in 664 s: 85 s to select them, then 1.38 per 1000. For a whole day at 5x V1 that comes to 1.41.
-                               # And 0.36 for comparing trace_usage, which that run did not have (made-up rows, 2026-12-27)
-archiver_mb_per_s: 20                  # four at a time: 1.2 to 1.6 files of 16 MiB a second, by what is in them (JDLs compress least)
-s3_deletes_per_s: 10                   # barman's retention; Cyfronet's S3 takes 95 ms for each file, bulk request or not
-s3_list_ms_per_file: 0.42              # 124,000 files in 52 s; writing and reading single files did not get slower
+database_cpu_ms_per_job: 14    # 0.11 processors at 7.9 jobs a second, everything included, the nightly too
+xids_per_job: 2.2              # 17 transactions a second at 7.9 jobs
+# The nightly on `avx2-0` or a database node (Intel, 3.2 GHz). A worker (AMD, 2.3 GHz) needs twice the time.
+nightly_s_per_1000_jobs: 0.94  # 2.63 million jobs in 41 minutes, with 14 days in landing, 26 December 2026. Without trace_text
+nightly_s_per_1000_other_rows: 0.032 # a table that --add-table brings: 3.55 million traces in 113 s, on a worker, 2026-12-23
+retention_s_per_1000_jobs: 1.35 # 1.47 million jobs in 24 minutes, and 0.36 for comparing trace_usage (made-up rows). Without trace_text
+archiver_mb_per_s: 20          # four at a time: 1.2 to 1.6 files of 16 MiB a second, by what is in them (JDLs compress least)
+s3_deletes_per_s: 10           # barman's retention; Cyfronet's S3 takes 95 ms for each file, bulk request or not
+s3_list_ms_per_file: 0.42      # 124,000 files in 52 s; writing and reading single files did not get slower
 
 limits:                        # not in our charts
   s3_gb: 2000
   database_cpus: 8             # of a db node; the catalog's database and landing's replicas share them
-  collectors_that_fit: 4       # requested each: 4 CPUs, 20 GiB. Two worker nodes with 16 CPUs, 54.8 GiB; beside
-                               # them up to 0.5 CPU, 2.4 GiB a node and the nightly (1 CPU, 2 GiB).
-                               # By CPU 3 fit a node, by memory 2: memory decides
