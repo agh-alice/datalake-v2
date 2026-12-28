@@ -456,12 +456,13 @@ GROUP BY d.Executable ORDER BY jobs DESC LIMIT 20;
 extract --output-dir out --tables mon_jdls_parsed,trace,job_info --from-day 2027-01-03 --to-day 2027-01-09
 ```
 
-**`trace_usage`: the jobs that used the most memory,** over all the lines of their last run.
+**`trace_usage`: the jobs that used the most memory** in their last run. The peak comes from `rss_max_mb` (section 8);
+jobs from before the collector kept it, 28 December 2026, 02:33 UTC, have none and are not in this list.
 
 ```sql
-SELECT u.job_id, max(l.mib) AS rss_mib, count(*) AS lines
-FROM lake.alice.trace_usage u CROSS JOIN UNNEST(u.rss_mb) AS l(mib)
-GROUP BY u.job_id ORDER BY rss_mib DESC LIMIT 10;
+SELECT u.job_id, max(l.mib) AS peak_rss_mib
+FROM lake.alice.trace_usage u CROSS JOIN UNNEST(u.rss_max_mb) AS l(mib)
+GROUP BY u.job_id ORDER BY peak_rss_mib DESC LIMIT 10;
 ```
 
 ```bash
