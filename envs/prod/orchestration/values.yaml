@@ -109,12 +109,12 @@ cern-jobs-collector:
     renewalNote: >-
       Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in
       namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.
-  # What the fetcher (and MLClient, where it runs) run from: 0.7.2 of cern-jobs-collector, MLClient's image plus our classes.
+  # What the fetcher (and MLClient, where it runs) run from: 0.8.0 of cern-jobs-collector, MLClient's image plus our classes.
   # Until 27 December 2026 it was datalake-v2-collector, built from collector/ here. It belongs to the version of the chart
   # (Chart.yaml): the chart adds the columns that this fetcher writes. A new one restarts the fetcher (and MLClient).
   image:
     repository: ghcr.io/agh-alice/cern-jobs-collector
-    digest: sha256:e9510101cf05f688990bc8d1b4c31fc7b849370e89c1ebcbb15e29d205ffafa0
+    digest: sha256:85fd6bc8b9f90c285a44d1e72b5321e3f42b460b7a5be12fcce87ca6e0c7f76c
   # The landing cluster's own PostgreSQL image, so that client and server cannot drift. hack/tests/test_mlclient.py asserts
   # that it equals the storage chart's. Tag and digest change together.
   psql:
