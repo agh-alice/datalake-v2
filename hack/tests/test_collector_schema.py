@@ -51,6 +51,12 @@ def statements_of_the_fetcher() -> str:
     return config["data"]["tables.sql"]
 
 
+def columns_of_the_fetcher() -> str:
+    """What it adds to job_info, in the step after that one."""
+    (config,) = [d for d in r.of_kind(r.render_env("prod", "orchestration"), "ConfigMap") if d["metadata"]["name"] == "job-details-fetcher"]
+    return config["data"]["indexes.sql"]
+
+
 def statements_of_mlclient() -> str:
     """What it does before MLClient starts, where that runs."""
     (deployment,) = [d for d in r.of_kind(r.render_env("prod+mlclient", "orchestration"), "Deployment") if d["metadata"]["name"] == "mlclient"]
@@ -94,7 +100,7 @@ class TestCollectorSchema(unittest.TestCase):
         return [
             (table, " ".join(definition.lower().split()).rstrip(","))
             for table, clauses in found
-            for definition in re.split(r"add\s+column\s+(?:if\s+not\s+exists\s+)?", clauses, flags=re.I)[1:]
+            for definition in re.split(r"add\s+column\s+(?:if\s+not\s+exists\s+)?", re.sub(r",\s*alter\s+column.*", "", clauses, flags=re.I | re.S), flags=re.I)[1:]
         ]
 
     def test_chart_adds_the_seq_that_the_pipeline_was_tested_with(self):
@@ -105,11 +111,17 @@ class TestCollectorSchema(unittest.TestCase):
         added = self.added_columns(without_comments(statements_of_the_fetcher(), "--"))
         self.assertEqual([c for c in added if c[0] in self.schema], ours)
 
-    def test_columns_added_to_a_table_of_the_fetchers_allow_null_and_have_no_default(self):
+    def test_columns_that_the_fetcher_adds_allow_null_and_have_no_default(self):
         """The load does not see a default in rows from before, and retention would hold their jobs back (2026-12-27)."""
         added = [c for c in self.added_columns(without_comments(statements_of_the_fetcher(), "--")) if c[0] not in self.schema]
         self.assertEqual(added, [("trace_usage", c) for c in ("rss_max_mb real[]", "virtual_max_mb real[]", "disk_max_mb integer[]")])
-        for table, definition in added:
+        to_job_info = self.added_columns(without_comments(columns_of_the_fetcher(), "--"))
+        self.assertEqual({table for table, _ in to_job_info}, {"job_info"})
+        self.assertEqual(
+            [definition for _, definition in to_job_info],
+            ["status_read_at timestamptz", "trace_read_at timestamptz", "resubmissions integer", "error_code integer", "priority integer", "price real"],
+        )
+        for table, definition in added + to_job_info:
             self.assertNotRegex(definition, r"not null|default", table)
 
     def test_definitions_were_read_from_the_pinned_collector_image(self):
