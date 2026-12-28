@@ -123,17 +123,16 @@ solves it: the project's own documentation and decision records, then establishe
   `docs/runbooks/job-details-fetcher.md`. Of the 749,092 jobs whose last event was 2 to 26 hours old on 2026-12-24,
   100.00% had their description and 99.90% their trace. Rows loaded before that may still lack details.
 - A job that is DONE, removed by retention and then resubmitted keeps DONE.
-- **Memory after a compaction, the first thing to change.** Replacing rows in a full
-  `mon_jdls_parsed` partition that Trino has compacted took a nightly to 5.0 GiB, and one slice
-  spread over seven of them to 5.9 (measured 2026-12-23). The limit is 12Gi. Narrower partitions
-  and two more changes in the slices: `docs/capacity/README.md`, "Three changes in the ingest".
+- **Memory of the nightly:** 1.6 GiB in an ordinary night, 3.2 with 14 days in `landing`, 3.7 after a failover, of 12
+  (measured 2026-12-26 to 28). Until the partitions of `mon_jdls_parsed` had 200,000 job ids instead of 500,000, replacing
+  rows in one that Trino had compacted took up to 7.1.
 - The lock that keeps two runs apart lives in PostgreSQL. If the database fails over during
   a nightly, the new primary does not know it: do not start another run by hand then.
 - A nightly and Trino's compaction that commit to the same table at the same moment: one of
   them fails with a conflict. The nightly goes on where it stopped the next time it runs.
 - `tools/extract_training_data.py` reads this lake from a pod, not yet from outside.
 - More data is coming, up to five times generation 1: `docs/capacity/` says what fills up
-  first. Speed is not a problem today.
+  first (`landing`'s disk) and what to do then. Speed is not a problem.
 
 ## When development ends
 
