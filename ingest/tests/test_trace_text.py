@@ -225,6 +225,32 @@ def test_the_text_keeps_64_bit_offsets_where_the_lakes_files_are_rewritten():
     assert kept.field("text").type == pa.large_string() and kept.field("other").type == pa.string()
 
 
+class TestOnlyWhatWasWrittenIsReadAgain:
+    """A night that read all of `landing` again would end with the same lake, and nothing else would tell."""
+
+    @pytest.mark.parametrize("slice_bytes", [500_000_000, 100], ids=["one slice", "slices that ended early"])
+    def test_a_night_reads_what_was_written_since_the_last(self, text_table, landing, lake, monkeypatch, slice_bytes):
+        monkeypatch.setattr(pipeline, "XID_SAFETY_MARGIN", 0)
+        monkeypatch.setattr(texts, "SLICE_BYTES", slice_bytes)
+        for job_id in (1, 2, 3, 4, 5):
+            add_job(landing, job_id)  # quiet for an hour: not overdue, so not read again for that
+            add_text(landing, job_id)
+        nightly(landing, lake)
+        read, batches = texts._read, []
+        monkeypatch.setattr(texts, "_read", lambda url, wanted: batches.append(read(url, wanted)) or batches[-1])
+
+        def rows_read() -> int:
+            batches.clear()
+            nightly(landing, lake)  # in a new pod: the position comes back from the lake or not at all
+            return sum(batch.num_rows for batch in batches)
+
+        assert rows_read() == 0
+        rewrite_text(landing, 3, "written again")
+        assert rows_read() == 1
+        assert in_lake(lake)[3] == "written again"
+        assert rows_read() == 0
+
+
 class TestRetention:
     def test_a_job_goes_with_its_text(self, text_table, landing, lake, capsys):
         old_jobs(landing, 1, 2, 3)
