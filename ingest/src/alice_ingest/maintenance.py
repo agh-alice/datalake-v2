@@ -959,7 +959,7 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
                 bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
                 lacking = True  # said once
         except (*away, ValueError) as exc:
-            not_asked.append(f"completeness of {table}: {str(exc)[:500]}")
+            not_asked.append(f"completeness: {table}: {str(exc)[:500]}")
 
     # Of their own: they read only the lake, and can answer when landing is away.
     for name, ask in (("descriptions", descriptions.ask), ("texts", texts.ask)):

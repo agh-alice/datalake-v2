@@ -541,7 +541,7 @@ class TestCheckFreshness:
         trino.run = fails_on_usage
         assert check(trino, monkeypatch) != 0
         out = capsys.readouterr().out
-        assert "CHECK NOT MADE, completeness of trace_usage: " in out
+        assert "CHECK NOT MADE, completeness: trace_usage: " in out
         assert "COMPLETENESS table=trace_text rows=1 rows_missing=0\n" in out
 
     def test_without_the_table_it_says_so_and_nothing_is_wrong(self, landing, lake, trino, monkeypatch, capsys):
