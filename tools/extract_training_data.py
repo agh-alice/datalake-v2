@@ -174,6 +174,7 @@ TABLES: dict[str, Table] = {
     "trace": Table("what a job used in its last run: time, CPU, memory", default=True),
     "mon_jdls_parsed": Table("what a job asked for: its description (JDL), a column a field", default=True),
     "trace_usage": Table("how CPU, memory and disk went over the last run", default=True, optional=True),
+    "trace_text": Table("the text of each job's trace, without what is kept elsewhere; large", optional=True),
     "job_status_changes": Table("every change of status of every job, many rows a job", optional=True),
     "job_counts": Table("CERN's counts of jobs by site and minute", by_job=False, day="at", optional=True),
     "site_names": Table("which site a name in a trace stands for", by_job=False, optional=True),

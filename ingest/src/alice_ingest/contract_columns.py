@@ -470,3 +470,11 @@ MON_JDLS_PARSED_PASSTHROUGH: tuple[str, ...] = (
     "jdl__ttl_scaling",
     "jdl__usethrottling",
 )
+
+# trace_text: the text of each job's trace, what its agent at CERN and the job itself wrote there, without
+# the lines that are kept elsewhere. One row with every row of trace, replaced as a whole.
+TRACE_TEXT_COLUMNS: dict[str, str | None] = {
+    "job_id": "job_id",
+    # '' where nothing is left of a trace; above 1 MB shortened in its middle, with a line that says so.
+    "text": "text",
+}

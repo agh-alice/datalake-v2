@@ -316,7 +316,7 @@ from typing import Mapping
 import requests
 
 from alice_ingest import completeness, descriptions, events
-from alice_ingest.pipeline import DATASET_NAME
+from alice_ingest.pipeline import DATASET_NAME, OPTIONAL_TABLES
 from alice_ingest.retention import load_iceberg_catalog
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoClient, TrinoQueryError
 
@@ -945,13 +945,15 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
         elif not answer.jobs:
             not_asked.append("completeness: landing has no job old enough to be asked about, nothing was compared")
         # After the others have had their say, so that a failure here hides nothing of theirs.
-        usage = completeness.ask_usage(client, before)
-        if usage is None:
-            print(f"FRESHNESS {completeness.USAGE}: landing has no such table (yet)")
-        else:
-            print(usage.summary())
-            if usage.missing and not lacking:
+        for table in OPTIONAL_TABLES:
+            found = completeness.ask_further(client, table, before)
+            if found is None:
+                print(f"FRESHNESS {table}: landing has no such table (yet)")
+                continue
+            print(found.summary())
+            if found.missing and not lacking:
                 bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
+                lacking = True  # said once
     except (*away, ValueError) as exc:
         not_asked.append(f"completeness: {str(exc)[:500]}")
 

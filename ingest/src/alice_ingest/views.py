@@ -127,7 +127,7 @@ is a broken contract in every mode: no view is touched, exit code 2.
 
 A table that may not be there
 --------------------------------------------------------------------------
-The lake has `trace_usage` once `landing` does, and `landing` can be without it.
+The lake has `trace_usage` and `trace_text` once `landing` does, and `landing` can be without them.
 Where the lake does not have it there is no view for it, in either mode, and
 nothing is wrong.
 
@@ -177,6 +177,7 @@ from alice_ingest.contract_columns import (
     MON_JDLS_PARSED_PASSTHROUGH,
     TRACE_COLUMNS,
     TRACE_PASSTHROUGH,
+    TRACE_TEXT_COLUMNS,
     TRACE_USAGE_COLUMNS,
     TRACE_USAGE_LATER,
 )
@@ -353,8 +354,9 @@ TABLE_SPECS: dict[str, _TableSpec] = {
         passthrough=MON_JDLS_PARSED_PASSTHROUGH,
         null_type=MON_JDLS_PARSED_NULL_TYPE,
     ),
-    # The lake has it once `landing` does (pipeline.py, USAGE_TABLE).
+    # The lake has them once `landing` does (pipeline.py, OPTIONAL_TABLES).
     "trace_usage": _TableSpec(columns=TRACE_USAGE_COLUMNS, optional=True, later=TRACE_USAGE_LATER),
+    "trace_text": _TableSpec(columns=TRACE_TEXT_COLUMNS, optional=True),
     # And job_status_changes likewise (events.py).
     "job_status_changes": _TableSpec(columns=JOB_STATUS_CHANGES_COLUMNS, optional=True),
 }

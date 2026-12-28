@@ -26,10 +26,11 @@ COLUMNS = {
     "trace": [("laststatuschangetimestamp", "bigint")],
     "mon_jdls_parsed": [("jdl_parse_ok", "boolean"), ("jdl__ttl", "text"), ("jdl__executable", "text")],
     "trace_usage": [],
+    "trace_text": [],
     "job_status_changes": [("status_id", "integer"), ("status_time", "timestamptz"), ("written_at", "timestamptz"), ("seq", "bigint")],
 }
 COLUMNS["job_counts"] = [("at", "timestamptz"), ("site", "text"), ("written_at", "timestamptz")]
-NOT_ALWAYS_THERE = ("trace_usage", "job_status_changes", "job_counts")
+NOT_ALWAYS_THERE = ("trace_usage", "trace_text", "job_status_changes", "job_counts")
 
 
 class Trino:

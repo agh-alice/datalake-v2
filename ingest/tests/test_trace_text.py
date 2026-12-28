@@ -1,0 +1,342 @@
+"""`trace_text`: the text of each job's trace, without the lines kept elsewhere. `landing` has it packed
+(zlib with a dictionary of words that texts share, and the MD5 of the plain text), the lake has it plain.
+A row comes with every row of `trace`, is replaced as a whole, and `landing` can be without the table."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import logging
+import zlib
+from datetime import timedelta
+
+import pytest
+from test_completeness import Trino, check, job, old_job
+from test_ingest import NOW, add_job, clock, nightly  # noqa: F401  (clock: autouse)
+from test_retention import CUTOFFS, FakeLake
+from test_trace_usage import add_usage, usage_table  # noqa: F401  (usage_table: a fixture)
+
+from alice_ingest import lake as lake_tables
+from alice_ingest import pipeline, retention, texts
+
+# As the brief of the collector has them.
+DDL = """CREATE TABLE trace_text_dictionary (
+  dictionary integer PRIMARY KEY, words bytea NOT NULL, made_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE trace_text (
+  job_id bigint PRIMARY KEY, dictionary integer NOT NULL REFERENCES trace_text_dictionary,
+  packed bytea NOT NULL, md5 text NOT NULL
+)"""
+WORDS = b"Job started on the worker node. Executing the payload. Job finished, saving the output. " * 3
+OTHER_WORDS = b"Another generation of the dictionary, with other words that traces share nowadays. " * 3
+# What a trace can hold. In bytea and in the lake also a NUL can be.
+ODD = {
+    "nothing left": "",
+    "every control character, NUL too": "".join(map(chr, range(32))),
+    "a terminal's escapes": "\x1b[31mred\x1b[0m \x1b]0;title\x07",
+    "carriage returns": "a\rb\r\nc\n\n",
+    "a replacement character, and four bytes": "bad \ufffd byte, \U0001f600 \U00010348",
+    "as long as it may be": "x" * texts.LIMIT,
+    "the word NULL": "NULL",
+}
+OLD = NOW - timedelta(days=20)  # past retention
+
+
+def packed(plain: bytes, words: bytes = WORDS) -> bytes:
+    packer = zlib.compressobj(zdict=words)
+    return packer.compress(plain) + packer.flush()
+
+
+@pytest.fixture
+def text_table(landing):
+    landing.execute(DDL)
+    words = "INSERT INTO trace_text_dictionary (dictionary, words) VALUES (1, %s), (2, %s)"
+    landing.execute(words, (WORDS, OTHER_WORDS))
+
+
+def add_row(landing, job_id, packed_, md5, dictionary=1):
+    landing.execute("INSERT INTO trace_text VALUES (%s, %s, %s, %s)", (job_id, dictionary, packed_, md5))
+
+
+def add_text(landing, job_id, text="Job started on the worker node.\nJob finished.", dictionary=1):
+    plain = text.encode()
+    words = {1: WORDS, 2: OTHER_WORDS}[dictionary]
+    add_row(landing, job_id, packed(plain, words), hashlib.md5(plain).hexdigest(), dictionary)
+
+
+def rewrite_text(landing, job_id, text):
+    landing.execute("DELETE FROM trace_text WHERE job_id = %s", (job_id,))
+    add_text(landing, job_id, text)
+
+
+def in_lake(lake) -> dict[int, str]:
+    rows = lake.rows("trace_text")
+    assert len({row["job_id"] for row in rows}) == len(rows), "a job twice"
+    return {row["job_id"]: row["text"] for row in rows}
+
+
+def old_jobs(landing, *job_ids):
+    for job_id in job_ids:
+        add_job(landing, job_id, last_update=OLD)
+        landing.execute("UPDATE trace SET laststatuschangetimestamp = NULL WHERE job_id = %s", (job_id,))
+
+
+def left(landing, table="trace_text"):
+    return [r[0] for r in landing.rows(f"SELECT job_id FROM {table} ORDER BY job_id")]
+
+
+class TestLoad:
+    def test_the_text_reaches_the_lake_plain_and_a_replaced_row_is_replaced(self, text_table, landing, lake):
+        for job_id in (1, 2, 3):
+            add_job(landing, job_id)
+            add_text(landing, job_id, f"the trace of job {job_id}", dictionary=1 + job_id % 2)
+        nightly(landing, lake)
+        assert in_lake(lake) == {job_id: f"the trace of job {job_id}" for job_id in (1, 2, 3)}
+        rewrite_text(landing, 1, "its second run")
+        nightly(landing, lake)
+        assert in_lake(lake)[1] == "its second run" and len(in_lake(lake)) == 3
+
+    def test_odd_texts_reach_the_lake_as_they_are(self, text_table, landing, lake):
+        for job_id, text in enumerate(ODD.values(), start=1):
+            add_job(landing, job_id)
+            add_text(landing, job_id, text)
+        nightly(landing, lake)
+        assert in_lake(lake) == dict(enumerate(ODD.values(), start=1))
+
+    def test_the_table_in_the_lake_has_nothing_of_the_packing(self, text_table, landing, lake):
+        add_job(landing, 1)
+        add_text(landing, 1)
+        nightly(landing, lake)
+        table = lake.catalog().load_table("alice.trace_text")
+        assert {field.name: str(field.field_type) for field in table.schema().fields} == {
+            "job_id": "long",
+            "text": "string",
+        }
+        assert [field.name for field in table.schema().fields if field.required] == ["job_id"]
+        assert [str(part.transform) for part in table.spec().fields] == ["truncate[200000]"]
+
+    def test_a_row_that_cannot_be_unpacked_is_left_and_the_others_are_loaded(self, text_table, landing, lake, capsys):
+        good = b"a good trace"
+        md5 = hashlib.md5(good).hexdigest()
+        too_long = b"x" * (texts.LIMIT + 1)
+        broken = {
+            2: (packed(good)[:-6], md5, "ends early"),
+            3: (b"not packed at all", md5, "does not unpack"),
+            4: (packed(good), "0" * 32, "another MD5"),
+            5: (packed(too_long), hashlib.md5(too_long).hexdigest(), "unpacks to more than"),
+            6: (packed(b"\xff\xfe"), hashlib.md5(b"\xff\xfe").hexdigest(), "not UTF-8"),
+            7: (packed(good, OTHER_WORDS), md5, "does not unpack"),  # packed with other words than it says
+        }
+        for job_id in range(1, 9):
+            add_job(landing, job_id)
+        for job_id, (bytes_, sum_, _why) in broken.items():
+            add_row(landing, job_id, bytes_, sum_)
+        add_text(landing, 1)
+        add_text(landing, 8)
+        nightly(landing, lake)  # succeeds
+        assert set(in_lake(lake)) == {1, 8}
+        out = capsys.readouterr().out
+        assert "TEXT table=trace_text not_loaded=6: " in out
+        for job_id, (_bytes, _sum, why) in broken.items():
+            assert f"{job_id} {why}" in out
+
+    def test_without_the_table_in_landing_the_rest_is_loaded(self, landing, lake, capsys):
+        add_job(landing, 1)
+        nightly(landing, lake)
+        assert capsys.readouterr().out.count("trace_text: landing has no such table (yet)") == 1
+
+        landing.execute(DDL)  # the collector is deployed, and writes
+        landing.execute("INSERT INTO trace_text_dictionary (dictionary, words) VALUES (1, %s)", (WORDS,))
+        add_text(landing, 1)
+        nightly(landing, lake)
+        assert set(in_lake(lake)) == {1}
+        assert "trace_text: landing has no such table" not in capsys.readouterr().out
+
+    def test_an_empty_table(self, text_table, landing, lake):
+        add_job(landing, 1)
+        nightly(landing, lake)
+        assert lake.rows("trace_text") == []
+        add_text(landing, 1)
+        nightly(landing, lake)
+        assert set(in_lake(lake)) == {1}
+
+
+class TestSlicesBoundedByBytes:
+    """Anybody on the Grid writes into these texts, and a slice is held in memory."""
+
+    @pytest.fixture
+    def jobs(self, text_table, landing):
+        for job_id in range(1, 11):
+            add_job(landing, job_id)
+            add_text(landing, job_id, f"{job_id} " + "a" * 1000)  # packs to very little
+
+    def commits(self, lake) -> int:
+        return len(lake.catalog().load_table("alice.trace_text").metadata.snapshots)
+
+    @pytest.mark.parametrize("rows", [50_000, 4], ids=["the one slice without a bound", "bounded slices too"])
+    def test_by_what_they_unpack_to(self, jobs, landing, lake, monkeypatch, rows):
+        monkeypatch.setattr(texts, "SLICE_BYTES", 2500)  # three rows
+        monkeypatch.setitem(pipeline.SLICE_ROWS, "trace_text", rows)
+        nightly(landing, lake)
+        assert set(in_lake(lake)) == set(range(1, 11))
+        assert self.commits(lake) >= 4
+        add_job(landing, 11)
+        add_text(landing, 11)
+        nightly(landing, lake)
+        assert set(in_lake(lake)) == set(range(1, 12))
+
+    def test_by_what_is_read_from_landing(self, jobs, landing, lake, monkeypatch):
+        (size,) = landing.rows("SELECT max(octet_length(packed)) FROM trace_text")[0]
+        monkeypatch.setitem(pipeline.PACKED_SLICE_BYTES, "trace_text", 3 * size)
+        read, asked = texts._read, []
+        monkeypatch.setattr(texts, "_read", lambda url, wanted: asked.append(read(url, wanted)) or asked[-1])
+        nightly(landing, lake)
+        assert set(in_lake(lake)) == set(range(1, 11))
+        assert len(asked) >= 3 and max(batch.num_rows for batch in asked) <= 4
+
+    def test_a_run_that_dies_after_a_slice_that_ended_early_goes_on_behind_it(
+        self, jobs, landing, lake, monkeypatch
+    ):
+        monkeypatch.setattr(texts, "SLICE_BYTES", 2500)
+        replace, calls = lake_tables.replace_rows, []
+
+        def dies_at_the_second(table, data):
+            if table.name()[-1] == "trace_text":
+                calls.append(data.num_rows)
+                if len(calls) >= 2:  # from the second slice on, and however often dlt tries
+                    raise OSError("the pod is gone")
+            return replace(table, data)
+
+        monkeypatch.setattr(lake_tables, "replace_rows", dies_at_the_second)
+        with pytest.raises(Exception, match="the pod is gone"):
+            nightly(landing, lake)
+        monkeypatch.setattr(lake_tables, "replace_rows", replace)
+        nightly(landing, lake)
+        assert set(in_lake(lake)) == set(range(1, 11))
+
+
+def test_the_text_keeps_64_bit_offsets_where_the_lakes_files_are_rewritten():
+    """One batch of long texts can hold more than 2 GiB, which 32 bits do not count, and narrowing it fails."""
+    import pyarrow as pa
+
+    rows = pa.table({"job_id": pa.array([1]), "text": pa.array(["a"], pa.string()),
+                     "other": pa.array(["b"], pa.large_string())})
+    kept = lake_tables._plain(rows).schema
+    assert kept.field("text").type == pa.large_string() and kept.field("other").type == pa.string()
+
+
+class TestRetention:
+    def test_a_job_goes_with_its_text(self, text_table, landing, lake, capsys):
+        old_jobs(landing, 1, 2, 3)
+        add_text(landing, 1)
+        add_text(landing, 2, "")
+        nightly(landing, lake)  # job 3 has no row, which is fine
+        assert retention.run(landing.env) == 0
+        assert left(landing) == left(landing, "job_info") == []
+        assert "RETENTION table=trace_text kept=0 deleted=2 unverified=0\n" in capsys.readouterr().out
+
+    def test_odd_texts_are_equal_to_themselves(self, text_table, landing, lake):
+        old_jobs(landing, *range(1, len(ODD) + 1))
+        for job_id, text in enumerate(ODD.values(), start=1):
+            add_text(landing, job_id, text)
+        nightly(landing, lake)
+        assert retention.run(landing.env) == 0
+        assert left(landing) == left(landing, "job_info") == []
+
+    def test_a_text_that_the_lake_does_not_hold_keeps_the_job(self, text_table, landing, lake, caplog):
+        old_jobs(landing, 1, 2, 3)
+        add_text(landing, 1, "a secret of the trace")
+        add_text(landing, 2)
+        add_row(landing, 3, b"broken", "0" * 32)  # never loaded
+        nightly(landing, lake)
+        rewrite_text(landing, 1, "written again")  # no nightly since
+        with caplog.at_level(logging.WARNING):
+            assert retention.run(landing.env) == 0
+        assert left(landing) == left(landing, "job_info") == left(landing, "trace") == [1, 3]
+        assert "1 differs in text" in caplog.text and "3 not in the lake" in caplog.text
+        assert "secret" not in caplog.text  # what differs is named, never what is in it
+
+    def test_without_the_table_in_landing_it_does_as_before(self, landing, lake, capsys):
+        old_jobs(landing, 1)
+        nightly(landing, lake)
+        capsys.readouterr()
+        assert retention.run(landing.env) == 0
+        assert landing.rows("SELECT job_id FROM job_info") == []
+        out = capsys.readouterr().out
+        assert out.count("trace_text: landing has no such table (yet)") == 1
+        assert "table=trace_text" not in out
+
+    def test_with_both_tables_each_row_left_alone_is_deleted(self, text_table, usage_table, landing, lake):
+        """Its job and trace were deleted without it: by a retention that did not know the table, or by hand."""
+        old_jobs(landing, 1, 2)
+        add_text(landing, 1)
+        add_usage(landing, 2)
+        nightly(landing, lake)
+        landing.execute("DELETE FROM job_info; DELETE FROM trace; DELETE FROM mon_jdls")
+        add_job(landing, 3)  # a young job with a higher job_id
+        assert retention.run(landing.env) == 0
+        assert left(landing) == left(landing, "trace_usage") == []
+        assert len(landing.rows("SELECT dictionary FROM trace_text_dictionary")) == 2
+
+    @pytest.mark.parametrize("meanwhile", ["its row is written again", "a row appears"])
+    def test_written_between_comparison_and_delete(self, text_table, landing, meanwhile):
+        old_jobs(landing, 1, 2)
+        add_text(landing, 2)
+        if meanwhile != "a row appears":
+            add_text(landing, 1)
+
+        def write():
+            if meanwhile == "a row appears":
+                add_text(landing, 1)
+            else:
+                rewrite_text(landing, 1, "its second run")
+
+        lake = FakeLake.copy_of(landing, write)
+        rows = landing.rows("SELECT job_id FROM trace_text")
+        lake.tables["trace_text"] = {
+            job_id: [{"job_id": job_id, "text": "Job started on the worker node.\nJob finished."}] for job_id, in rows
+        }
+        with contextlib.closing(landing.connect()) as conn:
+            conn.autocommit = False
+            results = retention.run_retention_pass(conn, lake, CUTOFFS)
+        assert left(landing) == left(landing, "job_info") == [1]
+        assert results["trace_text"].unverified == 0
+
+
+class TestCheckFreshness:
+    """`check-freshness` asks for trace_text as it does for trace_usage."""
+
+    @pytest.fixture
+    def trino(self, landing, lake):
+        return Trino(landing, lake)
+
+    def test_what_is_there_is_counted(self, text_table, landing, lake, trino, monkeypatch, capsys):
+        old_job(landing, 1)
+        add_text(landing, 1, "")
+        job(landing, 2)  # quiet for less than a day: not asked about
+        add_text(landing, 2)
+        nightly(landing, lake)
+        assert check(trino, monkeypatch) == 0
+        assert "COMPLETENESS table=trace_text rows=1 rows_missing=0\n" in capsys.readouterr().out
+
+    def test_a_row_that_could_not_be_loaded_shows_as_missing(
+        self, text_table, landing, lake, trino, monkeypatch, capsys
+    ):
+        for job_id in (1, 2):
+            old_job(landing, job_id)
+        job(landing, 3)
+        add_text(landing, 1)
+        add_row(landing, 2, b"broken", "0" * 32)
+        nightly(landing, lake)
+        assert check(trino, monkeypatch) == 1
+        out = capsys.readouterr().out
+        assert "COMPLETENESS table=trace_text rows=2 rows_missing=1 first_missing=2\n" in out
+        assert out.count("the lake does not have what landing has") == 1
+
+    def test_without_the_table_it_says_so_and_nothing_is_wrong(self, landing, lake, trino, monkeypatch, capsys):
+        old_job(landing, 1)
+        job(landing, 2)
+        nightly(landing, lake)
+        capsys.readouterr()
+        assert check(trino, monkeypatch) == 0
+        assert "FRESHNESS trace_text: landing has no such table (yet)" in capsys.readouterr().out

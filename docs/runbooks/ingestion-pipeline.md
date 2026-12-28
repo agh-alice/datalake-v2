@@ -16,7 +16,7 @@ design doc (`deliverables/2026-07-12-datalake-v2-design.md`, section 4,
 ```mermaid
 flowchart LR
     subgraph landing-db [landing-db namespace: PG landing DB]
-        PG[(mon_data:\njob_info, trace, mon_jdls, trace_usage, job_status_changes, job_counts, site_names)]
+        PG[(mon_data:\njob_info, trace, mon_jdls, trace_usage, trace_text, job_status_changes, job_counts, site_names)]
     end
     subgraph external [external]
         SS[alimonitor.cern.ch\nSite Sonar .out.xz dumps]
@@ -25,7 +25,7 @@ flowchart LR
         CW1[CronWorkflow\ningest-nightly\n02:00 daily]
         CW2[CronWorkflow\ningest-sitesonar\n03:00 daily]
         CW3[CronWorkflow\ningest-maintenance\n12:00 Sunday]
-        RN["run-nightly\n(job_info, trace, mon_jdls, trace_usage)"]
+        RN["run-nightly\n(job_info, trace, mon_jdls, trace_usage, trace_text)"]
         RE["run-events\n(job_status_changes, job_counts, site_names)"]
         RS[run-sitesonar]
         RR[run-retention]
@@ -193,6 +193,11 @@ Commands:
   a `pipeline.run()` call and one Iceberg commit of its own; merge/upsert write
   disposition. `trace_usage` is the collector's table of how each job used CPU,
   memory and disk; where `landing` does not have it, one line says so.
+  The same for `trace_text`, the text of each job's trace: `landing` keeps it
+  packed, the lake has it plain (`texts.py`). A row that cannot be unpacked or
+  has another MD5 is not loaded: a line `TEXT table=trace_text not_loaded=...`
+  names the jobs, and the check shows them as missing. Its slices are bounded
+  by bytes as well as rows, and end early where the texts are long.
 - `run-events` -- without dlt, `job_status_changes`, every change of status of
   every job: rows are added and never changed, so each day whose rows differ from
   the lake's is replaced as a whole (`events.py`). The same for `job_counts`,
@@ -282,6 +287,7 @@ s3://warehouse/lakekeeper-warehouse/alice/
   job_info/               } real Iceberg table dirs (data/ + metadata/),
   trace/                  } created/committed via the Lakekeeper REST catalog --
   trace_usage/            } these ARE visible to pyiceberg/Lakekeeper, unlike
+  trace_text/             }
   mon_jdls_parsed/        } everything above this line
   job_status_changes/     } (written by pyiceberg alone, cut by day; no dlt state)
   job_counts/             }
@@ -349,7 +355,7 @@ What to do:
 
 The rule (`retention.py`'s module docstring has the details): a job leaves the
 landing database as a whole or not at all. Its `job_info`, `trace`, `mon_jdls`
-and `trace_usage` rows are deleted together (a job need not have the last), when the job has been quiet for `RETENTION_DAYS`, the
+`trace_usage` and `trace_text` rows are deleted together (a job need not have the last two), when the job has been quiet for `RETENTION_DAYS`, the
 lake holds every one of them **with the values they have in PostgreSQL now**, and
 none has changed since they were compared.
 
@@ -436,6 +442,7 @@ quiet a day longer:
 |---|---|
 | `jobs_missing`, `traces_missing`, `jdls_missing` | rows of `landing` that the lake does not have |
 | `table=trace_usage rows_missing` | the same for `trace_usage`, which has a line of its own and is dated as traces are |
+| `table=trace_text rows_missing` | the same for `trace_text`. Rows that cannot be unpacked stay missing: the nightly's `TEXT ... not_loaded` lines say why |
 | `jobs_older_in_lake` | the lake has an earlier `last_update` of the job than `landing` |
 | `first_missing_job`, `first_older_job`, ... | the smallest `job_id` of each thing found, to look at |
 
@@ -608,13 +615,14 @@ maintenance there is one file per partition:
 |---|---|---|
 | data files per year, compacted (about 6 to 60 MB each) | 2,700 | 9,600 |
 | ... and of `trace_usage` (about 100 MB each) | 900 | 3,200 |
+| ... and of `trace_text` (about 120 MB each) | 2,250 | 8,000 |
 | ... and of `job_status_changes` (about 3 a day, never compacted) | 1,100 | 4,000 |
 | ... and of `job_counts` (1 a day) | 370 | 370 |
 | data files waiting for compaction and expiry (three weeks of nights) | 1,500 | 4,700 |
 | manifests, manifest lists, `metadata.json` (three weeks) | 1,400 | 3,300 |
 | dlt's records (30 days) and state | 700 | 1,400 |
 
-So about 8,700 objects after a year today, and 26,000 at five times gen-1. This
+So about 11,000 objects after a year today, and 34,000 at five times gen-1. This
 depends on `ingest-maintenance`: without it, five times gen-1 passes 50,000
 within the first half year.
 

@@ -36,15 +36,23 @@ KEY = "job_id"
 #     process took 6.2 GiB at a width of 500,000 and 3.1 at 200,000 (measured
 #     2026-12-25, made-up JDLs). The other tables are far narrower: a partition
 #     of trace_usage is 220 MB decoded (552 bytes a row, measured 2026-12-27).
+#     A partition of trace_text is 1.4 GB decoded at 200,000 (6,949 bytes a text
+#     in the mean, 549 real ones), and more where long traces lie together.
 #     It grows with the lines: a job of 1,100 lines, the most kept, has 35 KB.
 #   - partitions for Trino's OPTIMIZE, which opens at most 100 per writer: a week
 #     of JDLs has 35, the busiest so far 78 (calculated). Narrower would not fit.
 #     One `optimize` takes 2,000,000 ids (maintenance.py), so a width has to
-#     divide that: four partitions of trace_usage.
+#     divide that: four partitions of trace_usage, ten of trace_text.
 #
 # It takes effect when a table is created. A table that exists can be given
 # another width at any time (docs/runbooks/ingestion-pipeline.md, section 8).
-PARTITION_WIDTH = {"job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 200_000, "trace_usage": 500_000}
+PARTITION_WIDTH = {
+    "job_info": 2_000_000, "trace": 2_000_000, "mon_jdls_parsed": 200_000,
+    "trace_usage": 500_000, "trace_text": 200_000,
+}
+# Columns that keep 64-bit offsets: one batch of long texts can hold more than 32 bits
+# count (2 GiB, at 16 KB a text in the mean), and narrowing it then fails.
+_WIDE = frozenset({"text"})
 
 
 def open_table(catalog, name: str):
@@ -220,11 +228,16 @@ def _without(batch, job_ids):
 
 def _plain(rows):
     """Strings with 32-bit offsets, whatever they came with: with a hundred
-    columns, most of them empty, the offsets are a good part of the memory."""
+    columns, most of them empty, the offsets are a good part of the memory.
+    Except `_WIDE`, which get 64-bit ones."""
     import pyarrow as pa
 
-    large = pa.types.is_large_string
-    return rows.cast(pa.schema([f.with_type(pa.string()) if large(f.type) else f for f in rows.schema]))
+    def narrowed(field):
+        if field.name in _WIDE:
+            return field.with_type(pa.large_string())
+        return field.with_type(pa.string()) if pa.types.is_large_string(field.type) else field
+
+    return rows.cast(pa.schema([narrowed(f) for f in rows.schema]))
 
 
 def _by_partition(table, data, tasks) -> Iterator[tuple[object, list, list]]:

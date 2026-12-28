@@ -882,7 +882,8 @@ class TestFormatFreshnessSummary:
 def _rows_and_completeness_are_fine(now=NOW):
     """What `check-freshness` asks besides the commits (test_completeness.py has the answers
     of a real database)."""
-    from alice_ingest.completeness import TABLES, USAGE_THERE, portions_query, questions, quiet_before
+    from alice_ingest.completeness import TABLES, portions_query, questions, quiet_before
+    from alice_ingest.completeness import there as further_there
     from alice_ingest.descriptions import NEWEST_ID
     from alice_ingest.events import TABLES as TABLES_OF_EVENTS
     from alice_ingest.events import there
@@ -898,7 +899,8 @@ def _rows_and_completeness_are_fine(now=NOW):
         job_info: [[[5, 0, 0, None, None]]],
         trace: [[[5, 0, None]]],
         mon_jdls: [[[5, 0, None]]],
-        USAGE_THERE: [[]],  # landing without trace_usage
+        further_there("trace_usage"): [[]],  # landing without the collector's further tables
+        further_there("trace_text"): [[]],
         NEWEST_ID: [[[None]]],  # no descriptions to judge
         **{there(kind): [[]] for kind in TABLES_OF_EVENTS},  # landing without them
     }
