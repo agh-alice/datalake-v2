@@ -50,11 +50,11 @@ With `trace_text`, the packed text of each trace, which comes at the turn of the
 | nightly with retention, of 6 hours (the first after a failover) | 0.5 (1.0) | 1.3 (2.3) | 2.2 (4.1) |
 | S3, files in the backup bucket | 12,000 | 31,000 | 53,000 |
 | S3, database backups, of 2 TB for everything | 0.4 TB | 1.1 TB | 1.8 TB |
-| S3, the lake, per year | 1.0 TB | 2.4 TB | 4.1 TB |
+| S3, the lake, per year | 0.32 TB | 0.79 TB | 1.36 TB |
+| ... and its old versions, constant | 0.08 TB | 0.20 TB | 0.35 TB |
 
-The nightly's hours are those of `avx2-0`; a worker needs twice as long. The lake's line counts old versions of files
-three times over, which is far too much since the texts are in it; an amount instead of the factor is on its way (about
-0.3 TB a year with the texts, and half of that once for old versions, by the pipeline's agent).
+The nightly's hours are those of `avx2-0`; a worker needs twice as long. Old versions of the lake's files are an amount
+that does not add up over the years, so they have a line of their own.
 
 ## `landing`'s disk: the plan
 
@@ -69,9 +69,10 @@ three times over, which is far too much since the texts are in it; an amount ins
 
 1. **Now: 14 days,** the owner's decision of 12 July 2026. `landing` is then the second copy of everything the lake has:
    on 27 December that made it possible to load the lake anew within an hour. The first deletion comes on 6 January 2027, 02:00 UTC.
-2. **Proposed to the owner: 10 days from 8 January 2027 on,** once the first deletion has gone well. Fourteen no longer fit when the texts are
-   fourteen days old: 68 of 65 GB. With ten a nightly may stand still for 4.6 days, over a long weekend, before the disk is full.
-   The first night with ten deletes five days at once, some 4 million jobs: about 1.5 hours [C].
+2. **Proposed to the owner: 12 days on 8 January 2027, 10 on 10 January,** once the ordinary deletions of the 6th and
+   the 7th have been seen; no answer yet. Fourteen no longer fit when the texts are fourteen days old: 68 of 65 GB. With
+   twelve it is 58, and a nightly may stand still for 2 days; with ten 48, and 4.6 days, over a long weekend. Each of the
+   two nights deletes three days of jobs, some 2.5 million: about an hour [C].
 3. **When a week brings more than 12 jobs a second as a mean: 7 days; more than 16: 5.** It is one line in
    `envs/prod/orchestration/values.yaml`, live within minutes, and it works the next night. In 2026 the busy weeks were in April and
    June. `DiskFullInThreeWeeks` says so in time, **once an alert reaches a person.**
@@ -194,6 +195,7 @@ One limit for all buckets of the grant: 2 TB (2,000 GiB) and 5 million files. On
 - **Closed directories** of the databases (`closed` in `envs/prod/storage/values.yaml`): Barman deletes only in the directory that is in use. When their `retention` has passed nobody needs them.
 - **Change log of old timelines** after a failover: `hack/db-backups.sh old-wal <directory>`.
 - **Deleted files** stay as old versions for 7 days (backups) and count until then.
+- **Replaced files of the lake** stay up to 28 days: 0.08 TB at today's mean, 0.35 at 5x V1 [C].
 - **Fewer days**: `backups.landing.retention`; every day less saves one day of change log and one base backup.
 
 ## Lessons of the outage of 2026-12-23
@@ -220,8 +222,15 @@ Cyfronet shut down db-2 (from 10:44 UTC), workers-1 and db-1 (11:04 to 13:04), i
 - **Disk:** new bytes a day x days kept x 1.3 for space not reused yet, plus 14 days of `job_status_changes` and a year of `job_counts`. 26 GB (24 GiB) stay reserved for the change log.
 - **Change log:** 1.5 times the new bytes, and 1,170 bytes for each row that is written over: together the 11.0 GB of the day measured.
 - **Backups:** a base backup takes 0.16 of the database, the change log 0.46 of its size [M]; what is packed already (`trace_text`) counts whole. Eight days, and seven more in which the bucket keeps deleted files.
-- **Lake:** 0.045 of the size in PostgreSQL [M], or the table's own bytes, times 3 for old versions and small files [G].
+- **Lake, per year:** the new rows, each at `lake_bytes` [M: `job_info`, description, trace, the history of statuses,
+  `trace_text` from 583 texts; `trace_usage` from made-up rows]; a table without it at 0.045 of its size in
+  PostgreSQL [M]. No factor.
+- **Lake, old versions**, an amount: a night writes anew every partition that holds a changed row (`rewritten_days`),
+  and a replaced file is held up to 28 days: 7 before the maintenance may remove it, up to 7 until that Sunday, 14 as an
+  old version in the bucket. It is that much only if the bucket's rule does remove them
+  (`docs/runbooks/lake-versioning.md`, "If old versions are not removed"). Manifests and table metadata are not counted.
 - Without ingest and retention `landing` only grows: full after about 18 days.
 
-**Weakest:** the factor 1.3, because retention has not deleted anything yet (look on 13 January); one day of measurement, a Sunday and a Monday over Christmas; the size of
+**Weakest:** the factor 1.3, because retention has not deleted anything yet (look on 13 January); `rewritten_days`, one
+day of changes on a lake three days old; one day of measurement, a Sunday and a Monday over Christmas; the size of
 `trace_text`, from 583 texts; the time retention takes for it, not tried. Raw data of the load tests: `research/load-test-2026-12-23/` and `research/landing-settings-2026-12-26/` in the project's private repository.

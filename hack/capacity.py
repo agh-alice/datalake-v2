@@ -44,7 +44,13 @@ def limits(days: int | None = None) -> dict:
     values = lambda tier: yaml.safe_load((ROOT / f"envs/prod/{tier}/values.yaml").read_text())  # noqa: E731
     storage, orchestration = values("storage"), values("orchestration")
     landing, backups = storage["landingDb"], storage["backups"]
+    found = lambda path, pattern: int(re.search(pattern, (ROOT / path).read_text(), re.M)[1])  # noqa: E731
     return {
+        # A replaced file of the lake, at the most: the snapshots that name it are kept, the maintenance that removes
+        # it comes weekly, and the versioned bucket keeps what is removed.
+        "old_version_days": found("ingest/src/alice_ingest/maintenance.py",
+                                  r'^DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD = "(\d+)d"$')
+        + 7 + found("hack/lake-versioning.sh", r"^OLD_VERSION_DAYS=(\d+)$"),
         "disk": gb(landing["storageSize"]) * 0.98,  # the file system's own share
         "wal": gb(landing["parameters"]["max_slot_wal_keep_size"]) + gb(landing["parameters"]["max_wal_size"]),
         "max_wal": gb(landing["parameters"]["max_wal_size"]),
@@ -74,12 +80,16 @@ def load(model: dict, args) -> dict:
     for name, rows, size, changed in args.add_table:
         tables[name] = [rows, size]
         updates += changed
+    kept = {**known, **model["dropped_tables"]}
+    # A longer row (--add-field) is longer in the lake by the same share.
+    in_lake = {n: t["lake_bytes"] * (tables[n][1] / t["bytes"] if n in tables else 1) for n, t in kept.items() if "lake_bytes" in t}
     return {
         "jobs": jobs,
         "tables": tables,
         "updates": updates,
         "dropped": {n: (jobs * t["rows_per_job"], float(t["bytes"]), t["days"]) for n, t in model["dropped_tables"].items()},
-        "in_lake": {n: t["lake_bytes"] for n, t in {**known, **model["dropped_tables"]}.items() if "lake_bytes" in t},
+        "in_lake": in_lake,
+        "rewritten": {n: t["rewritten_days"] for n, t in kept.items() if "rewritten_days" in t},
         "packed": {n for n, t in known.items() if t.get("packed")},
         "extra": sum(rows for _, rows, _, _ in args.add_table),
     }
@@ -101,10 +111,17 @@ def forecast(model: dict, limit: dict, scenario: dict, ingest: bool = True) -> d
     logged = (wal - packed * model["wal_bytes_per_new_byte"]) * model["wal_ratio"] + packed * model["wal_bytes_per_new_byte"]
     days = limit["backup_days"] + 7  # deleted backup files stay as old versions for another week (bucket rule)
     backups = (base + logged) * days
-    lake = sum(rows * scenario["in_lake"].get(name, size * model["lake_bytes_per_db_byte"]) for name, (rows, size) in tables.items())
+    a_second = {name: rows * scenario["in_lake"].get(name, size * model["lake_bytes_per_db_byte"])
+                for name, (rows, size) in tables.items()}
     # A table that drops its old days in landing can keep them all in the lake.
-    lake += sum(rows * scenario["in_lake"].get(name, 0) for name, (rows, _, _) in dropped.items())
-    lake *= DAY / GB * model["lake_overhead"]
+    a_second |= {name: rows * scenario["in_lake"].get(name, 0) for name, (rows, _, _) in dropped.items()}
+    lake = sum(a_second.values()) * DAY / GB
+    # What the nights write anew, held for as long as a replaced file lives: an amount, not a growth. A new table: as
+    # the one written anew most.
+    rewritten = scenario.get("rewritten", {})
+    most = max(rewritten.values(), default=0)
+    old_versions = sum(bytes_ * rewritten.get(name, most) for name, bytes_ in a_second.items())
+    old_versions *= DAY / GB * limit["old_version_days"]
     peak = model["peak_over_average"]
     questions = jobs * model["fetcher"]["requests_per_job"]
     loading = (jobs * model["nightly_s_per_1000_jobs"] + scenario["extra"] * model["nightly_s_per_1000_other_rows"]) * DAY / 1000
@@ -132,7 +149,8 @@ def forecast(model: dict, limit: dict, scenario: dict, ingest: bool = True) -> d
         "hours_until_a_replica_is_lost": limit["slot"] / wal * 24,
         "xids": jobs * model["xids_per_job"] * DAY,
         "lake_per_year": lake * 365,
-        "years_of_s3": max(0.0, (model["limits"]["s3_gb"] - backups) / (lake * 365)),
+        "lake_old_versions": old_versions,
+        "years_of_s3": max(0.0, (model["limits"]["s3_gb"] - backups - old_versions) / (lake * 365)),
         "days_after_s3_refuses_backups": max(0.0, free) / wal,
         # wal-guard gives the backups up before that, and what is free then has to last one checkpoint.
         "hours_until_backups_are_given_up": max(0.0, free - limit["stop_below"]) / wal * 24,
@@ -190,7 +208,8 @@ def report(f: dict, model: dict, limit: dict) -> list[tuple[str, str, str, str]]
                  "shorter backup retention for landing"))
     years = f["years_of_s3"]
     rows.append(("FULL" if years < 0.5 else "tight" if years < 1.5 else "ok", "S3, the lake",
-                 f"+{f['lake_per_year']:.0f} GB a year, room for {years:.1f} years", "ask for more space in time"))
+                 f"+{f['lake_per_year']:.0f} GB a year and {f['lake_old_versions']:.0f} GB of old versions, room for {years:.1f} years",
+                 "ask for more space in time"))
     return rows
 
 
@@ -242,7 +261,8 @@ def forecast_table() -> list[str]:
         f"nightly with retention, of {limit['nightly_hours']:.0f} hours (the first after a failover)": lambda f: f"{f['nightly_hours']:.1f} ({f['nightly_after_failover_hours']:.1f})",
         "S3, files in the backup bucket": lambda f: f"{round(f['backup_objects'], -3):,.0f}",
         f"S3, database backups, of {model['limits']['s3_gb'] / 1000:.0f} TB for everything": lambda f: f"{f['backups'] / 1000:.1f} TB",
-        "S3, the lake, per year": lambda f: f"{f['lake_per_year'] / 1000:.1f} TB",
+        "S3, the lake, per year": lambda f: f"{f['lake_per_year'] / 1000:.2f} TB",
+        "... and its old versions, constant": lambda f: f"{f['lake_old_versions'] / 1000:.2f} TB",
     }
     return lines + [line(name, [show(f) for f in columns]) for name, show in rows.items()]
 
