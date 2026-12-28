@@ -50,6 +50,13 @@ jobs:
           echo "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427  prom.tgz" | sha256sum -c -
           tar -xzf prom.tgz --strip-components=1 prometheus-3.17.0.linux-amd64/promtool && sudo mv promtool /usr/local/bin/ && rm prom.tgz
           promtool --version
+      # The schemas that kubeconform has fetched, from an earlier run (hack/lib/kubeconform.sh): then this one asks for none,
+      # or only for those of a kind that is new.
+      - uses: actions/cache@v6
+        with:
+          path: .cache/schemas
+          key: schemas-${{ hashFiles('hack/lib/kubeconform.sh', 'envs/prod/**/*.yaml', 'environments/kind/**/*.yaml') }}
+          restore-keys: schemas-
       - run: make lint
         env:
           REQUIRE_PROMTOOL: "1"
