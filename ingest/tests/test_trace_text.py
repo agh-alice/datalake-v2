@@ -25,6 +25,7 @@ from test_trace_usage import add_usage, usage_table  # noqa: F401  (usage_table:
 
 from alice_ingest import lake as lake_tables
 from alice_ingest import pipeline, retention, texts
+from alice_ingest.views import TrinoQueryError
 
 # As the collector makes them (cern-jobs-collector, job-tables.sql), but for the default of made_at.
 DDL = """CREATE TABLE trace_text_dictionary (
@@ -153,7 +154,7 @@ class TestAStepOfItsOwn:
         assert "trace_text" in seen  # or the check that the merge was ours would pass on nothing
         assert not list(Path(os.environ["DLT_DATA_DIR"]).rglob("*.parquet"))
 
-    def test_it_runs_beside_retention_and_not_beside_itself(self, text_table, landing, lake):
+    def test_it_has_a_lock_of_its_own(self, text_table, landing, lake):
         add_job(landing, 1)
         add_text(landing, 1)
         with pipeline.exclusive_run(landing.env["PG_URL"]):  # a nightly or retention
@@ -178,7 +179,7 @@ class TestBothTablesEmpty:
         out = capsys.readouterr().out
         assert "RETENTION table=trace_text kept=0 deleted=0 unverified=0\n" in out
         assert "COMPLETENESS table=trace_text rows=0 rows_missing=0\n" in out
-        assert "TEXTS newest_ids=2000000 texts=0 withheld=0\n" in out
+        assert "TEXTS newest_ids=2000000 texts=0 withheld=0 not_made=0\n" in out
         # apply-views: either no table yet, which it takes for an optional one, or the view's columns.
         catalog = lake.catalog()
         if catalog.table_exists("alice.trace_text"):
@@ -263,6 +264,43 @@ class TestLoad:
 
 def of_pair(case) -> str:
     return case["text"] if "text" in case else case["unit"] * case["times"] + case["end"]
+
+
+def test_the_texts_go_into_arrow_a_part_at_a_time(monkeypatch):
+    """A Python string of one emoji and ASCII takes four bytes a character: not all 500 MB of a slice so."""
+    import pyarrow as pa
+
+    monkeypatch.setattr(texts, "BYTES_AS_STRINGS", 25)
+    plain = [f"trace of job {job_id}".encode() for job_id in range(10)]  # 14 bytes each
+    batch = pa.table({
+        "job_id": pa.array(range(10), pa.int64()),
+        "dictionary": pa.array([1] * 10),
+        "packed": pa.array([packed(text) for text in plain], pa.binary()),
+        "md5": pa.array([hashlib.md5(text).hexdigest() for text in plain]),
+    })
+    found = texts._plain_rows(batch, {1: WORDS}, through=None)
+    assert [len(chunk) for chunk in found["text"].chunks] == [2] * 5
+    assert found["text"].to_pylist() == [text.decode() for text in plain]
+    assert found["job_id"].to_pylist() == list(range(10))
+
+
+def test_no_transaction_stays_open_while_a_slice_is_read(text_table, landing, lake, monkeypatch):
+    """It would hold back PostgreSQL's cleaning for as long, and a server that is gone would be waited for."""
+    add_job(landing, 1)
+    add_text(landing, 1)
+    read, states = texts._read, []
+
+    def watched(url, wanted):
+        states.extend(landing.rows(
+            "SELECT state FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
+        ))
+        assert "connect_timeout=10" in url and "keepalives_idle=30" in url
+        return read(url, wanted)
+
+    monkeypatch.setattr(texts, "_read", watched)
+    night(landing, lake)
+    assert states and ("idle in transaction",) not in states
+    assert set(in_lake(lake)) == {1}
 
 
 class TestWhatTheFetcherPacks:
@@ -485,6 +523,27 @@ class TestCheckFreshness:
         assert "COMPLETENESS table=trace_text rows=2 rows_missing=1 first_missing=2\n" in out
         assert out.count("the lake does not have what landing has") == 1
 
+    def test_a_fault_on_one_further_table_does_not_hide_the_other(
+        self, text_table, usage_table, landing, lake, trino, monkeypatch, capsys
+    ):
+        old_job(landing, 1)
+        add_text(landing, 1)
+        add_usage(landing, 1)
+        job(landing, 2)
+        night(landing, lake)
+        answers = trino.run
+
+        def fails_on_usage(sql):
+            if "LEFT JOIN" in sql and "trace_usage" in sql:
+                raise TrinoQueryError("GENERIC_INTERNAL_ERROR: no")
+            return answers(sql)
+
+        trino.run = fails_on_usage
+        assert check(trino, monkeypatch) != 0
+        out = capsys.readouterr().out
+        assert "CHECK NOT MADE, completeness of trace_usage: " in out
+        assert "COMPLETENESS table=trace_text rows=1 rows_missing=0\n" in out
+
     def test_without_the_table_it_says_so_and_nothing_is_wrong(self, landing, lake, trino, monkeypatch, capsys):
         old_job(landing, 1)
         job(landing, 2)
@@ -515,31 +574,57 @@ class TestWithheld:
         job(landing, 3_000_004)  # something young, or the night is red for that
         night(landing, lake)
         assert check(trino, monkeypatch) == 0
-        assert "TEXTS newest_ids=2000000 texts=3 withheld=1 withheld_job_ids=3000001\n" in capsys.readouterr().out
+        line = "TEXTS newest_ids=2000000 texts=3 withheld=1 not_made=0 withheld_job_ids=3000001\n"
+        assert line in capsys.readouterr().out
 
+    @pytest.mark.parametrize(
+        "instead, counted, said",
+        [
+            ("text withheld: a password", "withheld=11 not_made=0 withheld_job_ids", "were withheld by"),
+            ("text not kept: could not be made", "withheld=0 not_made=11 not_made_job_ids", "could not be made by"),
+        ],
+        ids=["withheld", "not made"],
+    )
     def test_the_night_is_red_when_they_are_more_than_a_few(
-        self, text_table, landing, lake, trino, monkeypatch, capsys
+        self, text_table, landing, lake, trino, monkeypatch, capsys, instead, counted, said
     ):
         for job_id in range(1, 13):
             old_job(landing, job_id)
-            add_text(landing, job_id, "text withheld: a password" if job_id > 1 else "a trace")
+            add_text(landing, job_id, instead if job_id > 1 else "a trace")
         job(landing, 13)
         night(landing, lake)
         assert check(trino, monkeypatch) == 1
         out = capsys.readouterr().out
-        assert "TEXTS newest_ids=2000000 texts=12 withheld=11 withheld_job_ids=12,11,10,9,8\n" in out
-        said = "11 of the 12 newest texts were withheld by the fetcher (docs/runbooks/ingestion-pipeline.md, 5d)"
-        assert f"FRESHNESS CHECK FAILED: {said}\n" in out
+        assert f"TEXTS newest_ids=2000000 texts=12 {counted}=12,11,10,9,8\n" in out
+        fault = f"11 of the 12 newest texts {said} the fetcher (docs/runbooks/ingestion-pipeline.md, 5d)"
+        assert f"FRESHNESS CHECK FAILED: {fault}\n" in out
 
-    @pytest.mark.parametrize(
-        "found, withheld, red", [(12, 10, False), (12, 11, True), (2000, 20, False), (2000, 21, True)]
-    )
-    def test_red_above_one_in_a_hundred_and_above_ten(self, found, withheld, red):
-        assert bool(texts.Withheld(found, withheld).faults) is red
+    @pytest.mark.parametrize("found, count, red", [(12, 10, False), (12, 11, True), (2000, 20, False), (2000, 21, True)])
+    def test_red_above_one_in_a_hundred_and_above_ten(self, found, count, red):
+        assert bool(texts.NoText(found, withheld=count).faults) is red
+        assert bool(texts.NoText(found, not_made=count).faults) is red
+
+    def test_each_kind_counts_by_itself(self):
+        assert texts.NoText(100, withheld=10, not_made=10).faults == []
+        assert len(texts.NoText(100, withheld=11, not_made=11).faults) == 2
 
 
 class TestTextsThatHoldEverythingBack:
     """When the texts' load fails night after night, no old job can leave `landing`, and its disk fills."""
+
+    def test_deleting_the_one_bad_row_lets_its_job_go(self, text_table, landing, lake, monkeypatch):
+        trino = Trino(landing, lake)
+        job(landing, 1, last_update=OLD)  # past retention, unlike `old_job`, which is only quiet
+        job(landing, 2, last_update=OLD)
+        job(landing, 3)
+        add_text(landing, 1)
+        add_row(landing, 2, b"broken", "0" * 32)
+        night(landing, lake)
+        assert check(trino, monkeypatch) == 1
+        landing.execute("DELETE FROM trace_text WHERE job_id = 2")  # the runbook's way out for one row
+        assert check(trino, monkeypatch) == 0
+        assert retention.run(landing.env) == 0
+        assert left(landing, "job_info") == [3]
 
     def test_truncate_lets_the_jobs_go(self, text_table, landing, lake, monkeypatch, capsys):
         monkeypatch.setattr(retention, "HELD_BACK_ALLOWED", 2)
@@ -664,6 +749,34 @@ class TestLongTextsAreReadAFewAtATime:
         assert in_lake(lake) == {
             job_id: "written again" if job_id == 3 else f"the trace of job {job_id}" for job_id in range(1, 11)
         }
+
+    def test_a_file_with_more_columns_than_the_table_is_read_as_pyiceberg_reads_it(self, table, monkeypatch):
+        """Two columns of one field id look like the table's when only ids and names are compared."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        task = self.one_file(table)
+        of = lambda number: {"PARQUET:field_id": str(number)}
+        schema = pa.schema([
+            pa.field("job_id", pa.int64(), False, metadata=of(1)),
+            pa.field("text", pa.string(), metadata=of(2)),
+            pa.field("text", pa.string(), metadata=of(2)),
+        ])
+        columns = [pa.array([1]), pa.array(["a"]), pa.array(["b"])]
+        pq.write_table(pa.table(columns, schema=schema), task.file.file_path.removeprefix("file://"))
+        taken = []
+        monkeypatch.setattr(lake_tables, "read_file", lambda *a: taken.append(a) or pa.table({"job_id": [1]}))
+        list(lake_tables.batches_of(table, task))
+        assert len(taken) == 1
+
+    def test_retention_takes_no_md5_that_is_not_there_for_one(self, table):
+        assert retention.text_differences({"md5": None}, {"md5": None}) == ["text"]
+
+    def test_retention_holds_nothing_but_job_id_and_md5(self, table):
+        import pyarrow as pa
+
+        rows = pa.table({"job_id": [1], "text": ["a"], "later": ["b"]})
+        assert retention._md5_for_text(rows).schema.names == ["job_id", "md5"]
 
     def test_retention_keeps_of_a_text_only_its_md5(self, table):
         reader = lake_tables.Reader(table, range(1, 11), kept=retention._md5_for_text)

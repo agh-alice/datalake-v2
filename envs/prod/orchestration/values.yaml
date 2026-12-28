@@ -246,20 +246,22 @@ ingest:
   # sitesonar at 6h (21600s -- generous headroom over the ~1-2 min kind
   # runs in task-*-report.md's acceptance timings, but bounded against a
   # genuine hang; sitesonar's real cyfronet backlog is the larger of the
-  # two, per sitesonar.py's module docstring), maintenance at 1h (3600s --
-  # a single expire_snapshots() pass per table, no external HTTP fetch).
+  # two, per sitesonar.py's module docstring), maintenance at 4h: it takes the
+  # tables one after the other, `trace_text` before `trace_usage`, and from Sunday
+  # 12:00 there is room until the next night.
   # Values-driven (not hardcoded in the template) so an environment can
   # override per its own SLA without a chart change.
   activeDeadlineSeconds:
     nightly: 21600
     sitesonar: 21600
-    maintenance: 3600
+    maintenance: 14400
     # One try of the history's step (run-events): a day of 3.6 million rows took 32 s (2026-12-27),
-    # so two weeks of them are minutes. It bounds what the check waits for when that step hangs.
-    events: 3600
+    # so two weeks of them are minutes. It bounds what the texts, retention and the check wait for when
+    # that step hangs.
+    events: 1200
     # One try of the texts' step (run-texts). It goes on after the last slice that was loaded. 100,000 texts of
     # 100 KB took 330 s on a VM (2026-12-28). Three tries of this and of the history's fit the night's 6 h.
-    texts: 1800
+    texts: 3600
   retentionDays: "14"
   # The worker nodes: Trino's node (avx2-0) and the control plane have no taint. Of
   # the ingest only the nightly's load and retention may leave them, below.
@@ -301,12 +303,12 @@ ingest:
     retention:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
       limits: {memory: 8Gi, ephemeral-storage: 5Gi}
-    # It runs beside retention (8) and Trino (10) on avx2-0's 31 GiB; a day of 3.6 million rows took 1.07 GiB
+    # Trino (10) is on avx2-0's 31 GiB too; a day of 3.6 million rows took 1.07 GiB
     # (2026-12-27), five times the rows 3 to 5 by reckoning.
     events:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
       limits: {memory: 6Gi, ephemeral-storage: 5Gi}
-    # After the history, beside retention. Peaks measured on a VM with made-up texts (2026-12-28): 1.5 GiB for a
+    # After the history, before retention. Peaks measured on a VM with made-up texts (2026-12-28): 1.5 GiB for a
     # first load of 200,000 of 7 KB, 1.9 for 100,000 of 100 KB, and less for a night that writes 500 of them again.
     texts:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}

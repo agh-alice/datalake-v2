@@ -875,7 +875,8 @@ def _load_job_tables_in_one_commit() -> None:
 
 # Any number, as long as nothing else on the landing database uses it.
 _LOCK_KEY = 0x616C696365  # "alice"
-# The history's own and the texts' own: their steps run beside retention, and write other tables.
+# The history's own and the texts' own: they write other tables, so a load of them by hand need not wait
+# for a nightly or a retention.
 EVENTS_LOCK_KEY = _LOCK_KEY + 1
 TEXTS_LOCK_KEY = _LOCK_KEY + 2
 
@@ -928,7 +929,8 @@ def run_events(env: Mapping[str, str] | None = None) -> int:
 def run_texts(env: Mapping[str, str] | None = None) -> int:
     """`trace_text` (texts.py), in a step of its own after the history's: it is the largest table, and anybody
     on the Grid writes into it. Loaded by a pipeline of dlt's of its own, so that its position and schema are
-    apart from the nightly's in the same dataset (dlt keeps both by the pipeline's name)."""
+    apart from the nightly's in the same dataset: dlt keeps the position by the pipeline's name, and the
+    schema by the schema's, which for a resource run by itself is that name too."""
     env = env if env is not None else os.environ
     _check_required_env(env)
     configure_dlt(env)

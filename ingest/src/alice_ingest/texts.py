@@ -8,6 +8,8 @@ not loaded: it is printed, retention holds its job back and the check shows it a
 
 The load is a step of its own in the nightly (`run-texts`, pipeline.py).
 
+What stands instead of a job's text where the fetcher kept none is counted by the check (`NoText`).
+
 Anybody on the Grid writes into these texts, so a slice is bounded by bytes beside rows: by packed bytes in
 what is read from `landing` (pipeline.py, `PACKED_SLICE_BYTES`), and by plain bytes in what is unpacked of it,
 where the slice ends early if it has to.
@@ -23,20 +25,25 @@ from typing import Mapping
 import dlt
 import sqlalchemy as sa
 
-from alice_ingest import pipeline
+from alice_ingest import events, pipeline
 from alice_ingest.descriptions import NEWEST_IDS, RED_AT_LEAST, RED_SHARE
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_missing_table
 
-# The fetcher shortens a longer text in its middle: what unpacks to more is not a row of its own.
+# The fetcher keeps at most 128 KiB (131,072 bytes) of a text, shortening a longer one in its middle. This
+# guards the memory and is wider, so that a change there does not make rows refused here.
 LIMIT = 1024 * 1024
+# What of a slice is held as Python strings at a time. A string with one emoji takes four bytes for every
+# character of it, so 500 MB of text could take 2 GB.
+BYTES_AS_STRINGS = 32_000_000
 # What a slice holds at the most, unpacked. 50,000 texts of the mean 6,949 bytes are 350 MB (549 real ones,
 # 2026-12-27), 50,000 of the limit would be 50 GB.
 SLICE_BYTES = 500_000_000
 SHOWN = 20  # of the rows that are not loaded, so many job_ids are printed
 
-# What the fetcher writes, with the kind behind it, instead of a text in which its search still finds
-# something after the mask.
+# What the fetcher writes instead of a job's text: where its search still finds something after the mask,
+# with the kind behind it, and where it could not make one.
 WITHHELD = "text withheld: "
+NOT_MADE = "text not kept: could not be made"
 TABLE = f"{CATALOG}.{SOURCE_SCHEMA}.{pipeline.TEXT_TABLE}"
 NEWEST_ID = f"SELECT max(job_id) FROM {TABLE}"
 
@@ -74,7 +81,12 @@ def _plain_rows(batch, words: Mapping[int, bytes], through):
     """The rows of a slice as the lake has them. Ends the slice early when it holds SLICE_BYTES."""
     import pyarrow as pa
 
-    job_ids, found, refused, held, last = [], [], [], 0, None
+    job_ids, strings, chunks, refused, held, as_strings, last = [], [], [], [], 0, 0, None
+
+    def into_arrow():  # 64-bit offsets: with 32 bits, 2 GiB of text is the most that one column can hold
+        chunks.append(pa.array(strings, pa.large_string()))
+        strings.clear()
+
     columns = [batch.column(name).to_pylist() for name in ("job_id", "dictionary", "packed", "md5")]
     for job_id, dictionary, packed, md5 in zip(*columns):
         if held >= SLICE_BYTES:
@@ -87,13 +99,17 @@ def _plain_rows(batch, words: Mapping[int, bytes], through):
             refused.append((job_id, str(exc)))
             continue
         job_ids.append(job_id)
-        found.append(text)
-        held += size
+        strings.append(text)
+        held, as_strings = held + size, as_strings + size
+        if as_strings >= BYTES_AS_STRINGS:
+            into_arrow()
+            as_strings = 0
+    if strings:
+        into_arrow()
     if refused:
         shown = "; ".join(f"{job_id} {why}" for job_id, why in refused[:SHOWN])
         print(f"TEXT table={pipeline.TEXT_TABLE} not_loaded={len(refused)}: {shown}")
-    # 64-bit offsets: with 32 bits, 2 GiB of text is the most that one column can hold.
-    return pa.table({"job_id": pa.array(job_ids, pa.int64()), "text": pa.array(found, pa.large_string())})
+    return pa.table({"job_id": pa.array(job_ids, pa.int64()), "text": pa.chunked_array(chunks, pa.large_string())})
 
 
 def build_source(pg_url: str, env: Mapping[str, str], through):
@@ -102,8 +118,10 @@ def build_source(pg_url: str, env: Mapping[str, str], through):
 
     @dlt.resource(name=pipeline.TEXT_TABLE)
     def trace_text():
-        url = pipeline._with_work_mem(pg_url)
-        engine = sa.create_engine(sa.make_url(url).set(drivername="postgresql+psycopg2"))  # as dlt's own
+        url = events._bounded(pipeline._with_work_mem(pg_url))  # or a server that is gone is waited for
+        # AUTOCOMMIT: the slice is read on a connection of connectorx's, and no transaction stays open meanwhile.
+        driver = sa.make_url(url).set(drivername="postgresql+psycopg2")  # as dlt's own
+        engine = sa.create_engine(driver, isolation_level="AUTOCOMMIT")
         try:
             with engine.connect() as conn:
                 wanted = through.begin(pipeline.TEXT_TABLE, conn, dlt.current.resource_state(), env)
@@ -127,44 +145,57 @@ def build_source(pg_url: str, env: Mapping[str, str], through):
 
 
 # --------------------------------------------------------------------------
-# The check (`check-freshness`): how many of the newest texts were withheld. Many would be a mask that
-# no longer works, or traces of a new shape; the rows are there, so no comparison would tell.
+# The check (`check-freshness`): how many of the newest texts are the fetcher's own words instead of a
+# job's. Many would be a mask that no longer works, traces of a new shape, or a fault of the fetcher; the
+# rows are there, so no comparison would tell.
 # --------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
-class Withheld:
+class NoText:
     texts: int
-    withheld: int
-    ids: tuple[int, ...] = ()
+    withheld: int = 0
+    not_made: int = 0
+    withheld_ids: tuple[int, ...] = ()
+    not_made_ids: tuple[int, ...] = ()
 
     def summary(self) -> str:
         """One line."""
-        line = f"TEXTS newest_ids={NEWEST_IDS} texts={self.texts} withheld={self.withheld}"
-        return line + (" withheld_job_ids=" + ",".join(map(str, self.ids)) if self.ids else "")
+        line = f"TEXTS newest_ids={NEWEST_IDS} texts={self.texts} withheld={self.withheld} not_made={self.not_made}"
+        for name, ids in (("withheld_job_ids", self.withheld_ids), ("not_made_job_ids", self.not_made_ids)):
+            if ids:
+                line += f" {name}=" + ",".join(map(str, ids))
+        return line
 
     @property
     def faults(self) -> list[str]:
-        """What makes the night red: as for the descriptions (descriptions.py)."""
-        if self.withheld <= max(RED_AT_LEAST, RED_SHARE * self.texts):
-            return []
-        return [f"{self.withheld} of the {self.texts} newest texts were withheld by the fetcher"]
+        """What makes the night red: each kind by itself, as for the descriptions (descriptions.py)."""
+        limit = max(RED_AT_LEAST, RED_SHARE * self.texts)
+        return [
+            f"{count} of the {self.texts} newest texts {what} the fetcher"
+            for count, what in ((self.withheld, "were withheld by"), (self.not_made, "could not be made by"))
+            if count > limit
+        ]
 
 
-def ask(client) -> Withheld:
+def ask(client) -> NoText:
     try:
         ((newest,),) = client.run(NEWEST_ID)
     except TrinoQueryError as exc:
         if not _is_missing_table(exc):  # none yet: before the first dictionary
             raise
-        return Withheld(0, 0)
+        return NoText(0)
     if newest is None:
-        return Withheld(0, 0)
+        return NoText(0)
     among = f"job_id > {newest - NEWEST_IDS} AND job_id <= {newest}"
-    withheld = f"starts_with(text, '{WITHHELD}')"
-    ((found, count),) = client.run(f"SELECT count(*), count_if({withheld}) FROM {TABLE} WHERE {among}")
-    ids = ()
-    if count:
-        rows = client.run(f"SELECT job_id FROM {TABLE} WHERE {among} AND {withheld} ORDER BY job_id DESC LIMIT 5")
-        ids = tuple(row[0] for row in rows)
-    return Withheld(found, count, ids)
+    kinds = (f"starts_with(text, '{WITHHELD}')", f"text = '{NOT_MADE}'")
+    counted = ", ".join(f"count_if({kind})" for kind in kinds)
+    ((found, *counts),) = client.run(f"SELECT count(*), {counted} FROM {TABLE} WHERE {among}")
+
+    def some(condition: str, count: int) -> tuple[int, ...]:
+        if not count:
+            return ()
+        rows = client.run(f"SELECT job_id FROM {TABLE} WHERE {among} AND {condition} ORDER BY job_id DESC LIMIT 5")
+        return tuple(row[0] for row in rows)
+
+    return NoText(found, *counts, *map(some, kinds, counts))

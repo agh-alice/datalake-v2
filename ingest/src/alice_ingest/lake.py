@@ -133,7 +133,8 @@ def batches_of(table, task) -> Iterator:
         columns = {str(field.field_id).encode(): field.name for field in table.schema().fields}
         with table.io.new_input(task.file.file_path).open() as source:
             file = pq.ParquetFile(source, buffer_size=8 << 20)
-            if {(f.metadata or {}).get(b"PARQUET:field_id"): f.name for f in file.schema_arrow} == columns:
+            found = {(f.metadata or {}).get(b"PARQUET:field_id"): f.name for f in file.schema_arrow}
+            if found == columns and len(file.schema_arrow) == len(columns):
                 read = 0
                 for batch in file.iter_batches(FEW_ROWS):
                     read += batch.num_rows

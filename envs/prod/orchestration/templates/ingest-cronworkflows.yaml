@@ -75,8 +75,9 @@ spec:
     # values.yaml's ingest.activeDeadlineSeconds comment.
     activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.nightly }}
     templates:
-      # Every step waits for the load alone, but the texts also for the history, and the check for
-      # both, however they end, or what is still being loaded would be called missing. Retention stays red
+      # After the load, one after the other however each ends: the history, the texts, retention (which
+      # would else hold a job for a text that is only an hour late). The check waits for both loads,
+      # or what is still being loaded would be called missing. Retention stays red
       # for as long as it holds back a single job, and that must not stop the check or the
       # views; a red step of any kind still turns the Workflow red (WorkflowFailed). failFast
       # off: by default nothing new starts once a task has failed.
@@ -91,7 +92,7 @@ spec:
               depends: run-nightly
             - name: run-retention
               template: run-retention
-              depends: run-nightly
+              depends: run-nightly && (run-texts || run-texts.Failed || run-texts.Errored)
             - name: run-texts
               template: run-texts
               depends: run-nightly && (run-events || run-events.Failed || run-events.Errored)
@@ -134,8 +135,7 @@ spec:
           args: ["run-events"]
           resources:
             {{- toYaml .Values.ingest.resources.events | nindent 12 }}
-      # The text of each job's trace (texts.py), after the history: with retention and Trino beside it,
-      # not both would fit the node.
+      # The text of each job's trace (texts.py).
       - name: run-texts
         {{- include "datalake.ingest.retry" . | nindent 8 }}
         activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.texts }}

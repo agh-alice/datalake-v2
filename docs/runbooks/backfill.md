@@ -58,7 +58,8 @@ variables from `templates/ingest-cronworkflows.yaml`: Cyfronet's S3 refuses uplo
 without them.)
 
 It refuses to start while another nightly or a retention is running (a lock in
-the landing database, released when that run ends, however it ends).
+the landing database, released when that run ends, however it ends); `run-texts`
+while another `run-texts` is.
 
 Choose the shortest window that covers the problem. JDLs are the slow part:
 about 900 a second (`ingestion-pipeline.md` section 8).

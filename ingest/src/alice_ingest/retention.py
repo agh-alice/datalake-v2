@@ -414,7 +414,8 @@ def trace_differences(landing: Mapping, lake: Mapping) -> list[str]:
 
 def text_differences(landing: Mapping, lake: Mapping) -> list[str]:
     """`landing` has the text packed, and beside it the MD5 of the plain one, which the lake's has to have."""
-    return [] if lake.get("md5") == landing["md5"] else ["text"]
+    same = landing["md5"] is not None and lake.get("md5") == landing["md5"]  # none is equal to none otherwise
+    return [] if same else ["text"]
 
 
 def _md5_for_text(rows):
@@ -424,7 +425,7 @@ def _md5_for_text(rows):
 
     texts = rows["text"].cast(pa.large_binary()).to_pylist()
     sums = [None if text is None else hashlib.md5(text, usedforsecurity=False).hexdigest() for text in texts]
-    return rows.drop_columns("text").append_column("md5", pa.array(sums, pa.string()))
+    return pa.table({"job_id": rows["job_id"], "md5": pa.array(sums, pa.string())})
 
 
 def jdl_differences(landing: Mapping, lake: Mapping) -> list[str]:

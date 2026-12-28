@@ -71,6 +71,11 @@ class IngestGate(unittest.TestCase):
             start[name] = int(hour) * 3600 + int(minute) * 60
         latest_end = start["ingest-nightly"] + workflows["ingest-nightly"]["workflowSpec"]["activeDeadlineSeconds"]
         self.assertLessEqual(latest_end, start["ingest-maintenance"])
+        # `trace_text` comes before `trace_usage`, so an hour was not sure to reach the second. It is
+        # over before the next night begins.
+        deadline = workflows["ingest-maintenance"]["workflowSpec"]["activeDeadlineSeconds"]
+        self.assertEqual(deadline, 14400)
+        self.assertLessEqual(start["ingest-maintenance"] + deadline, 24 * 3600 + start["ingest-nightly"])
 
     def test_no_step_can_fill_its_node(self):
         """A run writes what it loads to the node's disk first, and the collector
@@ -129,37 +134,38 @@ class IngestGate(unittest.TestCase):
         step = next(t["container"] for t in nightly["spec"]["workflowSpec"]["templates"] if t["name"] == "run-nightly")
         self.assertEqual(step["resources"]["limits"], {"memory": "12Gi", "ephemeral-storage": "12Gi"})
 
-    def test_what_runs_beside_each_other_fits_the_faster_node(self):
-        """run-retention runs beside run-events and then beside run-texts, which waits for run-events, and Trino
-        is on avx2-0: 31 GiB of memory, and 24.8 GiB of disk free (2026-12-27)."""
+    def test_what_runs_on_the_faster_node_fits_it(self):
+        """run-events, run-texts and run-retention, one after the other (below), and Trino is on avx2-0:
+        31 GiB of memory, and 24.8 GiB of disk free (2026-12-27)."""
         nightly = next(d for d in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow")
                        if d["metadata"]["name"] == "ingest-nightly")
         limits = {t["name"]: t["container"]["resources"]["limits"]
                   for t in nightly["spec"]["workflowSpec"]["templates"] if "container" in t}
         trino = r.values_of("compute", ["values.yaml"])["trino"]["coordinator"]["resources"]["limits"]["memory"]
         gib = lambda quantity: int(quantity.removesuffix("Gi"))
-        for first in ("run-events", "run-texts"):
-            beside = [limits[first], limits["run-retention"]]
-            self.assertLessEqual(sum(gib(one["memory"]) for one in beside) + gib(trino), 31 - 4, first)  # 4: the node
-            self.assertLessEqual(sum(gib(one["ephemeral-storage"]) for one in beside), 24, first)
+        for name in ("run-events", "run-texts", "run-retention"):
+            self.assertLessEqual(gib(limits[name]["memory"]) + gib(trino), 31 - 4, name)  # 4 for the node itself
+            self.assertLessEqual(gib(limits[name]["ephemeral-storage"]), 24, name)
         self.assertEqual(limits["run-events"], {"memory": "6Gi", "ephemeral-storage": "5Gi"})
         self.assertEqual(limits["run-texts"], {"memory": "6Gi", "ephemeral-storage": "5Gi"})
 
     def test_the_history_and_the_texts_have_steps_of_their_own(self):
-        """A kill for memory or a hang there stops neither retention nor the views; the check waits for
-        them, however they end, so that what is still being loaded is not called missing. The texts
-        wait for the history: not both fit beside retention."""
+        """A kill for memory or a hang there stops neither retention nor the views. One after the other,
+        however each ends: the history, the texts, then retention, which would else hold a job for a text
+        that is only an hour late. The check waits for both loads, so that nothing still being loaded is
+        called missing."""
         nightly = next(d for d in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow")
                        if d["metadata"]["name"] == "ingest-nightly")
         spec = nightly["spec"]["workflowSpec"]
         templates = {t["name"]: t for t in spec["templates"]}
         tasks = {t["name"]: t for t in templates["main"]["dag"]["tasks"]}
         self.assertFalse([t for t in tasks.values() if "dependencies" in t])  # Argo does not take both in one DAG
-        for name in ("run-events", "run-retention", "apply-views"):
+        for name in ("run-events", "apply-views"):
             self.assertEqual(tasks[name]["depends"], "run-nightly", name)
         events = "(run-events || run-events.Failed || run-events.Errored)"
         texts = "(run-texts || run-texts.Failed || run-texts.Errored)"
         self.assertEqual(tasks["run-texts"]["depends"], f"run-nightly && {events}")
+        self.assertEqual(tasks["run-retention"]["depends"], f"run-nightly && {texts}")
         self.assertEqual(tasks["check-freshness"]["depends"], f"run-nightly && {events} && {texts}")
         load = templates["run-nightly"]
         for name in ("run-events", "run-texts"):

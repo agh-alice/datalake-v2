@@ -935,6 +935,7 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
     except away as exc:
         not_asked.append(f"freshness: {str(exc)[:500]}")
 
+    lacking = False
     try:
         before = completeness.quiet_before(env, now)
         answer = completeness.ask(client, before)
@@ -944,9 +945,12 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
             bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
         elif not answer.jobs:
             not_asked.append("completeness: landing has no job old enough to be asked about, nothing was compared")
-        # After the others have had their say, so that a failure here hides nothing of theirs.
-        for table in OPTIONAL_TABLES:
-            found = completeness.ask_further(client, table, before)
+    except (*away, ValueError) as exc:
+        not_asked.append(f"completeness: {str(exc)[:500]}")
+    # Each by itself, after the others have had their say: a failure of one hides nothing of another.
+    for table in OPTIONAL_TABLES:
+        try:
+            found = completeness.ask_further(client, table, completeness.quiet_before(env, now))
             if found is None:
                 print(f"FRESHNESS {table}: landing has no such table (yet)")
                 continue
@@ -954,8 +958,8 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
             if found.missing and not lacking:
                 bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
                 lacking = True  # said once
-    except (*away, ValueError) as exc:
-        not_asked.append(f"completeness: {str(exc)[:500]}")
+        except (*away, ValueError) as exc:
+            not_asked.append(f"completeness of {table}: {str(exc)[:500]}")
 
     # Of their own: they read only the lake, and can answer when landing is away.
     for name, ask in (("descriptions", descriptions.ask), ("texts", texts.ask)):
