@@ -330,6 +330,17 @@ jobs with more than three lines, 27 December 2026: `ALICE::ORNL::ORNL` 74%, `ALI
 
 They stay as they are, seconds beside milliseconds: the training library relies on them.
 
+**Three columns of `job_info` from the collector**, since 28 December 2026, 03:37:22 UTC, and NULL for jobs from before:
+
+| column | what it says |
+|---|---|
+| `resubmissions` | how often the job was put back; 0 is its first run (agrees with the history of statuses, section 10, for 97.6% of 30,506 ended jobs) |
+| `error_code` | CERN's own code; none for `DONE`, mostly 143 with `ERROR_E` and 21 with `ERROR_V` |
+| `price` | a whole number, kept as `real`: 1 for 71% of jobs, 2 for 18%, up to 1,000,000 |
+
+`lake.alice.job_info` also has `priority`, which the contract's view leaves out: it was 0 in every one of 48,370 real
+statuses.
+
 ## 10. The history of every job's status
 
 `lake.alice.job_status_changes` (the view `lake.contract.job_status_changes` has the same names) has one row for every change
