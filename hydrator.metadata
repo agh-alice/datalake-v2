@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "cdc5bd61904e68e77abf834a7a657be7d4f7f1b0",
+  "drySha": "c0c6bea84bc8f24b0ff504d774e17312233c3250",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-28T02:31:06Z",
-  "subject": "Merge: the peaks of each job's memory and disk (PR #120)",
-  "body": "The peak of a job's memory and disk (0.7.2)\n"
+  "date": "2026-12-28T02:36:45Z",
+  "subject": "Merge: the history of statuses: asked for every night, a view, documents (PR #118)",
+  "body": "feat: status history into the lake, 2 of 3: check, view, documents\n"
 }

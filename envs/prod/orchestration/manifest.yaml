@@ -1166,16 +1166,16 @@ spec:
           tasks:
             - name: run-nightly
               template: run-nightly
-            - dependencies:
-                - run-nightly
+            - depends: run-nightly
+              name: run-events
+              template: run-events
+            - depends: run-nightly
               name: run-retention
               template: run-retention
-            - dependencies:
-                - run-nightly
+            - depends: run-nightly && (run-events || run-events.Failed || run-events.Errored)
               name: check-freshness
               template: check-freshness
-            - dependencies:
-                - run-nightly
+            - depends: run-nightly
               name: apply-views
               template: apply-views
         name: main
@@ -1232,6 +1232,65 @@ spec:
               ephemeral-storage: 1Gi
               memory: 2Gi
         name: run-nightly
+        retryStrategy:
+          backoff:
+            duration: 5m
+            factor: "2"
+          expression: '!(lastRetry.message matches "OOMKilled")'
+          limit: "2"
+          retryPolicy: Always
+      - activeDeadlineSeconds: 3600
+        affinity:
+          nodeAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution:
+              - preference:
+                  matchExpressions:
+                    - key: cpu
+                      operator: In
+                      values:
+                        - x86-64-v3
+                weight: 100
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: pool
+                      operator: In
+                      values:
+                        - workers
+                        - avx2
+        container:
+          args:
+            - run-events
+          env:
+            - name: AWS_REQUEST_CHECKSUM_CALCULATION
+              value: when_required
+            - name: AWS_RESPONSE_CHECKSUM_VALIDATION
+              value: when_required
+            - name: LAKEKEEPER_URI
+              value: http://lakekeeper.datalake-storage.svc:8181
+            - name: LAKEKEEPER_WAREHOUSE
+              value: default
+            - name: S3_BUCKET
+              value: alice-datalake-v2-lake/warehouse
+            - name: S3_ENDPOINT
+              value: https://s3p.cloud.cyfronet.pl
+            - name: S3_REGION
+              value: us-east-1
+            - name: TRINO_URI
+              value: http://trino.datalake-compute.svc:8080
+          envFrom:
+            - secretRef:
+                name: ingest-env
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:78802494fb21f39bddca7bff2a942f18a54d84760a9a0ab18b8580d519eb43fc
+          resources:
+            limits:
+              ephemeral-storage: 5Gi
+              memory: 6Gi
+            requests:
+              cpu: 1
+              ephemeral-storage: 1Gi
+              memory: 2Gi
+        name: run-events
         retryStrategy:
           backoff:
             duration: 5m
