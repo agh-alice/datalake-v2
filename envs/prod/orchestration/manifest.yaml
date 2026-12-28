@@ -6,8 +6,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -36,8 +36,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -66,8 +66,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -108,8 +108,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -128,8 +128,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 ---
@@ -161,8 +161,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 ---
@@ -264,6 +264,7 @@ data:
       FOR one IN SELECT known.name, known.says FROM (VALUES
         ('requestedttl', 'The time to live, in seconds, that the job asked for, in its last run. -1: not known here; the job''s description has it'),
         ('masterjobid', 'The job that this one is a part of. -1: not known here; the job''s description has it'),
+        ('finaltimestamp', 'When the job reached a final state, in milliseconds since 1970. Where its status says that it has ended and its trace says no end, as of a killed job: the time of the trace''s last line. Such a row, and no other, has savingTimestamp <= 0 OR lastStatusChangeTimestamp < finalTimestamp'),
         ('walltime', 'Core-seconds, not elapsed time'),
         ('maxrss', 'Bytes: the greatest memory (PSS) in the lines of the course in the trace. A line comes every 10 minutes, and the peak between two lines can be higher: trace_usage.rss_max_mb'),
         ('maxvirt', 'Bytes: the greatest memory with what is swapped out (PSS and swap PSS) in the lines of the course in the trace. A line comes every 10 minutes, and the peak between two lines can be higher: trace_usage.virtual_max_mb')
@@ -430,6 +431,68 @@ data:
     END
     $$;
 
+    -- Ours: the text of each job's trace, masked and packed with a dictionary (docs/decisions/0013), and the dictionaries. CERN
+    -- keeps a trace for 5 days. Made here, empty, so that they are there before the first row, as whoever loads them wants it. The
+    -- fetcher writes a row in every statement that writes a row of trace, once there is a dictionary, and deletes none; a
+    -- dictionary is made by hand (make trace-text-dictionary), gets the next number, and is never changed or removed. packed is
+    -- packed already: PostgreSQL is not to try again. Where these tables cannot be made, or their comments not written, the step
+    -- goes on: a text is not worth the fetcher's start. The comments in a block of their own: what fails there takes no table
+    -- away again.
+    DO $$
+    BEGIN
+      IF to_regclass('trace_text_dictionary') IS NULL THEN
+        CREATE TABLE trace_text_dictionary (
+          dictionary integer PRIMARY KEY,
+          words bytea NOT NULL,
+          made_at timestamptz NOT NULL,
+          packed_mean real
+        );
+      END IF;
+      IF to_regclass('trace_text') IS NULL THEN
+        CREATE TABLE trace_text (
+          job_id bigint PRIMARY KEY,
+          dictionary integer NOT NULL REFERENCES trace_text_dictionary,
+          packed bytea NOT NULL,
+          md5 text NOT NULL
+        );
+        ALTER TABLE trace_text ALTER COLUMN packed SET STORAGE EXTERNAL;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'the tables of the texts of the traces are not made: %', SQLERRM;
+    END
+    $$;
+
+    -- A comment locks its table: written only where it is missing or says something else.
+    DO $$
+    DECLARE
+      one record;
+    BEGIN
+      SET LOCAL lock_timeout = '2s';
+      FOR one IN SELECT known.* FROM (VALUES
+        ('trace_text', NULL, 'The text of a job''s trace, masked of what gives access to something, without the lines that trace_usage gives back where that is written. One row a job, written with every write of its row of trace. An empty text: nothing was left. The line "text not kept: could not be made" or "text withheld: KIND" stands for one that is not kept'),
+        ('trace_text', 'job_id', 'As in trace and job_info'),
+        ('trace_text', 'dictionary', 'The dictionary that packed is packed with: trace_text_dictionary'),
+        ('trace_text', 'packed', 'The text in UTF-8, at most 524,288 bytes (of a longer one the beginning and the end), as zlib with words as its preset dictionary (RFC 1950; Java''s Deflater, Python''s zlib.decompressobj(zdict=words))'),
+        ('trace_text', 'md5', 'Of the unpacked bytes, in hex'),
+        ('trace_text_dictionary', NULL, 'The dictionaries of trace_text, made by hand from masked texts, without the names of persons, machines and jobs. None is changed or removed'),
+        ('trace_text_dictionary', 'dictionary', 'Its number: a new one is one above the last'),
+        ('trace_text_dictionary', 'words', 'The preset dictionary of zlib, the most frequent pieces at its end'),
+        ('trace_text_dictionary', 'made_at', 'When it was made'),
+        ('trace_text_dictionary', 'packed_mean', 'The bytes a text took packed with it in the mean, on the later texts of those it was made from. NULL: not known. More in operation says that CERN''s texts have changed, and a new one is due')
+      ) AS known (relation, name, says)
+      LOOP
+        IF one.name IS NULL AND obj_description(one.relation::regclass) IS DISTINCT FROM one.says THEN
+          EXECUTE format('COMMENT ON TABLE %I IS %L', one.relation, one.says);
+        ELSIF one.name IS NOT NULL AND (SELECT col_description(attrelid, attnum) FROM pg_attribute WHERE attrelid = one.relation::regclass AND attname = one.name)
+            IS DISTINCT FROM one.says THEN
+          EXECUTE format('COMMENT ON COLUMN %I.%I IS %L', one.relation, one.name, one.says);
+        END IF;
+      END LOOP;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'the comments of the tables of the texts are not brought up to date this time: %', SQLERRM;
+    END
+    $$;
+
     -- Ours: the names MonALISA gives the sites, which job_info.site has, as MLClient writes it, and job_counts.site. A trace
     -- names the computing element that the job ran on, ALICE::FZK::HTC, from which no rule gives the site, FZK_HTC: so the
     -- fetcher looks it up here when it writes a trace, and an element that is not here gives NULL, not a guess.
@@ -532,8 +595,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 ---
@@ -581,8 +644,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -602,8 +665,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -623,8 +686,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -728,8 +791,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -811,8 +874,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -954,8 +1017,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -968,7 +1031,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: 95740dc5d039b5547915b556b762907c5ed73b21065b566f097c133dac549a86
+        checksum/config: f815333ca279e50ccc89fe06d216b48ed03d604975e9d73d616fc352a62c6152
       labels:
         app: job-details-fetcher
     spec:
@@ -1004,6 +1067,8 @@ spec:
               value: alice-jcentral.cern.ch:8098
             - name: KEEP_USAGE
               value: "true"
+            - name: KEEP_TEXT
+              value: "true"
             - name: METRICS_PORT
               value: "9404"
             - name: STATE_DIR
@@ -1030,7 +1095,7 @@ spec:
                 secretKeyRef:
                   key: password
                   name: landing-mon-user
-          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:85fd6bc8b9f90c285a44d1e72b5321e3f42b460b7a5be12fcce87ca6e0c7f76c
+          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:ffc5dacd28de3265a40f4a9c8ffde97874894ab93e01c0ff28c5c60b2bd846c5
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
@@ -1045,9 +1110,9 @@ spec:
               name: metrics
           resources:
             limits:
-              memory: 3Gi
+              memory: 3584Mi
             requests:
-              cpu: 250m
+              cpu: "1"
               memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
@@ -1752,8 +1817,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
     release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -1806,8 +1871,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
     release: monitoring
   name: jobs-collector
   namespace: datalake-orchestration
@@ -1945,8 +2010,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
     release: monitoring
   name: job-details-fetcher
   namespace: datalake-orchestration
@@ -2110,8 +2175,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
     release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -2131,8 +2196,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
     release: monitoring
   name: jobs-collector
   namespace: datalake-orchestration
@@ -2152,8 +2217,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.8.0
-    helm.sh/chart: cern-jobs-collector-0.8.0
+    app.kubernetes.io/version: 0.9.0
+    helm.sh/chart: cern-jobs-collector-0.9.0
     release: monitoring
   name: job-details-fetcher
   namespace: datalake-orchestration

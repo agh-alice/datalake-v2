@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "58817399b686947645de1c0e7d914276f2d279c2",
+  "drySha": "0eccd0a1a2be68ff2bbc945af15dbd112eed8d89",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-28T13:40:09Z",
-  "subject": "Merge: the lake's old versions are an amount, not a factor on a year (PR #133)",
-  "body": "fix: the lake's old versions are an amount, not a factor on a year\n"
+  "date": "2026-12-28T17:27:37Z",
+  "subject": "Merge: the texts of the traces: empty tables, and the killed jobs' traces (PR #135)",
+  "body": "Tables for the texts of the traces, and killed jobs' traces (0.9.0)\n"
 }
