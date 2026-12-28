@@ -16,7 +16,7 @@ design doc (`deliverables/2026-07-12-datalake-v2-design.md`, section 4,
 ```mermaid
 flowchart LR
     subgraph landing-db [landing-db namespace: PG landing DB]
-        PG[(mon_data:\njob_info, trace, mon_jdls, trace_usage, job_status_changes)]
+        PG[(mon_data:\njob_info, trace, mon_jdls, trace_usage, job_status_changes, job_counts, site_names)]
     end
     subgraph external [external]
         SS[alimonitor.cern.ch\nSite Sonar .out.xz dumps]
@@ -26,7 +26,7 @@ flowchart LR
         CW2[CronWorkflow\ningest-sitesonar\n03:00 daily]
         CW3[CronWorkflow\ningest-maintenance\n12:00 Sunday]
         RN["run-nightly\n(job_info, trace, mon_jdls, trace_usage)"]
-        RE["run-events\n(job_status_changes)"]
+        RE["run-events\n(job_status_changes, job_counts, site_names)"]
         RS[run-sitesonar]
         RR[run-retention]
         CF[check-freshness]
@@ -195,7 +195,9 @@ Commands:
   memory and disk; where `landing` does not have it, one line says so.
 - `run-events` -- without dlt, `job_status_changes`, every change of status of
   every job: rows are added and never changed, so each day whose rows differ from
-  the lake's is replaced as a whole (`events.py`). A table that fails is a line
+  the lake's is replaced as a whole (`events.py`). The same for `job_counts`,
+  CERN's counts by site and minute; `site_names` is taken over whole. A table that
+  fails is a line
   `EVENTS table=... FAILED`, the others are still tried, and the step ends red.
   It takes a lock of its own, so it runs beside `run-retention`.
 - `run-sitesonar [--limit N]` -- Site Sonar HTTP scrape -> `site_sonar`
@@ -281,6 +283,8 @@ s3://warehouse/lakekeeper-warehouse/alice/
   trace_usage/            } these ARE visible to pyiceberg/Lakekeeper, unlike
   mon_jdls_parsed/        } everything above this line
   job_status_changes/     } (written by pyiceberg alone, cut by day; no dlt state)
+  job_counts/             }
+  site_names/             } (one file, written anew every night)
   site_sonar/             }
   ...
 ```
@@ -455,13 +459,15 @@ What to look at: `full_jdl_raw` in the lake has the whole text of one that canno
 (`jdl.py`) and read the rows again while `landing` has them (`INGEST_REREAD_SINCE`, `backfill.md`). If the
 descriptions come like that from CERN, it is the collector's matter.
 
-**The tables of events** (`job_status_changes`): `EVENTS table=... days=<n> rows_landing=<n> rows_lake=<n>
-days_lacking=<n>`. Every day of `landing` that is over, as far as it was written before the night began, by its
-number of rows and a sum over `seq` and `job_id`. Red when the lake has fewer rows of a day, or as many with another
+**The tables of events** (`job_status_changes`, `job_counts`): `EVENTS table=... days=<n> rows_landing=<n>
+rows_lake=<n> days_lacking=<n>`. Every day of `landing` that is over, as far as it was written before the night
+began, by its number of rows and, for the history, a sum over `seq` and `job_id`. `job_counts`, of which `landing`
+drops nothing, only for the two days before the running one. Red when the lake has fewer rows of a day, or as many with another
 sum. More rows in the lake is as it is after a failover of `landing` (they stay, by the load's rule): the day gets
 a line of its own with `keys_lacking`, which is red when it is not 0. What is red the next night's load replaces;
 if it stays, look for `EVENTS table=... FAILED` in the log of `run-nightly`, which does not turn red for it.
-There are some days to act in: `landing` drops a day 14 days after its end.
+There are some days to act in: `landing` drops a day of the history 14 days after its end. An older day of
+`job_counts` that lacks rows is not loaded again by itself.
 
 `data=STALE` with a fresh commit: the nights go on, but nothing new arrives. Look
 at the collector (`job_info`'s newest `last_update` in `landing`).
@@ -602,11 +608,12 @@ maintenance there is one file per partition:
 | data files per year, compacted (about 6 to 60 MB each) | 2,700 | 9,600 |
 | ... and of `trace_usage` (about 100 MB each) | 900 | 3,200 |
 | ... and of `job_status_changes` (about 3 a day, never compacted) | 1,100 | 4,000 |
+| ... and of `job_counts` (1 a day) | 370 | 370 |
 | data files waiting for compaction and expiry (three weeks of nights) | 1,500 | 4,700 |
 | manifests, manifest lists, `metadata.json` (three weeks) | 1,400 | 3,300 |
 | dlt's records (30 days) and state | 700 | 1,400 |
 
-So about 8,300 objects after a year today, and 26,000 at five times gen-1. This
+So about 8,700 objects after a year today, and 26,000 at five times gen-1. This
 depends on `ingest-maintenance`: without it, five times gen-1 passes 50,000
 within the first half year.
 

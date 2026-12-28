@@ -344,6 +344,161 @@ class TestHistory:
         assert in_lake(lake) == in_landing(landing)
 
 
+# As the collector makes them (cern-jobs-collector, src/JobCountsTable.java and files/job-tables.sql),
+# `job_counts` with two of its counts.
+COUNTS_DDL = """
+CREATE TABLE job_counts (
+  at timestamptz NOT NULL, site text NOT NULL, running integer, waiting integer,
+  written_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (at, site)
+)
+"""
+SITES_DDL = "CREATE TABLE site_names (trace_site text PRIMARY KEY, site text NOT NULL)"
+
+
+def count(landing, when: datetime, site: str = "CERN", running: int = 5):
+    landing.execute(
+        "INSERT INTO job_counts (at, site, running, waiting, written_at) VALUES (%s, %s, %s, 0, %s)",
+        (when, site, running, when + timedelta(seconds=1)),
+    )
+
+
+def counted(rows) -> set:
+    return {(r["at"].astimezone(timezone.utc), r["site"], r["running"]) for r in rows}
+
+
+class TestCounts:
+    """`job_counts`: CERN's counts of jobs, minute by minute and site by site. `landing` drops none of them."""
+
+    @pytest.fixture
+    def counts(self, landing):
+        landing.execute(COUNTS_DDL)
+
+    def everything(self, landing, lake) -> bool:
+        return counted(lake.rows("job_counts")) == counted(landing.dicts("SELECT * FROM job_counts"))
+
+    def test_every_count_reaches_the_lake_cut_by_day(self, counts, landing, lake):
+        for back in (3, 1, 0):
+            count(landing, day(back) + timedelta(hours=1))
+            count(landing, day(back) + timedelta(hours=1), "FZK")
+        load(landing, lake)
+        assert self.everything(landing, lake)
+        spec = lake.catalog().load_table("alice.job_counts").spec()
+        assert [str(part.transform) for part in spec.fields] == ["day"]
+
+    def test_days_are_compared_from_two_before_the_newest_in_the_lake(self, counts, landing, lake, capsys):
+        """Rows are added up to an hour back, after a start or a gap. Older days are over for good."""
+        for back in (5, 2, 0):
+            count(landing, day(back) + timedelta(hours=1))
+        load(landing, lake)
+        for back in (5, 2, 1):
+            count(landing, day(back) + timedelta(hours=2))
+        capsys.readouterr()
+        load(landing, lake)
+        assert "EVENTS table=job_counts days_in_landing=3 days_replaced=2\n" in capsys.readouterr().out
+        missing = counted(landing.dicts("SELECT * FROM job_counts")) - counted(lake.rows("job_counts"))
+        assert [when for when, *_ in missing] == [day(5) + timedelta(hours=2)]
+
+    def test_a_count_stamped_ahead_does_not_carry_the_window_off(self, counts, landing, lake):
+        count(landing, day(0) + timedelta(hours=1))
+        count(landing, day(0) + timedelta(days=30), "a wild one")
+        load(landing, lake)
+        count(landing, day(1) + timedelta(hours=1), "late")
+        load(landing, lake)
+        assert self.everything(landing, lake)
+
+    def test_nights_that_were_missed_are_made_up(self, counts, landing, lake):
+        count(landing, day(9))
+        load(landing, lake)
+        for back in (8, 6, 4, 2):
+            count(landing, day(back))
+        load(landing, lake)
+        assert self.everything(landing, lake)
+
+
+    def test_as_many_counts_of_other_sites_are_seen(self, counts, landing, lake):
+        """A failover loses some of a day, and as many are written after it."""
+        count(landing, day(1) + timedelta(hours=1), "A")
+        count(landing, day(1) + timedelta(hours=2), "B")
+        load(landing, lake)
+        landing.execute("DELETE FROM job_counts WHERE site = 'B'")
+        count(landing, day(1) + timedelta(hours=2), "C")
+        landing.execute("UPDATE job_counts SET written_at = written_at + interval '1 hour' WHERE site = 'C'")
+        load(landing, lake)
+        assert {r["site"] for r in lake.rows("job_counts")} == {"A", "B", "C"}
+
+    def test_a_count_stamped_ahead_does_not_hide_the_nights_that_were_missed(self, counts, landing, lake):
+        count(landing, day(6) + timedelta(hours=1))
+        count(landing, day(0) + timedelta(days=30), "a wild one")
+        load(landing, lake)
+        for back in (5, 4, 3):
+            count(landing, day(back) + timedelta(hours=1), f"missed {back}")
+        load(landing, lake)
+        assert self.everything(landing, lake)
+
+    def test_no_transaction_stays_open_while_the_lake_is_read(self, counts, landing, lake, monkeypatch):
+        from alice_ingest import retention
+
+        count(landing, day(1))
+        load(landing, lake)
+        load_catalog, idle = retention.load_iceberg_catalog, []
+
+        def looking(env):
+            idle.extend(landing.rows("SELECT pid FROM pg_stat_activity WHERE datname = current_database() "
+                                     "AND state = 'idle in transaction'"))
+            return load_catalog(env)
+
+        monkeypatch.setattr(retention, "load_iceberg_catalog", looking)
+        load(landing, lake)
+        assert idle == []
+
+
+class TestSiteNames:
+    """`site_names`: a small table that is corrected by hand, taken over as a whole."""
+
+    def test_the_lake_has_what_landing_has(self, landing, lake):
+        landing.execute(SITES_DDL)
+        landing.execute("INSERT INTO site_names VALUES ('ALICE::FZK::HTC', 'FZK'), ('ALICE::CERN::X', 'CERM')")
+        load(landing, lake)
+        landing.execute("UPDATE site_names SET site = 'CERN' WHERE site = 'CERM'")
+        landing.execute("DELETE FROM site_names WHERE site = 'FZK'")
+        landing.execute("INSERT INTO site_names VALUES ('ALICE::GSI::GSI', 'GSI')")
+        load(landing, lake)
+        assert {(r["trace_site"], r["site"]) for r in lake.rows("site_names")} == {
+            ("ALICE::CERN::X", "CERN"), ("ALICE::GSI::GSI", "GSI")
+        }
+
+    def test_it_is_written_only_when_it_differs(self, landing, lake):
+        landing.execute(SITES_DDL)
+        landing.execute("INSERT INTO site_names VALUES ('ALICE::FZK::HTC', 'FZK'), ('ALICE::CERN::X', 'CERN')")
+        load(landing, lake)
+        written = lambda: len(lake.catalog().load_table("alice.site_names").metadata.snapshots)
+        first = written()
+        load(landing, lake)
+        assert written() == first
+        landing.execute("UPDATE site_names SET site = 'GSI' WHERE site = 'FZK'")
+        load(landing, lake)
+        assert written() > first
+        assert {r["site"] for r in lake.rows("site_names")} == {"GSI", "CERN"}
+
+    def test_its_fault_turns_the_step_red_and_the_others_are_loaded(
+        self, history, landing, lake, monkeypatch, capsys
+    ):
+        def broken(*args):
+            raise OSError("no such luck")
+
+        monkeypatch.setattr(events, "_load_whole", broken)
+        change(landing, 1, day(1))
+        load(landing, lake, code=1)
+        assert "EVENTS table=site_names FAILED: OSError: no such luck" in capsys.readouterr().out
+        assert in_lake(lake) == in_landing(landing)
+
+    def test_without_the_table(self, landing, lake, capsys):
+        load(landing, lake)
+        out = capsys.readouterr().out
+        assert "EVENTS table=site_names: landing has no such table (yet)\n" in out
+        assert lake.rows("site_names") == []
+
+
 class TestCheck:
     """`check-freshness`: each day of `landing`'s that is over, beside the lake's."""
 
@@ -423,13 +578,29 @@ class TestCheck:
 
     def test_without_the_table_in_landing(self, landing, lake, trino, monkeypatch, capsys):
         job(landing, 1)
-        nightly(landing, lake)
+        load(landing, lake)
         assert check(trino, monkeypatch) == 0
         assert "EVENTS table=job_status_changes: landing has no such table (yet)\n" in capsys.readouterr().out
 
     def test_a_lake_without_the_table_lacks_every_day(self, history, landing, lake, trino, monkeypatch, capsys):
         job(landing, 1)
-        nightly(landing, lake)
+        load(landing, lake)
         change(landing, 1, day(2))  # the load of the history has never run
         assert check(trino, monkeypatch) == 1
         assert "rows_landing=1 rows_lake=0 days_lacking=1\n" in capsys.readouterr().out
+
+    def test_counts_are_checked_by_their_number_from_two_days_before(self, landing, lake, trino, monkeypatch, capsys):
+        landing.execute(COUNTS_DDL)
+        for back in (5, 2, 1, 0):
+            count(landing, day(back) + timedelta(hours=1), f"site {back}")
+        job(landing, 1)
+        load(landing, lake)
+        assert check(trino, monkeypatch) == 0
+        assert "EVENTS table=job_counts days=2 rows_landing=2 rows_lake=2 days_lacking=0\n" in capsys.readouterr().out
+
+        counted_in = lake.catalog().load_table("alice.job_counts")
+        counted_in.delete(EqualTo("site", "site 5"))  # an older day is not asked about
+        assert check(trino, monkeypatch) == 0
+        counted_in.delete(EqualTo("site", "site 1"))
+        assert check(trino, monkeypatch) == 1
+        assert "the lake lacks rows of job_counts for 1 day(s)" in capsys.readouterr().out
