@@ -57,7 +57,9 @@ jobs:
           python -m pip install --quiet --no-deps -e ingest
           python -m pip check
       - if: steps.what.outputs.needed == 'true'
-        run: python -m pytest ingest/tests -c ingest/pyproject.toml ${{ matrix.args }}
+        # A process for each processor (`auto` would count the cores: 2 of the runner's 4), each with a
+        # PostgreSQL of its own; whoever is done takes tests over.
+        run: python -m pytest ingest/tests -c ingest/pyproject.toml ${{ matrix.args }} -n logical --dist worksteal --durations=8
   image:
     # The image itself is only published from main (ingest-image.yaml). Building
     # it here is what tells a pull request that the next one will build and start.

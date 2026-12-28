@@ -18,7 +18,8 @@ dependencies = [
 [project.optional-dependencies]
 # pixeltable-pgserver: PostgreSQL binaries in a wheel, for the tests that run the real
 # pipeline against a real server (tests/conftest.py). No Docker, no root.
-dev = ["pytest", "pixeltable-pgserver"]
+# pytest-xdist: the tests in several processes side by side, each with a PostgreSQL of its own.
+dev = ["pytest", "pytest-xdist", "pixeltable-pgserver"]
 
 [project.scripts]
 alice-ingest = "alice_ingest.pipeline:main"
