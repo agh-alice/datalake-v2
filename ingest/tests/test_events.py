@@ -4,6 +4,11 @@ changed, cut by day. `job_status_changes` is every change of status of every job
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import socket
+import struct
+import threading
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -467,6 +472,17 @@ class TestSiteNames:
             ("ALICE::CERN::X", "CERN"), ("ALICE::GSI::GSI", "GSI")
         }
 
+    def test_an_empty_table_in_landing_leaves_the_lake_as_it_is(self, landing, lake, capsys):
+        """As after a new beginning of the database. The names are corrected by hand, never emptied."""
+        landing.execute(SITES_DDL)
+        landing.execute("INSERT INTO site_names VALUES ('ALICE::FZK::HTC', 'FZK')")
+        load(landing, lake)
+        landing.execute("DELETE FROM site_names")
+        capsys.readouterr()
+        load(landing, lake)
+        assert "EVENTS table=site_names: landing has no rows, the lake keeps what it has\n" in capsys.readouterr().out
+        assert {r["site"] for r in lake.rows("site_names")} == {"FZK"}
+
     def test_it_is_written_only_when_it_differs(self, landing, lake):
         landing.execute(SITES_DDL)
         landing.execute("INSERT INTO site_names VALUES ('ALICE::FZK::HTC', 'FZK'), ('ALICE::CERN::X', 'CERN')")
@@ -604,3 +620,68 @@ class TestCheck:
         counted_in.delete(EqualTo("site", "site 1"))
         assert check(trino, monkeypatch) == 1
         assert "the lake lacks rows of job_counts for 1 day(s)" in capsys.readouterr().out
+
+
+SECRET = "Planted-7x9Q"  # the password in the address of a connection that fails
+
+
+@pytest.fixture
+def refusing_server():
+    """A port that speaks just enough PostgreSQL to refuse any password."""
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        while True:
+            try:
+                client, _ = server.accept()
+            except OSError:  # closed
+                return
+            with client, contextlib.suppress(OSError, struct.error):
+                length, code = struct.unpack("!II", client.recv(8))
+                client.recv(length - 8)
+                if code in (80877103, 80877104):  # asks for encryption first: there is none
+                    client.sendall(b"N")
+                    (length,) = struct.unpack("!I", client.recv(4))
+                    client.recv(length - 4)
+                message = b"SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed\0\0"
+                client.sendall(b"E" + struct.pack("!I", len(message) + 4) + message)
+
+    threading.Thread(target=serve, daemon=True).start()
+    yield server.getsockname()[1]
+    server.close()
+
+
+class TestThePasswordStaysOut:
+    """The step prints exceptions and tracebacks, and the password is in the address it connects with. Its
+    first connection is always libpq's. connectorx was tried by hand (2026-12-27): it takes 60 s to give up."""
+
+    FAILS = {
+        "no such host": "nowhere.invalid:5432",
+        "refused password": "127.0.0.1:{port}",
+        "port that is no number": "127.0.0.1:54x2",
+    }
+
+    def address(self, case, port=5432):
+        return f"postgresql://mon_user:{SECRET}@{self.FAILS[case].format(port=port)}/mon_data"
+
+    def heard(self, capfd, caplog) -> str:
+        """Everything a pod's log would get, and what is logged below its level too."""
+        written = capfd.readouterr()
+        return written.out + written.err + caplog.text
+
+    @pytest.mark.parametrize("case", FAILS)
+    def test_of_a_connection_that_fails(self, case, refusing_server, capfd, caplog):
+        caplog.set_level(logging.DEBUG)
+        assert events.load_all({"PG_URL": self.address(case, refusing_server)}) == 1
+        heard = self.heard(capfd, caplog)
+        assert "EVENTS table=job_status_changes FAILED" in heard
+        assert SECRET not in heard
+
+    def test_the_net_would_catch_it(self, monkeypatch, capfd, caplog):
+        def leaks(env, kind):
+            raise RuntimeError(f"cannot connect to {env['PG_URL']}")
+
+        monkeypatch.setattr(events, "_load", leaks)
+        events.load_all({"PG_URL": self.address("refused password")})
+        assert SECRET in capfd.readouterr().out  # the line that is printed
+        assert SECRET in caplog.text  # and the traceback in the log

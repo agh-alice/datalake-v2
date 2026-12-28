@@ -4,7 +4,10 @@ Weeks of mixed traffic are in test_collector_simulation.py."""
 
 from __future__ import annotations
 
+import logging
+import math
 import re
+from ctypes import c_float
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -18,7 +21,7 @@ from pyiceberg.expressions import EqualTo
 
 from alice_ingest import lake as lake_tables
 from alice_ingest import pipeline, retention
-from alice_ingest.contract_columns import JOB_INFO_COLUMNS, TRACE_COLUMNS
+from alice_ingest.contract_columns import JOB_INFO_COLUMNS, JOB_INFO_LATER, TRACE_COLUMNS
 
 NOW = datetime(2026, 11, 20, 2, 0)
 JDL = '{\\"TTL\\": \\"%s\\"}'
@@ -93,7 +96,7 @@ def test_tables_and_columns_the_consumer_relies_on(landing, lake):
         "_dlt_load_id": "string",
         "_dlt_id": "string",
     }
-    assert set(columns("job_info")) == set(JOB_INFO_COLUMNS.values())
+    assert set(columns("job_info")) == set(JOB_INFO_COLUMNS.values()) - set(JOB_INFO_LATER)  # not the fetcher's columns here
 
 
 def test_layout_of_the_tables(landing, lake):
@@ -701,6 +704,71 @@ def test_columns_that_job_info_gets_later_and_a_trace_that_is_replaced(landing, 
     assert retention.run(landing.env) == 0
     assert landing.rows("SELECT job_id FROM job_info UNION SELECT job_id FROM trace UNION SELECT job_id FROM mon_jdls") == []
     assert set(served(lake, "job_info")) == set(served(lake, "trace")) == set(served(lake, "mon_jdls_parsed")) == {1, 2, 3}
+
+
+def test_the_columns_that_job_info_gets_later_have_the_types_the_view_stands_in_for(landing, lake, monkeypatch):
+    """Else the view would change the type of a column on the night it arrives. And a job with them goes as any."""
+    landing.execute(
+        "ALTER TABLE job_info ADD COLUMN status_read_at timestamptz, ADD COLUMN trace_read_at timestamptz, "
+        "ADD COLUMN resubmissions integer, ADD COLUMN error_code integer, ADD COLUMN priority integer, ADD COLUMN price real"
+    )
+    add_job(landing, 1, last_update=NOW - timedelta(days=20))
+    landing.execute("UPDATE job_info SET resubmissions = 2, price = 100.1, trace_read_at = now()")
+    nightly(landing, lake)
+    lake_types = {f.name: str(f.field_type) for f in lake.catalog().load_table("alice.job_info").schema().fields}
+    in_trino = {"int": "INTEGER", "float": "REAL", "timestamptz": "TIMESTAMP(6) WITH TIME ZONE"}
+    assert {name: in_trino[lake_types[name]] for name in JOB_INFO_LATER} == JOB_INFO_LATER
+    assert retention.run(landing.env) == 0
+    assert landing.rows("SELECT job_id FROM job_info") == []
+
+
+# What `price` can hold: not exact in 32 bits, the smallest and largest, NaN, one past the whole numbers of 32 bits.
+PRICES = (1.1, 0.1, 1e-7, 3.4e38, 0.0, math.nan, 16777217.0, 123456.789)
+
+
+@pytest.mark.parametrize("margin", [0, 1_000_000], ids=["old rows not read again", "old rows read again"])
+def test_four_columns_added_to_job_info_after_the_first_load(landing, lake, monkeypatch, caplog, margin):
+    """The collector adds them to a table that the lake has already. The jobs from before have NULL on both sides,
+    and retention lets every job go whose row the lake holds as it is."""
+    monkeypatch.setattr(pipeline, "XID_SAFETY_MARGIN", margin)
+    recent = NOW - timedelta(days=15)  # old for retention, and not yet read again as overdue
+    names = ("resubmissions", "error_code", "priority", "price")
+
+    def old_job(job_id):
+        add_job(landing, job_id, last_update=recent)
+        landing.execute("UPDATE trace SET laststatuschangetimestamp = NULL WHERE job_id = %s", (job_id,))
+
+    for job_id in (1, 2):
+        old_job(job_id)
+    nightly(landing, lake)
+    landing.execute(
+        "ALTER TABLE job_info ADD COLUMN resubmissions integer, ADD COLUMN error_code integer, "
+        "ADD COLUMN priority integer, ADD COLUMN price real"
+    )
+    added = {}
+    for job_id, price in enumerate(PRICES, start=3):
+        old_job(job_id)
+        added[job_id] = (job_id - 3, 2147483647 if job_id % 2 else -2147483648, job_id, price)
+        landing.execute(
+            "UPDATE job_info SET resubmissions = %s, error_code = %s, priority = %s, price = %s WHERE job_id = %s",
+            (*added[job_id], job_id),
+        )
+    nightly(landing, lake)
+
+    held = {row["job_id"]: [row[name] for name in names] for row in lake.rows("job_info")}
+    assert held[1] == held[2] == [None] * 4
+    assert landing.rows(f"SELECT job_id FROM job_info WHERE num_nulls({', '.join(names)}) = 4 ORDER BY 1") == [(1,), (2,)]
+    for job_id, (*whole, price) in added.items():
+        assert held[job_id][:3] == whole
+        as_32_bits, served = c_float(price).value, held[job_id][3]
+        assert served == as_32_bits or (math.isnan(served) and math.isnan(as_32_bits)), (price, served)
+
+    landing.execute("UPDATE job_info SET price = 1.2 WHERE job_id = 3")  # after the load
+    with caplog.at_level(logging.WARNING):
+        assert retention.run(landing.env) == 0
+    for table in ("job_info", "trace", "mon_jdls"):
+        assert landing.rows(f"SELECT job_id FROM {table}") == [(3,)], table
+    assert "3 differs in price" in caplog.text
 
 
 def test_the_weekly_maintenance_commits_at_the_same_moment(landing, lake, monkeypatch):

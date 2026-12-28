@@ -288,10 +288,16 @@ default, once the lake has it.
 | `rss_mb` | the PSS (shared pages counted in proportion), MiB |
 | `virtual_mb` | the PSS plus swapped-out memory, MiB: not the size of the address space |
 | `disk_mb` | size of the job's working directory, MB |
+| `rss_max_mb`, `virtual_max_mb`, `disk_max_mb` | the greatest value so far of the three above, from all of CERN's measurements. NULL in rows from before the collector kept them |
 
 **The last lines of a course can repeat the measurement before:** `core_seconds`, `cpu_seconds`, memory and disk stand
 still while `run_seconds` goes on. So the cores a job used are the difference of `core_seconds` by the difference of
 `run_seconds` between two lines that differ, and not to be read at the last line.
+
+**`trace.maxrss` and `maxvirt` are NOT the job's peak.** CERN measures every 30 seconds and writes a line every 10
+minutes; these two are the greatest of the written lines. Of 339 jobs, 80 had a true peak more than 10% higher, and at
+the 90th percentile it was 42% higher. **The peak is the last value of `rss_max_mb`** (and of `virtual_max_mb`). For jobs
+from before those lists there is no way to it: whoever sets a memory limit from `maxrss` needs a margin.
 
 In `trace`: `maxrss` is the PSS and `maxvirt` the PSS plus swapped-out memory, as above. `walltime` is core-seconds; the real
 time that belongs to it is `finaltimestamp - startedtimestamp` (milliseconds), with the saving of the results
@@ -318,7 +324,7 @@ jobs with more than three lines, 27 December 2026: `ALICE::ORNL::ORNL` 74%, `ALI
 | `job_info.job_submit_timestamp` | **seconds** since 1970; 0 where CERN gave none |
 | `trace.startedtimestamp`, `runningtimestamp`, `savingtimestamp`, `finaltimestamp`, `laststatuschangetimestamp` | **milliseconds** since 1970 |
 | `job_info.last_update` | a timestamp without a time zone; it is UTC |
-| `job_info.status_read_at`, `trace_read_at` | timestamps with a time zone (in `lake.alice.job_info`, not in the contract view) |
+| `job_info.status_read_at`, `trace_read_at` | timestamps with a time zone |
 | `trace.maxrss`, `maxvirt` | **bytes** |
 | `trace_usage` (section 8) | memory in **MiB** (`rss_mb`, `virtual_mb`): a `maxrss` of 1,048,576 is an `rss_mb` of 1. `disk_mb` in MB |
 
@@ -450,12 +456,13 @@ GROUP BY d.Executable ORDER BY jobs DESC LIMIT 20;
 extract --output-dir out --tables mon_jdls_parsed,trace,job_info --from-day 2027-01-03 --to-day 2027-01-09
 ```
 
-**`trace_usage`: the jobs that used the most memory,** over all the lines of their last run.
+**`trace_usage`: the jobs that used the most memory** in their last run. The peak comes from `rss_max_mb` (section 8);
+jobs from before the collector kept it, 28 December 2026, 02:33 UTC, have none and are not in this list.
 
 ```sql
-SELECT u.job_id, max(l.mib) AS rss_mib, count(*) AS lines
-FROM lake.alice.trace_usage u CROSS JOIN UNNEST(u.rss_mb) AS l(mib)
-GROUP BY u.job_id ORDER BY rss_mib DESC LIMIT 10;
+SELECT u.job_id, max(l.mib) AS peak_rss_mib
+FROM lake.alice.trace_usage u CROSS JOIN UNNEST(u.rss_max_mb) AS l(mib)
+GROUP BY u.job_id ORDER BY peak_rss_mib DESC LIMIT 10;
 ```
 
 ```bash

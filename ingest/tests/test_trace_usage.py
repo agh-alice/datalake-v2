@@ -16,6 +16,7 @@ from test_ingest import NOW, add_job, clock, nightly  # noqa: F401  (clock: auto
 from test_retention import CUTOFFS, FakeLake
 
 from alice_ingest import completeness, pipeline, retention
+from alice_ingest.contract_columns import TRACE_USAGE_LATER
 from alice_ingest.views import TrinoQueryError
 
 # As the collector makes it (cern-jobs-collector, files/job-tables.sql).
@@ -236,6 +237,45 @@ class TestRetention:
         landing.execute("UPDATE trace_usage SET wide = '{1.00000001}' WHERE job_id = 3")
         assert retention.run(landing.env) == 0
         assert left(landing) == everywhere(2, 3)
+
+    @pytest.mark.parametrize(
+        "margin, new_row",
+        [(0, True), (1_000_000, True), (1_000_000, False)],
+        ids=["only new rows are read", "old and new rows in one slice", "no new row: every value NULL"],
+    )
+    def test_lists_added_after_the_first_load(self, usage_table, landing, lake, monkeypatch, margin, new_row):
+        """The greatest values so far, from the collector. NULL in the rows from before, on both sides."""
+        monkeypatch.setattr(pipeline, "XID_SAFETY_MARGIN", margin)
+        added = ("rss_max_mb", "virtual_max_mb", "disk_max_mb")
+        recent = NOW - timedelta(days=15)  # old for retention, and not yet read again as overdue
+
+        def old_job(job_id):
+            add_job(landing, job_id, last_update=recent)
+            landing.execute("UPDATE trace SET laststatuschangetimestamp = NULL WHERE job_id = %s", (job_id,))
+
+        old_job(1)
+        add_usage(landing, 1)
+        nightly(landing, lake)
+        landing.execute(
+            "ALTER TABLE trace_usage ADD COLUMN rss_max_mb real[], ADD COLUMN virtual_max_mb real[], "
+            "ADD COLUMN disk_max_mb integer[]"
+        )
+        if new_row:
+            old_job(2)
+            landing.execute(
+                "INSERT INTO trace_usage VALUES (2, '{600}', '{600}', '{1}', '{1}', '{1}', '{1}', '{1}', '{1}', "
+                "'{100.1}', '{2.5}', '{7}')"
+            )
+        nightly(landing, lake)
+        rows = usage(lake)
+        assert [rows[1].get(name) for name in added] == [None, None, None]
+        if new_row:
+            assert rows[2]["rss_max_mb"] == pytest.approx([100.1]) and rows[2]["disk_max_mb"] == [7]
+            fields = lake.catalog().load_table("alice.trace_usage").schema().fields
+            in_trino = {"list<float>": "ARRAY(REAL)", "list<int>": "ARRAY(INTEGER)"}
+            assert {f.name: in_trino[str(f.field_type)] for f in fields if f.name in added} == TRACE_USAGE_LATER
+        assert retention.run(landing.env) == 0
+        assert left(landing) == everywhere()
 
     def test_a_table_that_the_lake_has_not_loaded_holds_back(self, landing, lake, caplog):
         self.old_jobs(landing, 1, 2)
