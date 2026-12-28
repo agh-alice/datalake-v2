@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "195c2b7ab991b2972a7e51f9ee3bcad9d768f28c",
+  "drySha": "cdc5bd61904e68e77abf834a7a657be7d4f7f1b0",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-27T19:54:10Z",
-  "subject": "Merge: every change of status is kept for 14 days (PR #113)",
-  "body": "Every change of a job's status is kept for 14 days\n"
+  "date": "2026-12-28T02:31:06Z",
+  "subject": "Merge: the peaks of each job's memory and disk (PR #120)",
+  "body": "The peak of a job's memory and disk (0.7.2)\n"
 }
