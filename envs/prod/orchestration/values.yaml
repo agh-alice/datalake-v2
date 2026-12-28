@@ -175,7 +175,7 @@ echoReceiver:
 # (via `yq -r '.images.ingest' <values file>`).
 images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
-  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:fe2ce92b90dcdb96038b81e73ee61b51f995d562780e061b5d3d3f67f18f9315"
+  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:c77647d9ee1bda88dd4b8c79266b743c03e8846aaa986967bb4fbaf51b2f431f"
 
 # CronWorkflow scheduling (Plan 2 Task 4). Consumed by
 # templates/ingest-cronworkflows.yaml's `.Values.ingest.schedules.*`.
