@@ -34,12 +34,16 @@ pip install duckdb==2.0.1          # only dependency -- no pandas, no pyarrow; w
 ```
 
 ```bash
+read -rs ALICE_CATALOG_TOKEN && export ALICE_CATALOG_TOKEN    # typed unseen, and not kept in the shell's history
 python tools/extract_training_data.py \
   --output-dir ./training-data \
   --catalog-uri http://<lakekeeper-host>:8181/catalog \
-  --token <bearer-token> \
   --warehouse default
 ```
+
+**No key and no token goes on the command line:** everybody on a shared machine can read it there, and the shell keeps
+it. The token comes from `ALICE_CATALOG_TOKEN`; the S3 key, where one is needed (section 2), from a file or from the
+environment.
 
 Produces, in `./training-data/`:
 
@@ -49,7 +53,7 @@ Produces, in `./training-data/`:
   timestamp (see section 5)
 
 `--tables` takes other tables, or `all`. What is not taken is named at the end, with its number of rows. Every other
-flag has a sane default except `--catalog-uri` and `--token`, which are deployment-specific and always required.
+flag has a sane default except `--catalog-uri`, which is deployment-specific and always required, as the token is.
 
 ### Which jobs
 
@@ -79,13 +83,22 @@ How students on the HPC cluster are to read the lake is an open decision (a logi
 Trino and Lakekeeper, or a nightly export as Parquet into a bucket with a read-only key).
 The Slurm example below needs a catalogue address that does not exist yet.
 
-- The `--s3-endpoint`/`--s3-access-key`/`--s3-secret-key` flags (section 3)
-  switch the script to an S3 key of its own. On kind that is a workaround for
-  names that only resolve inside the cluster. **In production they are required:**
-  Cyfronet's S3 is set up without STS, so Lakekeeper has no credentials to hand
-  out (`docs/runbooks/bootstrap-cyfronet.md` §8), and `--s3-region` is
-  `us-east-1`. Every consumer then holds a long-lived key; give out a read-only
-  one, if Cyfronet offers those, before giving out any.
+- `--s3-endpoint` (section 3) switches the script to an S3 key of its own. On kind
+  that is a workaround for names that only resolve inside the cluster. **In
+  production it is required:** Cyfronet's S3 is set up without STS, so Lakekeeper
+  has no credentials to hand out (`docs/runbooks/bootstrap-cyfronet.md` §8), and
+  `--s3-region` is `us-east-1`.
+- **That key is not given to students or anybody else.** It is long-lived, and it
+  can delete what is in our buckets. What they get instead is open.
+- The key comes from a file that only you can read, `--s3-key-file` (an AWS
+  credentials file), or from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`:
+
+  ```bash
+  (umask 077; cat > ~/.alice-s3-key)    # paste the three lines, then Ctrl-D
+  # [default]
+  # aws_access_key_id = ...
+  # aws_secret_access_key = ...
+  ```
 
 Run against the production lake from a pod on 2026-12-22, with static keys: all three
 tables (324,750 jobs, 81,141 traces) in ten seconds, the counts equal to Trino's.
@@ -104,8 +117,9 @@ Fetch the MinIO root credentials this kind cluster's `ingest-env` Secret
 also uses (see `hack/kind-up.sh`):
 
 ```bash
-S3_ACCESS_KEY=$(kubectl -n minio get secret minio-creds -o jsonpath='{.data.rootUser}' | base64 -d)
-S3_SECRET_KEY=$(kubectl -n minio get secret minio-creds -o jsonpath='{.data.rootPassword}' | base64 -d)
+export AWS_ACCESS_KEY_ID=$(kubectl -n minio get secret minio-creds -o jsonpath='{.data.rootUser}' | base64 -d)
+export AWS_SECRET_ACCESS_KEY=$(kubectl -n minio get secret minio-creds -o jsonpath='{.data.rootPassword}' | base64 -d)
+export ALICE_CATALOG_TOKEN=dummy    # this kind cluster's Lakekeeper accepts any text
 ```
 
 Run the extraction:
@@ -114,18 +128,14 @@ Run the extraction:
 python tools/extract_training_data.py \
   --output-dir ./training-data \
   --catalog-uri http://127.0.0.1:18181/catalog \
-  --token dummy \
   --warehouse default \
   --s3-endpoint http://127.0.0.1:19000 \
-  --s3-access-key "$S3_ACCESS_KEY" \
-  --s3-secret-key "$S3_SECRET_KEY" \
   --s3-region local-01
 ```
 
-`--token dummy`: this kind cluster's Lakekeeper accepts any non-empty
-Bearer token ("Bearer-anything" -- no real OAuth2 configured). A real
-deployment needs a real Bearer token issued by whatever's guarding
-Lakekeeper.
+This kind cluster's Lakekeeper accepts any non-empty Bearer token
+("Bearer-anything" -- no real OAuth2 configured). A real deployment needs a real
+Bearer token issued by whatever's guarding Lakekeeper.
 
 ### Why `--s3-endpoint` is needed here (verified live, 2026-07-13)
 
@@ -187,8 +197,7 @@ source /path/to/.venv/bin/activate
 python tools/extract_training_data.py \
   --output-dir "$SCRATCH/alice-training-data/$(date +%Y%m%d)" \
   --catalog-uri "$ALICE_CATALOG_URI" \
-  --token "$ALICE_CATALOG_TOKEN" \
-  --warehouse default
+  --warehouse default    # ALICE_CATALOG_TOKEN is in the job's environment, not written into this script
 ```
 
 The resource request (A100/128GB/16CPU/6h) is carried over unchanged for
@@ -251,8 +260,7 @@ here and in `tools/tests/`:
 ## 7. Troubleshooting
 
 - **`IOException: Could not resolve hostname ... minio.minio.svc:9000`**:
-  you're on kind and forgot `--s3-endpoint`/`--s3-access-key`/
-  `--s3-secret-key` (section 3).
+  you're on kind and forgot `--s3-endpoint` (section 3).
 - **A `WARNING` that some columns have the lake's own names:** `manifest.json` says why, per table
   (section 3, "The contract's column names").
 - **`ParserException` around `ATTACH`**: DuckDB's `ATTACH` statement does
@@ -387,11 +395,17 @@ GROUP BY 1, 2 ORDER BY jobs DESC;
 `extract` stands for the tool with where the lake is:
 
 ```bash
-extract() { python tools/extract_training_data.py --catalog-uri "$ALICE_CATALOG_URI" --token "$ALICE_CATALOG_TOKEN" "$@"; }
+extract() { python tools/extract_training_data.py --catalog-uri "$ALICE_CATALOG_URI" "$@"; }
 ```
 
-(with the `--s3-...` options of section 2 in production). The SQL is Trino's, on the lake itself; change the dates. The
+(with the token in `ALICE_CATALOG_TOKEN`, and in production `--s3-endpoint` and `--s3-key-file`, section 2). The SQL is Trino's, on the lake itself; change the dates. The
 extracted files have the contract's names (section 3); they differ from the lake's own only for the job's description.
+
+**The target of a run-time model is `finaltimestamp - startedtimestamp`** (milliseconds): from the start to the end,
+with the saving of the results in it, as a TTL must have. Computing alone is `savingtimestamp - startedtimestamp`.
+`walltime / requestedcpus` is the first of the two: within 10% of it for 95.7% of 3.4 million `DONE` jobs, for 99.5% of
+those above an hour and 74.2% of those under ten minutes, and it does not hold for jobs that asked for 64 cores
+(measured on the lake, 27 December 2026).
 
 **`job_info`: how the jobs of a day ended.**
 
@@ -405,13 +419,14 @@ GROUP BY status ORDER BY jobs DESC;
 extract --output-dir out --tables job_info --from-day 2027-01-03 --to-day 2027-01-03
 ```
 
-**`trace`: what the finished jobs of each site used.** `walltime` is core-seconds (section 8); `maxrss` is not the peak.
+**`trace`: what the finished jobs of each site used.** `maxrss` is not the peak (section 8).
 
 ```sql
-SELECT j.site, count(*) AS jobs, avg(t.walltime / nullif(t.requestedcpus, 0)) AS elapsed_seconds,
+SELECT j.site, count(*) AS jobs, avg((t.finaltimestamp - t.startedtimestamp) / 1000.0) AS elapsed_seconds,
        max(t.maxrss) / 1073741824.0 AS maxrss_gib
 FROM lake.alice.trace t JOIN lake.alice.job_info j ON j.job_id = t.job_id
-WHERE j.status = 'DONE' AND j.last_update >= TIMESTAMP '2027-01-03 00:00:00' AND j.last_update < TIMESTAMP '2027-01-04 00:00:00'
+WHERE j.status = 'DONE' AND t.startedtimestamp > 0
+  AND j.last_update >= TIMESTAMP '2027-01-03 00:00:00' AND j.last_update < TIMESTAMP '2027-01-04 00:00:00'
 GROUP BY j.site ORDER BY jobs DESC;
 ```
 
@@ -423,13 +438,16 @@ extract --output-dir out --tables job_info,trace --from-day 2027-01-03 --to-day 
 
 ```sql
 SELECT d.Executable, count(*) AS jobs, avg(TRY_CAST(d.TTL AS double)) AS asked_seconds,
-       avg(t.walltime / nullif(t.requestedcpus, 0)) AS elapsed_seconds
-FROM lake.contract.mon_jdls_parsed d JOIN lake.alice.trace t ON t.job_id = d.job_id
+       avg((t.finaltimestamp - t.startedtimestamp) / 1000.0) AS elapsed_seconds
+FROM lake.contract.mon_jdls_parsed d
+JOIN lake.alice.trace t ON t.job_id = d.job_id
+JOIN lake.alice.job_info j ON j.job_id = d.job_id
+WHERE j.status = 'DONE' AND t.startedtimestamp > 0
 GROUP BY d.Executable ORDER BY jobs DESC LIMIT 20;
 ```
 
 ```bash
-extract --output-dir out --tables mon_jdls_parsed,trace --from-day 2027-01-03 --to-day 2027-01-09
+extract --output-dir out --tables mon_jdls_parsed,trace,job_info --from-day 2027-01-03 --to-day 2027-01-09
 ```
 
 **`trace_usage`: the jobs that used the most memory,** over all the lines of their last run.
