@@ -1,7 +1,10 @@
 name: ingest-tests
 # Every pull request, no path filter: the pipeline also depends on files outside
 # ingest/ (the seed script, the chart's namespaces), and a required check that
-# is skipped by a filter blocks a merge forever.
+# is skipped by a filter blocks a merge forever. So the job always starts, and ends
+# at once where nothing has changed that these tests read (step `what`). Not an `if`
+# at the job: GitHub skips a matrix before it has its names, and the two required
+# checks would never report.
 on:
   push:
     branches: [main]
@@ -24,7 +27,23 @@ jobs:
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
+        with: {fetch-depth: 2}  # HEAD is the pull request merged into main, HEAD^1 is main
+      # A new digest, text, a chart's version: 25 minutes would say nothing. The image was
+      # tested on the commit it is built from, and hack/check-ingest-pin.sh (lint) says that it
+      # is that code. Everything not named here runs the tests, and so does every push to main.
+      - id: what
+        env:
+          SAYS_NOTHING: '^(docs/.*|[^/]*\.md|envs/.*/(values[^/]*\.yaml|Chart\.(yaml|lock)))$'
+        run: |
+          needed=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            echo "$changed"
+            if [ -n "$changed" ] && ! grep -qvE "$SAYS_NOTHING" <<<"$changed"; then needed=false; fi
+          fi
+          echo "needed=$needed" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v7
+        if: steps.what.outputs.needed == 'true'
         with:
           python-version: "3.14"
           cache: pip
@@ -32,11 +51,15 @@ jobs:
       # The image's versions (requirements.lock) plus the test tools, by hash.
       # PostgreSQL comes with them (the pixeltable-pgserver wheel); a test that cannot
       # start it fails, it does not skip.
-      - run: |
+      - if: steps.what.outputs.needed == 'true'
+        run: |
           python -m pip install --quiet --require-hashes -r ingest/requirements-dev.lock
           python -m pip install --quiet --no-deps -e ingest
           python -m pip check
-      - run: python -m pytest ingest/tests -c ingest/pyproject.toml ${{ matrix.args }}
+      - if: steps.what.outputs.needed == 'true'
+        # A process for each processor (`auto` would count the cores: 2 of the runner's 4), each with a
+        # PostgreSQL of its own; whoever is done takes tests over.
+        run: python -m pytest ingest/tests -c ingest/pyproject.toml ${{ matrix.args }} -n logical --dist worksteal --durations=8
   image:
     # The image itself is only published from main (ingest-image.yaml). Building
     # it here is what tells a pull request that the next one will build and start.

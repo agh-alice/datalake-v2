@@ -44,8 +44,8 @@ from alice_ingest.contract_columns import (
 
 
 class TestContractColumnsInvariants:
-    def test_job_info_is_a_pure_identity_mapping_with_thirteen_columns(self):
-        assert len(JOB_INFO_COLUMNS) == 13
+    def test_job_info_is_a_pure_identity_mapping_with_twelve_columns(self):
+        assert len(JOB_INFO_COLUMNS) == 12
         assert JOB_INFO_PASSTHROUGH == ()
         for contract_name, dlt_name in JOB_INFO_COLUMNS.items():
             assert dlt_name == contract_name
@@ -1016,7 +1016,6 @@ LATER = {
     "trace_read_at": "TIMESTAMP(6) WITH TIME ZONE",
     "resubmissions": "INTEGER",
     "error_code": "INTEGER",
-    "priority": "INTEGER",
     "price": "REAL",
 }
 
@@ -1073,6 +1072,15 @@ class TestColumnsThatAreNotThereYet:
         for name, kind in lists.items():
             assert f'CAST(NULL AS {kind}) AS "{name}"' in self.view(statements, "trace_usage")
         assert "lake.contract.trace_usage serves NULL for column(s) the lake does not have yet" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}])
+    def test_priority_is_left_out_on_purpose_and_nobody_is_asked_about_it(self, monkeypatch, capsys, env):
+        from alice_ingest.views import run
+
+        statements = self.client(monkeypatch, without=(), also=[("job_info", "priority", "integer")])
+        assert run({"TRINO_URI": "http://trino:8080", **env}, strict=True) == 0
+        assert "priority" not in self.view(statements)
+        assert "priority" not in "".join(capsys.readouterr())
 
     def test_a_type_for_a_null_column_is_no_way_into_the_statement(self):
         from alice_ingest.views import build_view_ddl
