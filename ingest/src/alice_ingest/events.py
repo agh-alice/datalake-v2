@@ -37,6 +37,7 @@ import sqlalchemy as sa
 
 from alice_ingest import lake
 from alice_ingest.pipeline import DATASET_NAME, has_table
+from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_missing_table
 
 logger = logging.getLogger(__name__)
 
@@ -111,17 +112,21 @@ def _read_landing(pg_url: str, events: Events, start: datetime, end: datetime):
     return connectorx.read_sql(pg_url, query, return_type="arrow", protocol="binary")
 
 
-def _portions(pg_url: str, events: Events, day: date, rows: int) -> Iterator:
-    """`landing`'s rows of a day, in Arrow tables of about FILE_ROWS. The day is cut
-    into as many equal times as its `rows` ask for, and no more: there is no index on
-    the time, so each piece reads the whole day."""
-    import pyarrow as pa
-
+def _cut(day: date, rows: int) -> list[tuple[datetime, datetime]]:
+    """The day in as many equal times as its `rows` ask for, FILE_ROWS each in the mean,
+    and no more: there is no index on the time, so each piece reads the whole day."""
     start, end = _span(day)
     pieces = max(1, math.ceil(rows / FILE_ROWS))
-    bounds = [start + (end - start) * i / pieces for i in range(pieces + 1)]
+    return list(itertools.pairwise(start + (end - start) * i / pieces for i in range(pieces + 1)))
+
+
+def _portions(pg_url: str, events: Events, day: date, rows: int) -> Iterator:
+    """`landing`'s rows of a day, in Arrow tables of about FILE_ROWS."""
+    import pyarrow as pa
+
+    end = _span(day)[1]
     held: list = []
-    for at, until in itertools.pairwise(bounds):
+    for at, until in _cut(day, rows):
         found = _read_landing(pg_url, events, at, until)
         if found.num_rows:
             held.append(found)
@@ -225,3 +230,124 @@ def load_all(env: Mapping[str, str]) -> int:
             print(f"EVENTS table={events.name} FAILED: {type(exc).__name__}: {str(exc)[:500]}")
             failed = 1
     return failed
+
+
+# --------------------------------------------------------------------------
+# The check (`check-freshness`): through Trino, but what `landing` has is counted
+# by its own PostgreSQL, so that no row crosses over for it.
+# --------------------------------------------------------------------------
+
+
+def _in_landing(sql: str) -> str:
+    """Trino's pass-through: `sql` is PostgreSQL's, and runs there."""
+    quoted = sql.replace("'", "''")
+    return f"SELECT * FROM TABLE(landing.system.query(query => '{quoted}'))"
+
+
+def _trino_time(moment: datetime) -> str:
+    return f"TIMESTAMP '{moment:%Y-%m-%d %H:%M:%S.%f} UTC'"
+
+
+def _landing_time(moment: datetime) -> str:
+    return f"TIMESTAMP WITH TIME ZONE '{moment:%Y-%m-%d %H:%M:%S.%f}+00'"
+
+
+def _day(value) -> date:
+    return value if isinstance(value, date) else date.fromisoformat(value)
+
+
+@dataclass(frozen=True)
+class Checked:
+    name: str
+    days: int
+    rows_landing: int
+    rows_lake: int
+    #: days of which the lake lacks rows: fewer of them, as many with another sum, or keys of landing's
+    lacking: tuple[date, ...]
+    #: (day, rows in landing, rows in the lake, keys of landing's that the lake lacks) where the lake has more
+    more: tuple[tuple[date, int, int, int], ...] = ()
+
+    def lines(self) -> list[str]:
+        first = (
+            f"EVENTS table={self.name} days={self.days} rows_landing={self.rows_landing} "
+            f"rows_lake={self.rows_lake} days_lacking={len(self.lacking)}"
+        )
+        return [first] + [
+            f"EVENTS table={self.name} day={day} rows_landing={ours} rows_lake={theirs} keys_lacking={keys}"
+            for day, ours, theirs, keys in self.more
+        ]
+
+
+def there(events: Events) -> str:
+    """One row where `landing` has the table."""
+    return _in_landing(f"SELECT 1 AS there WHERE to_regclass('{events.name}') IS NOT NULL")
+
+
+def ask(client, events: Events, before: datetime) -> Checked | None:
+    """Every day of `landing`'s that is over, as far as it was written before `before`
+    (naive UTC: what a night's load has to have seen), beside the lake's. None where
+    `landing` does not have the table."""
+    if not client.run(there(events)):
+        return None
+    before = before.replace(tzinfo=timezone.utc)
+    running = _span(before.date())[0]
+    column, total = f'"{events.day_column}"', " + ".join(events.checksum) or "0"
+    lake_table = f"{CATALOG}.{SOURCE_SCHEMA}.{events.name}"
+    day_of = f"CAST({column} AT TIME ZONE 'UTC' AS date)"
+    ours = client.run(
+        _in_landing(
+            f"SELECT {day_of} AS day, count(*) AS n, CAST(sum({total}) AS bigint) AS total FROM {events.name} "
+            f"WHERE written_at < {_landing_time(before)} AND {column} < {_landing_time(running)} GROUP BY 1"
+        )
+    )
+    ours = {_day(day): (rows, total) for day, rows, total in ours}
+    theirs = []
+    if ours:
+        since = _trino_time(_span(min(ours))[0])  # the history in the lake grows for good
+        try:
+            theirs = client.run(
+                f"SELECT {day_of}, count(*), sum({total}) FROM {lake_table} WHERE written_at < {_trino_time(before)} "
+                f"AND {column} < {_trino_time(running)} AND {column} >= {since} GROUP BY 1"
+            )
+        except TrinoQueryError as exc:
+            if not _is_missing_table(exc):  # landing's is there, so it is the lake's
+                raise
+    theirs = {_day(day): (rows, total) for day, rows, total in theirs}
+
+    lacking, more = [], []
+    for day, (rows, total) in sorted(ours.items()):
+        held, held_total = theirs.get(day, (0, 0))
+        if held < rows or (held == rows and held_total != total):
+            lacking.append(day)
+        elif held > rows:  # as after a failover; the line must not hide a hole
+            keys = _keys_lacking(client, events, day, before, rows)
+            more.append((day, rows, held, keys))
+            if keys:
+                lacking.append(day)
+    return Checked(
+        events.name,
+        len(ours),
+        sum(rows for rows, _ in ours.values()),
+        sum(theirs.get(day, (0, 0))[0] for day in ours),
+        tuple(lacking),
+        tuple(more),
+    )
+
+
+def _keys_lacking(client, events: Events, day: date, before: datetime, rows: int) -> int:
+    """How many rows of `landing`'s day the lake lacks by their key. In pieces: Trino
+    holds the lake's side of the join in memory."""
+    column, keys = f'"{events.day_column}"', ", ".join(f'"{key}"' for key in events.key)
+    same = " AND ".join(f'l."{key}" = p."{key}"' for key in events.key)
+    lacking = 0
+    for start, end in _cut(day, rows):
+        landing = _in_landing(
+            f"SELECT {keys} FROM {events.name} WHERE {column} >= {_landing_time(start)} "
+            f"AND {column} < {_landing_time(end)} AND written_at < {_landing_time(before)}"
+        )
+        ((found,),) = client.run(
+            f"SELECT count(*) FROM ({landing}) p LEFT JOIN {CATALOG}.{SOURCE_SCHEMA}.{events.name} l ON {same} "
+            f'AND l.{column} >= {_trino_time(start)} AND l.{column} < {_trino_time(end)} WHERE l."{events.key[0]}" IS NULL'
+        )
+        lacking += found
+    return lacking

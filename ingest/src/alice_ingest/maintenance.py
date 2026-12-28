@@ -963,6 +963,21 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
     except away as exc:
         not_asked.append(f"descriptions: {str(exc)[:500]}")
 
+    for kind in events.TABLES:
+        try:
+            found = events.ask(client, kind, completeness.quiet_before(env, now))
+            if found is None:
+                print(f"EVENTS table={kind.name}: landing has no such table (yet)")
+                continue
+            print("\n".join(found.lines()))
+            if found.lacking:
+                bad.append(
+                    f"the lake lacks rows of {kind.name} for {len(found.lacking)} day(s), the first "
+                    f"{found.lacking[0]} (docs/runbooks/ingestion-pipeline.md, 5d)"
+                )
+        except (*away, ValueError) as exc:
+            not_asked.append(f"{kind.name}: {str(exc)[:500]}")
+
     for line in not_asked:
         print(f"CHECK NOT MADE, {line}")
     if bad:

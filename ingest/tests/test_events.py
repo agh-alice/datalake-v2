@@ -8,6 +8,8 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from pyiceberg.exceptions import CommitFailedException
+from pyiceberg.expressions import EqualTo
+from test_completeness import Trino, check, job
 from test_ingest import NOW, add_job, clock, nightly  # noqa: F401  (clock: autouse)
 
 from alice_ingest import events, pipeline
@@ -45,9 +47,10 @@ def history(landing):
 
 
 def change(landing, job_id: int, when: datetime, status: str = "RUNNING", status_id: int = 10, host: str | None = "wn1"):
-    landing.execute(
-        "INSERT INTO job_status_changes (job_id, status_id, status, status_time, host) VALUES (%s, %s, %s, %s, %s)",
-        (job_id, status_id, status, when, host),
+    landing.execute(  # written a second after the change, as by the collector
+        "INSERT INTO job_status_changes (job_id, status_id, status, status_time, host, written_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (job_id, status_id, status, when, host, when + timedelta(seconds=1)),
     )
 
 
@@ -340,3 +343,93 @@ class TestHistory:
         assert set(files(lake)) == {day(2).date(), day(1).date()}
         assert in_lake(lake) == in_landing(landing)
 
+
+class TestCheck:
+    """`check-freshness`: each day of `landing`'s that is over, beside the lake's."""
+
+    @pytest.fixture
+    def trino(self, landing, lake):
+        return Trino(landing, lake)
+
+    @pytest.fixture
+    def night(self, history, landing, lake):
+        """Two days that are over with three changes each, the running one with one; loaded."""
+        for job_id in (1, 2, 3):
+            change(landing, job_id, day(2) + timedelta(hours=job_id))
+            change(landing, job_id, day(1) + timedelta(hours=job_id), "DONE", 15)
+        change(landing, 4, day(0) + timedelta(hours=1))
+        job(landing, 1)  # for the rest of the check to be content
+        load(landing, lake)
+
+    def remove(self, lake, job_id):
+        lake.catalog().load_table("alice.job_status_changes").delete(EqualTo("job_id", job_id))
+
+    def test_after_a_night_the_days_that_are_over_are_all_there(self, night, trino, monkeypatch, capsys):
+        assert check(trino, monkeypatch) == 0
+        out = capsys.readouterr().out
+        assert "EVENTS table=job_status_changes days=2 rows_landing=6 rows_lake=6 days_lacking=0\n" in out
+
+    def test_what_is_written_after_the_night_began_is_not_missed(self, night, landing, trino, monkeypatch):
+        landing.execute(
+            "INSERT INTO job_status_changes (job_id, status_id, status, status_time, written_at) "
+            "VALUES (9, 1, 'INSERTING', %s, %s)",
+            (day(1), TODAY + timedelta(hours=2)),
+        )
+        assert check(trino, monkeypatch) == 0
+
+    def test_a_row_that_the_lake_lacks(self, night, lake, trino, monkeypatch, capsys):
+        self.remove(lake, 2)
+        assert check(trino, monkeypatch) == 1
+        out = capsys.readouterr().out
+        assert "rows_landing=6 rows_lake=4 days_lacking=2\n" in out
+        assert f"the lake lacks rows of job_status_changes for 2 day(s), the first {day(2).date()} (" in out
+
+    def test_as_many_rows_but_other_ones(self, night, landing, trino, monkeypatch):
+        landing.execute("UPDATE job_status_changes SET seq = seq + 100 WHERE job_id = 1 AND status_id = 10")
+        assert check(trino, monkeypatch) == 1
+
+    def test_more_rows_in_the_lake_are_a_line(self, night, landing, trino, monkeypatch, capsys):
+        landing.execute("DELETE FROM job_status_changes WHERE job_id = 3 AND status_id = 10")
+        assert check(trino, monkeypatch) == 0
+        out = capsys.readouterr().out
+        assert f"day={day(2).date()} rows_landing=2 rows_lake=3 keys_lacking=0\n" in out
+
+    @pytest.mark.parametrize("file_rows, joins", [(1_000_000, 1), (1, 2)])
+    def test_more_rows_in_the_lake_and_a_hole_all_the_same(
+        self, night, landing, trino, monkeypatch, capsys, file_rows, joins
+    ):
+        """The keys are compared in pieces: a day of millions of rows in one join takes Trino's memory."""
+        monkeypatch.setattr(events, "FILE_ROWS", file_rows)
+        asked, run = [], trino.run
+        trino.run = lambda sql: (asked.append(sql), run(sql))[1]
+        landing.execute("DELETE FROM job_status_changes WHERE job_id IN (2, 3) AND status_id = 10")
+        change(landing, 5, day(2) + timedelta(hours=5))  # of before the night, and not in the lake
+        assert check(trino, monkeypatch) == 1
+        assert f"day={day(2).date()} rows_landing=2 rows_lake=3 keys_lacking=1\n" in capsys.readouterr().out
+        assert len([sql for sql in asked if "LEFT JOIN lake.alice.job_status_changes" in sql]) == joins
+
+    def test_the_lake_is_asked_only_about_the_days_landing_has(self, night, landing, trino, monkeypatch):
+        """The history in the lake grows for good."""
+        asked, run = [], trino.run
+        trino.run = lambda sql: (asked.append(sql), run(sql))[1]
+        assert check(trino, monkeypatch) == 0
+        (of_the_lake,) = [sql for sql in asked if "FROM lake.alice.job_status_changes" in sql]
+        assert f"""AND "status_time" >= TIMESTAMP '{day(2):%Y-%m-%d %H:%M:%S.%f} UTC'""" in of_the_lake
+
+        asked.clear()
+        landing.execute("DELETE FROM job_status_changes")
+        check(trino, monkeypatch)
+        assert not [sql for sql in asked if "lake.alice.job_status_changes" in sql]
+
+    def test_without_the_table_in_landing(self, landing, lake, trino, monkeypatch, capsys):
+        job(landing, 1)
+        nightly(landing, lake)
+        assert check(trino, monkeypatch) == 0
+        assert "EVENTS table=job_status_changes: landing has no such table (yet)\n" in capsys.readouterr().out
+
+    def test_a_lake_without_the_table_lacks_every_day(self, history, landing, lake, trino, monkeypatch, capsys):
+        job(landing, 1)
+        nightly(landing, lake)
+        change(landing, 1, day(2))  # the load of the history has never run
+        assert check(trino, monkeypatch) == 1
+        assert "rows_landing=1 rows_lake=0 days_lacking=1\n" in capsys.readouterr().out

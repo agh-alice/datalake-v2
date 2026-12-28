@@ -455,6 +455,14 @@ What to look at: `full_jdl_raw` in the lake has the whole text of one that canno
 (`jdl.py`) and read the rows again while `landing` has them (`INGEST_REREAD_SINCE`, `backfill.md`). If the
 descriptions come like that from CERN, it is the collector's matter.
 
+**The tables of events** (`job_status_changes`): `EVENTS table=... days=<n> rows_landing=<n> rows_lake=<n>
+days_lacking=<n>`. Every day of `landing` that is over, as far as it was written before the night began, by its
+number of rows and a sum over `seq` and `job_id`. Red when the lake has fewer rows of a day, or as many with another
+sum. More rows in the lake is as it is after a failover of `landing` (they stay, by the load's rule): the day gets
+a line of its own with `keys_lacking`, which is red when it is not 0. What is red the next night's load replaces;
+if it stays, look for `EVENTS table=... FAILED` in the log of `run-nightly`, which does not turn red for it.
+There are some days to act in: `landing` drops a day 14 days after its end.
+
 `data=STALE` with a fresh commit: the nights go on, but nothing new arrives. Look
 at the collector (`job_info`'s newest `last_update` in `landing`).
 

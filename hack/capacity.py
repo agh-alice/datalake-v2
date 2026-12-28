@@ -71,7 +71,8 @@ def load(model: dict, args) -> dict:
         tables[name] = [rows, size]
         events += updates
     dropped = {n: (t[column] * times, float(t["bytes"]), t["days"]) for n, t in model["dropped_tables"].items()}
-    in_lake = {n: t["lake_bytes"] for n, t in model["tables"].items() if "lake_bytes" in t}
+    every = {**model["tables"], **model["dropped_tables"]}
+    in_lake = {n: t["lake_bytes"] for n, t in every.items() if "lake_bytes" in t}
     return {"tables": tables, "in_lake": in_lake, "dropped": dropped, "events": events, "monalisa": model["monalisa_gb"][column] * times, "fetcher": args.all_details}
 
 
@@ -91,6 +92,8 @@ def forecast(model: dict, limit: dict, scenario: dict, ingest: bool) -> dict:
     backups = (wal + size) * model["gzip_ratio"] * days
     in_lake = scenario.get("in_lake", {})
     lake = sum(rows * in_lake.get(name, size * model["lake_bytes_per_db_byte"]) for name, (rows, size) in scenario["tables"].items())
+    # A table that drops its old days in landing can keep them all in the lake.
+    lake += sum(rows * in_lake[name] for name, (rows, _, _) in scenario.get("dropped", {}).items() if name in in_lake)
     lake *= DAY / GB * model["lake_overhead"]
     # mon_jdls is what the collector manages today, not what there is.
     needed = lambda rate: max(1, -(-rate // model["collector"]["details_per_s"]))  # noqa: E731

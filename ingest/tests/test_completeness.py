@@ -6,7 +6,7 @@ of the catalogues are changed; the Trino dialect itself is not tried here)."""
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import psycopg2
 import pytest
@@ -26,7 +26,9 @@ COLUMNS = {
     "trace": [("laststatuschangetimestamp", "bigint")],
     "mon_jdls_parsed": [("jdl_parse_ok", "boolean"), ("jdl__ttl", "text"), ("jdl__executable", "text")],
     "trace_usage": [],
+    "job_status_changes": [("status_id", "integer"), ("status_time", "timestamptz"), ("written_at", "timestamptz"), ("seq", "bigint")],
 }
+NOT_ALWAYS_THERE = ("trace_usage", "job_status_changes")
 
 
 class Trino:
@@ -40,7 +42,7 @@ class Trino:
 
     def copy_the_lake(self):
         catalog = self.lake.catalog()
-        tables = [t for t in COLUMNS if t != "trace_usage" or catalog.table_exists(f"alice.{t}")]
+        tables = [t for t in COLUMNS if t not in NOT_ALWAYS_THERE or catalog.table_exists(f"alice.{t}")]
         state = [catalog.load_table(f"alice.{t}").current_snapshot().snapshot_id for t in tables]
         if state == self.copied:
             return
@@ -57,7 +59,7 @@ class Trino:
             )
             for row in found.scan().to_arrow().to_pylist():
                 values = [row[name] for name in names]
-                values = [v.replace(tzinfo=None) if isinstance(v, datetime) else v for v in values]
+                values = [v.replace(tzinfo=None) if isinstance(v, datetime) and t == "timestamp" else v for v, t in zip(values, types)]
                 self.landing.execute(f"INSERT INTO lake_alice.{table} VALUES ({', '.join(['%s'] * len(values))})", values)
             for snapshot in found.metadata.snapshots:
                 committed = datetime.fromtimestamp(snapshot.timestamp_ms / 1000, timezone.utc)
@@ -73,6 +75,13 @@ class Trino:
                 "SELECT column_name FROM information_schema.columns WHERE table_schema = 'lake_alice' AND table_name = %s",
                 (sql.rsplit(".", 1)[1],),
             )]
+        # Trino's pass-through: the statement inside is PostgreSQL's own, with its quotes doubled.
+        sql = re.sub(
+            r"SELECT \* FROM TABLE\(landing\.system\.query\(query => '((?:[^']|'')*)'\)\)",
+            lambda found: "SELECT * FROM (" + found[1].replace("''", "'") + ") AS in_landing",
+            sql,
+        )
+        sql = re.sub(r"TIMESTAMP '([^']*) UTC'", r"TIMESTAMPTZ '\1+00'", sql)
         sql = sql.replace("landing.public.", "public.").replace("landing.information_schema.", "information_schema.")
         try:
             rows = self.landing.rows(sql.replace("lake.alice.", "lake_alice."))
@@ -83,7 +92,7 @@ class Trino:
 
 def _as_trino_says_it(value):
     if not isinstance(value, datetime):
-        return value
+        return value.isoformat() if isinstance(value, date) else value
     zone = " UTC" if value.tzinfo else ""
     return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f") + zone if zone else value.isoformat(sep=" ")
 
