@@ -26,7 +26,7 @@ COLUMNS = {
     "trace": [("laststatuschangetimestamp", "bigint")],
     "mon_jdls_parsed": [("jdl_parse_ok", "boolean"), ("jdl__ttl", "text"), ("jdl__executable", "text")],
     "trace_usage": [],
-    "trace_text": [],
+    "trace_text": [("text", "text")],
     "job_status_changes": [("status_id", "integer"), ("status_time", "timestamptz"), ("written_at", "timestamptz"), ("seq", "bigint")],
 }
 COLUMNS["job_counts"] = [("at", "timestamptz"), ("site", "text"), ("written_at", "timestamptz")]
@@ -49,7 +49,8 @@ class Trino:
     def copy_the_lake(self):
         catalog = self.lake.catalog()
         tables = [t for t in COLUMNS if t not in NOT_ALWAYS_THERE or catalog.table_exists(f"alice.{t}")]
-        state = [catalog.load_table(f"alice.{t}").current_snapshot().snapshot_id for t in tables]
+        # A table can be there and have no snapshot yet: made by a load that had no row for it.
+        state = [getattr(catalog.load_table(f"alice.{t}").current_snapshot(), "snapshot_id", None) for t in tables]
         if state == self.copied:
             return
         self.copied = state

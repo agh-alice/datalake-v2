@@ -35,14 +35,14 @@ class Nightly(unittest.TestCase):
             "backoff": {"duration": "5m", "factor": "2"},
             "expression": '!(lastRetry.message matches "OOMKilled")',
         }
-        self.assertEqual(retried, {"run-nightly": the_same, "run-events": the_same})
+        self.assertEqual(retried, {"run-nightly": the_same, "run-events": the_same, "run-texts": the_same})
 
     def test_the_tries_share_one_deadline(self):
         self.assertEqual(nightly()["workflowSpec"]["activeDeadlineSeconds"], 21600)
-        # But the history's: the check waits for it, and a hang there would take the check with it. A step's
-        # deadline is one try's (its pod's), and three of them fit the shared one.
+        # But the history's and the texts': the check waits for them, and a hang there would take the check with
+        # it. A step's deadline is one try's (its pod's), and three of them fit the shared one.
         own = {name: t["activeDeadlineSeconds"] for name, t in templates().items() if "activeDeadlineSeconds" in t}
-        self.assertEqual(own, {"run-events": 3600})
+        self.assertEqual(own, {"run-events": 3600, "run-texts": 3600})
 
     def test_a_red_retention_stops_neither_the_check_nor_the_views(self):
         dag = templates()["main"]["dag"]
@@ -52,7 +52,9 @@ class Nightly(unittest.TestCase):
                 "run-nightly": "",
                 "run-events": "run-nightly",
                 "run-retention": "run-nightly",
-                "check-freshness": "run-nightly && (run-events || run-events.Failed || run-events.Errored)",
+                "run-texts": "run-nightly && (run-events || run-events.Failed || run-events.Errored)",
+                "check-freshness": "run-nightly && (run-events || run-events.Failed || run-events.Errored) "
+                "&& (run-texts || run-texts.Failed || run-texts.Errored)",
                 "apply-views": "run-nightly",
             },
         )

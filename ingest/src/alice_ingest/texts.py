@@ -6,6 +6,8 @@ A row comes with its `trace` row and is replaced as a whole, so what to read is 
 by the transaction that wrote it (pipeline.py, `_Pass`). A row that does not unpack to a text with its MD5 is
 not loaded: it is printed, retention holds its job back and the check shows it as missing. The night goes on.
 
+The load is a step of its own in the nightly (`run-texts`, pipeline.py).
+
 Anybody on the Grid writes into these texts, so a slice is bounded by bytes beside rows: by packed bytes in
 what is read from `landing` (pipeline.py, `PACKED_SLICE_BYTES`), and by plain bytes in what is unpacked of it,
 where the slice ends early if it has to.
@@ -15,12 +17,15 @@ from __future__ import annotations
 
 import hashlib
 import zlib
+from dataclasses import dataclass
 from typing import Mapping
 
 import dlt
 import sqlalchemy as sa
 
 from alice_ingest import pipeline
+from alice_ingest.descriptions import NEWEST_IDS, RED_AT_LEAST, RED_SHARE
+from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_missing_table
 
 # The fetcher shortens a longer text in its middle: what unpacks to more is not a row of its own.
 LIMIT = 1024 * 1024
@@ -28,6 +33,12 @@ LIMIT = 1024 * 1024
 # 2026-12-27), 50,000 of the limit would be 50 GB.
 SLICE_BYTES = 500_000_000
 SHOWN = 20  # of the rows that are not loaded, so many job_ids are printed
+
+# What the fetcher writes, with the kind behind it, instead of a text in which its search still finds
+# something after the mask.
+WITHHELD = "text withheld: "
+TABLE = f"{CATALOG}.{SOURCE_SCHEMA}.{pipeline.TEXT_TABLE}"
+NEWEST_ID = f"SELECT max(job_id) FROM {TABLE}"
 
 
 def unpacked(packed: bytes, words: bytes | None, md5: str) -> tuple[str, int]:
@@ -113,3 +124,47 @@ def build_source(pg_url: str, env: Mapping[str, str], through):
         columns={"job_id": {"data_type": "bigint", "nullable": False}, "text": {"data_type": "text", "nullable": True}},
     )
     return resource
+
+
+# --------------------------------------------------------------------------
+# The check (`check-freshness`): how many of the newest texts were withheld. Many would be a mask that
+# no longer works, or traces of a new shape; the rows are there, so no comparison would tell.
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Withheld:
+    texts: int
+    withheld: int
+    ids: tuple[int, ...] = ()
+
+    def summary(self) -> str:
+        """One line."""
+        line = f"TEXTS newest_ids={NEWEST_IDS} texts={self.texts} withheld={self.withheld}"
+        return line + (" withheld_job_ids=" + ",".join(map(str, self.ids)) if self.ids else "")
+
+    @property
+    def faults(self) -> list[str]:
+        """What makes the night red: as for the descriptions (descriptions.py)."""
+        if self.withheld <= max(RED_AT_LEAST, RED_SHARE * self.texts):
+            return []
+        return [f"{self.withheld} of the {self.texts} newest texts were withheld by the fetcher"]
+
+
+def ask(client) -> Withheld:
+    try:
+        ((newest,),) = client.run(NEWEST_ID)
+    except TrinoQueryError as exc:
+        if not _is_missing_table(exc):  # none yet: before the first dictionary
+            raise
+        return Withheld(0, 0)
+    if newest is None:
+        return Withheld(0, 0)
+    among = f"job_id > {newest - NEWEST_IDS} AND job_id <= {newest}"
+    withheld = f"starts_with(text, '{WITHHELD}')"
+    ((found, count),) = client.run(f"SELECT count(*), count_if({withheld}) FROM {TABLE} WHERE {among}")
+    ids = ()
+    if count:
+        rows = client.run(f"SELECT job_id FROM {TABLE} WHERE {among} AND {withheld} ORDER BY job_id DESC LIMIT 5")
+        ids = tuple(row[0] for row in rows)
+    return Withheld(found, count, ids)

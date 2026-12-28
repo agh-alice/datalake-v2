@@ -315,7 +315,7 @@ from typing import Mapping
 
 import requests
 
-from alice_ingest import completeness, descriptions, events
+from alice_ingest import completeness, descriptions, events, texts
 from alice_ingest.pipeline import DATASET_NAME, OPTIONAL_TABLES
 from alice_ingest.retention import load_iceberg_catalog
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoClient, TrinoQueryError
@@ -957,13 +957,14 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
     except (*away, ValueError) as exc:
         not_asked.append(f"completeness: {str(exc)[:500]}")
 
-    # Of its own: it reads only the lake, and can answer when landing is away.
-    try:
-        found = descriptions.ask(client)
-        print(found.summary())
-        bad += [f"{fault} (docs/runbooks/ingestion-pipeline.md, 5d)" for fault in found.faults]
-    except away as exc:
-        not_asked.append(f"descriptions: {str(exc)[:500]}")
+    # Of their own: they read only the lake, and can answer when landing is away.
+    for name, ask in (("descriptions", descriptions.ask), ("texts", texts.ask)):
+        try:
+            found = ask(client)
+            print(found.summary())
+            bad += [f"{fault} (docs/runbooks/ingestion-pipeline.md, 5d)" for fault in found.faults]
+        except away as exc:
+            not_asked.append(f"{name}: {str(exc)[:500]}")
 
     for kind in events.TABLES:
         try:

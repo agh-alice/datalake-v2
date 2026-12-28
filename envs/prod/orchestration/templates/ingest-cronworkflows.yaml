@@ -75,8 +75,8 @@ spec:
     # values.yaml's ingest.activeDeadlineSeconds comment.
     activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.nightly }}
     templates:
-      # Every step waits for the load alone; the check also for the history, however that
-      # ends, or a history still being loaded would be called missing. Retention stays red
+      # Every step waits for the load alone, but the texts also for the history, and the check for
+      # both, however they end, or what is still being loaded would be called missing. Retention stays red
       # for as long as it holds back a single job, and that must not stop the check or the
       # views; a red step of any kind still turns the Workflow red (WorkflowFailed). failFast
       # off: by default nothing new starts once a task has failed.
@@ -92,9 +92,14 @@ spec:
             - name: run-retention
               template: run-retention
               depends: run-nightly
+            - name: run-texts
+              template: run-texts
+              depends: run-nightly && (run-events || run-events.Failed || run-events.Errored)
             - name: check-freshness
               template: check-freshness
-              depends: run-nightly && (run-events || run-events.Failed || run-events.Errored)
+              depends: >-
+                run-nightly && (run-events || run-events.Failed || run-events.Errored)
+                && (run-texts || run-texts.Failed || run-texts.Errored)
             # Every night, so that a broken contract is noticed, and because during the
             # first weeks columns are still appearing (values.yaml, `ingest.allowUnseenFields`).
             - name: apply-views
@@ -129,6 +134,23 @@ spec:
           args: ["run-events"]
           resources:
             {{- toYaml .Values.ingest.resources.events | nindent 12 }}
+      # The text of each job's trace (texts.py), after the history: with retention and Trino beside it,
+      # not both would fit the node.
+      - name: run-texts
+        {{- include "datalake.ingest.retry" . | nindent 8 }}
+        activeDeadlineSeconds: {{ .Values.ingest.activeDeadlineSeconds.texts }}
+        {{- include "datalake.ingest.loadPlacement" . | nindent 8 }}
+        container:
+          image: {{ .Values.images.ingest }}
+          envFrom:
+            - secretRef: {name: ingest-env}
+          env:
+            {{- include "datalake.ingest.s3Env" . | nindent 12 }}
+            {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
+            - {name: RETENTION_DAYS, value: {{ .Values.ingest.retentionDays | quote }}}
+          args: ["run-texts"]
+          resources:
+            {{- toYaml .Values.ingest.resources.texts | nindent 12 }}
       - name: run-retention
         {{- include "datalake.ingest.loadPlacement" . | nindent 8 }}
         container:

@@ -343,7 +343,8 @@ class IcebergLake:
     def rows(self, landing_table: str, job_ids: Sequence[int]) -> Mapping[int, list[dict]]:
         if landing_table not in self._tables:
             table = lake_tables.open_table(self._catalog, LAKE_TABLES[landing_table])
-            self._tables[landing_table] = lake_tables.Reader(table, self._expected)
+            kept = _md5_for_text if landing_table == TEXT_TABLE else None
+            self._tables[landing_table] = lake_tables.Reader(table, self._expected, kept)
         by_job: dict[int, list[dict]] = {}
         for found in self._tables[landing_table].rows(job_ids):
             for row in _as_dicts(found):
@@ -413,9 +414,17 @@ def trace_differences(landing: Mapping, lake: Mapping) -> list[str]:
 
 def text_differences(landing: Mapping, lake: Mapping) -> list[str]:
     """`landing` has the text packed, and beside it the MD5 of the plain one, which the lake's has to have."""
-    text = lake.get("text")
-    same = text is not None and hashlib.md5(text.encode("utf-8"), usedforsecurity=False).hexdigest() == landing["md5"]
-    return [] if same else ["text"]
+    return [] if lake.get("md5") == landing["md5"] else ["text"]
+
+
+def _md5_for_text(rows):
+    """What retention holds of the lake's texts, all at once for a day of jobs: their MD5, for
+    `text_differences`. The text itself is let go."""
+    import pyarrow as pa
+
+    texts = rows["text"].cast(pa.large_binary()).to_pylist()
+    sums = [None if text is None else hashlib.md5(text, usedforsecurity=False).hexdigest() for text in texts]
+    return rows.drop_columns("text").append_column("md5", pa.array(sums, pa.string()))
 
 
 def jdl_differences(landing: Mapping, lake: Mapping) -> list[str]:

@@ -888,6 +888,7 @@ def _rows_and_completeness_are_fine(now=NOW):
     from alice_ingest.events import TABLES as TABLES_OF_EVENTS
     from alice_ingest.events import there
     from alice_ingest.maintenance import newest_row_query
+    from alice_ingest.texts import NEWEST_ID as NEWEST_TEXT_ID
 
     before = quiet_before({}, now)
     asked = questions(before, 0)
@@ -902,6 +903,7 @@ def _rows_and_completeness_are_fine(now=NOW):
         further_there("trace_usage"): [[]],  # landing without the collector's further tables
         further_there("trace_text"): [[]],
         NEWEST_ID: [[[None]]],  # no descriptions to judge
+        NEWEST_TEXT_ID: [[[None]]],  # no texts either
         **{there(kind): [[]] for kind in TABLES_OF_EVENTS},  # landing without them
     }
 

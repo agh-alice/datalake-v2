@@ -697,7 +697,10 @@ def _upsert_hints(lake_table: str) -> dict:
         additional_table_hints={
             # Both only take effect when dlt creates the table: lake.py.
             PARTITION_HINT: [iceberg_partition.truncate(lake.PARTITION_WIDTH[lake_table], "job_id").to_dict()],
-            TABLE_PROPERTIES_HINT: {"commit.manifest-merge.enabled": "true"},
+            TABLE_PROPERTIES_HINT: {
+                "commit.manifest-merge.enabled": "true",
+                **({"write.parquet.page-row-limit": str(lake.FEW_ROWS)} if lake_table in lake.READ_BY_PARTS else {}),
+            },
         },
     )
 
@@ -872,8 +875,9 @@ def _load_job_tables_in_one_commit() -> None:
 
 # Any number, as long as nothing else on the landing database uses it.
 _LOCK_KEY = 0x616C696365  # "alice"
-# The history's own: its step runs beside retention, and writes other tables.
+# The history's own and the texts' own: their steps run beside retention, and write other tables.
 EVENTS_LOCK_KEY = _LOCK_KEY + 1
+TEXTS_LOCK_KEY = _LOCK_KEY + 2
 
 
 @contextlib.contextmanager
@@ -921,9 +925,35 @@ def run_events(env: Mapping[str, str] | None = None) -> int:
         return events.load_all(env)
 
 
-def _load_all_tables(env: Mapping[str, str]) -> int:
+def run_texts(env: Mapping[str, str] | None = None) -> int:
+    """`trace_text` (texts.py), in a step of its own after the history's: it is the largest table, and anybody
+    on the Grid writes into it. Loaded by a pipeline of dlt's of its own, so that its position and schema are
+    apart from the nightly's in the same dataset (dlt keeps both by the pipeline's name)."""
+    env = env if env is not None else os.environ
+    _check_required_env(env)
+    configure_dlt(env)
+    _load_job_tables_in_one_commit()
+    from alice_ingest import texts  # it imports from here
+
+    with exclusive_run(env["PG_URL"], TEXTS_LOCK_KEY, "another load of the texts is going on"):
+        pipeline = dlt.pipeline(pipeline_name="alice_ingest_texts", destination="filesystem", dataset_name=DATASET_NAME)
+        _load_if_there(pipeline, TEXT_TABLE, texts.build_source, env["PG_URL"], env)
+    return 0
+
+
+def _load_if_there(pipeline, table: str, build, pg_url: str, env: Mapping[str, str]) -> None:
+    """One of the tables that `landing` can be without."""
     import psycopg2
 
+    with contextlib.closing(psycopg2.connect(pg_url)) as conn:
+        there = has_table(conn, table)
+    if there:
+        _load_table(pipeline, build, pg_url, env)
+    else:
+        print(f"{table}: landing has no such table (yet), nothing to load")
+
+
+def _load_all_tables(env: Mapping[str, str]) -> int:
     pg_url = env["PG_URL"]
 
     pipeline = dlt.pipeline(
@@ -940,15 +970,7 @@ def _load_all_tables(env: Mapping[str, str]) -> int:
         _load_table(pipeline, build, pg_url, env)
     # Asked only now: the three take long, and a table that appears meanwhile has to be in
     # the lake tonight, or the check that follows finds rows in landing that the lake lacks.
-    from alice_ingest import texts  # it imports from here
-
-    for table, build in ((USAGE_TABLE, build_trace_usage_source), (TEXT_TABLE, texts.build_source)):
-        with contextlib.closing(psycopg2.connect(pg_url)) as conn:
-            there = has_table(conn, table)
-        if there:
-            _load_table(pipeline, build, pg_url, env)
-        else:
-            print(f"{table}: landing has no such table (yet), nothing to load")
+    _load_if_there(pipeline, USAGE_TABLE, build_trace_usage_source, pg_url, env)
     _remove_old_load_records(pipeline)
     return 0
 
@@ -1101,6 +1123,7 @@ def run_check_freshness(env: Mapping[str, str] | None = None) -> int:
 _COMMANDS = {
     "run-nightly": run_nightly,
     "run-events": run_events,
+    "run-texts": run_texts,
     "run-sitesonar": run_sitesonar,
     "run-retention": run_retention,
     "run-maintenance": run_maintenance,
