@@ -293,6 +293,24 @@ TRACE_USAGE_LATER: dict[str, str] = {
 }
 
 # --------------------------------------------------------------------------
+# job_status_changes: every change of status of every job, also of jobs that never ran, one row each.
+# The history begins on 25 December 2026. Identity mapping.
+# --------------------------------------------------------------------------
+JOB_STATUS_CHANGES_COLUMNS: dict[str, str | None] = {
+    "job_id": "job_id",
+    # CERN's number of the new status, and its name as in job_info.status (UNKNOWN_n without one).
+    "status_id": "status_id",
+    "status": "status",
+    # When the job changed to it, by MonALISA's clock.
+    "status_time": "status_time",
+    # The host as it came, NULL where there was none. Not the site.
+    "host": "host",
+    # When the collector wrote the row, and the row's number for whoever loads by it.
+    "written_at": "written_at",
+    "seq": "seq",
+}
+
+# --------------------------------------------------------------------------
 # mon_jdls_parsed: `job_id` identity + 66 JDL-derived fields. Order below
 # matches the upstream dtypes.json field order (module docstring, source 1),
 # with `LPMPASSNAME` renamed to its canonical spelling `LPMPassName` (module

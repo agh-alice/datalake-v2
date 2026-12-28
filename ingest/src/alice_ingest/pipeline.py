@@ -847,10 +847,12 @@ def _load_job_tables_in_one_commit() -> None:
 
 # Any number, as long as nothing else on the landing database uses it.
 _LOCK_KEY = 0x616C696365  # "alice"
+# The history's own: its step runs beside retention, and writes other tables.
+EVENTS_LOCK_KEY = _LOCK_KEY + 1
 
 
 @contextlib.contextmanager
-def exclusive_run(pg_url: str):
+def exclusive_run(pg_url: str, key: int = _LOCK_KEY, busy: str = "another nightly or retention is running"):
     """One nightly or retention at a time, also when one is started by hand: two
     nightlies would both insert a new job into the lake, which has no unique
     key, and retention would then hold it back as ambiguous for ever.
@@ -866,9 +868,9 @@ def exclusive_run(pg_url: str):
     with contextlib.closing(psycopg2.connect(pg_url, options=keepalives)) as conn:
         conn.autocommit = True
         with conn.cursor() as cur:
-            cur.execute("SELECT pg_try_advisory_lock(%s)", (_LOCK_KEY,))
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (key,))
             if not cur.fetchone()[0]:
-                raise SystemExit("alice-ingest: another nightly or retention is running on this landing database")
+                raise SystemExit(f"alice-ingest: {busy} on this landing database")
         yield
 
 
@@ -882,6 +884,16 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
         code = _load_all_tables(env)
         print(done_kept_line(len(_done_kept)))
         return code
+
+
+def run_events(env: Mapping[str, str] | None = None) -> int:
+    """The tables of events (events.py), in a step of their own after the jobs' tables."""
+    env = env if env is not None else os.environ
+    _check_required_env(env)
+    from alice_ingest import events  # it imports from here
+
+    with exclusive_run(env["PG_URL"], EVENTS_LOCK_KEY, "another run of the history is going on"):
+        return events.load_all(env)
 
 
 def _load_all_tables(env: Mapping[str, str]) -> int:
@@ -1060,6 +1072,7 @@ def run_check_freshness(env: Mapping[str, str] | None = None) -> int:
 
 _COMMANDS = {
     "run-nightly": run_nightly,
+    "run-events": run_events,
     "run-sitesonar": run_sitesonar,
     "run-retention": run_retention,
     "run-maintenance": run_maintenance,

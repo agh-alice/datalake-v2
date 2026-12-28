@@ -88,16 +88,29 @@ class TestCollectorSchema(unittest.TestCase):
         self.assertIn("site varchar(255)not null", self.schema["job_info"])
         self.assertEqual(made["job_info"], self.schema["job_info"].replace("site varchar(255)not null", "site varchar(255)"))
 
+    def added_columns(self, text):
+        """(table, definition) of each column that an ALTER TABLE adds."""
+        found = re.findall(r"alter\s+table\s+(\w+)\s+(add\s+column\s+[^;]+);", text, re.I)
+        return [
+            (table, " ".join(definition.lower().split()).rstrip(","))
+            for table, clauses in found
+            for definition in re.split(r"add\s+column\s+(?:if\s+not\s+exists\s+)?", clauses, flags=re.I)[1:]
+        ]
+
     def test_chart_adds_the_seq_that_the_pipeline_was_tested_with(self):
         # ingest orders the JDLs of a job by it and refuses to run without it
-        def added_columns(text):
-            found = re.findall(r"alter\s+table\s+(\w+)\s+add\s+column\s+(?:if\s+not\s+exists\s+)?([^;]+);", text, re.I)
-            return [(table, " ".join(definition.lower().split())) for table, definition in found]
-
-        ours = added_columns(without_comments(self.schema_text, "--"))
+        ours = self.added_columns(without_comments(self.schema_text, "--"))
         self.assertEqual(ours, [("mon_jdls", "seq bigint generated always as identity")])
-        self.assertEqual(added_columns(statements_of_mlclient()), ours)
-        self.assertEqual(added_columns(without_comments(statements_of_the_fetcher(), "--")), ours)
+        self.assertEqual(self.added_columns(statements_of_mlclient()), ours)
+        added = self.added_columns(without_comments(statements_of_the_fetcher(), "--"))
+        self.assertEqual([c for c in added if c[0] in self.schema], ours)
+
+    def test_columns_added_to_a_table_of_the_fetchers_allow_null_and_have_no_default(self):
+        """The load does not see a default in rows from before, and retention would hold their jobs back (2026-12-27)."""
+        added = [c for c in self.added_columns(without_comments(statements_of_the_fetcher(), "--")) if c[0] not in self.schema]
+        self.assertEqual(added, [("trace_usage", c) for c in ("rss_max_mb real[]", "virtual_max_mb real[]", "disk_max_mb integer[]")])
+        for table, definition in added:
+            self.assertNotRegex(definition, r"not null|default", table)
 
     def test_definitions_were_read_from_the_pinned_collector_image(self):
         read_from = re.search(r"^-- collector-image: (\S+)$", self.schema_text, re.MULTILINE).group(1)

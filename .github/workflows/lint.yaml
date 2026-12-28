@@ -53,6 +53,12 @@ jobs:
       - run: make lint
         env:
           REQUIRE_PROMTOOL: "1"
+      # The extraction tool's tests run its SQL, so they need its one dependency; without it they skip.
+      # requests: for the ingest's views, whose SQL the tool's tests run in DuckDB.
+      - run: python -m pip install --quiet duckdb==2.0.1 requests
+      - run: python -m unittest discover -s tools/tests -v
+        env:
+          REQUIRE_DUCKDB: "1"
   shellcheck:
     runs-on: ubuntu-latest
     steps:

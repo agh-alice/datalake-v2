@@ -213,8 +213,8 @@ class Nightly(unittest.TestCase):
         (nightly,) = [d for d in r.of_kind(docs, "CronWorkflow") if d["metadata"]["name"] == "ingest-nightly"]
         templates = {t["name"]: t for t in nightly["spec"]["workflowSpec"]["templates"]}
         tasks = templates["main"]["dag"]["tasks"]
-        self.assertEqual(tasks[-1], {"name": "apply-views", "template": "apply-views", "dependencies": ["run-nightly"]})
-        self.assertNotIn("apply-views", [d for t in tasks for d in t.get("dependencies", [])])
+        self.assertEqual(tasks[-1], {"name": "apply-views", "template": "apply-views", "depends": "run-nightly"})
+        self.assertFalse([t["name"] for t in tasks if "apply-views" in t.get("depends", "")])
         return templates["apply-views"]["container"]
 
 

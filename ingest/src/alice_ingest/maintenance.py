@@ -315,7 +315,7 @@ from typing import Mapping
 
 import requests
 
-from alice_ingest import completeness, descriptions
+from alice_ingest import completeness, descriptions, events
 from alice_ingest.pipeline import DATASET_NAME
 from alice_ingest.retention import load_iceberg_catalog
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoClient, TrinoQueryError
@@ -530,6 +530,9 @@ def _optimize(client, catalog, table: str, failed: list[str]) -> None:
     """Trino's `optimize` of one table, in ranges of job_id so that no statement takes on more
     than a node's memory allows. A table that is not cut by job_id (and any table, without a
     catalogue to ask) gets one statement for all of it."""
+    if table in {kind.name for kind in events.TABLES}:  # a few files a day, nothing to join
+        print(f"TRINO MAINTENANCE table={table} not compacted: each day is written whole")
+        return
     qualified = f"{CATALOG}.{SOURCE_SCHEMA}.{table}"
     iceberg = catalog.load_table(f"{DATASET_NAME}.{table}") if catalog is not None else None
     width = None if iceberg is None else _width(iceberg, iceberg.spec())
@@ -959,6 +962,21 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
         bad += [f"{fault} (docs/runbooks/ingestion-pipeline.md, 5d)" for fault in found.faults]
     except away as exc:
         not_asked.append(f"descriptions: {str(exc)[:500]}")
+
+    for kind in events.TABLES:
+        try:
+            found = events.ask(client, kind, completeness.quiet_before(env, now))
+            if found is None:
+                print(f"EVENTS table={kind.name}: landing has no such table (yet)")
+                continue
+            print("\n".join(found.lines()))
+            if found.lacking:
+                bad.append(
+                    f"the lake lacks rows of {kind.name} for {len(found.lacking)} day(s), the first "
+                    f"{found.lacking[0]} (docs/runbooks/ingestion-pipeline.md, 5d)"
+                )
+        except (*away, ValueError) as exc:
+            not_asked.append(f"{kind.name}: {str(exc)[:500]}")
 
     for line in not_asked:
         print(f"CHECK NOT MADE, {line}")

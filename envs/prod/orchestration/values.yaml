@@ -109,12 +109,12 @@ cern-jobs-collector:
     renewalNote: >-
       Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in
       namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.
-  # What the fetcher (and MLClient, where it runs) run from: 0.7.1 of cern-jobs-collector, MLClient's image plus our classes.
+  # What the fetcher (and MLClient, where it runs) run from: 0.7.2 of cern-jobs-collector, MLClient's image plus our classes.
   # Until 27 December 2026 it was datalake-v2-collector, built from collector/ here. It belongs to the version of the chart
   # (Chart.yaml): the chart adds the columns that this fetcher writes. A new one restarts the fetcher (and MLClient).
   image:
     repository: ghcr.io/agh-alice/cern-jobs-collector
-    digest: sha256:dd1a67f6811f5e5e6c854f91046882ae06c20297fb4506135cc06c11893cdd31
+    digest: sha256:e9510101cf05f688990bc8d1b4c31fc7b849370e89c1ebcbb15e29d205ffafa0
   # The landing cluster's own PostgreSQL image, so that client and server cannot drift. hack/tests/test_mlclient.py asserts
   # that it equals the storage chart's. Tag and digest change together.
   psql:
@@ -254,6 +254,9 @@ ingest:
     nightly: 21600
     sitesonar: 21600
     maintenance: 3600
+    # One try of the history's step (run-events): a day of 3.6 million rows took 32 s (2026-12-27),
+    # so two weeks of them are minutes. It bounds what the check waits for when that step hangs.
+    events: 3600
   retentionDays: "14"
   # The worker nodes: Trino's node (avx2-0) and the control plane have no taint. Of
   # the ingest only the nightly's load and retention may leave them, below.
@@ -295,6 +298,11 @@ ingest:
     retention:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
       limits: {memory: 8Gi, ephemeral-storage: 5Gi}
+    # It runs beside retention (8) and Trino (10) on avx2-0's 31 GiB; a day of 3.6 million rows took 1.07 GiB
+    # (2026-12-27), five times the rows 3 to 5 by reckoning.
+    events:
+      requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 6Gi, ephemeral-storage: 5Gi}
     freshness:
       requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 100Mi}
       limits: {memory: 512Mi, ephemeral-storage: 1Gi}

@@ -50,13 +50,14 @@ hack/capacity.py --all-details --add-table samples=500,150
 | a replica that is away is lost after | 14 hours | 6 hours | 4 hours | 3 hours |
 | S3, files in the backup bucket | 30,000 | 67,000 | 112,000 | 152,000 |
 | S3, database backups, of 2 TB for everything | 0.5 TB | 1.2 TB | 2.0 TB | 2.7 TB |
-| S3, the lake, per year | 0.4 TB | 0.8 TB | 1.3 TB | 1.8 TB |
+| S3, the lake, per year | 0.4 TB | 0.9 TB | 1.5 TB | 2.0 TB |
 
 All [C], from `docs/capacity/model.yaml`; `hack/capacity.py` with the options above adds what to do. Sizes and hours go by the average, processors and connections by the peak. Questions to CERN by both: in peaks jobs
 wait, but an average above nine tenths of the ceiling leaves no room to catch up.
 
-The lake's line counts `trace_usage` by its own 242 bytes a row (made-up, random numbers, so likely high); the text
-below has it at the other tables' share of what it takes in `landing`.
+The lake's line counts `trace_usage` by its own 242 bytes a row (made-up, random numbers, so likely high) and, since the
+history of every job's status is kept there for good, `job_status_changes` by 12 (made-up rows); the text below was
+written without either.
 
 ## In full size, 26 and 27 December 2026
 
