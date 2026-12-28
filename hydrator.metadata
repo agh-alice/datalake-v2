@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "9cd0552ab63c20f3db73d882be25c020803347f3",
+  "drySha": "ca8e43830e11565829d680e71c778cca7cdea042",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-28T04:48:32Z",
-  "subject": "Merge: the ingest image whose views show the peaks and the three new columns (PR #129)",
-  "body": "chore: the ingest image whose views serve the peaks and the queue's columns\n"
+  "date": "2026-12-28T13:34:12Z",
+  "subject": "Merge: the text of each job's trace goes into the lake, in a step of its own (PR #128)",
+  "body": "feat: the text of each job's trace into the lake, unpacked, in a step of its own\n"
 }

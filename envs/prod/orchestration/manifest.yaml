@@ -1184,10 +1184,13 @@ spec:
             - depends: run-nightly
               name: run-events
               template: run-events
-            - depends: run-nightly
+            - depends: run-nightly && (run-texts || run-texts.Failed || run-texts.Errored)
               name: run-retention
               template: run-retention
             - depends: run-nightly && (run-events || run-events.Failed || run-events.Errored)
+              name: run-texts
+              template: run-texts
+            - depends: run-nightly && (run-events || run-events.Failed || run-events.Errored) && (run-texts || run-texts.Failed || run-texts.Errored)
               name: check-freshness
               template: check-freshness
             - depends: run-nightly
@@ -1254,7 +1257,7 @@ spec:
           expression: '!(lastRetry.message matches "OOMKilled")'
           limit: "2"
           retryPolicy: Always
-      - activeDeadlineSeconds: 3600
+      - activeDeadlineSeconds: 1200
         affinity:
           nodeAffinity:
             preferredDuringSchedulingIgnoredDuringExecution:
@@ -1306,6 +1309,67 @@ spec:
               ephemeral-storage: 1Gi
               memory: 2Gi
         name: run-events
+        retryStrategy:
+          backoff:
+            duration: 5m
+            factor: "2"
+          expression: '!(lastRetry.message matches "OOMKilled")'
+          limit: "2"
+          retryPolicy: Always
+      - activeDeadlineSeconds: 3600
+        affinity:
+          nodeAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution:
+              - preference:
+                  matchExpressions:
+                    - key: cpu
+                      operator: In
+                      values:
+                        - x86-64-v3
+                weight: 100
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: pool
+                      operator: In
+                      values:
+                        - workers
+                        - avx2
+        container:
+          args:
+            - run-texts
+          env:
+            - name: AWS_REQUEST_CHECKSUM_CALCULATION
+              value: when_required
+            - name: AWS_RESPONSE_CHECKSUM_VALIDATION
+              value: when_required
+            - name: LAKEKEEPER_URI
+              value: http://lakekeeper.datalake-storage.svc:8181
+            - name: LAKEKEEPER_WAREHOUSE
+              value: default
+            - name: S3_BUCKET
+              value: alice-datalake-v2-lake/warehouse
+            - name: S3_ENDPOINT
+              value: https://s3p.cloud.cyfronet.pl
+            - name: S3_REGION
+              value: us-east-1
+            - name: TRINO_URI
+              value: http://trino.datalake-compute.svc:8080
+            - name: RETENTION_DAYS
+              value: "14"
+          envFrom:
+            - secretRef:
+                name: ingest-env
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c77647d9ee1bda88dd4b8c79266b743c03e8846aaa986967bb4fbaf51b2f431f
+          resources:
+            limits:
+              ephemeral-storage: 5Gi
+              memory: 6Gi
+            requests:
+              cpu: 1
+              ephemeral-storage: 1Gi
+              memory: 2Gi
+        name: run-texts
         retryStrategy:
           backoff:
             duration: 5m
@@ -1502,7 +1566,7 @@ spec:
   schedules:
     - 0 12 * * 0
   workflowSpec:
-    activeDeadlineSeconds: 3600
+    activeDeadlineSeconds: 14400
     entrypoint: main
     nodeSelector:
       pool: workers
