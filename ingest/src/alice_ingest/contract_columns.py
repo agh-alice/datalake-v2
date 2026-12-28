@@ -198,11 +198,16 @@ JOB_INFO_COLUMNS: dict[str, str | None] = {
     # When CERN was last asked about the job's status, and about its trace (`site`, above).
     "status_read_at": "status_read_at",
     "trace_read_at": "trace_read_at",
-    # From the collector: how often the job was put back, its error code, priority and price.
+    # From the collector, the three since 28 December 2026, 03:37:22 UTC; NULL for jobs from before.
+    # How often the job was put back: 0 is its first run. It agrees with the status history for 97.6% of 30,506
+    # ended jobs.
     "resubmissions": "resubmissions",
+    # CERN's own code: none for DONE, mostly 143 with ERROR_E and 21 with ERROR_V.
     "error_code": "error_code",
-    "priority": "priority",
+    # A whole number, kept as real: 1 for 71% of jobs, 2 for 18%, up to 1,000,000.
     "price": "price",
+    # `priority` is left out on purpose: 0 in every one of 48,370 real statuses (2026-12-28). The lake and retention
+    # keep it.
 }
 JOB_INFO_PASSTHROUGH: tuple[str, ...] = ()
 # Of these, what a lake may not have (yet): served as NULL of this Trino type until it does.
@@ -211,7 +216,6 @@ JOB_INFO_LATER: dict[str, str] = {
     "trace_read_at": "TIMESTAMP(6) WITH TIME ZONE",
     "resubmissions": "INTEGER",
     "error_code": "INTEGER",
-    "priority": "INTEGER",
     "price": "REAL",
 }
 
