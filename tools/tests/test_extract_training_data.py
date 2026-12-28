@@ -44,9 +44,6 @@ class TestParseTables(unittest.TestCase):
     def test_splits_and_strips(self):
         self.assertEqual(etd.parse_tables("job_info, trace,mon_jdls_parsed"), ["job_info", "trace", "mon_jdls_parsed"])
 
-    def test_default_tables_constant_matches_brief(self):
-        self.assertEqual(etd.DEFAULT_TABLES, ("job_info", "trace", "mon_jdls_parsed"))
-
     def test_empty_and_whitespace_entries_dropped(self):
         self.assertEqual(etd.parse_tables("job_info,, trace , "), ["job_info", "trace"])
 
@@ -250,11 +247,11 @@ class FakeConnection:
         return self
 
 
-def _fake_rest_get_json(*, config_response=None, config_error=None, views_response=None, views_error=None):
+def _fake_rest_get_json(*, config_response=None, config_error=None, view_response=None, view_error=None):
     """Fake REST responder standing in for `extract_training_data._rest_get_json`
     (the module's one network-transport function -- see that function's
     docstring). Dispatches on URL shape: `/v1/config` -> the warehouse-prefix
-    discovery call, `.../namespaces/<ns>/views` -> the view-listing call.
+    discovery call, `.../namespaces/<ns>/views/<name>` -> one view.
     Raises `AssertionError` on any other URL so a test can't silently pass
     by hitting an un-mocked code path."""
 
@@ -263,13 +260,22 @@ def _fake_rest_get_json(*, config_response=None, config_error=None, views_respon
             if config_error is not None:
                 raise config_error
             return config_response
-        if "/namespaces/" in url and url.endswith("/views"):
-            if views_error is not None:
-                raise views_error
-            return views_response
+        if "/namespaces/contract/views/" in url:
+            if view_error is not None:
+                raise view_error
+            return view_response
         raise AssertionError(f"unexpected REST URL in test: {url!r}")
 
     return fake
+
+
+def _view(*versions, current):
+    """A view as the catalogue gives it: {version-id: {dialect: sql}}."""
+    return {"metadata": {"current-version-id": current, "versions": [
+        {"version-id": number, "representations": [
+            {"type": "sql", "dialect": dialect, "sql": sql} for dialect, sql in by_dialect.items()
+        ]} for number, by_dialect in versions
+    ]}}
 
 
 class TestResolveSource(unittest.TestCase):
@@ -283,84 +289,75 @@ class TestResolveSource(unittest.TestCase):
         "overrides": {"prefix": "2b6351e0-7e14-11f1-806a-db43a36e9447"},
         "defaults": {"prefix": "should-not-be-used-when-overrides-present"},
     }
+    SQL = 'SELECT\n  "job_id" "job_id"\n, "jdl__ttl" "TTL"\nFROM\n  lake.alice.job_info'
+    DUCKDB_CANNOT = frozenset({"lake.contract.job_info"})  # it reads no view that Trino wrote
 
-    def _resolve(self, con, table="job_info"):
-        return etd.resolve_source(
-            con,
-            table,
-            catalog_uri=self.CATALOG_URI,
-            warehouse=self.WAREHOUSE,
-            token=self.TOKEN,
-        )
+    def _resolve(self, con, table="job_info", **rest):
+        with mock.patch.object(etd, "_rest_get_json", _fake_rest_get_json(**rest)):
+            return etd.resolve_source(
+                con, table, catalog_uri=self.CATALOG_URI, warehouse=self.WAREHOUSE, token=self.TOKEN
+            )
 
     def test_contract_works_no_fallback(self):
         con = FakeConnection()
-        schema, ref, reason = self._resolve(con)
-        self.assertEqual(schema, "contract")
-        self.assertEqual(ref, "lake.contract.job_info")
-        self.assertIsNone(reason)
+        schema, source, reason = self._resolve(con)
+        self.assertEqual((schema, source, reason), ("contract", "lake.contract.job_info", None))
         # No REST call needed when the contract read succeeds outright.
         self.assertEqual(con.executed, ["SELECT 1 FROM lake.contract.job_info LIMIT 0"])
 
-    def test_contract_fails_view_exists_gives_upstream_reason(self):
-        con = FakeConnection(raise_for=frozenset({"lake.contract.job_info"}))
-        views_response = {"identifiers": [{"namespace": ["contract"], "name": "job_info"}]}
-        fake_rest = _fake_rest_get_json(config_response=self.CONFIG_RESPONSE, views_response=views_response)
-        with mock.patch.object(etd, "_rest_get_json", fake_rest):
-            schema, ref, reason = self._resolve(con)
-        self.assertEqual(schema, "alice")
-        self.assertEqual(ref, "lake.alice.job_info")
-        self.assertIsNotNone(reason)
-        self.assertIn("duckdb-iceberg cannot read REST-catalog views (view EXISTS server-side)", reason)
+    def test_the_views_own_sql_is_run(self):
+        view = _view((1, {"trino": self.SQL}), current=1)
+        schema, source, reason = self._resolve(
+            FakeConnection(raise_for=self.DUCKDB_CANNOT), config_response=self.CONFIG_RESPONSE, view_response=view
+        )
+        self.assertEqual((schema, reason), ("contract", None))
+        self.assertEqual(source, f"(\n{self.SQL}\n) AS contract_view")
 
-    def test_contract_fails_view_absent_from_list_gives_apply_views_reason(self):
-        con = FakeConnection(raise_for=frozenset({"lake.contract.job_info"}))
-        views_response = {"identifiers": [{"namespace": ["contract"], "name": "some_other_table"}]}
-        fake_rest = _fake_rest_get_json(config_response=self.CONFIG_RESPONSE, views_response=views_response)
-        with mock.patch.object(etd, "_rest_get_json", fake_rest):
-            schema, ref, reason = self._resolve(con)
-        self.assertEqual(schema, "alice")
+    def test_the_current_version_is_taken_not_the_last(self):
+        view = _view((1, {"trino": "SELECT 1"}), (2, {"spark": "SELECT 2", "trino": self.SQL}),
+                     (3, {"trino": "SELECT 3"}), current=2)
+        _schema, source, _reason = self._resolve(
+            FakeConnection(raise_for=self.DUCKDB_CANNOT), config_response=self.CONFIG_RESPONSE, view_response=view
+        )
+        self.assertIn(self.SQL, source)
+
+    def test_a_view_that_is_not_there(self):
+        schema, source, reason = self._resolve(
+            FakeConnection(raise_for=self.DUCKDB_CANNOT), config_response=self.CONFIG_RESPONSE,
+            view_error=urllib.error.HTTPError(url="x", code=404, msg="Not Found", hdrs=None, fp=None),
+        )
+        self.assertEqual((schema, source), ("alice", "lake.alice.job_info"))
         self.assertIn("contract view NOT FOUND server-side", reason)
         self.assertIn("apply-views", reason)
 
-    def test_contract_fails_views_endpoint_404_gives_apply_views_reason(self):
-        con = FakeConnection(raise_for=frozenset({"lake.contract.job_info"}))
-        http_404 = urllib.error.HTTPError(url="x", code=404, msg="Not Found", hdrs=None, fp=None)
-        fake_rest = _fake_rest_get_json(config_response=self.CONFIG_RESPONSE, views_error=http_404)
-        with mock.patch.object(etd, "_rest_get_json", fake_rest):
-            schema, ref, reason = self._resolve(con)
+    def test_sql_that_duckdb_refuses(self):
+        view = _view((1, {"trino": "SELECT nonsense FROM lake.alice.job_info"}), current=1)
+        schema, _source, reason = self._resolve(
+            FakeConnection(raise_for=self.DUCKDB_CANNOT | {"nonsense"}), config_response=self.CONFIG_RESPONSE,
+            view_response=view,
+        )
         self.assertEqual(schema, "alice")
-        self.assertIn("contract view NOT FOUND server-side", reason)
-        self.assertIn("apply-views", reason)
+        self.assertIn("simulated CatalogException: nonsense", reason)
 
-    def test_contract_fails_rest_check_itself_fails_gives_unknown_reason(self):
-        con = FakeConnection(raise_for=frozenset({"lake.contract.job_info"}))
-        fake_rest = _fake_rest_get_json(config_error=RuntimeError("network unreachable"))
-        with mock.patch.object(etd, "_rest_get_json", fake_rest):
-            schema, ref, reason = self._resolve(con)
-        self.assertEqual(schema, "alice")
-        self.assertIn("contract read failed; could not determine cause (REST check failed:", reason)
-        self.assertIn("network unreachable", reason)
-
-    def test_contract_fails_views_endpoint_non_404_error_gives_unknown_reason(self):
-        con = FakeConnection(raise_for=frozenset({"lake.contract.job_info"}))
-        http_500 = urllib.error.HTTPError(url="x", code=500, msg="Internal Server Error", hdrs=None, fp=None)
-        fake_rest = _fake_rest_get_json(config_response=self.CONFIG_RESPONSE, views_error=http_500)
-        with mock.patch.object(etd, "_rest_get_json", fake_rest):
-            schema, ref, reason = self._resolve(con)
-        self.assertEqual(schema, "alice")
-        self.assertIn("contract read failed; could not determine cause (REST check failed:", reason)
+    def test_a_catalogue_that_cannot_be_asked(self):
+        for rest in (
+            {"config_error": RuntimeError("network unreachable")},
+            {"config_response": self.CONFIG_RESPONSE,
+             "view_error": urllib.error.HTTPError(url="x", code=500, msg="Internal Server Error", hdrs=None, fp=None)},
+        ):
+            with self.subTest(rest=list(rest)):
+                schema, _source, reason = self._resolve(FakeConnection(raise_for=self.DUCKDB_CANNOT), **rest)
+                self.assertEqual(schema, "alice")
+                self.assertIn("network unreachable" if "config_error" in rest else "500", reason)
 
     def test_alice_also_fails_raises_hard_error_without_rest_call(self):
         con = FakeConnection(raise_for=frozenset({"lake.contract.job_info", "lake.alice.job_info"}))
         # Deliberately NOT mocking _rest_get_json: alice's own readability is
-        # checked before any REST disambiguation is attempted, so a real
-        # network call must never happen on this path (see resolve_source()'s
-        # ordering rationale in its docstring). If the code changed to call
-        # the real urllib transport here, this test would hang/fail instead
-        # of asserting cleanly -- that failure mode is the point.
+        # checked before the catalogue is asked for the view, so a real
+        # network call must never happen on this path.
         with self.assertRaises(RuntimeError) as ctx:
-            self._resolve(con)
+            etd.resolve_source(con, "job_info", catalog_uri=self.CATALOG_URI, warehouse=self.WAREHOUSE,
+                               token=self.TOKEN)
         message = str(ctx.exception)
         self.assertIn("lake.contract.job_info", message)
         self.assertIn("lake.alice.job_info", message)
@@ -387,48 +384,6 @@ class TestRestCatalogPrefix(unittest.TestCase):
         with mock.patch.object(etd, "_rest_get_json", fake_rest):
             with self.assertRaises(RuntimeError):
                 etd.rest_catalog_prefix("http://127.0.0.1:18181/catalog", "default", "dummy")
-
-
-class TestCheckContractViewExists(unittest.TestCase):
-    CONFIG_RESPONSE = {"overrides": {"prefix": "uuid-1"}, "defaults": {}}
-
-    def test_true_when_table_listed(self):
-        views_response = {"identifiers": [{"namespace": ["contract"], "name": "job_info"}]}
-        fake_rest = _fake_rest_get_json(config_response=self.CONFIG_RESPONSE, views_response=views_response)
-        with mock.patch.object(etd, "_rest_get_json", fake_rest):
-            self.assertTrue(
-                etd.check_contract_view_exists(
-                    "http://127.0.0.1:18181/catalog", "default", "dummy", "contract", "job_info"
-                )
-            )
-
-    def test_false_when_identifiers_empty(self):
-        fake_rest = _fake_rest_get_json(config_response=self.CONFIG_RESPONSE, views_response={"identifiers": []})
-        with mock.patch.object(etd, "_rest_get_json", fake_rest):
-            self.assertFalse(
-                etd.check_contract_view_exists(
-                    "http://127.0.0.1:18181/catalog", "default", "dummy", "contract", "job_info"
-                )
-            )
-
-    def test_false_on_404(self):
-        http_404 = urllib.error.HTTPError(url="x", code=404, msg="Not Found", hdrs=None, fp=None)
-        fake_rest = _fake_rest_get_json(config_response=self.CONFIG_RESPONSE, views_error=http_404)
-        with mock.patch.object(etd, "_rest_get_json", fake_rest):
-            self.assertFalse(
-                etd.check_contract_view_exists(
-                    "http://127.0.0.1:18181/catalog", "default", "dummy", "contract", "job_info"
-                )
-            )
-
-    def test_reraises_non_404_http_error(self):
-        http_500 = urllib.error.HTTPError(url="x", code=500, msg="Internal Server Error", hdrs=None, fp=None)
-        fake_rest = _fake_rest_get_json(config_response=self.CONFIG_RESPONSE, views_error=http_500)
-        with mock.patch.object(etd, "_rest_get_json", fake_rest):
-            with self.assertRaises(urllib.error.HTTPError):
-                etd.check_contract_view_exists(
-                    "http://127.0.0.1:18181/catalog", "default", "dummy", "contract", "job_info"
-                )
 
 
 if __name__ == "__main__":

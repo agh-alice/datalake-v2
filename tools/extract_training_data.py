@@ -8,6 +8,14 @@ retry dance, no hardcoded admin credentials. This script attaches
 Lakekeeper's Iceberg REST catalog directly with DuckDB and does one
 `COPY (SELECT ...) TO ... (FORMAT parquet)` per table.
 
+Which jobs
+----------
+`--from-day` / `--to-day` (UTC, both included) and `--job-ids FIRST:LAST` pick
+jobs from `job_info`: by the day of its `last_update`, the job's last event, and
+by number. The same jobs are then taken from every table that has a row or rows
+a job; `job_counts` has no jobs and goes by the days of its own times. Without
+them every row is taken. `TABLES` below is the one list of what there is.
+
 Standalone, stdlib + duckdb ONLY -- deliberately NOT part of the `alice-
 ingest` package or its container image (Plan 3 Task 4 brief): consumers
 `pip install duckdb` and run this file, nothing else. See
@@ -96,72 +104,23 @@ right and simpler path once nothing is hiding behind in-cluster DNS. This
 kind-only workaround is expected to become unnecessary then, not to be the
 long-term recipe.
 
-contract vs. alice: DuckDB cannot read Iceberg REST-catalog VIEWS (verified)
+The contract's column names: the views' own SQL
 --------------------------------------------------------------------------
-The plan's design keeps `alice-ingest apply-views` restoring the ML
-consumer's dtypes-contract column spellings (`LPMPassName`, `TTL`,
-`Packages`, ...) as Iceberg REST-catalog VIEWS under `lake.contract.*`
-(see `ingest/src/alice_ingest/views.py`). This script tries that schema
-FIRST for every table, and live-verified (2026-07-13) that it always
-currently fails: `lake.contract.job_info` (etc.) raises
-`CatalogException: Table with name job_info does not exist!`, even though
-`SHOW SCHEMAS FROM lake` / `duckdb_schemas()` lists `contract` right
-alongside `alice`, and Trino reads the exact same views fine
-(`hack/kind-verify.sh`'s Trino probes). The reason is NOT "the views are
-missing" (the brief's original fallback trigger) -- Lakekeeper's REST
-catalog genuinely holds them (Trino restart-persistence already proved
-that, `views.py`'s module docstring) -- it is that duckdb-iceberg's REST
-catalog client only discovers/reads TABLES, not VIEWS, as of this version
-(no view-read support is documented in the duckdb-iceberg repository, and
-none was observed here).
+`lake.contract.*` are Iceberg views with the column names the training library
+uses (`LPMPassName`, `TTL`), written by `alice-ingest apply-views` through
+Trino (ingest/src/alice_ingest/views.py). DuckDB cannot run them as views: 1.5
+reads none (`Table with name job_info does not exist!`), 2.x only one with a
+representation in its own dialect. A second representation beside Trino's would
+not help 1.5, and by their sources would break `apply-views`: Trino's `CREATE OR
+REPLACE VIEW` writes its own alone, and Iceberg refuses a replace that drops a
+dialect (`replace.drop-dialect.allowed`, false by default; not tried here).
 
-`resolve_source()` below therefore always falls back to `lake.alice.<table>`
-today (dlt-normalized column names, e.g. `jdl__lpm_pass_name` instead of
-`LPMPassName`) and prints a WARNING explaining exactly this. The fallback
-is implemented generically (try, catch, fall back) rather than as a
-special-cased "views are absent" check, so it will start serving the
-contract-spelled columns automatically, with no script change, the day
-duckdb-iceberg adds Iceberg view read support -- or a future revision of
-this script could translate the view's stored SQL definition itself.
-Until then, `docs/runbooks/ml-extraction.md` documents this column-naming
-gap explicitly so consumers aren't surprised by `jdl__*` spellings.
-
-fallback_reason disambiguation (P3T4 review Important 1)
---------------------------------------------------------------------------
-DuckDB raises the exact same `CatalogException: Table with name <table>
-does not exist!` whether the contract view genuinely exists server-side
-(today's true case, above) OR the view was never created in the first
-place (e.g. `alice-ingest apply-views` was never run after `kind-up` --
-an ops mistake, not a client limitation). A `fallback_reason` that always
-claims the former would misattribute the latter. `resolve_source()`
-disambiguates by issuing a direct REST call against the Iceberg REST
-catalog itself (`rest_catalog_prefix()` + `check_contract_view_exists()`,
-stdlib `urllib` only -- no new dependency) whenever the contract read
-fails and a usable `alice` fallback exists:
-
-- `GET <catalog-uri>/v1/config?warehouse=<warehouse>` first, to resolve
-  Lakekeeper's real REST-catalog prefix -- mirroring the discovery DuckDB's
-  own Iceberg REST-catalog client already performs at ATTACH time. This is
-  NOT the `--warehouse` name itself: verified live 2026-07-13 against this
-  repo's kind cluster, `/v1/config?warehouse=default` returned
-  `overrides.prefix` as a warehouse UUID (`2b6351e0-7e14-...`), distinct
-  from the literal `"default"` ATTACH's own `warehouse` argument uses.
-- `GET <catalog-uri>/v1/<prefix>/namespaces/contract/views`, then checks
-  whether the failing table is in the returned `identifiers` list.
-  Verified live 2026-07-13: for this cluster's `contract` namespace, the
-  three views (`job_info`, `trace`, `mon_jdls_parsed`) ARE listed -- i.e.
-  today's real cause genuinely is the duckdb-iceberg client limitation
-  described above, not a missing `apply-views` run.
-
-Three `fallback_reason` outcomes result: the view is listed (today's true
-case -- a duckdb-iceberg client limitation), the view is absent or the
-namespace itself 404s (an ops mistake -- `apply-views` likely was not run;
-see `docs/runbooks/ingestion-pipeline.md`), or the REST check itself fails
-(network/auth/malformed-response -- cause genuinely undetermined, said so
-plainly rather than guessing). If the `alice` table is ALSO unreadable,
-`resolve_source()` raises immediately (no usable source at all) without
-attempting the REST check -- see the function's own docstring for why that
-check runs before REST disambiguation.
+So the view's SQL is read from the catalogue (the current version's `trino`
+representation) and run by DuckDB. It is a plain `SELECT "a" "b", ... FROM
+lake.alice.x`; the one thing DuckDB names otherwise are the types in
+`CAST(null AS ...)` (`in_duckdbs_words`). A table without a view, or a view that
+cannot be had this way, is taken from `lake.alice` under its own column names:
+one line says which tables, and `manifest.json` says why (`fallback_reason`).
 
 Snapshot IDs (manifest provenance)
 --------------------------------------------------------------------------
@@ -185,11 +144,40 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-DEFAULT_TABLES = ("job_info", "trace", "mon_jdls_parsed")
+
+
+@dataclass(frozen=True)
+class Table:
+    """What the tool knows of a table of the lake."""
+
+    what: str
+    #: it has a `job_id`, so the jobs asked for can be picked from it
+    by_job: bool = True
+    #: for a table without jobs: the column that `--from-day` and `--to-day` are about
+    day: str | None = None
+    #: taken when `--tables` is not given: the tables with one row a job
+    default: bool = False
+    #: the lake can be without it, and it is then left out
+    optional: bool = False
+
+
+# Every table of the lake that is for training. A test of the ingest fails when a table with a view in
+# lake.contract is missing here (ingest/tests/test_views.py).
+TABLES: dict[str, Table] = {
+    "job_info": Table("every job: status, site, times", default=True),
+    "trace": Table("what a job used in its last run: time, CPU, memory", default=True),
+    "mon_jdls_parsed": Table("what a job asked for: its description (JDL), a column a field", default=True),
+    "trace_usage": Table("how CPU, memory and disk went over the last run", default=True, optional=True),
+    "job_status_changes": Table("every change of status of every job, many rows a job", optional=True),
+    "job_counts": Table("CERN's counts of jobs by site and minute", by_job=False, day="at", optional=True),
+    "site_names": Table("which site a name in a trace stands for", by_job=False, optional=True),
+    "site_sonar": Table("Site Sonar's tests of worker nodes; not collected at present", by_job=False, optional=True),
+}
+DEFAULT_TABLES = tuple(name for name, table in TABLES.items() if table.default)
 CATALOG_NAME = "lake"
 CONTRACT_SCHEMA = "contract"
 SOURCE_SCHEMA = "alice"
@@ -215,8 +203,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tables",
         default=",".join(DEFAULT_TABLES),
-        help=f"Comma-separated table names (default: {','.join(DEFAULT_TABLES)})",
+        help=f"Comma-separated table names, or `all` (default: {','.join(DEFAULT_TABLES)}). There are: "
+        + "; ".join(f"{name}: {table.what}" for name, table in TABLES.items()),
     )
+    parser.add_argument("--from-day", type=date.fromisoformat, help="only jobs whose last event is on this day (UTC) or later")
+    parser.add_argument("--to-day", type=date.fromisoformat, help="... and on this day or earlier")
+    parser.add_argument("--job-ids", type=parse_job_ids, metavar="FIRST:LAST", help="only jobs with these numbers, both included")
     parser.add_argument(
         "--output-dir",
         required=True,
@@ -268,7 +260,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def parse_tables(raw: str) -> list[str]:
+    if raw.strip() == "all":
+        return list(TABLES)
     return [t.strip() for t in raw.split(",") if t.strip()]
+
+
+def parse_job_ids(raw: str) -> tuple[int, int]:
+    try:
+        first, last = (int(part) for part in raw.split(":"))
+    except ValueError:
+        first, last = 1, 0
+    if first > last:
+        raise argparse.ArgumentTypeError(f"FIRST:LAST, two whole numbers, the smaller first; got {raw!r}")
+    return first, last
 
 
 def validate_args(args: argparse.Namespace) -> list[str]:
@@ -285,6 +289,10 @@ def validate_args(args: argparse.Namespace) -> list[str]:
     for t in tables:
         if not IDENTIFIER_RE.match(t):
             errors.append(f"--tables: {t!r} is not a valid SQL identifier")
+
+    from_day, to_day = getattr(args, "from_day", None), getattr(args, "to_day", None)
+    if from_day and to_day and from_day > to_day:
+        errors.append(f"--from-day {from_day} is after --to-day {to_day}")
 
     if args.s3_endpoint and not (args.s3_access_key and args.s3_secret_key):
         errors.append("--s3-access-key and --s3-secret-key are required when --s3-endpoint is given")
@@ -339,12 +347,55 @@ class TableResult:
     fallback_reason: str | None = None
 
 
+def _midnight(day: date) -> str:
+    return f"{day:%Y-%m-%d} 00:00:00"
+
+
+def job_conditions(from_day: date | None, to_day: date | None, job_ids: tuple[int, int] | None) -> list[str]:
+    """SQL on job_info's columns for the jobs asked for; none when every job is. Only dates and whole
+    numbers that have been parsed go into it."""
+    conditions = []
+    if job_ids:
+        conditions.append(f"job_id BETWEEN {job_ids[0]:d} AND {job_ids[1]:d}")
+    if from_day:
+        conditions.append(f"last_update >= TIMESTAMP '{_midnight(from_day)}'")
+    if to_day:
+        conditions.append(f"last_update < TIMESTAMP '{_midnight(to_day + timedelta(days=1))}'")
+    return conditions
+
+
+def where_clause(name: str, from_day: date | None, to_day: date | None, jobs: tuple | None) -> str:
+    """What of a table is taken: `jobs` is (how many, the smallest job_id, the largest) of the jobs
+    picked, None when every job is."""
+    table = TABLES.get(name)
+    if table is None:  # not known: nothing can be said about its columns
+        return ""
+    if table.by_job:
+        if jobs is None:
+            return ""
+        count, first, last = jobs
+        if not count:
+            return " WHERE false"
+        # The bounds are in the query itself for the reader to skip files by; the list makes it exact.
+        return f" WHERE job_id BETWEEN {first:d} AND {last:d} AND job_id IN (SELECT job_id FROM selected_jobs)"
+    if table.day and (from_day or to_day):
+        bounds = []
+        if from_day:
+            bounds.append(f'"{table.day}" >= TIMESTAMPTZ \'{_midnight(from_day)}+00\'')
+        if to_day:
+            bounds.append(f'"{table.day}" < TIMESTAMPTZ \'{_midnight(to_day + timedelta(days=1))}+00\'')
+        return " WHERE " + " AND ".join(bounds)
+    return ""
+
+
 def build_manifest(
     results: list[TableResult],
     *,
     extracted_at: datetime,
     catalog_uri: str,
     warehouse: str,
+    selection: dict[str, Any] | None = None,
+    left_out: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Provenance the old Dremio script never had (brief): per-table row
     count, Iceberg snapshot ID, and one shared extraction timestamp."""
@@ -352,6 +403,8 @@ def build_manifest(
         "extracted_at": extracted_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "catalog_uri": catalog_uri,
         "warehouse": warehouse,
+        **({"selection": selection} if selection else {}),
+        **({"left_out": left_out} if left_out else {}),
         "tables": {
             r.table: {
                 "source": r.source,
@@ -435,76 +488,45 @@ def rest_catalog_prefix(catalog_uri: str, warehouse: str, token: str) -> str:
     return prefix
 
 
-def check_contract_view_exists(catalog_uri: str, warehouse: str, token: str, namespace: str, table: str) -> bool:
-    """Direct REST check disambiguating WHY `resolve_source()`'s contract-
-    schema read failed (P3T4 review Important 1): duckdb-iceberg cannot
-    read Iceberg REST-catalog views at all (today's true case -- the view
-    genuinely exists server-side) versus the view never having been
-    created (e.g. `alice-ingest apply-views` was never run after
-    `kind-up`) -- DuckDB raises the byte-identical `CatalogException` for
-    both, so this REST call is the only way to tell them apart.
-
-    `GET /v1/<prefix>/namespaces/<namespace>/views` and looks for `table`
-    in the returned `identifiers` list. A 404 (namespace itself absent) and
-    an empty/non-matching identifier list both mean "not found" -- collapsed
-    to a single bool here since `fallback_reason` only needs to distinguish
-    "exists" from "doesn't"; any other HTTP error is re-raised so the caller
-    can report "REST check failed" rather than silently treating it as
-    "not found"."""
+def view_sql(catalog_uri: str, warehouse: str, token: str, table: str) -> str | None:
+    """The SQL of `lake.contract.<table>` as Trino wrote it into the catalogue: the current version's,
+    which is not always the last. None where there is no such view."""
     prefix = rest_catalog_prefix(catalog_uri, warehouse, token)
-    url = f"{catalog_uri.rstrip('/')}/v1/{urllib.parse.quote(prefix, safe='')}/namespaces/{namespace}/views"
+    url = f"{catalog_uri.rstrip('/')}/v1/{urllib.parse.quote(prefix, safe='')}/namespaces/{CONTRACT_SCHEMA}/views/{table}"
     try:
-        payload = _rest_get_json(url, token)
+        metadata = _rest_get_json(url, token)["metadata"]
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            return False
+            return None
         raise
-    identifiers = payload.get("identifiers") or []
-    return any(entry.get("name") == table for entry in identifiers)
+    (current,) = [v for v in metadata["versions"] if v["version-id"] == metadata["current-version-id"]]
+    (sql,) = [r["sql"] for r in current["representations"] if r.get("dialect", "").lower() == "trino"]
+    return sql
 
 
-def _fallback_reason(
-    *,
-    contract_ref: str,
-    alice_ref: str,
-    contract_exc: Exception,
-    catalog_uri: str,
-    warehouse: str,
-    token: str,
-    namespace: str,
-    table: str,
-) -> str:
-    """Builds `fallback_reason`'s text for the three REST-disambiguated
-    outcomes (P3T4 review Important 1; module docstring's
-    "fallback_reason disambiguation" section has the full rationale)."""
-    try:
-        exists = check_contract_view_exists(catalog_uri, warehouse, token, namespace, table)
-    except Exception as rest_exc:  # noqa: BLE001 -- REST check itself failed; report that plainly, don't guess
-        return (
-            f"{contract_ref} not queryable via DuckDB's Iceberg REST-catalog client "
-            f"(original DuckDB error: {contract_exc}). contract read failed; could not "
-            f"determine cause (REST check failed: {rest_exc}). Falling back to {alice_ref} "
-            f"(dlt-normalized column names, not the ML-consumer contract spellings)."
-        )
-    if exists:
-        return (
-            f"{contract_ref} not queryable via DuckDB's Iceberg REST-catalog client "
-            f"(original DuckDB error: {contract_exc}). Disambiguated via a direct REST "
-            f"check against the catalog (GET .../namespaces/{namespace}/views lists "
-            f"{table!r}): duckdb-iceberg cannot read REST-catalog views (view EXISTS "
-            f"server-side) -- a duckdb-iceberg client limitation, not an ops mistake; see "
-            f"docs/runbooks/ml-extraction.md. Falling back to {alice_ref} (dlt-normalized "
-            f"column names, not the ML-consumer contract spellings)."
-        )
-    return (
-        f"{contract_ref} not queryable via DuckDB's Iceberg REST-catalog client "
-        f"(original DuckDB error: {contract_exc}). Disambiguated via a direct REST check "
-        f"against the catalog (GET .../namespaces/{namespace}/views does not list "
-        f"{table!r}): contract view NOT FOUND server-side -- was apply-views run? (see "
-        f"the ingestion-pipeline runbook, docs/runbooks/ingestion-pipeline.md). Falling "
-        f"back to {alice_ref} (dlt-normalized column names, not the ML-consumer contract "
-        f"spellings)."
-    )
+def in_duckdbs_words(sql: str) -> str:
+    """The types of `CAST(null AS ...)` as DuckDB names them: the one place where the views name types."""
+
+    def renamed(match: re.Match) -> str:
+        kind = re.sub(r"(?i)^array\s*\(\s*(\w+)\s*\)$", r"\1[]", match[2])
+        return match[1] + re.sub(r"(?i)^timestamp\s*\(\d+\)", "timestamp", kind) + match[3]
+
+    cast = r"(?i)(cast\s*\(\s*null\s+as\s+)(array\s*\(\s*\w+\s*\)|timestamp\s*\(\d+\)(?:\s+with\s+time\s+zone)?)(\s*\))"
+    return re.sub(cast, renamed, sql)
+
+
+def lake_tables(catalog_uri: str, warehouse: str, token: str) -> set[str]:
+    """The names of the lake's tables, from the catalogue itself: "not there" and "cannot be read" are
+    two things."""
+    prefix = rest_catalog_prefix(catalog_uri, warehouse, token)
+    url = f"{catalog_uri.rstrip('/')}/v1/{urllib.parse.quote(prefix, safe='')}/namespaces/{SOURCE_SCHEMA}/tables"
+    names: set[str] = set()
+    page = None
+    while True:
+        payload = _rest_get_json(url + (f"?pageToken={urllib.parse.quote(page, safe='')}" if page else ""), token)
+        names |= {entry["name"] for entry in payload.get("identifiers") or []}
+        if not (page := payload.get("next-page-token")):
+            return names
 
 
 def resolve_source(
@@ -515,25 +537,16 @@ def resolve_source(
     warehouse: str,
     token: str,
 ) -> tuple[str, str, str | None]:
-    """Returns (schema, fully_qualified_source, fallback_reason). Tries the
-    `contract` schema's view first (ML-consumer column spellings); falls
-    back to the raw `alice` table if it isn't queryable -- see the module
-    docstring's "contract vs. alice" section for why this currently always
-    falls back on duckdb-iceberg's current REST-catalog view support.
+    """(schema, what to put after FROM, why the contract's names are not to be had).
 
-    On fallback, `alice`'s own queryability is checked BEFORE any REST
-    disambiguation is attempted (raising immediately if it, too, is
-    unreadable -- "no usable source at all" is a hard error, not a
-    fallback-reason nuance) -- and only then does a REST call resolve
-    *why* the contract read failed (`_fallback_reason()`, P3T4 review
-    Important 1). This ordering fails fast on the truly-broken case
-    without spending a network round trip on it."""
+    The view as DuckDB may read it one day; else the view's SQL from the catalogue; else the table
+    in `alice` with its own names. That the table can be read is asked before the catalogue is: with
+    neither there is nothing to fall back to, and that is an error."""
     contract_ref = f"{CATALOG_NAME}.{CONTRACT_SCHEMA}.{table}"
-    contract_exc: Exception | None = None
     try:
         con.execute(f"SELECT 1 FROM {contract_ref} LIMIT 0")
         return CONTRACT_SCHEMA, contract_ref, None
-    except Exception as exc:  # noqa: BLE001 -- any failure means "not readable this way", fall back
+    except Exception as exc:  # noqa: BLE001 -- any failure means "not readable this way"
         contract_exc = exc
 
     alice_ref = f"{CATALOG_NAME}.{SOURCE_SCHEMA}.{table}"
@@ -546,17 +559,20 @@ def resolve_source(
             f"contract error: {contract_exc}. alice error: {alice_exc}."
         ) from alice_exc
 
-    reason = _fallback_reason(
-        contract_ref=contract_ref,
-        alice_ref=alice_ref,
-        contract_exc=contract_exc,
-        catalog_uri=catalog_uri,
-        warehouse=warehouse,
-        token=token,
-        namespace=CONTRACT_SCHEMA,
-        table=table,
-    )
-    return SOURCE_SCHEMA, alice_ref, reason
+    try:
+        sql = view_sql(catalog_uri, warehouse, token, table)
+        if sql is None:
+            reason = (
+                "contract view NOT FOUND server-side -- was apply-views run? (docs/runbooks/ingestion-pipeline.md)"
+                " Not every table has one."
+            )
+        else:
+            source = f"(\n{in_duckdbs_words(sql)}\n) AS contract_view"
+            con.execute(f"SELECT 1 FROM {source} LIMIT 0")
+            return CONTRACT_SCHEMA, source, None
+    except Exception as exc:  # noqa: BLE001 -- the catalogue or DuckDB: the reason is recorded as it is
+        reason = f"the view's SQL could not be had or run: {exc}"
+    return SOURCE_SCHEMA, alice_ref, f"{alice_ref}, not {contract_ref}: {reason}"
 
 
 def get_snapshot_id(con: Any, table: str) -> int:
@@ -579,24 +595,23 @@ def extract_table(
     catalog_uri: str,
     warehouse: str,
     token: str,
+    where: str = "",
 ) -> TableResult:
     schema, source_ref, fallback_reason = resolve_source(
         con, table, catalog_uri=catalog_uri, warehouse=warehouse, token=token
     )
-    if fallback_reason:
-        print(f"WARNING: {fallback_reason}", file=sys.stderr)
 
     output_file = f"{table}.parquet"
     output_path = output_dir / output_file
     copy_result = con.execute(
-        f"COPY (SELECT * FROM {source_ref}) TO '{escape_sql_literal(str(output_path))}' (FORMAT parquet)"
+        f"COPY (SELECT * FROM {source_ref}{where}) TO '{escape_sql_literal(str(output_path))}' (FORMAT parquet)"
     ).fetchone()
     row_count = copy_result[0] if copy_result else 0
     snapshot_id = get_snapshot_id(con, table)
 
     return TableResult(
         table=table,
-        source=source_ref,
+        source=f"{CATALOG_NAME}.{schema}.{table}",
         source_schema=schema,
         row_count=row_count,
         snapshot_id=snapshot_id,
@@ -610,7 +625,31 @@ def run(args: argparse.Namespace) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     con = connect_catalog(args)
-    tables = parse_tables(args.tables)
+    there = lake_tables(args.catalog_uri, args.warehouse, args.token)
+    by_default = args.tables.strip() in ("all", ",".join(DEFAULT_TABLES))
+    tables = []
+    for name in parse_tables(args.tables):
+        if name not in there and by_default and TABLES[name].optional:
+            print(f"{name}: not in the lake (yet), left out")
+        else:  # asked for by name, or one that every lake has: it is an error if it cannot be read
+            tables.append(name)
+
+    jobs, selection = None, None
+    conditions = job_conditions(args.from_day, args.to_day, args.job_ids)
+    if conditions:
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE selected_jobs AS SELECT job_id FROM {CATALOG_NAME}.{SOURCE_SCHEMA}.job_info "
+            f"WHERE {' AND '.join(conditions)}"
+        )
+        jobs = con.execute("SELECT count(*), min(job_id), max(job_id) FROM selected_jobs").fetchone()
+        print(f"{jobs[0]} jobs" + (f", job ids {jobs[1]} to {jobs[2]}" if jobs[0] else ""))
+        selection = {
+            "from_day": args.from_day and args.from_day.isoformat(),
+            "to_day": args.to_day and args.to_day.isoformat(),
+            "job_ids": args.job_ids and list(args.job_ids),
+            "jobs": jobs[0],
+        }
+
     results = [
         extract_table(
             con,
@@ -619,22 +658,38 @@ def run(args: argparse.Namespace) -> int:
             catalog_uri=args.catalog_uri,
             warehouse=args.warehouse,
             token=args.token,
+            where=where_clause(t, args.from_day, args.to_day, jobs),
         )
         for t in tables
     ]
 
+    left_out = {
+        name: con.execute(f"SELECT count(*) FROM {CATALOG_NAME}.{SOURCE_SCHEMA}.{name}").fetchone()[0]
+        for name in TABLES
+        if name in there and name not in tables
+    }
     manifest = build_manifest(
         results,
         extracted_at=datetime.now(timezone.utc),
         catalog_uri=args.catalog_uri,
         warehouse=args.warehouse,
+        selection=selection,
+        left_out=left_out,
     )
     manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
 
     for r in results:
         print(f"{r.table}: {r.row_count} rows from {r.source} (snapshot {r.snapshot_id}) -> {r.output_file}")
+    for name, rows in left_out.items():
+        print(f"left out: {name}, {rows} rows in all ({TABLES[name].what}); add it with --tables")
     print(f"manifest: {manifest_path}")
+    if own := [r.table for r in results if r.fallback_reason]:
+        print(
+            f"WARNING: the columns have the lake's own names, not the contract's, in: {', '.join(own)} "
+            "(why: fallback_reason in manifest.json)",
+            file=sys.stderr,
+        )
     return 0
 
 
