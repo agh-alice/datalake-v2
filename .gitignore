@@ -17,3 +17,6 @@ __pycache__/
 # just a repo-root charts/ dir -- verified: a bare `charts/*.tgz` here
 # would only match at repo root per gitignore's relative-pattern rule).
 **/charts/*.tgz
+
+# Kubernetes' and the operators' schemas, as hack/lint.sh has fetched them (hack/lib/kubeconform.sh)
+/.cache/

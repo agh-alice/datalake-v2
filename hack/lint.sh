@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-KC_FLAGS=(-strict -ignore-missing-schemas -summary
-  -schema-location default
-  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json')
+# shellcheck source=lib/kubeconform.sh
+. hack/lib/kubeconform.sh
 
 # Plan 5: chart/ no longer exists -- split into three standalone tier
 # charts (Task 1), each with remote Helm dependencies (Task 2: Lakekeeper,
@@ -99,7 +98,7 @@ for tier in "${TIERS[@]}"; do
   echo "== helm lint ($tier) =="
   helm lint "$chart_dir" -f "$chart_dir/values.yaml" -n "$ns"
   echo "== helm template + kubeconform ($tier, prod values) =="
-  helm template "$chart_dir" -f "$chart_dir/values.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
+  helm template "$chart_dir" -f "$chart_dir/values.yaml" -n "$ns" --include-crds | validate
   if [ -f "$chart_dir/values-kind.yaml" ]; then
     # kind's real state: values-kind.yaml plus, where the chart has one, the
     # S3-stand-in overlay (values-kind-s3.yaml -- compute's `lake` catalog,
@@ -108,23 +107,23 @@ for tier in "${TIERS[@]}"; do
     kind_files=(-f "$chart_dir/values.yaml" -f "$chart_dir/values-kind.yaml")
     if [ -f "$chart_dir/values-kind-s3.yaml" ]; then
       echo "== helm template + kubeconform ($tier, kind values + S3 stand-in overlay) =="
-      helm template "$chart_dir" "${kind_files[@]}" -f "$chart_dir/values-kind-s3.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
+      helm template "$chart_dir" "${kind_files[@]}" -f "$chart_dir/values-kind-s3.yaml" -n "$ns" --include-crds | validate
       echo "== helm template + kubeconform ($tier, kind values, --no-s3 mode) =="
     else
       echo "== helm template + kubeconform ($tier, kind values) =="
     fi
-    helm template "$chart_dir" "${kind_files[@]}" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
+    helm template "$chart_dir" "${kind_files[@]}" -n "$ns" --include-crds | validate
   fi
   if [ -f "$chart_dir/values-mlclient.yaml" ]; then
     # MLClient with its own loops and without the fetcher: the way back from it,
     # checked whatever production has.
     echo "== helm template + kubeconform ($tier, mlclient overlay -- its own loops, no fetcher) =="
-    helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-mlclient.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
+    helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-mlclient.yaml" -n "$ns" --include-crds | validate
   fi
   for overlay in lake backups fetcher-looks fetcher mlclient-beside; do
     [ -f "$chart_dir/values-$overlay.yaml" ] || continue
     echo "== helm template + kubeconform ($tier, $overlay overlay -- a state that production does not have) =="
-    helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-$overlay.yaml" -n "$ns" --include-crds | kubeconform "${KC_FLAGS[@]}" -
+    helm template "$chart_dir" -f "$chart_dir/values.yaml" -f "$chart_dir/values-$overlay.yaml" -n "$ns" --include-crds | validate
   done
 done
 
@@ -141,6 +140,6 @@ for d in environments/kind/apps environments/kind/infra; do
 done
 [ -f environments/kind/project.yaml ] && APP_DIRS+=(environments/kind/project.yaml)
 if [ "${#APP_DIRS[@]}" -gt 0 ]; then
-  kubeconform "${KC_FLAGS[@]}" "${APP_DIRS[@]}"
+  validate "${APP_DIRS[@]}"
 fi
 echo "lint OK"
