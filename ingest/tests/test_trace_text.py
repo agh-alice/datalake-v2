@@ -9,6 +9,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import zlib
 from datetime import timedelta
 from pathlib import Path
@@ -134,6 +135,23 @@ class TestAStepOfItsOwn:
         assert sum(batch.num_rows for batch in batches) == 0
         assert (commits("job_info"), commits("trace_text")) == before
         assert set(in_lake(lake)) == {1, 2}
+
+    def test_it_keeps_no_loaded_file_and_still_sees_what_was_loaded(self, text_table, landing, lake, monkeypatch):
+        """dlt keeps every slice's files until the run ends, of 10 GB of texts 1.1 GB, and the step's disk is 5."""
+        seen, check_ours = [], pipeline._check_the_merge_was_ours
+
+        def checked(info):
+            seen.extend(job.job_file_info.table_name for p in info.load_packages for job in p.jobs["completed_jobs"])
+            check_ours(info)
+
+        monkeypatch.setattr(pipeline, "_check_the_merge_was_ours", checked)
+        add_job(landing, 1)
+        add_text(landing, 1)
+        nightly(landing, lake)
+        seen.clear()
+        texts_step(landing, lake)
+        assert "trace_text" in seen  # or the check that the merge was ours would pass on nothing
+        assert not list(Path(os.environ["DLT_DATA_DIR"]).rglob("*.parquet"))
 
     def test_it_runs_beside_retention_and_not_beside_itself(self, text_table, landing, lake):
         add_job(landing, 1)

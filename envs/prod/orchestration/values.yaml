@@ -257,8 +257,9 @@ ingest:
     # One try of the history's step (run-events): a day of 3.6 million rows took 32 s (2026-12-27),
     # so two weeks of them are minutes. It bounds what the check waits for when that step hangs.
     events: 3600
-    # One try of the texts' step (run-texts). It goes on after the last slice that was loaded.
-    texts: 3600
+    # One try of the texts' step (run-texts). It goes on after the last slice that was loaded. 100,000 texts of
+    # 100 KB took 330 s on a VM (2026-12-28). Three tries of this and of the history's fit the night's 6 h.
+    texts: 1800
   retentionDays: "14"
   # The worker nodes: Trino's node (avx2-0) and the control plane have no taint. Of
   # the ingest only the nightly's load and retention may leave them, below.

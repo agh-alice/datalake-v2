@@ -49,6 +49,7 @@ zone`, and a value with an offset would be shifted silently, so it is refused.
 
 ```bash
 hack/try-ingest.sh -e INGEST_REREAD_SINCE=2026-12-15 run-nightly
+hack/try-ingest.sh -e INGEST_REREAD_SINCE=2026-12-15 run-texts    # `trace_text` has a step of its own
 ```
 
 This runs the source of your checkout: be on the commit that is deployed, unless you mean

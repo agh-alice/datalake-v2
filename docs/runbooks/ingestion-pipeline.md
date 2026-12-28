@@ -148,7 +148,7 @@ For a run by hand only (`docs/runbooks/backfill.md`):
 
 | Var | Effect | Format |
 |---|---|---|
-| `INGEST_REREAD_SINCE` | this `run-nightly` also re-reads every row of jobs with `last_update` at or after this time | ISO date/date-time, **naive**, e.g. `2026-12-15` or `2026-12-15T06:00:00` |
+| `INGEST_REREAD_SINCE` | this `run-nightly` or `run-texts` also re-reads every row of jobs with `last_update` at or after this time | ISO date/date-time, **naive**, e.g. `2026-12-15` or `2026-12-15T06:00:00` |
 
 ## 3. Running each subcommand manually
 
@@ -252,8 +252,8 @@ once `run-events` has ended, however it ended (not beside it: with retention and
 would not all fit the node); and `check-freshness` once both have ended. A red step does not
 stop the others and turns the workflow red. A load that fails (`run-nightly`, `run-events`,
 `run-texts`) is tried twice more, after 5 and 10 minutes, unless it was killed for memory;
-all tries share the workflow's 6 hours, and one try of `run-events` or `run-texts` has an
-hour and 6 GiB of memory. On the first night after the history or the texts are new, their
+all tries share the workflow's 6 hours. One try of `run-events` has an hour, one of
+`run-texts` half an hour, each 6 GiB of memory. On the first night after the history or the texts are new, their
 views appear a night later: the views do not wait for them.
 The loads and retention prefer `avx2-0`, whose processor is twice as fast as a worker's.
 **A load of everything** (a restored `landing`, a new major version of PostgreSQL) takes longer
@@ -311,7 +311,8 @@ something there changes the row.
 resources (job_info/trace/trace_usage via `sql_database`, mon_jdls via `sql_table`
 carries schema name `sql_database` in the `_dlt_loads`/`_dlt_version`
 filenames -- both land under the same `alice_ingest_nightly` pipeline
-state) and `alice_ingest_sitesonar` for `run-sitesonar`.
+state), `alice_ingest_texts` for `run-texts` and `alice_ingest_sitesonar` for
+`run-sitesonar`.
 
 **This matters operationally**: dropping the Iceberg tables/namespace via
 the catalog API (`purge_table`/`drop_namespace`) does **not** reset the
@@ -378,6 +379,9 @@ TRUNCATE trace_text;  -- the texts the lake does not have yet are lost for good
 A job need not have a row there, so the next `run-retention` lets the jobs go, with all else of theirs that the
 lake holds. `trace_text_dictionary` stays.
 
+Retention runs beside `run-texts`, not after it: an old job whose trace was written again since the night before
+is held that night as `differs in text`, and goes the next one.
+
 `run-retention` exits non-zero when more than 100 old jobs are held back
 (`retention.py`, `HELD_BACK_ALLOWED`), and on an abort (5c); it then raises
 `WorkflowFailed`. A few stay held back without a red night, so look at the number
@@ -416,7 +420,8 @@ What to do:
    ingest-nightly`)? If not, that is the cause. Fix it; the rows wait.
 2. If it has, the nightly missed these rows. It reads them again by itself once
    retention has refused them for two days. To repair
-   them at once, run a nightly with `INGEST_REREAD_SINCE` (`backfill.md`).
+   them at once, run a nightly with `INGEST_REREAD_SINCE` (`backfill.md`); for
+   `trace_text`, `run-texts`.
 3. If they are still held back after that, nothing repairs them by itself. Either
    the lake cannot hold them as they are (a `trace` number outside
    `decimal(38, 10)`), or the trace has a timestamp that cannot be one (0, for
@@ -475,7 +480,7 @@ and retention keeps the job, until the row in `landing` is written anew with a t
 The usual cause of either is a lake that has gone back: a restored catalogue, or a
 table rolled back to an earlier snapshot. The ingest reads on from where it was,
 so no night repairs it by itself. Run a nightly with `INGEST_REREAD_SINCE` set to
-before that moment (`backfill.md`, section 2), then the check again. Retention
+before that moment (`backfill.md`, section 2; `run-texts` the same way for `trace_text`), then the check again. Retention
 keeps what the lake lacks, so nothing is lost while `landing` has the rows.
 
 **Rows that are there and say nothing** have a line of their own, printed every night:
@@ -623,7 +628,7 @@ peak memory of the whole process:
 |---|---|---|
 | first load | 80 s, 1.5 GiB | 330 s, 1.9 GiB |
 | 500 of them written again, the partition in one file | 24 s, 0.8 GiB | 52 s, 1.1 GiB |
-| `run-retention` over all these jobs, every table | 334 s, 0.5 GiB | 142 s, of them 41 s reading the texts, 0.6 GiB |
+| `run-retention` over all these jobs: reading their texts from the lake, and its peak | 15 s, 0.6 GiB | 41 s, 0.6 GiB |
 
 A file of texts is read 64 rows at a time and written anew in parts (`lake.py`,
 `READ_BY_PARTS`), so the memory goes with the slice and not with what the lake

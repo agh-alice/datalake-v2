@@ -42,7 +42,7 @@ class Nightly(unittest.TestCase):
         # But the history's and the texts': the check waits for them, and a hang there would take the check with
         # it. A step's deadline is one try's (its pod's), and three of them fit the shared one.
         own = {name: t["activeDeadlineSeconds"] for name, t in templates().items() if "activeDeadlineSeconds" in t}
-        self.assertEqual(own, {"run-events": 3600, "run-texts": 3600})
+        self.assertEqual(own, {"run-events": 3600, "run-texts": 1800})
 
     def test_a_red_retention_stops_neither_the_check_nor_the_views(self):
         dag = templates()["main"]["dag"]

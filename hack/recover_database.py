@@ -198,6 +198,7 @@ def main(argv: list[str]) -> int:
         print("  then the tables get back what was loaded since that moment (bootstrap-cyfronet.md, 8.6): tell whoever keeps")
         print("  the pipeline, and run one nightly by hand:")
         print(f"    hack/try-ingest.sh -e INGEST_REREAD_SINCE={reread_since(args.target_time or args.until)} run-nightly")
+        print(f"    hack/try-ingest.sh -e INGEST_REREAD_SINCE={reread_since(args.target_time or args.until)} run-texts")
     return 0
 
 

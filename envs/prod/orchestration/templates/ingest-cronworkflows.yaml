@@ -148,8 +148,6 @@ spec:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
             {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
             - {name: RETENTION_DAYS, value: {{ .Values.ingest.retentionDays | quote }}}
-            # dlt keeps the files it has loaded until the run ends: of 10 GB of texts 1.1 GB (2026-12-28).
-            - {name: LOAD__DELETE_COMPLETED_JOBS, value: "true"}
           args: ["run-texts"]
           resources:
             {{- toYaml .Values.ingest.resources.texts | nindent 12 }}

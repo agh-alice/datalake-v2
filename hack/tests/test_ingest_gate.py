@@ -168,14 +168,10 @@ class IngestGate(unittest.TestCase):
                 self.assertEqual(step[part], load[part], (name, part))
             self.assertEqual(step["container"]["resources"]["requests"], load["container"]["resources"]["requests"])
             self.assertEqual(step["container"]["args"], [name])
-            self.assertLess(step["activeDeadlineSeconds"] * 3, spec["activeDeadlineSeconds"], name)  # all its tries fit
-
-    def test_the_texts_load_keeps_no_loaded_file_on_its_node(self):
-        """dlt keeps every slice's files until the run ends: of 10 GB of texts 1.1 GB, and a step's disk is 5."""
-        nightly = next(d for d in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow")
-                       if d["metadata"]["name"] == "ingest-nightly")
-        step = next(t["container"] for t in nightly["spec"]["workflowSpec"]["templates"] if t["name"] == "run-texts")
-        self.assertIn({"name": "LOAD__DELETE_COMPLETED_JOBS", "value": "true"}, step["env"])
+        # The texts wait for the history, and the check for both: every try of the two, with the 5 and 10 minutes
+        # between them, inside what the whole night has.
+        tries = sum(3 * templates[name]["activeDeadlineSeconds"] + 300 + 600 for name in ("run-events", "run-texts"))
+        self.assertLess(tries, spec["activeDeadlineSeconds"])
 
     def test_the_check_is_told_when_the_night_began(self):
         """What has to be in the lake is what was quiet before this night, and a lake that

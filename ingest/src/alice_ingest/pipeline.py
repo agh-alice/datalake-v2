@@ -932,6 +932,9 @@ def run_texts(env: Mapping[str, str] | None = None) -> int:
     env = env if env is not None else os.environ
     _check_required_env(env)
     configure_dlt(env)
+    # dlt keeps each slice's loaded files until the run ends: of 10 GB of texts 1.1 GB, and the step's disk is
+    # 5 Gi. What the check of the merge reads of them, dlt has gathered before it removes them.
+    dlt.config["load.delete_completed_jobs"] = True
     _load_job_tables_in_one_commit()
     from alice_ingest import texts  # it imports from here
 
