@@ -615,6 +615,21 @@ up and 113 MB/s down for one stream). **Check it against the first real nights.*
 rows suggest 0.36 ms more of retention for each job that has one, to read the
 lists and compare them; its load has not been timed.
 
+`trace_text` has a step of its own (`run-texts`) and is in none of them either.
+Made-up texts, all in one partition, a VM's local disk (2026-12-28); time and
+peak memory of the whole process:
+
+| | 200,000 texts of 7 KB | 100,000 texts of 100 KB |
+|---|---|---|
+| first load | 80 s, 1.5 GiB | 330 s, 1.9 GiB |
+| 500 of them written again, the partition in one file | 24 s, 0.8 GiB | 52 s, 1.1 GiB |
+| `run-retention` over all these jobs, every table | 334 s, 0.5 GiB | 142 s, of them 41 s reading the texts, 0.6 GiB |
+
+A file of texts is read 64 rows at a time and written anew in parts (`lake.py`,
+`READ_BY_PARTS`), so the memory goes with the slice and not with what the lake
+holds. What Trino's `optimize` writes was read so, too: 1.2 GB of texts in one
+file took 390 MB, against 3.2 GB when read whole (real Trino, 12,000 made-up texts).
+
 A slice makes 5 or 6 small writes one after the other (manifest list, one or two
 manifests, `metadata.json` written by Lakekeeper, dlt's state and load record),
 about 20 small reads and HEAD requests, and five calls to Lakekeeper.

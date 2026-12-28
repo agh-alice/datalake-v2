@@ -305,7 +305,8 @@ ingest:
     events:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
       limits: {memory: 6Gi, ephemeral-storage: 5Gi}
-    # After the history, beside retention as it is.
+    # After the history, beside retention. Peaks measured on a VM with made-up texts (2026-12-28): 1.5 GiB for a
+    # first load of 200,000 of 7 KB, 1.9 for 100,000 of 100 KB, and less for a night that writes 500 of them again.
     texts:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
       limits: {memory: 6Gi, ephemeral-storage: 5Gi}

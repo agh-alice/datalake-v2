@@ -170,6 +170,13 @@ class IngestGate(unittest.TestCase):
             self.assertEqual(step["container"]["args"], [name])
             self.assertLess(step["activeDeadlineSeconds"] * 3, spec["activeDeadlineSeconds"], name)  # all its tries fit
 
+    def test_the_texts_load_keeps_no_loaded_file_on_its_node(self):
+        """dlt keeps every slice's files until the run ends: of 10 GB of texts 1.1 GB, and a step's disk is 5."""
+        nightly = next(d for d in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow")
+                       if d["metadata"]["name"] == "ingest-nightly")
+        step = next(t["container"] for t in nightly["spec"]["workflowSpec"]["templates"] if t["name"] == "run-texts")
+        self.assertIn({"name": "LOAD__DELETE_COMPLETED_JOBS", "value": "true"}, step["env"])
+
     def test_the_check_is_told_when_the_night_began(self):
         """What has to be in the lake is what was quiet before this night, and a lake that
         has gone back cannot be asked when that was (ingest/.../completeness.py). Argo puts
