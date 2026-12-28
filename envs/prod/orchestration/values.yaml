@@ -254,6 +254,9 @@ ingest:
     nightly: 21600
     sitesonar: 21600
     maintenance: 3600
+    # One try of the history's step (run-events): a day of 3.6 million rows took 32 s (2026-12-27),
+    # so two weeks of them are minutes. It bounds what the check waits for when that step hangs.
+    events: 3600
   retentionDays: "14"
   # The worker nodes: Trino's node (avx2-0) and the control plane have no taint. Of
   # the ingest only the nightly's load and retention may leave them, below.
@@ -295,6 +298,11 @@ ingest:
     retention:
       requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
       limits: {memory: 8Gi, ephemeral-storage: 5Gi}
+    # It runs beside retention (8) and Trino (10) on avx2-0's 31 GiB; a day of 3.6 million rows took 1.07 GiB
+    # (2026-12-27), five times the rows 3 to 5 by reckoning.
+    events:
+      requests: {cpu: 1, memory: 2Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 6Gi, ephemeral-storage: 5Gi}
     freshness:
       requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 100Mi}
       limits: {memory: 512Mi, ephemeral-storage: 1Gi}

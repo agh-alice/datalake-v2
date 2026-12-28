@@ -315,7 +315,7 @@ from typing import Mapping
 
 import requests
 
-from alice_ingest import completeness, descriptions
+from alice_ingest import completeness, descriptions, events
 from alice_ingest.pipeline import DATASET_NAME
 from alice_ingest.retention import load_iceberg_catalog
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoClient, TrinoQueryError
@@ -530,6 +530,9 @@ def _optimize(client, catalog, table: str, failed: list[str]) -> None:
     """Trino's `optimize` of one table, in ranges of job_id so that no statement takes on more
     than a node's memory allows. A table that is not cut by job_id (and any table, without a
     catalogue to ask) gets one statement for all of it."""
+    if table in {kind.name for kind in events.TABLES}:  # a few files a day, nothing to join
+        print(f"TRINO MAINTENANCE table={table} not compacted: each day is written whole")
+        return
     qualified = f"{CATALOG}.{SOURCE_SCHEMA}.{table}"
     iceberg = catalog.load_table(f"{DATASET_NAME}.{table}") if catalog is not None else None
     width = None if iceberg is None else _width(iceberg, iceberg.spec())

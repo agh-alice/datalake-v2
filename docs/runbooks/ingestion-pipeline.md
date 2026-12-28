@@ -16,7 +16,7 @@ design doc (`deliverables/2026-07-12-datalake-v2-design.md`, section 4,
 ```mermaid
 flowchart LR
     subgraph landing-db [landing-db namespace: PG landing DB]
-        PG[(mon_data:\njob_info, trace, mon_jdls, trace_usage)]
+        PG[(mon_data:\njob_info, trace, mon_jdls, trace_usage, job_status_changes)]
     end
     subgraph external [external]
         SS[alimonitor.cern.ch\nSite Sonar .out.xz dumps]
@@ -26,6 +26,7 @@ flowchart LR
         CW2[CronWorkflow\ningest-sitesonar\n03:00 daily]
         CW3[CronWorkflow\ningest-maintenance\n12:00 Sunday]
         RN["run-nightly\n(job_info, trace, mon_jdls, trace_usage)"]
+        RE["run-events\n(job_status_changes)"]
         RS[run-sitesonar]
         RR[run-retention]
         CF[check-freshness]
@@ -47,6 +48,7 @@ flowchart LR
     PG -->|read-only, landing_ro role| TR
     SS -->|HTTP, dlt resource| RS
     CW1 --> RN --> RR
+    RN --> RE --> CF
     RN --> CF
     CW2 --> RS
     CW3 --> RM --> RTM
@@ -191,6 +193,11 @@ Commands:
   a `pipeline.run()` call and one Iceberg commit of its own; merge/upsert write
   disposition. `trace_usage` is the collector's table of how each job used CPU,
   memory and disk; where `landing` does not have it, one line says so.
+- `run-events` -- without dlt, `job_status_changes`, every change of status of
+  every job: rows are added and never changed, so each day whose rows differ from
+  the lake's is replaced as a whole (`events.py`). A table that fails is a line
+  `EVENTS table=... FAILED`, the others are still tried, and the step ends red.
+  It takes a lock of its own, so it runs beside `run-retention`.
 - `run-sitesonar [--limit N]` -- Site Sonar HTTP scrape -> `site_sonar`
   table. `--limit N` caps fetching to the N most-recent `.out.xz` files
   (bounded probe use; omit for the real nightly run, which uses the
@@ -227,11 +234,13 @@ The scheduled `CronWorkflow`s (`envs/prod/orchestration/templates/ingest-cronwor
 run `run-nightly`/`run-sitesonar`/`run-maintenance` on
 `.Values.ingest.schedules.{nightly,sitesonar,maintenance}` (kind/default:
 `02:00`, `03:00`, Sunday `12:00`: maintenance gives way to a running nightly, silently, and
-waits another week). `ingest-nightly` is a 4-step DAG: `run-nightly` first, then
-`run-retention`, `check-freshness` and `apply-views` beside each other, each once the load
-has succeeded. A red step does not stop the others and turns the workflow red. A load that
-fails is tried twice more, after 5 and 10 minutes, unless it was killed for memory; all
-tries share the workflow's 6 hours.
+waits another week). `ingest-nightly` is a 5-step DAG: `run-nightly` first; once it has
+succeeded, `run-events`, `run-retention` and `apply-views` beside each other; and
+`check-freshness` once `run-events` has ended, however it ended. A red step does not stop the
+others and turns the workflow red. A load that fails (`run-nightly`, `run-events`) is tried
+twice more, after 5 and 10 minutes, unless it was killed for memory; all tries share the
+workflow's 6 hours, and one try of `run-events` has an hour and 6 GiB of memory. On the first night after the
+history is new, its view appears a night later: the views do not wait for it.
 The load and retention prefer `avx2-0`, whose processor is twice as fast as a worker's.
 **A load of everything** (a restored `landing`, a new major version of PostgreSQL) takes longer
 than that deadline on a worker once 14 days are there: 15.3 million jobs took 3 h 38 min on
@@ -271,6 +280,7 @@ s3://warehouse/lakekeeper-warehouse/alice/
   trace/                  } created/committed via the Lakekeeper REST catalog --
   trace_usage/            } these ARE visible to pyiceberg/Lakekeeper, unlike
   mon_jdls_parsed/        } everything above this line
+  job_status_changes/     } (written by pyiceberg alone, cut by day; no dlt state)
   site_sonar/             }
   ...
 ```
@@ -461,7 +471,8 @@ the underlying S3 bucket-side dlt state (section 4) in one step. **Once
 retention has deleted anything from the landing database, this destroys history
 that exists nowhere else**: the next nightly can only reload what PostgreSQL
 still has, about 14 days (`backfill.md` section 4). It is for kind, and for a
-lake that has never been relied on. Does **not** touch the landing PostgreSQL
+lake that has never been relied on. `job_status_changes` older than 14 days is in the
+lake only, whatever retention has done: `landing` drops its days by itself. Does **not** touch the landing PostgreSQL
 tables -- reset those separately (on kind, rerun `hack/seed-fixture.sh`,
 which `TRUNCATE`s and re-seeds deterministically; note its `CREATE TABLE IF
 NOT EXISTS` does not migrate an existing table's columns, so drop the PG
@@ -582,11 +593,12 @@ maintenance there is one file per partition:
 |---|---|---|
 | data files per year, compacted (about 6 to 60 MB each) | 2,700 | 9,600 |
 | ... and of `trace_usage` (about 100 MB each) | 900 | 3,200 |
+| ... and of `job_status_changes` (about 3 a day, never compacted) | 1,100 | 4,000 |
 | data files waiting for compaction and expiry (three weeks of nights) | 1,500 | 4,700 |
 | manifests, manifest lists, `metadata.json` (three weeks) | 1,400 | 3,300 |
 | dlt's records (30 days) and state | 700 | 1,400 |
 
-So about 7,200 objects after a year today, and 22,000 at five times gen-1. This
+So about 8,300 objects after a year today, and 26,000 at five times gen-1. This
 depends on `ingest-maintenance`: without it, five times gen-1 passes 50,000
 within the first half year.
 

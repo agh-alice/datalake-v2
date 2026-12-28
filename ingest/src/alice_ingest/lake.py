@@ -195,6 +195,11 @@ def replace_rows(table, data) -> None:
             new_files += _write_files(table, part, merged, commit, numbers)
             del merged  # or it is still held while the next partition is read
 
+    swap_files(table, old_files, new_files)
+
+
+def swap_files(table, old_files: list, new_files: list) -> None:
+    """One commit: `old_files` go and `new_files` come."""
     with table.transaction() as transaction:
         with _snapshot(transaction, table.io, replaces=bool(old_files)) as snapshot:
             for file in old_files:
