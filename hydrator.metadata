@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "acc4112e7c74e71db46de2c441cd349bee179a2f",
+  "drySha": "452585284b62cec7b8112410b0e290415221efa7",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-29T11:48:42Z",
-  "subject": "Merge: a logbook of every step of the pipeline (PR #141)",
-  "body": "feat: a logbook of every step of the pipeline\n"
+  "date": "2026-12-29T11:49:08Z",
+  "subject": "Merge: what each step did last, as metrics (PR #142)",
+  "body": "feat: metrics of each step from the pipeline's logbook\n"
 }
