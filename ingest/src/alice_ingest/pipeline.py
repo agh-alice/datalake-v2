@@ -1216,14 +1216,15 @@ def main(argv: list[str] | None = None) -> int:
     # first: the row has its id from the start, so that of a killed step, too, the spans can be found.
     tracing.begin(args.command, os.environ)
     with runs.book(args.command, os.environ, trace_id=tracing.trace_id()) as book:
-        error = None
+        raised = None
         try:
             book.code = _run_command(args)
         except BaseException as exc:
-            error = type(exc).__name__
+            raised = exc
             raise
-        finally:
-            tracing.end(book.code, error)  # in the book: it notes the spans that were not sent
+        finally:  # in the book: it notes the spans that were not sent
+            ended = runs.how_it_ended(book.code, raised)
+            tracing.end(ended["exit_code"], ended["error"])
     return book.code
 
 

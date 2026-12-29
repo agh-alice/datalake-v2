@@ -440,6 +440,7 @@ def _go_on(failed: list[str], prefix: str, what: str, step, *args):
     try:
         return step(*args)
     except Exception as exc:  # whatever it is, it is reported and ends the run with 1
+        tracing.failed(type(exc).__name__)
         failed.append(what)
         print(f"{prefix} ERROR {what}: {type(exc).__name__}: {str(exc)[:500]}")
         return None
@@ -959,14 +960,17 @@ def count_for_the_logbook(client, env: Mapping[str, str], now: datetime) -> None
                 runs.put("job_info", "done_masters", found.masters)
                 runs.put("job_info", "done_without_a_row", found.without_a_row)
         except Exception as exc:
+            tracing.failed(type(exc).__name__)
             print(f"CERN NOT COUNTED: {type(exc).__name__}: {str(exc)[:200]}")
     with tracing.span("sizes"):
         try:
             tables = list_trino_alice_tables(client)
         except Exception as exc:
+            tracing.failed(type(exc).__name__)
             print(f"SIZE NOT MEASURED: {type(exc).__name__}: {str(exc)[:200]}")
             return
-        measure_tables(client, tables)
+        if len(measure_tables(client, tables)) < len(tables):
+            tracing.failed("failed")
 
 
 def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> int:
@@ -1006,6 +1010,7 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
                 if stale:
                     bad.append(f"no row of {result.table} is younger than {max_age_hours} h")
         except away as exc:
+            tracing.failed(type(exc).__name__)
             not_asked.append(f"freshness: {str(exc)[:500]}")
 
     with tracing.span("completeness"):
@@ -1028,6 +1033,7 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
             elif not answer.jobs:
                 not_asked.append("completeness: landing has no job old enough to be asked about, nothing was compared")
         except (*away, ValueError) as exc:
+            tracing.failed(type(exc).__name__)
             not_asked.append(f"completeness: {str(exc)[:500]}")
         # Each by itself, after the others have had their say: a failure of one hides nothing of another.
         for table in OPTIONAL_TABLES:
@@ -1043,6 +1049,7 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
                     bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
                     lacking = True  # said once
             except (*away, ValueError) as exc:
+                tracing.failed(type(exc).__name__)
                 not_asked.append(f"completeness: {table}: {str(exc)[:500]}")
 
     # Of their own: they read only the lake, and can answer when landing is away.
@@ -1059,6 +1066,7 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
                     runs.put(table, count, getattr(found, count))
                 bad += [f"{fault} (docs/runbooks/ingestion-pipeline.md, 5d)" for fault in found.faults]
             except away as exc:
+                tracing.failed(type(exc).__name__)
                 not_asked.append(f"{name}: {str(exc)[:500]}")
 
     with tracing.span("history"):
@@ -1078,6 +1086,7 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
                         f"{found.lacking[0]} (docs/runbooks/ingestion-pipeline.md, 5d)"
                     )
             except Exception as exc:
+                tracing.failed(type(exc).__name__)
                 if kind.never_red:  # whatever it is: said, and judged by nothing
                     print(f"CHECK NOT MADE, {kind.name}: {type(exc).__name__}: {str(exc)[:500]}")
                 elif isinstance(exc, (*away, ValueError)):

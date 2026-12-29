@@ -795,23 +795,36 @@ In Grafana: Explore, the Tempo data source, paste the `trace_id`. All runs of th
 
 What is in it:
 
-    run-nightly                          step, run, exit_code, error (the class of an exception)
-      restore
-      job_info > slice                   rows, there_already, bytes, first_job, last_job
-        build                            dlt looks the landing table up
-        restore                          state and schema, taken back from the lake
-        extract                          find_seconds, parse_seconds, rest_seconds (reading, and what has no name)
-        normalize
-        load > read old files, write files, commit
-      trace > slice ...
-      mon_jdls_parsed > slice ...
+    run-nightly                          step, run, exit_code, error
+      restore                            the state and schema of the last load, taken back from the lake
+      job_info                           one span a table
+        slice                            rows, there_already, bytes, first_job, last_job
+          build                          dlt looks the landing table up
+          prepare                        what dlt's `run` does before it extracts
+          extract                        find_seconds, parse_seconds, rest_seconds (reading, and what has no name)
+          normalize
+          load                           rest_seconds (dlt's own work beside what follows)
+            read old files, write files, commit
+      trace, mon_jdls_parsed, trace_usage > slice > the same
+      remove old load records
+    run-events
+      job_status_changes, job_counts, pipeline_runs
+        compare days
+        day                              day, rows
+          read landing, read old files, write files, commit
+      site_names
+    run-texts
+      trace_text > slice > the same; `extract` has read_seconds and unpack_seconds
+    run-retention
+      select, read landing, read lake, compare, delete      one span a phase of the pass, added up over the batches
+    check-freshness
+      freshness, completeness, descriptions, texts, history, cern, sizes      one span a section, of several questions
 
-`run-events` has each table with a span a day it replaced (read landing, write files, commit) and `compare days`;
-`run-retention` one span a phase of the pass (`select`, `read landing`, `read lake`, `compare`, `delete`), added up
-over the batches; `run-texts` also `read_seconds` and `unpack_seconds`; `check-freshness` a span a question it asks;
-the maintenance one a table and statement. A span with `added_up` stands for several stretches of time: its length
-is right, where it lies is not. The questions to Trino carry the `traceparent`, so Trino's spans join the trace
-once its own tracing is on.
+The weekly maintenance has a span a table (`expire snapshots`; in Trino `optimize`, `expire_snapshots`,
+`remove_orphan_files`). A span with `added_up` stands for several stretches of time: its length is right, where it
+lies is not. **A span that failed is marked so**, also where the step goes on: `error` is the class of the
+exception, or `failed` for a step of dlt's; never a text. A step that ends red without one has the status alone.
+The questions to Trino carry the `traceparent`, so Trino's spans join the trace once its own tracing is on.
 
 A collector that is away, slow or refusing costs a step 5 s at the most at its end and one line in its log
 (`TRACE ... spans not sent`); `spans` and `spans_not_sent` are numbers of the step. A switch: `ingest.tracesUrl: ""`.

@@ -247,9 +247,11 @@ def _replace_day(catalog, table, events: Events, day: date, count: int, pg_url: 
             mine = lake.read_file(table, task, events.key).select(list(events.key))
         lacking = mine.join(theirs.cast(mine.schema), keys=list(events.key), join_type="left anti")
         if lacking.num_rows:  # rare: the whole file is read for them
-            stay = lake.read_file(table, task).join(lacking, keys=list(events.key), join_type="left semi")
+            with tracing.timed("read old files"):
+                stay = lake.read_file(table, task).join(lacking, keys=list(events.key), join_type="left semi")
             kept += stay.num_rows
-            new_files += lake._write_files(table, number, stay, commit, numbers)
+            with tracing.timed("write files"):
+                new_files += lake._write_files(table, number, stay, commit, numbers)
     lake.swap_files(table, [task.file for task in old], new_files)
     return table, rows, kept
 
@@ -281,7 +283,7 @@ def _load(env: Mapping[str, str], events: Events) -> None:
         if differs:
             with tracing.portion("day", table=events.name, day=str(day)), tracing.phases():
                 table, rows, kept = _replace_day(catalog, table, events, day, theirs[0], pg_url)
-                tracing.wrote(rows=rows)
+                tracing.wrote(rows=rows + kept)  # what the day's files now hold
             if rows:
                 print(f"EVENTS table={events.name} day={day} rows={rows} kept_from_lake={kept}")
                 replaced += 1

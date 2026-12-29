@@ -308,7 +308,7 @@ def swap_files(table, old_files: list, new_files: list) -> None:
                     snapshot.delete_data_file(file)
                 for file in new_files:
                     snapshot.append_data_file(file)
-    tracing.wrote(bytes=written)
+    tracing.wrote(bytes=written)  # None, where it could not be worked out, adds nothing
     name = table.name()[-1]
     for what, files, size in (("written", new_files, written), ("replaced", old_files, replaced)):
         runs.add(name, f"files_{what}", len(files))
