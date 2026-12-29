@@ -114,7 +114,7 @@ spec:
     matchLabels: {app: bucket-sizes}
   endpoints:
     - port: metrics
-      interval: 5m
+      interval: 2m # not 5m: Prometheus forgets a value after five minutes, and one late answer would be a gap
 {{- if .Values.networkPolicies.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
