@@ -780,3 +780,39 @@ class TestTheLogbook:
         assert lake.rows("pipeline_runs") == []
         assert check(trino, monkeypatch) == 0  # and says what the lake lacks
         assert "EVENTS table=pipeline_runs days=1 rows_landing=1 rows_lake=0 days_lacking=1" in capsys.readouterr().out
+
+    def test_it_is_loaded_after_everything_else(self, history, logbook, landing, lake, capsys):
+        """A load of it that hangs or kills the step costs no table of a consumer's."""
+        landing.execute(DDL.replace("job_status_changes", "other"))
+        self.entry(landing, "a", day(1))
+        change(landing, 1, day(0))
+        load(landing, lake)
+        said = [line for line in capsys.readouterr().out.splitlines() if line.startswith("EVENTS table=")]
+        assert said[-1].startswith("EVENTS table=pipeline_runs"), said
+        assert [name for name, *_ in events._loads()][-2:] == ["site_names", "pipeline_runs"]
+
+    def test_whatever_its_check_meets_is_said_and_no_more(
+        self, logbook, landing, lake, trino, monkeypatch, capsys
+    ):
+        job(landing, 1)
+        self.entry(landing, "a", day(1), day(1))
+        load(landing, lake)
+        ask = events.ask
+
+        def broken(client, kind, before):
+            if kind.name == "pipeline_runs":
+                raise KeyError("a surprise")
+            return ask(client, kind, before)
+
+        monkeypatch.setattr(events, "ask", broken)
+        assert check(trino, monkeypatch) == 0
+        assert "CHECK NOT MADE, pipeline_runs: KeyError" in capsys.readouterr().out
+
+    def test_a_row_closed_days_later_is_still_taken_over(self, logbook, landing, lake):
+        """A run by hand of days: the last seven are compared."""
+        self.entry(landing, "long", day(6))
+        self.entry(landing, "new", day(0))
+        load(landing, lake)
+        landing.execute("UPDATE pipeline_runs SET ended_at = %s WHERE pod = 'long'", (day(0),))
+        load(landing, lake)
+        assert self.of_the_lake(lake)["long"] == day(0)

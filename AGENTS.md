@@ -83,7 +83,8 @@ SELECT count(*) FROM landing.public.job_info p LEFT JOIN lake.alice.job_info l
   ON l.job_id = p.job_id WHERE l.job_id IS NULL;
 ```
 
-Judge a run by such a comparison, not by its exit code. Rows written while a run is under
+Judge a run by such a comparison, not by its exit code. What each step did, how long it took and what it counted
+stands in `landing.pipeline_runs` (`docs/runbooks/ingestion-pipeline.md`, 9), and where its time went in its trace (10). Rows written while a run is under
 way are loaded by the next one. A pod of your own reaches the databases, Lakekeeper and
 Trino only with the label `datalake.agh.edu.pl/lake-client: "true"`, in one of our three
 namespaces.

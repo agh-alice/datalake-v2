@@ -221,8 +221,9 @@ def ask_further(client, table: str, before: datetime) -> Further | None:
 # which have no row in the lake's job_info. A number for the logbook, never a reason for a red night. A
 # master job never runs and has no row of its own, so of those without one the masters are counted apart:
 # SPLIT or SPLITTING in their history, or, split before the history began, neither a host nor STARTED (a job
-# that ran before the history began has neither too, and its row). So the four add up: ended = with a row +
-# masters + without a row. On 28 December 2026: 857,648 = 837,314 + 20,334 + 0.
+# that ran before the history began has neither too, and its row). So the four add up: done = with a row +
+# masters + without a row. On 28 December 2026: 857,648 = 837,314 + 20,334 + 0. Jobs that ended otherwise
+# (ERROR_*, KILLED, EXPIRED) are not counted.
 # --------------------------------------------------------------------------
 
 HISTORY = f"{LAKE}.job_status_changes"
@@ -231,9 +232,9 @@ HISTORY_BEFORE = timedelta(days=14)
 
 
 @dataclass(frozen=True)
-class Ended:
+class Done:
     day: date
-    ended: int
+    done: int
     #: of those without a row, the masters, which have none
     masters: int
     #: of the others without a row
@@ -242,8 +243,8 @@ class Ended:
     def summary(self) -> str:
         """One line."""
         return (
-            f"CERN day={self.day} ended={self.ended} ended_masters={self.masters} "
-            f"ended_without_a_row={self.without_a_row}"
+            f"CERN day={self.day} done={self.done} done_masters={self.masters} "
+            f"done_without_a_row={self.without_a_row}"
         )
 
 
@@ -251,7 +252,7 @@ def _utc(moment: datetime) -> str:
     return f"TIMESTAMP '{moment:%Y-%m-%d %H:%M:%S} UTC'"
 
 
-def ask_ended(client, day: date) -> Ended | None:
+def ask_done(client, day: date) -> Done | None:
     """None where the lake has no history. In portions of job_id, as the rest of the check."""
     start = datetime.combine(day, time())
     end = start + timedelta(days=1)
@@ -266,7 +267,7 @@ def ask_ended(client, day: date) -> Ended | None:
     for (portion,) in sorted(portions):
         low, high = portion * PORTION, (portion + 1) * PORTION
         of_portion = f"job_id >= {low} AND job_id < {high}"
-        ((ended, masters, without),) = client.run(
+        ((done, masters, without),) = client.run(
             f"WITH ended AS (SELECT DISTINCT job_id FROM {HISTORY} WHERE {of_day} AND {of_portion}), "
             "jobs AS (SELECT h.job_id, count_if(h.status IN ('SPLIT', 'SPLITTING')) > 0 "
             "OR (count(h.host) = 0 AND count_if(h.status = 'STARTED') = 0) AS master "
@@ -276,5 +277,5 @@ def ask_ended(client, day: date) -> Ended | None:
             "SELECT count(*), count_if(jobs.master AND l.job_id IS NULL), count_if(NOT jobs.master AND l.job_id IS NULL) "
             f"FROM jobs LEFT JOIN {LAKE}.job_info l ON l.job_id = jobs.job_id AND l.job_id >= {low} AND l.job_id < {high}"
         )
-        totals = [total + found for total, found in zip(totals, (ended, masters, without))]
-    return Ended(day, *totals)
+        totals = [total + found for total, found in zip(totals, (done, masters, without))]
+    return Done(day, *totals)

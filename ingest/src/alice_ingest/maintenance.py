@@ -428,7 +428,7 @@ def run(env: Mapping[str, str] | None = None) -> int:
         if result is not None:
             print(format_table_summary(result))
             total_expired += result.expired
-            runs.put(table_identifier.rsplit(".", 1)[-1], "snapshots_expired", result.expired)
+            runs.add(table_identifier.rsplit(".", 1)[-1], "snapshots_expired", result.expired)
 
     print(f"MAINTENANCE tables={len(identifiers)} total_expired={total_expired}")
     return _end("MAINTENANCE", failed)
@@ -501,20 +501,23 @@ def size_query(table: str) -> str:
     )
 
 
-def measure_tables(client, tables: list[str], suffix: str = "") -> None:
-    """How large each table is, as numbers of the step (`lake_rows`, ... with `suffix`). Numbers only: whatever
-    goes wrong here is said and changes nothing about the step."""
+def measure_tables(client, tables: list[str], suffix: str = "") -> dict[str, int]:
+    """How large each table is, as numbers of the step (`lake_rows`, ... with `suffix`); returns {table: its files}
+    of those that could be measured. Numbers only: whatever goes wrong here is said and changes nothing about the
+    step."""
+    found = {}
     for table in tables:
         try:
             ((rows, files, size, snapshots),) = client.run(size_query(table))
+            for name, value in (("rows", rows), ("files", files), ("bytes", size), ("snapshots", snapshots)):
+                runs.put(table, f"lake_{name}{suffix}", value)
+            print(f"SIZE{suffix.upper()} table={table} rows={rows} files={files} bytes={size} snapshots={snapshots}")
+            found[table] = files
         except Exception as exc:
             print(f"SIZE NOT MEASURED, {table}: {type(exc).__name__}: {str(exc)[:200]}")
             if isinstance(exc, requests.exceptions.RequestException):
-                return  # Trino is away: no use in asking about the others
-            continue
-        for name, value in (("rows", rows), ("files", files), ("bytes", size), ("snapshots", snapshots)):
-            runs.put(table, f"lake_{name}{suffix}", value)
-        print(f"SIZE{suffix.upper()} table={table} rows={rows} files={files} bytes={size} snapshots={snapshots}")
+                break  # Trino is away: no use in asking about the others
+    return found
 
 
 def _width(table, spec) -> int | None:
@@ -607,16 +610,24 @@ def run_trino_table_maintenance(
     retention_threshold: str = DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD,
     failed: list[str] | None = None,
     catalog=None,
+    measure=None,
 ) -> TrinoMaintenanceResult:
     """Runs the verified `optimize` -> `expire_snapshots` -> `remove_orphan_
     files` sequence on ONE table (module docstring, "Trino 476 procedure
     syntax"), counting `"<table>$files"` before and after as the physical-GC
     proof (before/after file counts -- brief's acceptance line). Each of them
-    is tried whatever became of the one before; what failed is added to `failed`."""
+    is tried whatever became of the one before; what failed is added to `failed`. `measure(table, suffix)`: the
+    table's sizes as numbers of the step, and its files, so that these are not asked for twice; None where it
+    could not say, and the count is then asked for by itself."""
     failed = [] if failed is None else failed
     qualified = f"{CATALOG}.{SOURCE_SCHEMA}.{table}"
     keep = f"retention_threshold => '{retention_threshold}'"
-    files_before = _go_on(failed, "TRINO MAINTENANCE", f"{table} count", _trino_files_count, client, table)
+    def count(suffix: str) -> int | None:
+        if measure is not None and (files := measure(table, suffix)) is not None:
+            return files
+        return _go_on(failed, "TRINO MAINTENANCE", f"{table} count", _trino_files_count, client, table)
+
+    files_before = count("_before")
     with tracing.span("optimize", table=table):
         _go_on(failed, "TRINO MAINTENANCE", f"{table} optimize", _optimize, client, catalog, table, failed)
     for name, call in (
@@ -625,7 +636,7 @@ def run_trino_table_maintenance(
     ):
         with tracing.span(name, table=table):
             _go_on(failed, "TRINO MAINTENANCE", f"{table} {name}", client.run, f"ALTER TABLE {qualified} EXECUTE {call}")
-    files_after = _go_on(failed, "TRINO MAINTENANCE", f"{table} count", _trino_files_count, client, table)
+    files_after = count("")
     return TrinoMaintenanceResult(table=table, files_before=files_before, files_after=files_after)
 
 
@@ -645,6 +656,7 @@ def run_trino_maintenance(
     retention_threshold: str = DEFAULT_TRINO_MAINTENANCE_RETENTION_THRESHOLD,
     failed: list[str] | None = None,
     catalog=None,
+    measure=None,
 ) -> list[TrinoMaintenanceResult]:
     """Runs `run_trino_table_maintenance()` over every table, in sorted
     order, printing a per-table summary line as it goes (brief, Step 2:
@@ -652,7 +664,7 @@ def run_trino_maintenance(
     results = []
     for table in sorted(tables):
         result = run_trino_table_maintenance(
-            client, table, retention_threshold=retention_threshold, failed=failed, catalog=catalog
+            client, table, retention_threshold=retention_threshold, failed=failed, catalog=catalog, measure=measure
         )
         print(format_trino_maintenance_summary(result))
         results.append(result)
@@ -809,13 +821,14 @@ def run_trino(env: Mapping[str, str] | None = None) -> int:
         return 0
 
     failed: list[str] = []
-    measure_tables(client, tables, "_before")
     # Only for the widths of the partitions. Without it each table gets one `optimize` for all of it.
     catalog = _go_on(failed, "TRINO MAINTENANCE", "catalogue", load_iceberg_catalog, env)
-    results = run_trino_maintenance(client, tables, retention_threshold=retention_threshold, failed=failed, catalog=catalog)
+    results = run_trino_maintenance(
+        client, tables, retention_threshold=retention_threshold, failed=failed, catalog=catalog,
+        measure=lambda table, suffix: measure_tables(client, [table], suffix).get(table),
+    )
     total_removed = sum(result.files_removed for result in results)
     print(f"TRINO MAINTENANCE tables={len(results)} total_files_removed={total_removed}")
-    measure_tables(client, tables)
     return _end("TRINO MAINTENANCE", list(dict.fromkeys(failed)))
 
 
@@ -940,11 +953,11 @@ def count_for_the_logbook(client, env: Mapping[str, str], now: datetime) -> None
     with tracing.span("cern"):
         try:
             day = completeness.quiet_before(env, now).date() - timedelta(days=1)
-            if (ended := completeness.ask_ended(client, day)) is not None:
-                print(ended.summary())
-                runs.put("job_info", "ended", ended.ended)
-                runs.put("job_info", "ended_masters", ended.masters)
-                runs.put("job_info", "ended_without_a_row", ended.without_a_row)
+            if (found := completeness.ask_done(client, day)) is not None:
+                print(found.summary())
+                runs.put("job_info", "done", found.done)
+                runs.put("job_info", "done_masters", found.masters)
+                runs.put("job_info", "done_without_a_row", found.without_a_row)
         except Exception as exc:
             print(f"CERN NOT COUNTED: {type(exc).__name__}: {str(exc)[:200]}")
     with tracing.span("sizes"):
@@ -1004,7 +1017,7 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
             for table, asked, gone in (
                 ("job_info", answer.jobs, answer.jobs_missing),
                 ("trace", answer.traces, answer.traces_missing),
-                ("mon_jdls", answer.jdls, answer.jdls_missing),
+                ("mon_jdls_parsed", answer.jdls, answer.jdls_missing),
             ):
                 runs.put(table, "asked", asked)
                 runs.put(table, "missing", gone)
@@ -1064,11 +1077,13 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
                         f"the lake lacks rows of {kind.name} for {len(found.lacking)} day(s), the first "
                         f"{found.lacking[0]} (docs/runbooks/ingestion-pipeline.md, 5d)"
                     )
-            except (*away, ValueError) as exc:
-                if kind.never_red:
-                    print(f"CHECK NOT MADE, {kind.name}: {str(exc)[:500]}")
-                else:
+            except Exception as exc:
+                if kind.never_red:  # whatever it is: said, and judged by nothing
+                    print(f"CHECK NOT MADE, {kind.name}: {type(exc).__name__}: {str(exc)[:500]}")
+                elif isinstance(exc, (*away, ValueError)):
                     not_asked.append(f"{kind.name}: {str(exc)[:500]}")
+                else:
+                    raise
 
     count_for_the_logbook(client, env, now)
     for line in not_asked:

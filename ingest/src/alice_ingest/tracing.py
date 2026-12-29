@@ -174,8 +174,8 @@ class _Trace:
         flush.start()
         flush.join(FLUSH_SECONDS)
         lost = self.made - self.counted.sent
-        runs.put("", "spans", self.made)
-        runs.put("", "spans_not_sent", lost)
+        runs.add("", "spans", self.made)
+        runs.add("", "spans_not_sent", lost)
         if lost:
             why = self.said.first or f"not sent within {FLUSH_SECONDS:.0f} s"
             logger.warning("TRACE %d of %d spans not sent, the step is as without it: %s", lost, self.made, why)
