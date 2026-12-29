@@ -289,7 +289,8 @@ def ask_done(client, day: date) -> Done | None:
 # `job_info.trace_read_at` is when the question was sent that CERN last answered with a trace. It moves too where the
 # trace was only confirmed and its row left alone, and then nothing is written beside it. So a trace from before its
 # companion (trace_usage: 27 December 2026; trace_text: 29 December, 08:52 UTC) that is only confirmed counts as
-# without one, and is no loss.
+# without one, and is no loss. A text that `run-texts` refused (`not_loaded`, texts.py) counts as without one too: that
+# one is a loss, and the check is red for it by itself.
 
 # {table: (its name in the statement, {the number: how it is counted})}
 COMPANIONS = {

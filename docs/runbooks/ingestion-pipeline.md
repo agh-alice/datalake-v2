@@ -787,7 +787,8 @@ agent never watched it), and those without a row in `trace_text`. The fetcher co
 (cern-jobs-collector, `scripts/sql`). `trace_read_at` moves also where a trace was only confirmed and its row left
 alone, and then nothing is written beside it: a trace from before its companion (`trace_usage`: 27 December 2026,
 `trace_text`: 29 December, 08:52 UTC) that is only confirmed counts as without one, and is no loss. So the first
-whole day for the texts is 30 December. Never red.
+whole day for the texts is 30 December. A text that `run-texts` refused (`not_loaded`) is in `without_text` too: that
+one is a loss, and the check is red for it by itself. These numbers never turn it red.
 
 **Is a column still full** (`fill.py`, `COLUMNS table=... columns=... always_full=... no_longer=<names, with their
 share now>`): of `job_info`, `trace`, `trace_usage` and `mon_jdls_parsed`, from Iceberg's counts of the empty values
