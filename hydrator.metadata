@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "72de904bd6412a1847bd6e00e4a35da53eae05c4",
+  "drySha": "acc4112e7c74e71db46de2c441cd349bee179a2f",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-29T11:36:43Z",
-  "subject": "Merge: Trino tells where a query's time goes, and who has asked what (PR #140)",
-  "body": "feat: Trino tells where a query's time goes, and who has asked what\n"
+  "date": "2026-12-29T11:48:42Z",
+  "subject": "Merge: a logbook of every step of the pipeline (PR #141)",
+  "body": "feat: a logbook of every step of the pipeline\n"
 }

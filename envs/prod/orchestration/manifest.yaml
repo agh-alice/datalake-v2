@@ -1288,6 +1288,10 @@ spec:
               value: when_required
             - name: AWS_RESPONSE_CHECKSUM_VALIDATION
               value: when_required
+            - name: RUN_NAME
+              value: '{{workflow.name}}'
+            - name: IMAGE
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1349,6 +1353,10 @@ spec:
               value: when_required
             - name: AWS_RESPONSE_CHECKSUM_VALIDATION
               value: when_required
+            - name: RUN_NAME
+              value: '{{workflow.name}}'
+            - name: IMAGE
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1408,6 +1416,10 @@ spec:
               value: when_required
             - name: AWS_RESPONSE_CHECKSUM_VALIDATION
               value: when_required
+            - name: RUN_NAME
+              value: '{{workflow.name}}'
+            - name: IMAGE
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1468,6 +1480,10 @@ spec:
               value: when_required
             - name: AWS_RESPONSE_CHECKSUM_VALIDATION
               value: when_required
+            - name: RUN_NAME
+              value: '{{workflow.name}}'
+            - name: IMAGE
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1499,6 +1515,10 @@ spec:
           args:
             - check-freshness
           env:
+            - name: RUN_NAME
+              value: '{{workflow.name}}'
+            - name: IMAGE
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1532,6 +1552,10 @@ spec:
           args:
             - apply-views
           env:
+            - name: RUN_NAME
+              value: '{{workflow.name}}'
+            - name: IMAGE
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1590,6 +1614,10 @@ spec:
               value: when_required
             - name: AWS_RESPONSE_CHECKSUM_VALIDATION
               value: when_required
+            - name: RUN_NAME
+              value: '{{workflow.name}}'
+            - name: IMAGE
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1654,6 +1682,10 @@ spec:
               value: when_required
             - name: AWS_RESPONSE_CHECKSUM_VALIDATION
               value: when_required
+            - name: RUN_NAME
+              value: '{{workflow.name}}'
+            - name: IMAGE
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1683,6 +1715,10 @@ spec:
           args:
             - run-trino-maintenance
           env:
+            - name: RUN_NAME
+              value: '{{workflow.name}}'
+            - name: IMAGE
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
