@@ -81,13 +81,13 @@ def entry(landing, pod, step, started, *, scheduled=True, ended=None, outcome=No
 
 
 def by_step(rows) -> dict[tuple[str, str], dict]:
-    found = {(row["step"], row["by"]): row for row in rows}
+    found = {(row["step"], row["trigger"]): row for row in rows}
     assert len(found) == len(rows), "two rows of one series"
     return found
 
 
 def numbers(rows) -> dict[tuple[str, str, str, str], float]:
-    found = {(row["step"], row["by"], row["relname"], row["name"]): row["value"] for row in rows}
+    found = {(row["step"], row["trigger"], row["relname"], row["name"]): row["value"] for row in rows}
     assert len(found) == len(rows), "two rows of one series"
     return found
 
@@ -150,4 +150,4 @@ def test_no_run_or_pod_is_a_label():
     """Agreed with the cluster's side: a series of its own for every night would never end."""
     for name in ("pipeline_step", "pipeline_number"):
         labels = [column for metric in QUERIES[name]["metrics"] for column, how in metric.items() if how["usage"] == "LABEL"]
-        assert labels == (["step", "by"] if name == "pipeline_step" else ["step", "by", "relname", "name"])
+        assert labels == (["step", "trigger"] if name == "pipeline_step" else ["step", "trigger", "relname", "name"])

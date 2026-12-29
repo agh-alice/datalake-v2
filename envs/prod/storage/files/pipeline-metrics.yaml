@@ -4,8 +4,8 @@
 # run on the primary as cnpg_metrics_exporter, which may read the table by the pipeline's own grant. Until the
 # table is there and granted, the predicate_query keeps a query from being asked at all. No run's or pod's name
 # is a label: every night would add series that never end. Prometheus names: cnpg_pipeline_step_<column> and
-# cnpg_pipeline_number_value. `by`: "schedule" for a run of a CronWorkflow, "hand" for any other, so that a load
-# by hand does not stand for the night.
+# cnpg_pipeline_number_value. `trigger`: "schedule" for a run of a CronWorkflow, "hand" for any other, so that a
+# load by hand does not stand for the night.
 pipeline_step:
   primary: true
   target_databases: [mon_data]
@@ -13,7 +13,7 @@ pipeline_step:
   # The newest row of each step. Never good: 0 and not NULL, which the exporter would make NaN, and no alert
   # compares that.
   query: |
-    SELECT newest.step, CASE WHEN newest.scheduled THEN 'schedule' ELSE 'hand' END AS "by",
+    SELECT newest.step, CASE WHEN newest.scheduled THEN 'schedule' ELSE 'hand' END AS "trigger",
            extract(epoch FROM newest.started_at)::float8 AS started,
            extract(epoch FROM coalesce(newest.ended_at, now()) - newest.started_at)::float8 AS seconds,
            (newest.ended_at IS NULL)::int AS open,
@@ -26,7 +26,7 @@ pipeline_step:
           ORDER BY step, scheduled, started_at DESC) newest
   metrics:
     - step: {usage: LABEL, description: The command of the pipeline}
-    - by: {usage: LABEL, description: "schedule or hand: who started it"}
+    - trigger: {usage: LABEL, description: "schedule or hand: what started it"}
     - started: {usage: GAUGE, description: When the newest run of the step started (seconds since 1970)}
     - seconds: {usage: GAUGE, description: How long it took, or has been open}
     - open: {usage: GAUGE, description: "1 while it has not ended: at work, or killed"}
@@ -38,14 +38,14 @@ pipeline_number:
   predicate_query: SELECT coalesce(has_table_privilege(to_regclass('public.pipeline_runs'), 'SELECT'), false)
   # What the newest run of each step that has ENDED counted: a killed one has no numbers.
   query: |
-    SELECT newest.step, CASE WHEN newest.scheduled THEN 'schedule' ELSE 'hand' END AS "by",
+    SELECT newest.step, CASE WHEN newest.scheduled THEN 'schedule' ELSE 'hand' END AS "trigger",
            tables.key AS relname, counted.key AS name, counted.value::text::float8 AS value
     FROM (SELECT DISTINCT ON (step, scheduled) step, scheduled, numbers FROM public.pipeline_runs
           WHERE ended_at IS NOT NULL ORDER BY step, scheduled, started_at DESC) newest,
          jsonb_each(newest.numbers) AS tables, jsonb_each(tables.value) AS counted
   metrics:
     - step: {usage: LABEL, description: The command of the pipeline}
-    - by: {usage: LABEL, description: "schedule or hand: who started it"}
+    - trigger: {usage: LABEL, description: "schedule or hand: what started it"}
     - relname: {usage: LABEL, description: "Table; empty for a number of the step as a whole"}
     - name: {usage: LABEL, description: What is counted (runs.NAMES)}
     - value: {usage: GAUGE, description: The number}
