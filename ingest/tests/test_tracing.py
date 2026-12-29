@@ -115,6 +115,20 @@ class TestOff:
         tracing.past("anything", datetime.now(timezone.utc), datetime.now(timezone.utc))
         tracing.end(0, None)
 
+    @pytest.mark.parametrize("parent", [None, PARENT], ids=["alone", "under Argo's"])
+    def test_the_sdks_own_switch(self, monkeypatch, caplog, exported, parent):
+        """OTEL_SDK_DISABLED=true: the SDK would record nothing, and a step would keep an id and send `traceparent`
+        for a trace that is not there."""
+        monkeypatch.setenv("OTEL_SDK_DISABLED", " True ")  # as the SDK reads it
+        with caplog.at_level(logging.WARNING):
+            tracing.begin("run-events", {**ON, **({"TRACEPARENT": parent} if parent else {})})
+            assert tracing.trace_id() is None and tracing.headers() == {} and tracing.dlt_hooks() == {}
+            with tracing.span("job_status_changes", table="job_status_changes"):
+                pass
+            tracing.end(0, None)
+        assert [r.getMessage() for r in caplog.records] == ["TRACE off: OTEL_SDK_DISABLED is set"]
+        assert not exported.get_finished_spans()
+
     def test_and_nothing_of_opentelemetry_is_loaded(self):
         script = (
             "import sys\n"
@@ -683,7 +697,7 @@ class TestWhatFailedSaysSo:
         tracing.begin("check-freshness", ON)
         tracing.end(3, None)
         root = one(exported.get_finished_spans(), "check-freshness")
-        assert root.status.status_code.name == "ERROR" and "error" not in root.attributes
+        assert root.status.status_code.name == "ERROR" and root.attributes["error"] == "exit 3"
 
 
 class TestTheParts:

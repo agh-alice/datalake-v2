@@ -141,7 +141,7 @@ Optional, with defaults:
 | `SITESONAR_LIMIT` | unset (no limit) | `sitesonar.py`'s `_resolve_limit()`: the newest files one `run-sitesonar` fetches, like its `--limit` option, which wins if both are given. The CronWorkflow always sets it, from `ingest.sitesonarLimit` (7 in production, 5 on kind). Unlimited, a first run fetches five years: 1,903 files, about 300 GB unpacked (2026-12-22). Files older than the newest one fetched are never fetched later. |
 | `MAINTENANCE_OLDER_THAN_DAYS` | `7` | `maintenance.py` (snapshot-expiry cutoff, distinct from `RETENTION_DAYS`) |
 | `RUN_NAME`, `IMAGE` | the pod's name; none | the step's row in the logbook (section 9) and Trino's `X-Trino-Client-Tags`. The chart gives every step `{{workflow.name}}` and its image. |
-| `TRACES_URL` | none: no trace | where the step's spans go (section 10); the chart's `ingest.tracesUrl`. Our own variable: Argo's controller puts `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` into every step, for gRPC, and the pipeline sends over HTTP. `OTEL_SERVICE_NAME` names the service, `TRACEPARENT` (Argo's) the span to go under. |
+| `TRACES_URL` | none: no trace | where the step's spans go (section 10); the chart's `ingest.tracesUrl`. `OTEL_SDK_DISABLED=true`, the SDK's own switch, turns the trace off too, with one line. Our own variable: Argo's controller puts `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` into every step, for gRPC, and the pipeline sends over HTTP. `OTEL_SERVICE_NAME` names the service, `TRACEPARENT` (Argo's) the span to go under. |
 | `TRINO_MAINTENANCE_RETENTION_THRESHOLD` | `7d` | `maintenance.py`'s `run_trino()` (Trino `expire_snapshots`/`remove_orphan_files` retention arg -- `7d` sits exactly at Trino's connector-enforced minimum, see `maintenance.py`'s module docstring, "Retention floor") |
 | `MAINTENANCE_FORCE` | unset | `maintenance.py`'s `run_trino()` -- set to `1` to skip the P3T3 review Important 1 nightly-vs-maintenance overlap guard (`check_nightly_overlap_guard()`) and proceed with Trino maintenance regardless of whether `ingest-nightly` is currently Running. An operator's explicit "I know what I'm doing" override for a manual trigger (e.g. after confirming nightly is idle, or accepting the Iceberg-OCC-mediated conflict risk for a one-off run); the guard itself already fails open (proceeds with a warning) if the Kubernetes API is unreachable, so this var is for a KNOWN-running nightly, not a broken guard. |
 | `FRESHNESS_MAX_AGE_HOURS` | `26` | `maintenance.py`'s `run_freshness_check()` (`check-freshness`): how old the latest commit of each table, and the newest row of `job_info` and `trace`, may be. Default `26` = the 24h nightly cadence plus a 2h buffer, matching `IcebergIngestStale`'s window in `envs/prod/orchestration/templates/datalake-alerts.yaml`. |
@@ -832,7 +832,7 @@ What is in it:
 The weekly maintenance has a span a table (`expire snapshots`; in Trino `optimize`, `expire_snapshots`,
 `remove_orphan_files`). A span with `added_up` stands for several stretches of time: its length is right, where it
 lies is not. **A span that failed is marked so**, also where the step goes on: `error` is the class of the
-exception, or `failed` for a step of dlt's; never a text. A step that ends red without one has the status alone.
+exception, `failed` for a step of dlt's, `exit N` on a step that ended red without one; never a text.
 The questions to Trino carry the `traceparent`, so Trino's spans join the trace once its own tracing is on.
 
 A collector that is away, slow or refusing costs a step 5 s at the most at its end and one line in its log
