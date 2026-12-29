@@ -124,23 +124,32 @@ one line says which tables, and `manifest.json` says why (`fallback_reason`).
 
 Snapshot IDs (manifest provenance)
 --------------------------------------------------------------------------
-Via DuckDB's own `iceberg_snapshots(<table>)` table function -- no direct
-REST catalog call and no Trino round-trip needed (verified available on
-this duckdb-iceberg pin). Always queried against the physical
-`lake.alice.<table>` source, never the `contract` view: a view has no
-snapshot of its own, and views.py's own contract views SELECT FROM the
-`alice` table anyway, so that table's current snapshot is the correct
-provenance pointer regardless of which schema the actual row data came
-from.
+Asked of the REST catalog, before and after a table is read: the nightly may
+commit in between, and the manifest has to name the snapshot that is in the
+file (when it has moved, the table is read again; DuckDB sees a new snapshot
+in the same connection, tried 2026-12-29). Always that of the physical
+`lake.alice.<table>`, never of the `contract` view: a view has no snapshot of
+its own, and views.py's contract views SELECT FROM the `alice` table anyway.
+
+--------------------------------------------------------------------------
+Who has downloaded what
+--------------------------------------------------------------------------
+Our S3 keeps no log of its readers. Each run has a number, `run` in the
+manifest, and tells it to the catalogue as its user agent: Lakekeeper's log
+has it with every table that was opened, and the manifest has the rows, the
+bytes and the checksum of each file. Keep the manifest beside a model that was
+trained on the files.
 """
 
 from __future__ import annotations
 
 import argparse
 import configparser
+import hashlib
 import json
 import os
 import re
+import secrets
 import sys
 import urllib.error
 import urllib.parse
@@ -188,6 +197,12 @@ CONTRACT_SCHEMA = "contract"
 SOURCE_SCHEMA = "alice"
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 REST_TIMEOUT_SECONDS = 10.0
+
+# This run's number: in the manifest, and in the catalogue's log.
+RUN = secrets.token_hex(6)
+
+# How often a table is read when the lake is written to meanwhile.
+READS_AT_MOST = 3
 
 
 # --------------------------------------------------------------------------
@@ -408,6 +423,9 @@ class TableResult:
     snapshot_id: int
     output_file: str
     fallback_reason: str | None = None
+    committed_at: datetime | None = None
+    size: int = 0
+    sha256: str = ""
 
 
 def _midnight(day: date) -> str:
@@ -451,6 +469,25 @@ def where_clause(name: str, from_day: date | None, to_day: date | None, jobs: tu
     return ""
 
 
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+# Which program made a dataset: the tool is copied around as a single file, without its repository.
+TOOL_SHA256 = file_sha256(Path(__file__))
+
+
+def user_agent(run: str) -> str:
+    """How a run names itself to the catalogue, whose log keeps it with each table that is opened. S3 has
+    no log of who reads: this and the manifest are all that says that a download was made."""
+    return f"alice-extract/{TOOL_SHA256[:8]} (run={run})"
+
+
 def build_manifest(
     results: list[TableResult],
     *,
@@ -459,11 +496,14 @@ def build_manifest(
     warehouse: str,
     selection: dict[str, Any] | None = None,
     left_out: dict[str, int] | None = None,
+    run: str | None = None,
 ) -> dict[str, Any]:
     """Provenance the old Dremio script never had (brief): per-table row
-    count, Iceberg snapshot ID, and one shared extraction timestamp."""
+    count, Iceberg snapshot ID, and one shared extraction timestamp. `run` is
+    also in the catalogue's log of who opened which table (`user_agent`)."""
     return {
-        "extracted_at": extracted_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        **({"run": run, "tool_sha256": TOOL_SHA256} if run else {}),
+        "extracted_at": _iso(extracted_at),
         "catalog_uri": catalog_uri,
         "warehouse": warehouse,
         **({"selection": selection} if selection else {}),
@@ -474,7 +514,9 @@ def build_manifest(
                 "source_schema": r.source_schema,
                 "row_count": r.row_count,
                 "snapshot_id": r.snapshot_id,
+                **({"snapshot_committed_at": _iso(r.committed_at)} if r.committed_at else {}),
                 "output_file": r.output_file,
+                **({"bytes": r.size, "sha256": r.sha256} if r.sha256 else {}),
                 **({"fallback_reason": r.fallback_reason} if r.fallback_reason else {}),
             }
             for r in results
@@ -525,7 +567,7 @@ def _rest_get_json(url: str, token: str, *, timeout: float = REST_TIMEOUT_SECOND
     a real HTTP server or touching `urllib` itself. Raises
     `urllib.error.HTTPError` / `urllib.error.URLError` / `json.JSONDecodeError`
     on failure -- callers decide what each means."""
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "User-Agent": user_agent(RUN)})
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 -- fixed http(s) catalog-uri, not user-controlled
         return json.loads(resp.read().decode("utf-8"))
 
@@ -638,16 +680,17 @@ def resolve_source(
     return SOURCE_SCHEMA, alice_ref, f"{alice_ref}, not {contract_ref}: {reason}"
 
 
-def get_snapshot_id(con: Any, table: str) -> int:
-    """Current snapshot ID of the physical `alice.<table>` Iceberg table --
-    always read from the SOURCE table (module docstring, "Snapshot IDs")."""
-    row = con.execute(
-        f"SELECT snapshot_id FROM iceberg_snapshots({CATALOG_NAME}.{SOURCE_SCHEMA}.{table}) "
-        "ORDER BY sequence_number DESC LIMIT 1"
-    ).fetchone()
-    if row is None:
-        raise RuntimeError(f"{CATALOG_NAME}.{SOURCE_SCHEMA}.{table} has no snapshots")
-    return row[0]
+def current_snapshot(catalog_uri: str, warehouse: str, token: str, table: str) -> tuple[int, datetime]:
+    """(id, when it was committed) of the current snapshot of `alice.<table>`: always the SOURCE table
+    (module docstring, "Snapshot IDs"). Asked of the catalogue, whose log then has this run and the table."""
+    prefix = rest_catalog_prefix(catalog_uri, warehouse, token)
+    url = f"{catalog_uri.rstrip('/')}/v1/{urllib.parse.quote(prefix, safe='')}/namespaces/{SOURCE_SCHEMA}/tables/{table}"
+    metadata = _rest_get_json(url, token)["metadata"]
+    current = metadata.get("current-snapshot-id")
+    for snapshot in metadata.get("snapshots") or []:
+        if snapshot["snapshot-id"] == current:
+            return current, datetime.fromtimestamp(snapshot["timestamp-ms"] / 1000, timezone.utc)
+    raise RuntimeError(f"{CATALOG_NAME}.{SOURCE_SCHEMA}.{table} has no snapshots")
 
 
 def extract_table(
@@ -666,20 +709,32 @@ def extract_table(
 
     output_file = f"{table}.parquet"
     output_path = output_dir / output_file
-    copy_result = con.execute(
-        f"COPY (SELECT * FROM {source_ref}{where}) TO '{escape_sql_literal(str(output_path))}' (FORMAT parquet)"
-    ).fetchone()
+    # The nightly may commit while this reads. The manifest has to name the snapshot that is in the file, so
+    # it is asked before and after, and the table is read again when it has moved.
+    snapshot = current_snapshot(catalog_uri, warehouse, token, table)
+    for _ in range(READS_AT_MOST):
+        copy_result = con.execute(
+            f"COPY (SELECT * FROM {source_ref}{where}) TO '{escape_sql_literal(str(output_path))}' (FORMAT parquet)"
+        ).fetchone()
+        before, snapshot = snapshot, current_snapshot(catalog_uri, warehouse, token, table)
+        if snapshot == before:
+            break
+        print(f"{table}: the lake was written to meanwhile, reading it again")
+    else:
+        raise RuntimeError(f"{table} has changed {READS_AT_MOST} times while it was read: try again after the nightly")
     row_count = copy_result[0] if copy_result else 0
-    snapshot_id = get_snapshot_id(con, table)
 
     return TableResult(
         table=table,
         source=f"{CATALOG_NAME}.{schema}.{table}",
         source_schema=schema,
         row_count=row_count,
-        snapshot_id=snapshot_id,
+        snapshot_id=snapshot[0],
         output_file=output_file,
         fallback_reason=fallback_reason,
+        committed_at=snapshot[1],
+        size=output_path.stat().st_size,
+        sha256=file_sha256(output_path),
     )
 
 
@@ -738,6 +793,7 @@ def run(args: argparse.Namespace) -> int:
         warehouse=args.warehouse,
         selection=selection,
         left_out=left_out,
+        run=RUN,
     )
     manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
@@ -746,7 +802,7 @@ def run(args: argparse.Namespace) -> int:
         print(f"{r.table}: {r.row_count} rows from {r.source} (snapshot {r.snapshot_id}) -> {r.output_file}")
     for name, rows in left_out.items():
         print(f"left out: {name}, {rows} rows in all ({TABLES[name].what}); add it with --tables")
-    print(f"manifest: {manifest_path}")
+    print(f"manifest: {manifest_path} (run {RUN})")
     if own := [r.table for r in results if r.fallback_reason]:
         print(
             f"WARNING: the columns have the lake's own names, not the contract's, in: {', '.join(own)} "

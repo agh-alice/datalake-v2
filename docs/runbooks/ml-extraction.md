@@ -219,15 +219,23 @@ observed at cyfronet cutover rather than carrying the old numbers forever.
 - `source_schema` -- `"alice"` or `"contract"`
 - `row_count` -- rows written to that table's Parquet file (from DuckDB's
   own `COPY` result, not a second scan)
-- `snapshot_id` -- the **physical `alice.<table>`** Iceberg table's current
-  snapshot ID at extraction time, via DuckDB's `iceberg_snapshots(...)`
-  table function (no Trino round-trip, no direct REST catalog call needed
-  for this). Always the physical table's snapshot, even when reading
-  through a (future) `contract` view, because a view has no snapshot of
-  its own and the view selects from that same base table.
+- `snapshot_id`, `snapshot_committed_at` -- the Iceberg snapshot of the **physical `alice.<table>`** that is in the
+  file, also when it was read through the `contract` view, which has no snapshot of its own. The catalogue is asked
+  before and after: when a nightly has committed in between, the table is read again
+- `bytes`, `sha256` -- of the Parquet file, so that a file can be told to be this one
 - `fallback_reason` -- present only when the table was taken from `lake.alice`,
   under its own column names: why
 - one shared top-level `extracted_at` (UTC, `YYYY-MM-DDTHH:MM:SSZ`)
+- `run` and `tool_sha256` -- this run's number, and which version of the tool it was
+
+**Who has downloaded what:** our S3 keeps no log of its readers. The tool tells the catalogue its run as its user agent,
+`alice-extract/<tool> (run=<number>)`, and Lakekeeper's log, 90 days in Loki, has that line with every table opened:
+
+```logql
+{k8s_container_name="lakekeeper"} |= "alice-extract" | json | line_format "{{.time}} {{.user_agent}} {{.entities}}"
+```
+
+The rows and bytes are in the manifest under the same number.
 
 Old script: no equivalent record existed at all -- a training run's input
 data had no way to answer "which snapshot of the lake produced this file"

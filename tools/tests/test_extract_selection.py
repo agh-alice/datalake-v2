@@ -100,7 +100,7 @@ class TestExtraction(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ALICE_CATALOG_TOKEN": token} if token else {}), \
                 mock.patch.object(etd, "connect_catalog", lambda _args: con), \
                 mock.patch.object(etd, "_rest_get_json", catalogue), \
-                mock.patch.object(etd, "get_snapshot_id", lambda _con, _table: 7), \
+                mock.patch.object(etd, "current_snapshot", lambda *_: (7, None)), \
                 contextlib.redirect_stdout(said), contextlib.redirect_stderr(warned):
             code = etd.main(args)
         self.warned = warned.getvalue()

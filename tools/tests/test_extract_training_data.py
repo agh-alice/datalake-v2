@@ -3,7 +3,7 @@ parsing/validation, the S3-endpoint-string parser, SQL-literal escaping,
 manifest assembly, and (P3T4 review Important 2) `resolve_source()`'s
 fallback-cause disambiguation branching.
 
-Deliberately does NOT test `connect_catalog()` / `get_snapshot_id()` /
+Deliberately does NOT test `connect_catalog()` / `current_snapshot()` /
 `extract_table()` end-to-end, or the REST helpers' actual HTTP transport --
 those touch a live DuckDB connection and/or a real (or port-forwarded)
 Lakekeeper REST catalog and are exercised by the live kind run instead
