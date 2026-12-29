@@ -769,6 +769,7 @@ The numbers (`runs.NAMES` is the whole list; another name is never written):
 | the check, against CERN | *`done`* (jobs DONE on the last whole day), *`done_masters`*, *`done_without_a_row`* |
 | maintenance | *`lake_rows_before`*, *`lake_files_before`*, *`lake_bytes_before`*, *`lake_snapshots_before`*, `snapshots_expired` |
 | the views | *`views`* (applied), *`unmapped`* (lake columns no view serves), *`unseen`* (contract fields and columns beside them that no job has had) |
+| columns | *`columns`*, *`columns_always_full`*, *`columns_no_longer_full`* |
 
 Retention counts under `landing`'s names (`mon_jdls`); a load and the check under the lake's (`mon_jdls_parsed`).
 
@@ -776,3 +777,11 @@ Retention counts under `landing`'s names (`mon_jdls`); a load and the check unde
 ended DONE that day, how many have no row in the lake's `job_info`: masters, which have none, and the others, which
 should be 0. Jobs that ended otherwise (`ERROR_*`, `KILLED`) are not counted. It and the sizes (`SIZE table=...`)
 are counted after all that the check judges, and never turn a night red.
+
+**Is a column still full** (`fill.py`, `COLUMNS table=... columns=... always_full=... no_longer=<names, with their
+share now>`): of `job_info`, `trace`, `trace_usage` and `mon_jdls_parsed`, from Iceberg's counts of the empty values
+of each file. Most columns come and go with the kind of jobs, so only those are judged that were at least 99% there
+in every partition of 50,000 rows and more but the newest two (at least five of them). `no_longer` names those that
+are not in the newest two: a field renamed at CERN, a parser that misses it, a collector that no longer writes it.
+Not red; to be decided after two weeks of nights. The counts stay in the lake's metadata, so any past night can be
+asked about again.

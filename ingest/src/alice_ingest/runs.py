@@ -103,6 +103,8 @@ STATES = frozenset({
     "lake_rows_before", "lake_files_before", "lake_bytes_before", "lake_snapshots_before",
     # the views (views.py)
     "views", "unmapped", "unseen",
+    # columns that were always full (fill.py)
+    "columns", "columns_always_full", "columns_no_longer_full",
 })  # fmt: skip
 NAMES = SUMS | STATES
 # Tests set it: there a name that is not in the list is an error, in production it is left out with a line.

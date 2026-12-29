@@ -315,7 +315,7 @@ from typing import Mapping
 
 import requests
 
-from alice_ingest import completeness, descriptions, events, runs, texts
+from alice_ingest import completeness, descriptions, events, fill, runs, texts
 from alice_ingest.pipeline import DATASET_NAME, OPTIONAL_TABLES, TEXT_TABLE
 from alice_ingest.retention import load_iceberg_catalog
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoClient, TrinoQueryError
@@ -945,8 +945,9 @@ def newest_row(client, table: str, now: datetime) -> datetime | None:
 
 
 def count_for_the_logbook(client, env: Mapping[str, str], now: datetime) -> None:
-    """What the check counts and judges nothing by: the jobs that ended at CERN without a row, and the size of
-    every table of the lake. Whatever goes wrong here is said, and changes neither the verdict nor the exit."""
+    """What the check counts and judges nothing by: the jobs that ended at CERN without a row, the columns that
+    are full no longer (fill.py), and the size of every table of the lake. Whatever goes wrong here is said, and
+    changes neither the verdict nor the exit."""
     try:
         day = completeness.quiet_before(env, now).date() - timedelta(days=1)
         if (found := completeness.ask_done(client, day)) is not None:
@@ -956,6 +957,15 @@ def count_for_the_logbook(client, env: Mapping[str, str], now: datetime) -> None
             runs.put("job_info", "done_without_a_row", found.without_a_row)
     except Exception as exc:
         print(f"CERN NOT COUNTED: {type(exc).__name__}: {str(exc)[:200]}")
+    for table in fill.TABLES:
+        try:
+            if (columns := fill.ask(client, table)) is not None:
+                print(columns.line())
+                runs.put(table, "columns", columns.columns)
+                runs.put(table, "columns_always_full", columns.always_full)
+                runs.put(table, "columns_no_longer_full", len(columns.no_longer))
+        except Exception as exc:
+            print(f"COLUMNS NOT COUNTED, {table}: {type(exc).__name__}: {str(exc)[:200]}")
     try:
         tables = list_trino_alice_tables(client)
     except Exception as exc:
