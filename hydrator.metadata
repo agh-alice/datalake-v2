@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "de0e17fb0087e161288c72a80adcd636eebce5ba",
+  "drySha": "9ca71ee9e984d7e9f08a47dec3f83282e69f425c",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-29T11:53:25Z",
-  "subject": "Merge: the ingest image with the logbook (PR #147)",
-  "body": "chore: the ingest image with the logbook\n"
+  "date": "2026-12-29T15:23:39Z",
+  "subject": "Merge: the fetcher tells where its time goes (0.10.0) (PR #148)",
+  "body": "Where the time of a question to CERN goes, as traces (0.10.0)\n"
 }
