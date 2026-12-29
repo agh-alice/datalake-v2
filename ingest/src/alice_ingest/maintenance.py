@@ -1050,13 +1050,16 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
             runs.put(kind.name, "rows_landing", found.rows_landing)
             runs.put(kind.name, "rows_lake", found.rows_lake)
             runs.put(kind.name, "days_lacking", len(found.lacking))
-            if found.lacking:
+            if found.lacking and not kind.never_red:
                 bad.append(
                     f"the lake lacks rows of {kind.name} for {len(found.lacking)} day(s), the first "
                     f"{found.lacking[0]} (docs/runbooks/ingestion-pipeline.md, 5d)"
                 )
         except (*away, ValueError) as exc:
-            not_asked.append(f"{kind.name}: {str(exc)[:500]}")
+            if kind.never_red:
+                print(f"CHECK NOT MADE, {kind.name}: {str(exc)[:500]}")
+            else:
+                not_asked.append(f"{kind.name}: {str(exc)[:500]}")
 
     count_for_the_logbook(client, env, now)
     for line in not_asked:

@@ -14,10 +14,10 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.expressions import EqualTo
-from test_completeness import Trino, check, job
+from test_completeness import QUIET_BEFORE, Trino, check, job
 from test_ingest import NOW, add_job, clock, nightly  # noqa: F401  (clock: autouse)
 
-from alice_ingest import events, pipeline
+from alice_ingest import events, pipeline, runs
 
 TODAY = NOW.replace(tzinfo=timezone.utc, hour=0)
 # As the collector makes it (cern-jobs-collector, src/JobStatusTable.java).
@@ -583,14 +583,18 @@ class TestCheck:
         """The history in the lake grows for good."""
         asked, run = [], trino.run
         trino.run = lambda sql: (asked.append(sql), run(sql))[1]
+        def of_the_comparison():  # beside it, the jobs that ended yesterday are counted (completeness.ask_ended)
+            return [sql for sql in asked if "lake.alice.job_status_changes" in sql and "status = 'DONE'" not in sql]
+
         assert check(trino, monkeypatch) == 0
-        (of_the_lake,) = [sql for sql in asked if "FROM lake.alice.job_status_changes" in sql]
+        (of_the_lake,) = of_the_comparison()
         assert f"""AND "status_time" >= TIMESTAMP '{day(2):%Y-%m-%d %H:%M:%S.%f} UTC'""" in of_the_lake
+        assert all("status_time >= " in sql for sql in asked if "status = 'DONE'" in sql)  # bounded, too
 
         asked.clear()
         landing.execute("DELETE FROM job_status_changes")
         check(trino, monkeypatch)
-        assert not [sql for sql in asked if "lake.alice.job_status_changes" in sql]
+        assert not of_the_comparison()
 
     def test_without_the_table_in_landing(self, landing, lake, trino, monkeypatch, capsys):
         job(landing, 1)
@@ -685,3 +689,88 @@ class TestThePasswordStaysOut:
         events.load_all({"PG_URL": self.address("refused password")})
         assert SECRET in capfd.readouterr().out  # the line that is printed
         assert SECRET in caplog.text  # and the traceback in the log
+
+
+class TestTheLogbook:
+    """`pipeline_runs` (runs.py) goes into the lake as the history does: by the day a step started, a row again
+    once it is closed."""
+
+    @pytest.fixture
+    def logbook(self, landing):
+        landing.execute(runs.SCHEMA)
+
+    @pytest.fixture
+    def trino(self, landing, lake):
+        return Trino(landing, lake)
+
+    @staticmethod
+    def entry(landing, pod: str, started: datetime, ended: datetime | None = None):
+        landing.execute(
+            "INSERT INTO pipeline_runs (pod, started_at, run, step, scheduled, ended_at, numbers) "
+            "VALUES (%s, %s, 'ingest-nightly-1', 'run-nightly', true, %s, '{\"job_info\": {\"rows\": 1}}')",
+            (pod, started, ended),
+        )
+
+    @staticmethod
+    def of_the_lake(lake) -> dict[str, datetime | None]:
+        return {row["pod"]: row["ended_at"] for row in lake.rows("pipeline_runs")}
+
+    @staticmethod
+    def events_of_the_logbook():
+        (kind,) = [kind for kind in events.TABLES if kind.name == "pipeline_runs"]
+        return kind
+
+    def test_a_row_closed_after_it_was_loaded_is_right_the_night_after(self, logbook, landing, lake, trino, monkeypatch):
+        job(landing, 1)
+        self.entry(landing, "ended", day(1) + timedelta(hours=1), day(1) + timedelta(hours=2))
+        self.entry(landing, "open", day(1) + timedelta(hours=3))
+        load(landing, lake)
+        assert self.of_the_lake(lake) == {"ended": day(1) + timedelta(hours=2), "open": None}
+        (row,) = [row for row in lake.rows("pipeline_runs") if row["pod"] == "ended"]
+        assert row["numbers"].replace(" ", "") == '{"job_info":{"rows":1}}'
+
+        landing.execute("UPDATE pipeline_runs SET ended_at = %s WHERE pod = 'open'", (day(1) + timedelta(hours=4),))
+        load(landing, lake)
+        assert self.of_the_lake(lake)["open"] == day(1) + timedelta(hours=4)
+        assert len(lake.rows("pipeline_runs")) == 2
+        assert check(trino, monkeypatch) == 0
+
+    def test_a_day_of_open_rows_only(self, logbook, landing, lake, trino, capsys):
+        """Killed steps stay open for good: their day is compared as any other, and written once."""
+        job(landing, 1)
+        for hour, pod in enumerate(("killed", "killed too")):
+            self.entry(landing, pod, day(2) + timedelta(hours=hour))
+        load(landing, lake)
+        capsys.readouterr()
+        load(landing, lake)
+        assert "EVENTS table=pipeline_runs days_in_landing=1 days_replaced=0\n" in capsys.readouterr().out
+        found = events.ask(trino, self.events_of_the_logbook(), QUIET_BEFORE)
+        assert (found.rows_landing, found.rows_lake, found.lacking) == (2, 2, ())
+
+    def test_a_step_that_ends_after_the_night_began_is_not_missed(self, logbook, landing, lake, trino):
+        """A load by hand that runs into the night: loaded open, closed before the check asks."""
+        job(landing, 1)
+        self.entry(landing, "by hand", day(1) + timedelta(hours=23))
+        load(landing, lake)
+        landing.execute("UPDATE pipeline_runs SET ended_at = %s", (TODAY + timedelta(hours=2, minutes=30),))
+        found = events.ask(trino, self.events_of_the_logbook(), QUIET_BEFORE)
+        assert found.lacking == ()
+
+    def test_the_logbook_never_turns_a_step_or_a_night_red(
+        self, logbook, landing, lake, trino, monkeypatch, capsys
+    ):
+        job(landing, 1)
+        self.entry(landing, "a", day(1), day(1))
+        real = events._read_landing
+
+        def broken(pg_url, kind, start, end):
+            if kind.name == "pipeline_runs":
+                raise RuntimeError("no")
+            return real(pg_url, kind, start, end)
+
+        monkeypatch.setattr(events, "_read_landing", broken)
+        load(landing, lake, code=0)
+        assert "EVENTS table=pipeline_runs FAILED: RuntimeError" in capsys.readouterr().out
+        assert lake.rows("pipeline_runs") == []
+        assert check(trino, monkeypatch) == 0  # and says what the lake lacks
+        assert "EVENTS table=pipeline_runs days=1 rows_landing=1 rows_lake=0 days_lacking=1" in capsys.readouterr().out

@@ -33,7 +33,8 @@ COLUMNS = {
     ],
 }
 COLUMNS["job_counts"] = [("at", "timestamptz"), ("site", "text"), ("written_at", "timestamptz")]
-NOT_ALWAYS_THERE = ("trace_usage", "trace_text", "job_status_changes", "job_counts")
+COLUMNS["pipeline_runs"] = [("pod", "text"), ("started_at", "timestamptz"), ("ended_at", "timestamptz")]
+NOT_ALWAYS_THERE = ("trace_usage", "trace_text", "job_status_changes", "job_counts", "pipeline_runs")
 
 
 class Trino:
