@@ -117,6 +117,11 @@ class RealFiles:
         ]
 
 
+def columns_of(lake, table: str) -> int:
+    """As many as the lake's table has: whatever else is added to it later, this check counts it."""
+    return len(lake.catalog().load_table(f"alice.{table}").schema().column_names)
+
+
 def test_over_the_metadata_of_a_real_table(landing, lake, monkeypatch):
     monkeypatch.setattr(fill, "BIG", 2)
     for partition in range(7):
@@ -126,7 +131,7 @@ def test_over_the_metadata_of_a_real_table(landing, lake, monkeypatch):
     nightly(landing, lake)
     found = fill.ask(RealFiles(lake), "trace")
     assert dict(found.no_longer) == {"host": 0.0, "pid": 0.0}
-    assert found.columns == 18 and found.always_full >= 4  # job_id, host, pid, the time
+    assert found.columns == columns_of(lake, "trace") and found.always_full >= 4  # job_id, host, pid, the time
 
 
 class TestInTheCheck:
@@ -150,7 +155,9 @@ class TestInTheCheck:
         trino.run = run
         with runs.book("check-freshness", landing.env) as book:
             assert check(trino, monkeypatch) == 0
-        assert book.numbers["job_info"]["columns"] == 7 and book.numbers["job_info"]["columns_no_longer_full"] == 0
+        of_jobs = columns_of(lake, "job_info")
+        assert book.numbers["job_info"]["columns"] == of_jobs and book.numbers["job_info"]["columns_no_longer_full"] == 0
         assert book.numbers["mon_jdls_parsed"]["columns_always_full"] >= 1
         said = capsys.readouterr().out
-        assert "COLUMNS table=job_info columns=7" in said and "COLUMNS NOT COUNTED, trace_usage: RuntimeError" in said
+        assert f"COLUMNS table=job_info columns={of_jobs}" in said
+        assert "COLUMNS NOT COUNTED, trace_usage: RuntimeError" in said
