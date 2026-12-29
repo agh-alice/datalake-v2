@@ -771,7 +771,7 @@ spec:
       volumes:
         - image:
             pullPolicy: IfNotPresent
-            reference: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+            reference: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
           name: ingest
         - image:
             pullPolicy: IfNotPresent
@@ -1291,7 +1291,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1309,7 +1309,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
           resources:
             limits:
               ephemeral-storage: 12Gi
@@ -1356,7 +1356,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1372,7 +1372,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
           resources:
             limits:
               ephemeral-storage: 5Gi
@@ -1419,7 +1419,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1437,7 +1437,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
           resources:
             limits:
               ephemeral-storage: 5Gi
@@ -1483,7 +1483,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1501,7 +1501,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
           resources:
             limits:
               ephemeral-storage: 5Gi
@@ -1518,7 +1518,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1536,7 +1536,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
           resources:
             limits:
               ephemeral-storage: 1Gi
@@ -1555,7 +1555,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1573,7 +1573,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
           resources:
             limits:
               ephemeral-storage: 1Gi
@@ -1617,7 +1617,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1635,7 +1635,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
           resources:
             limits:
               ephemeral-storage: 20Gi
@@ -1685,7 +1685,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1701,7 +1701,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
           resources:
             limits:
               ephemeral-storage: 1Gi
@@ -1718,7 +1718,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1734,7 +1734,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582
           resources:
             limits:
               ephemeral-storage: 1Gi
