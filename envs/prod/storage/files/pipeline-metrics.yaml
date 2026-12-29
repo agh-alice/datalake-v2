@@ -66,9 +66,9 @@ pipeline_number:
       'missing', 'older_in_lake', 'newest_row_age_seconds', 'committed_age_seconds', 'judged',
       'unreadable', 'empty', 'withheld', 'not_made', 'rows_landing', 'rows_lake', 'days_lacking',
       'lake_rows', 'lake_files', 'lake_bytes', 'lake_snapshots', 'done', 'done_masters',
-      'done_without_a_row', 'traces', 'without_usage', 'usage_without_lines', 'without_text', 'lake_rows_before', 'lake_files_before', 'lake_bytes_before',
-      'lake_snapshots_before', 'views', 'unmapped', 'unseen',
-      'columns', 'columns_always_full', 'columns_no_longer_full')
+      'done_without_a_row', 'traces', 'without_usage', 'usage_without_lines', 'without_text',
+      'lake_rows_before', 'lake_files_before', 'lake_bytes_before', 'lake_snapshots_before',
+      'views', 'unmapped', 'unseen', 'columns', 'columns_always_full', 'columns_no_longer_full')
            THEN (array_agg(value ORDER BY started_at DESC))[1] ELSE sum(value) END AS value
     FROM counted GROUP BY step, scheduled, relname, name
   metrics:
