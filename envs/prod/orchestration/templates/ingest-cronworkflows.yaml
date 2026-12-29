@@ -14,7 +14,8 @@
 # The whole file is gated by `.Values.ingest.enabled` (values.yaml). One value
 # gates all three CronWorkflows here and the `ingest-env` ExternalSecret they consume.
 # Every step gets PG_URL and the S3 key from that Secret, and the plain settings as
-# `env` from values.yaml's `ingest.settings`.
+# `env` from values.yaml's `ingest.settings`; and, for its row in the logbook (ingest/src/alice_ingest/runs.py),
+# the run's name and the image it runs.
 {{- /* botocore adds checksum headers and trailers that S3 servers other than AWS may
 reject. hack/lake-warehouse.sh checks the warehouse with the same two settings. */}}
 {{- define "datalake.ingest.s3Env" -}}
@@ -22,6 +23,8 @@ reject. hack/lake-warehouse.sh checks the warehouse with the same two settings. 
 - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
 {{- end }}
 {{- define "datalake.ingest.settingsEnv" -}}
+- {name: RUN_NAME, value: '{{ "{{workflow.name}}" }}'}
+- {name: IMAGE, value: {{ .Values.images.ingest | quote }}}
 {{- range $name, $value := .Values.ingest.settings }}
 - {name: {{ $name }}, value: {{ $value | quote }}}
 {{- end }}

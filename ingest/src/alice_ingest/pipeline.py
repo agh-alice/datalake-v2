@@ -125,7 +125,7 @@ import sqlalchemy as sa
 from dlt.destinations.impl.filesystem.iceberg_adapter import PARTITION_HINT, TABLE_PROPERTIES_HINT, iceberg_partition
 from dlt.sources.sql_database import sql_database, sql_table
 
-from alice_ingest import lake
+from alice_ingest import lake, runs
 from alice_ingest.jdl import parse_jdl
 
 logger = logging.getLogger(__name__)
@@ -1164,6 +1164,13 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+    # The step's row in the logbook (runs.py), whatever becomes of the step.
+    with runs.book(args.command, os.environ) as book:
+        book.code = _run_command(args)
+    return book.code
+
+
+def _run_command(args: argparse.Namespace) -> int:
     if args.command == "run-sitesonar":
         return run_sitesonar(limit=args.limit)
     if args.command == "apply-views":

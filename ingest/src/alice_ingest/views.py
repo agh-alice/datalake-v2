@@ -167,6 +167,7 @@ from typing import Any, Mapping, Sequence
 
 import requests
 
+from alice_ingest import runs
 from alice_ingest.contract_columns import (
     JOB_INFO_COLUMNS,
     JOB_INFO_LATER,
@@ -239,6 +240,11 @@ class TrinoClient:
 
     def run(self, sql: str, poll_interval: float = 1.0) -> list[list[Any]]:
         headers = {"X-Trino-User": self.user, "Content-Type": "text/plain"}
+        # For Trino's list of queries: which step asks, of which run (https://trino.io/docs/current/develop/
+        # client-protocol.html#client-request-headers). The names are from the chart and the CLI.
+        if asking := runs.who():
+            step, run = asking
+            headers |= {"X-Trino-Source": f"{self.user}/{step}", "X-Trino-Client-Tags": f"run={run}"}
         resp = requests.post(
             f"{self.base_uri}/v1/statement", data=sql, headers=headers, timeout=self.timeout
         )

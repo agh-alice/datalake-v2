@@ -21,6 +21,14 @@ import pytest
 import local_stack
 
 
+@pytest.fixture(autouse=True)
+def strict_numbers(monkeypatch):
+    """A name of a number that is not in the list is an error here, and a line in production (runs.py)."""
+    from alice_ingest import runs
+
+    monkeypatch.setattr(runs, "STRICT", True)
+
+
 @pytest.fixture(scope="session")
 def postgres(tmp_path_factory):
     """One server for the whole test session. A missing PostgreSQL is an ERROR,
