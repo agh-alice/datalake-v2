@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,24 +14,11 @@ from pathlib import Path
 import pytest
 import yaml
 
+from alice_ingest import runs
+
 QUERIES = yaml.safe_load(
     (Path(__file__).resolve().parents[2] / "envs/prod/storage/files/pipeline-metrics.yaml").read_text()
 )
-
-try:
-    from alice_ingest.runs import SCHEMA
-except ImportError:  # the image with the logbook is a branch of its own: the same table, as the plan has it
-    SCHEMA = """
-    CREATE TABLE IF NOT EXISTS pipeline_runs (
-      pod text NOT NULL, started_at timestamptz NOT NULL,
-      run text NOT NULL, step text NOT NULL,
-      scheduled boolean NOT NULL,
-      image text, ended_at timestamptz,
-      outcome text, exit_code integer, error text,
-      numbers jsonb NOT NULL, trace_id text,
-      PRIMARY KEY (pod, started_at));
-    CREATE INDEX IF NOT EXISTS pipeline_runs_newest ON pipeline_runs (step, scheduled, started_at DESC);
-    """
 
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
@@ -68,15 +56,17 @@ def scrape(conn, name: str) -> list[dict] | None:
 
 
 def make_table(landing):
-    landing.execute(SCHEMA)
+    landing.execute(runs.SCHEMA)
     landing.execute("GRANT SELECT ON pipeline_runs TO cnpg_metrics_exporter")
 
 
-def entry(landing, pod, step, started, *, scheduled=True, ended=None, outcome=None, numbers=None):
+def entry(landing, pod, step, started, *, run=None, scheduled=True, ended=None, outcome=None, numbers=None):
+    """`run`: the workflow; by default one a day, as a night's steps and their tries share theirs."""
+    run = run or f"ingest-nightly-{int(started.replace(hour=2).timestamp())}"
     landing.execute(
         "INSERT INTO pipeline_runs (pod, started_at, run, step, scheduled, ended_at, outcome, numbers) "
-        "VALUES (%s, %s, 'ingest-nightly-1798509600', %s, %s, %s, %s, %s)",
-        (pod, started, step, scheduled, ended, outcome, json.dumps(numbers or {})),
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        (pod, started, run, step, scheduled, ended, outcome, json.dumps(numbers or {})),
     )
 
 
@@ -95,30 +85,40 @@ def numbers(rows) -> dict[tuple[str, str, str, str], float]:
 @pytest.mark.parametrize("name", ["pipeline_step", "pipeline_number"])
 def test_without_the_table_or_the_right_to_read_it(landing, exporter, name):
     assert scrape(exporter, name) is None  # no table: the image with the logbook is not there yet
-    landing.execute(SCHEMA)
+    landing.execute(runs.SCHEMA)
     assert scrape(exporter, name) is None  # made, and not yet granted
     make_table(landing)
     assert scrape(exporter, name) == []
 
 
-def test_the_newest_row_of_each_step(landing, exporter):
+def test_the_newest_run_of_each_step(landing, exporter):
     make_table(landing)
     night = NOW - timedelta(hours=10)
-    # The load: a try that failed, and one that succeeded.
-    entry(landing, "load-1", "run-nightly", night, ended=night + timedelta(minutes=1), outcome="failed",
-          numbers={"job_info": {"rows": 5}})
-    entry(landing, "load-2", "run-nightly", night + timedelta(minutes=10), ended=night + timedelta(minutes=22),
-          outcome="ok", numbers={"job_info": {"rows": 7, "there_already": 2}, "": {"held_back": 0}})
+    before = night - timedelta(days=1)
+    # The load of the night before, in one try.
+    entry(landing, "load-0", "run-nightly", before, run="ingest-nightly-1", ended=before + timedelta(minutes=9),
+          outcome="ok", numbers={"job_info": {"rows": 1000}, "trace_usage": {"rows": 1}})
+    # Last night's: a try that failed after it had loaded, and one that succeeded and went on from there.
+    entry(landing, "load-1", "run-nightly", night, run="ingest-nightly-2", ended=night + timedelta(minutes=1),
+          outcome="failed",
+          numbers={"job_info": {"rows": 5, "xids_since_last_load": 100, "days_in_landing": 2}, "trace": {"rows": 3}})
+    entry(landing, "load-2", "run-nightly", night + timedelta(minutes=10), run="ingest-nightly-2",
+          ended=night + timedelta(minutes=22), outcome="ok",
+          numbers={"job_info": {"rows": 7, "there_already": 2, "days_in_landing": 3}, "": {"held_back": 0}})
     # A load by hand, newer than the night.
-    entry(landing, "hand", "run-nightly", night + timedelta(hours=4), scheduled=False,
+    entry(landing, "hand", "run-nightly", night + timedelta(hours=4), run="ingest-nightly-hand-x", scheduled=False,
           ended=night + timedelta(hours=5), outcome="ok", numbers={"job_info": {"rows": 1}})
     # Retention: good the night before, open (killed, or still at work) this night.
-    entry(landing, "kept-1", "run-retention", night - timedelta(days=1), ended=night - timedelta(hours=23),
+    entry(landing, "kept-1", "run-retention", before, run="ingest-nightly-1", ended=before + timedelta(hours=1),
           outcome="ok", numbers={"trace": {"deleted": 11}})
-    entry(landing, "kept-2", "run-retention", NOW - timedelta(minutes=30))
-    # The check has never gone well.
-    entry(landing, "check", "check-freshness", night, ended=night + timedelta(seconds=90), outcome="failed",
+    entry(landing, "kept-2", "run-retention", NOW - timedelta(minutes=30), run="ingest-nightly-2")
+    # The check has never gone well; the clock of its pod was ahead of the database's.
+    entry(landing, "check", "check-freshness", night, ended=night - timedelta(seconds=90), outcome="failed",
           numbers={"trace": {"newest_row_age_seconds": 4800.5}})
+    # A step that is not run any more, and one that was last seen long ago.
+    long_ago = NOW - timedelta(days=31)
+    entry(landing, "old", "run-something", long_ago, ended=long_ago, outcome="ok", numbers={"": {"rows": 1}})
+    entry(landing, "old-2", "check-freshness", long_ago, ended=long_ago, outcome="ok", numbers={"": {"rows": 1}})
 
     found = by_step(scrape(exporter, "pipeline_step"))
     assert set(found) == {
@@ -127,23 +127,34 @@ def test_the_newest_row_of_each_step(landing, exporter):
     }  # fmt: skip
     load = found["run-nightly", "schedule"]
     assert load["started"] == load["last_good"] == (night + timedelta(minutes=10)).timestamp()
-    assert (load["seconds"], load["open"], load["ok"]) == (12 * 60, 0, 1)
-    assert found["run-nightly", "hand"]["seconds"] == 3600
+    assert (load["seconds"], load["open"], load["ok"], load["tries"]) == (12 * 60, 0, 1, 2)
+    assert (found["run-nightly", "hand"]["seconds"], found["run-nightly", "hand"]["tries"]) == (3600, 1)
     retention = found["run-retention", "schedule"]
-    assert (retention["open"], retention["ok"]) == (1, 0)
-    assert retention["last_good"] == (night - timedelta(days=1)).timestamp()
+    assert (retention["open"], retention["ok"], retention["tries"]) == (1, 0, 1)
+    assert retention["last_good"] == before.timestamp()
     assert retention["seconds"] == pytest.approx(30 * 60 + time.time() - NOW.timestamp(), abs=5)  # so far
     check = found["check-freshness", "schedule"]
-    assert (check["ok"], check["last_good"]) == (0, 0)  # 0, never: a NULL would be NaN, which no alert compares
+    # 0, never (in 30 days): a NULL would be NaN, which no alert compares. And no time below 0.
+    assert (check["ok"], check["last_good"], check["seconds"]) == (0, 0, 0)
 
     assert numbers(scrape(exporter, "pipeline_number")) == {
-        ("run-nightly", "schedule", "job_info", "rows"): 7,
+        # over the tries of the newest run: sums added up, a state from the last try that has it
+        ("run-nightly", "schedule", "job_info", "rows"): 12,
         ("run-nightly", "schedule", "job_info", "there_already"): 2,
+        ("run-nightly", "schedule", "job_info", "xids_since_last_load"): 100,
+        ("run-nightly", "schedule", "job_info", "days_in_landing"): 3,
+        ("run-nightly", "schedule", "trace", "rows"): 3,
         ("run-nightly", "schedule", "", "held_back"): 0,
         ("run-nightly", "hand", "job_info", "rows"): 1,
-        ("run-retention", "schedule", "trace", "deleted"): 11,  # the newest CLOSED row
+        ("run-retention", "schedule", "trace", "deleted"): 11,  # the newest run with a try that has ENDED
         ("check-freshness", "schedule", "trace", "newest_row_age_seconds"): 4800.5,
     }
+
+
+def test_the_query_knows_which_numbers_are_states():
+    """runs.py says which is added up over the tries and which is not; the SQL has the list of the states."""
+    (listed,) = re.findall(r"name IN \(([^)]*)\)", QUERIES["pipeline_number"]["query"])
+    assert set(re.findall(r"'([a-z_]+)'", listed)) == runs.STATES
 
 
 def test_no_run_or_pod_is_a_label():
