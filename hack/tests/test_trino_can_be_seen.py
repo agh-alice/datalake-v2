@@ -25,6 +25,11 @@ class TrinoCanBeSeen(unittest.TestCase):
         self.assertEqual(config["tracing.enabled"], "true")
         self.assertRegex(config["otel.exporter.endpoint"], r"^http://[a-z.-]+\.monitoring\.svc\.cluster\.local:4317$")
 
+    def test_in_production_the_storage_is_among_its_metrics(self):
+        names = files("prod")["config.properties"]["openmetrics.jmx-object-names"].split("|")
+        self.assertIn("io.trino.filesystem.s3:*", names)
+        self.assertNotIn("*:*", names)  # answers 500: no metric at all
+
     def test_in_production_it_reports_finished_queries_and_only_those(self):
         listener = files("prod")["event-listener.properties"]
         self.assertEqual(listener["event-listener.name"], "http")

@@ -171,6 +171,11 @@ trino:
     - tracing.enabled=true
     - otel.exporter.endpoint=http://otel-node-collector-collector.monitoring.svc.cluster.local:4317
     - otel.tracing.sampling-ratio=1
+    # `/metrics` has Trino's own numbers without this, but none of the storage, of `landing` or of Java: is S3
+    # slow or are we (time, failures, retries, throttling for each kind of request), how long PostgreSQL
+    # takes, how much time goes into garbage collection. The names are the packages in the source; `:*`, as
+    # the documentation has it, adds nothing, and `*:*` makes the whole endpoint fail (tried 2026-12-29).
+    - openmetrics.jmx-object-names=io.trino.filesystem.s3:*|io.trino.plugin.jdbc*:*|java.lang:type=GarbageCollector,*|java.lang:type=Memory
 
   # Who has asked what: every finished query, with user, program, tables, rows, bytes, times and error, into
   # Loki (`service_name="trino-queries"`, 90 days). The receiver (the platform's) replaces what stands in
