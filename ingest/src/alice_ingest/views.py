@@ -397,6 +397,7 @@ def apply_views(client: TrinoClient, specs: Mapping[str, _TableSpec] | None = No
         ddl = _view_ddl(table, spec)
         client.run(ddl)
         executed.append(ddl)
+        runs.put("", "views", len(executed))  # counted as they are applied
     return executed
 
 
@@ -535,14 +536,17 @@ def apply_seen_columns(client: Any, strict: bool = False) -> int:
     any_jdl_drift = _report_drift(drift_results)
 
     sound = [plan for plan in plans if not plan.broken]
-    runs.put("", "views", len(sound))
+    applied = 0
+    runs.put("", "views", applied)  # those that were, one by one
     for plan in plans:
-        runs.put(plan.table, "unseen", len(plan.unseen))
+        runs.put(plan.table, "unseen", len(plan.unseen) + len(plan.left_out))  # contract fields, and beside it
         view = f"{CATALOG}.{CONTRACT_SCHEMA}.{plan.table}"
         if plan.broken:
             print(f"ERROR: {view} NOT applied, contract broken: {'; '.join(plan.broken)}", file=sys.stderr)
             continue
         client.run(_view_ddl(plan.table, plan.spec))
+        applied += 1
+        runs.put("", "views", applied)
         print(f"CONTRACT VIEW applied: {view}")
         if plan.unseen:
             print(
@@ -780,7 +784,6 @@ def run(env: Mapping[str, str], strict: bool = False) -> int:
 
     served = {result.table: _as_far_as_there(result.table, result.not_yet) for result in drift_results}
     executed = apply_views(client, served)
-    runs.put("", "views", len(executed))
     for table in served:
         print(f"CONTRACT VIEW applied: {CATALOG}.{CONTRACT_SCHEMA}.{table}")
     print(f"apply-views: {len(executed)} view(s) applied")

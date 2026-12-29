@@ -267,13 +267,15 @@ def replace_rows(table, data) -> None:
         if rows:
             new_files += _write_together(table, part, rows, commit, numbers)
 
+    unparsed = None
+    if "jdl_parse_ok" in data.column_names:  # descriptions that the parser could not read (jdl.py)
+        unparsed = runs.reckon(lambda: pc.sum(pc.equal(data["jdl_parse_ok"], False)).as_py() or 0)
     swap_files(table, old_files, new_files)
     # Counted only once they are committed: a commit that fails is tried again with the same rows.
     name = table.name()[-1]
     runs.add(name, "rows", data.num_rows)
     runs.add(name, "there_already", there_already)
-    if "jdl_parse_ok" in data.column_names:  # descriptions that the parser could not read (jdl.py)
-        runs.add(name, "unparsed", lambda: pc.sum(pc.equal(data["jdl_parse_ok"], False)).as_py() or 0)
+    runs.add(name, "unparsed", unparsed)
 
 
 def _write_together(table, part, pieces: list, commit: uuid.UUID, numbers) -> list:
@@ -288,6 +290,9 @@ def _write_together(table, part, pieces: list, commit: uuid.UUID, numbers) -> li
 
 def swap_files(table, old_files: list, new_files: list) -> None:
     """One commit: `old_files` go and `new_files` come."""
+    # Reckoned before it: after the commit nothing that is only counted stands before what has to follow.
+    written = runs.reckon(lambda: sum(file.file_size_in_bytes for file in new_files))
+    replaced = runs.reckon(lambda: sum(file.file_size_in_bytes for file in old_files))
     with table.transaction() as transaction:
         with _snapshot(transaction, table.io, replaces=bool(old_files)) as snapshot:
             for file in old_files:
@@ -295,9 +300,9 @@ def swap_files(table, old_files: list, new_files: list) -> None:
             for file in new_files:
                 snapshot.append_data_file(file)
     name = table.name()[-1]
-    for what, files in (("written", new_files), ("replaced", old_files)):
+    for what, files, size in (("written", new_files, written), ("replaced", old_files, replaced)):
         runs.add(name, f"files_{what}", len(files))
-        runs.add(name, f"bytes_{what}", lambda: sum(file.file_size_in_bytes for file in files))
+        runs.add(name, f"bytes_{what}", size)
 
 
 def _without(batch, job_ids):

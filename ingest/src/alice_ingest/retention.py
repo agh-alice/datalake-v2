@@ -738,7 +738,7 @@ def run(env: Mapping[str, str] | None = None) -> int:
             # deleted. Print the distinct, grep-friendly abort message and
             # exit non-zero instead of the normal RETENTION summary line.
             print(str(exc))
-            runs.put("", "aborted", 1)
+            runs.add("", "aborted", 1)
             return 1
 
     for table in OPTIONAL_TABLES:

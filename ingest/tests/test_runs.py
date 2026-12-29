@@ -14,6 +14,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal
 
+import psycopg2
 import pytest
 
 from alice_ingest import pipeline, runs, views
@@ -86,6 +87,8 @@ def test_an_exception_passes_through_and_only_its_class_is_kept(landing):
         (SystemExit("alice-ingest: another nightly or retention is running"), "failed", 1),
         (SystemExit(2), "failed", 2),
         (SystemExit(0), "ok", 0),
+        (SystemExit(True), "failed", 1),
+        (SystemExit(False), "ok", 0),
         (KeyboardInterrupt(), "failed", 1),
     ],
 )
@@ -131,6 +134,9 @@ def test_the_row_lost_between_opening_and_closing_is_whole_again(landing):
         ("ingest-maintenance-1798972800", True),
         ("ingest-nightly-hand-jqpb8", False),
         ("try-ingest-120301", False),
+        ("try-ingest-1798509600", False),
+        ("manual-202612290200", False),
+        ("ingest-sitesonar-1798509600", True),
         ("", False),  # not said: the pod's name stands for it
     ],
 )
@@ -239,6 +245,45 @@ class TestNeverAtTheCostOfTheStep:
             finally:
                 admin.cursor().execute("DROP ROLE onlooker")
 
+    def test_when_the_time_is_used_up_nothing_is_tried(self, monkeypatch, caplog):
+        monkeypatch.setattr(runs, "BUDGET_SECONDS", 1.0)
+        monkeypatch.setattr(runs, "OPEN_SECONDS", 1.0)
+        connections = []
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(16)
+
+        def take():
+            with contextlib.suppress(OSError):
+                while True:
+                    connections.append(server.accept()[0])
+
+        threading.Thread(target=take, daemon=True).start()
+        try:
+            self.run({"PG_URL": f"postgresql://mon_user:unused@127.0.0.1:{server.getsockname()[1]}/x"}, caplog)
+            time.sleep(0.5)
+            assert len(connections) == 1  # the opening's, and none for the closing
+        finally:
+            server.close()
+
+    def test_a_write_that_is_left_behind_ends_soon(self, landing, monkeypatch):
+        """The opening's thread goes on after its time is up, and the step begins: the connection must give up."""
+        asked, real = [], psycopg2.connect
+
+        def connect(*args, **kwargs):
+            asked.append(kwargs)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(psycopg2, "connect", connect)
+        with runs.book("run-nightly", env(landing)):
+            pass
+        assert len(asked) == 2
+        for kwargs in asked:
+            assert kwargs == {
+                "connect_timeout": 3, "options": "-c statement_timeout=3000",
+                "keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10,
+            }  # fmt: skip
+
     def test_no_address_of_a_database(self, caplog):
         assert self.run({}, caplog) < 1
         assert self.said(caplog) == []  # the step itself says that PG_URL is missing
@@ -286,7 +331,7 @@ class TestNumbers:
 
     def test_without_a_book_nothing_happens(self):
         runs.add("job_info", "rows", 1)
-        runs.put("job_info", "rows", 1)
+        runs.put("job_info", "lake_rows", 1)
 
     def test_a_step_that_fails_keeps_what_it_had_counted(self, landing):
         with pytest.raises(ZeroDivisionError):
@@ -325,13 +370,45 @@ class TestNumbers:
             monkeypatch.setattr(runs, "STRICT", False)
             with caplog.at_level(logging.WARNING, logger="alice_ingest.runs"):
                 runs.add("job_info", "bytes_written", broken)
-                runs.put(["no", "name"], "rows", 1)
+                runs.add(["no", "name"], "rows", 1)
             runs.add("job_info", "rows", 2)
         assert self.numbers(landing) == {"job_info": {"lake_rows": 3, "rows": 2}}
         assert [r.getMessage() for r in caplog.records if r.name == "alice_ingest.runs"] == [
             "LOGBOOK: the number 'bytes_written' is left out: TypeError",
             "LOGBOOK: the number 'rows' is left out: TypeError",
         ]
+
+    @pytest.mark.parametrize(
+        "value",
+        [Decimal("NaN"), Decimal("sNaN"), Decimal("-Infinity"), Decimal("1e400"), 10**400, True],
+        ids=repr,
+    )
+    def test_no_value_raises_in_production(self, landing, monkeypatch, value):
+        monkeypatch.setattr(runs, "STRICT", False)
+        with runs.book("run-nightly", env(landing)):
+            runs.put("trace", "lake_rows", value)
+            runs.add("trace", "rows", value)
+            runs.add("trace", "slices", 1)
+        assert self.numbers(landing) == {"trace": {"slices": 1}}
+
+    def test_a_large_numeric_and_a_sum_that_becomes_infinite(self, landing, monkeypatch):
+        monkeypatch.setattr(runs, "STRICT", False)
+        with runs.book("run-nightly", env(landing)):
+            runs.put("trace", "lake_rows", Decimal("1e28"))  # beyond the digits of the context
+            runs.add("trace", "bytes_written", 1.5e308)
+            runs.add("trace", "bytes_written", 1.5e308)
+            for table in (None, 7, ("a",)):
+                runs.add(table, "rows", 1)
+        found = self.numbers(landing)["trace"]  # jsonb keeps them as numeric, so the large one comes back whole
+        assert (found["lake_rows"], float(found["bytes_written"]), set(found)) == (10**28, 1.5e308, {"lake_rows", "bytes_written"})
+
+    def test_a_sum_is_added_and_a_state_is_set(self, landing, monkeypatch):
+        """Which is which decides how the tries of a run are put together (pipeline-metrics.yaml)."""
+        assert runs.SUMS.isdisjoint(runs.STATES) and runs.NAMES == runs.SUMS | runs.STATES
+        with pytest.raises(ValueError, match="is added up"):
+            runs.put("job_info", "rows", 1)
+        with pytest.raises(ValueError, match="is a state"):
+            runs.add("job_info", "lake_rows", 1)
 
     @pytest.mark.parametrize("value", [float("nan"), float("inf"), None, "many"])
     def test_what_is_no_number_does_not_cost_the_others(self, landing, monkeypatch, value):
@@ -392,7 +469,7 @@ class TestTrinoIsToldWhoAsks:
 
     @pytest.fixture
     def sent(self, monkeypatch):
-        headers = []
+        sent: list[dict] = []
 
         class Answer:
             def raise_for_status(self):
@@ -402,13 +479,11 @@ class TestTrinoIsToldWhoAsks:
                 return {"data": [[1]]}
 
         def post(url, data, headers: dict, timeout):
-            headers_seen = dict(headers)
-            sent.append(headers_seen)
+            sent.append(dict(headers))
             return Answer()
 
-        sent = headers
         monkeypatch.setattr(views.requests, "post", post)
-        return headers
+        return sent
 
     def test_during_a_step(self, sent):
         with runs.book("check-freshness", {"RUN_NAME": WORKFLOW}):

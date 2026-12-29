@@ -469,7 +469,6 @@ def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[st
 
     conditions = []
     distance = current.next - position["xid"]
-    runs.put(_lake_name(table), "xids_since_last_load", distance)
     # age() is a 32-bit distance: beyond that it says nothing any more.
     if comparable := 0 <= distance < 2**31 - XID_SAFETY_MARGIN:
         conditions.append(_written_since(table, position["xid"] - XID_SAFETY_MARGIN))
@@ -495,12 +494,23 @@ def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[st
     return " OR ".join(conditions)
 
 
+def _note_the_distance(table: str, position: Mapping | None, current) -> None:
+    """The transactions since the last load, for the logbook; only where the two can be compared (module
+    docstring): the same database and timeline, and no further apart than age() can say."""
+    if position is None or (position["system"], position["timeline"]) != (current.system, current.timeline):
+        return
+    if 0 <= (distance := current.next - position["xid"]) < 2**31 - XID_SAFETY_MARGIN:
+        runs.put(_lake_name(table), "xids_since_last_load", distance)
+
+
 class _Pass:
     """One way through one table, slice by slice (module docstring). Each slice
     is a dlt load of its own; `begin` is called when its query is made, `loaded`
     after it has completed."""
 
-    def __init__(self):
+    def __init__(self, first: bool = False):
+        #: the run's first pass through the table: it notes how far the database has gone since the last load
+        self.first = first
         self.done = False
         #: whether it goes on where a run that was killed has stopped
         self.resumed = False
@@ -542,6 +552,8 @@ class _Pass:
         if unfinished:
             noted, after = unfinished["position"], unfinished["up_to"]
         wanted = _rows_to_read(table, self._state.get("landing_position"), current, env)
+        if self.first and self._bounds is None:
+            _note_the_distance(table, self._state.get("landing_position"), current)
         if self._bounds is None:
             self._bounds = list(conn.execute(_last_of_each_slice(table, _slice(table, wanted, after))).scalars())
             logger.info("%s: %d slice(s)", table, len(self._bounds) + 1)
@@ -927,7 +939,7 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
         _done_kept.clear()
         code = _load_all_tables(env)
         print(done_kept_line(len(_done_kept)))
-        runs.put("job_info", "done_kept", len(_done_kept))
+        runs.add("job_info", "done_kept", len(_done_kept))
         return code
 
 
@@ -1032,8 +1044,9 @@ def _check_the_merge_was_ours(info) -> None:
 
 def _load_table(pipeline, build, pg_url: str, env: Mapping[str, str]) -> None:
     """One pass, or two: what a killed run has left, then this one's own."""
+    first = True
     while True:
-        through = _Pass()
+        through, first = _Pass(first), False
         while not through.done:
             _replaced.clear()
             info = pipeline.run(build(pg_url, env, through))

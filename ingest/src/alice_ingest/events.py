@@ -19,9 +19,10 @@ later. The lake only ever grows.
 `landing` drops the old days of `job_status_changes`, so all it has are compared.
 It drops none of `job_counts`, so only the days from two before the lake's newest
 are: rows are added there up to an hour back, after a start or a gap.
-`pipeline_runs`, the pipeline's own logbook (runs.py), is compared as far back: a
-row is written again when its step ends. No consumer needs it, so what goes wrong
-with it turns neither the step nor the night red.
+`pipeline_runs`, the pipeline's own logbook (runs.py), is compared from seven days
+before the lake's newest: a row is written again when its step ends, and a run by
+hand can take days. No consumer needs it, so it is loaded after everything else,
+and what goes wrong with it turns neither the step nor the night red.
 `site_names` is no table of events: a few rows, corrected by hand, taken over whole.
 
 The sum is over `seq`, `job_id` and `status_id` (of `job_counts`, over the second
@@ -75,7 +76,7 @@ TABLES = (
     Events("job_status_changes", "status_time", ("job_id", "status_time", "status_id"), ("seq", "job_id", "status_id")),
     Events("job_counts", "at", ("at", "site"), seconds=("written_at",), back=2),
     Events(
-        "pipeline_runs", "started_at", ("pod", "started_at"), seconds=("started_at", "ended_at"), back=2,
+        "pipeline_runs", "started_at", ("pod", "started_at"), seconds=("started_at", "ended_at"), back=7,
         written="coalesce(ended_at, started_at)", never_red=True,
     ),
 )
@@ -319,23 +320,29 @@ def _load_whole(env: Mapping[str, str], name: str) -> None:
         print(f"EVENTS table={name} rows={rows.num_rows} unchanged")
         return
     table.overwrite(lake._plain(rows))
-    runs.put(name, "rows", rows.num_rows)
+    runs.add(name, "rows", rows.num_rows)
     print(f"EVENTS table={name} rows={rows.num_rows}")
+
+
+def _loads() -> list[tuple]:
+    """(name, how, what, never_red) of everything the history's step loads, in order: the pipeline's own last, so
+    that a load of it that hangs or kills the step costs no table of a consumer's."""
+    loads = [(events.name, _load, events, events.never_red) for events in TABLES]
+    loads += [(name, _load_whole, name, False) for name in WHOLE]
+    return sorted(loads, key=lambda load: load[3])  # stable: otherwise in the order above
 
 
 def load_all(env: Mapping[str, str]) -> int:
     """Every table is tried, and 1 comes back when one failed: the step is then red,
     and is tried again."""
     failed = 0
-    loads = [(events.name, _load, events, events.never_red) for events in TABLES]
-    loads += [(name, _load_whole, name, False) for name in WHOLE]
-    for name, load, what, never_red in loads:
+    for name, load, what, never_red in _loads():
         try:
             load(env, what)
         except Exception as exc:  # whatever it is: it is said, and the next table is tried
             logger.exception("EVENTS table=%s", name)
             print(f"EVENTS table={name} FAILED: {type(exc).__name__}: {str(exc)[:500]}")
-            runs.put(name, "failed", 1)
+            runs.add(name, "failed", 1)
             failed = failed if never_red else 1
     return failed
 

@@ -24,7 +24,7 @@ def counted(landing, call) -> dict:
     """The numbers of one step, from its row: what `call` has counted."""
     with runs.book("a-step", landing.env) as book:
         book.code = call()
-    (stored,) = landing.rows("SELECT numbers FROM pipeline_runs ORDER BY started_at DESC LIMIT 1")[0:1]
+    (stored,) = landing.rows("SELECT numbers FROM pipeline_runs ORDER BY started_at DESC LIMIT 1")
     assert stored[0] == book.numbers
     return book.numbers
 
@@ -96,6 +96,20 @@ class TestLoad:
         assert found["job_info"]["rows"] == 3  # the first two are in the lake already
         assert "resumed" not in found["trace"]
 
+    def test_the_transactions_are_noted_once_a_table(self, landing, lake, monkeypatch):
+        """At the first slice of the run, not of each slice or of the pass after a killed run's."""
+        monkeypatch.setattr(pipeline, "SLICE_ROWS", dict.fromkeys(pipeline.SLICE_ROWS, 2))
+        add_job(landing, 1)
+        loaded(landing, lake)
+        for job_id in range(2, 7):
+            add_job(landing, job_id)
+        assert lake.killed(landing.env, NOW, "slice", 1, "job_info") is None
+        noted, put = [], runs.put
+        monkeypatch.setattr(runs, "put", lambda table, name, value: noted.append((table, name)) or put(table, name, value))
+        loaded(landing, lake)
+        for table in JOB_TABLES:
+            assert noted.count((table, "xids_since_last_load")) == 1, table
+
     def test_the_transactions_since_the_last_load(self, landing, lake):
         add_job(landing, 1)
         loaded(landing, lake)
@@ -112,6 +126,7 @@ class TestLoad:
         postgres.fail_over()
         found = loaded(landing, lake)
         assert found["job_info"]["caught_up"] == 1
+        assert "xids_since_last_load" not in found["job_info"]  # after a failover they say nothing
 
 
 def test_a_count_that_fails_after_the_commit_fails_nothing(landing, lake, monkeypatch):
@@ -129,6 +144,23 @@ def test_a_count_that_fails_after_the_commit_fails_nothing(landing, lake, monkey
     found = counted(landing, lambda: lake_tables.replace_rows(table, data) or 0)
     assert len(lake.rows("mon_jdls_parsed")) == 1
     assert found["mon_jdls_parsed"]["rows"] == 1 and "unparsed" not in found["mon_jdls_parsed"]
+
+
+def test_nothing_is_reckoned_between_a_commit_and_what_follows_it(landing, lake, monkeypatch):
+    order = []
+    reckon, snapshot = runs.reckon, lake_tables._snapshot
+    monkeypatch.setattr(runs, "reckon", lambda what: order.append("reckoned") or reckon(what))
+    monkeypatch.setattr(lake_tables, "_snapshot", lambda *a, **kw: order.append("commit") or snapshot(*a, **kw))
+    add_job(landing, 1)
+    nightly(landing, lake)
+    add_job(landing, 2)
+    order.clear()
+    with runs.book("run-nightly", landing.env):
+        nightly(landing, lake, INGEST_REREAD_SINCE=str(NOW - timedelta(days=2)))
+    # for each of the three tables: the descriptions that do not parse (one), the bytes written and replaced
+    commits = [i for i, what in enumerate(order) if what == "commit"]
+    assert len(commits) == 3 and order.count("reckoned") == 7, order
+    assert order[-1] == "commit", order
 
 
 class TestRetention:
@@ -237,8 +269,9 @@ class TestCheck:
         code, found = self.checked(landing, trino, monkeypatch)
         assert code == maintenance.EXIT_BAD
         assert (found["job_info"]["asked"], found["job_info"]["missing"]) == (4, 1)
-        for table in ("trace", "mon_jdls"):
+        for table in ("trace", "mon_jdls_parsed"):
             assert (found[table]["asked"], found[table]["missing"]) == (3, 1), table
+        assert "mon_jdls" not in found
         assert found["job_info"]["older_in_lake"] == 0
         assert (found["trace_text"]["asked"], found["trace_text"]["missing"]) == (2, 0)
         judged = found["mon_jdls_parsed"]
@@ -290,10 +323,9 @@ class TestCheck:
 
         code, found = self.checked(landing, trino, monkeypatch)
         # ended = with a row (1 and 8) + masters (2 and 3) + without a row (4)
-        assert (found["job_info"]["ended"], found["job_info"]["ended_masters"], found["job_info"]["ended_without_a_row"]) == (
-            5, 2, 1,
-        )  # fmt: skip
-        assert f"CERN day={day(1).date()} ended=5 ended_masters=2 ended_without_a_row=1" in capsys.readouterr().out
+        of_cern = found["job_info"]
+        assert (of_cern["done"], of_cern["done_masters"], of_cern["done_without_a_row"]) == (5, 2, 1)
+        assert f"CERN day={day(1).date()} done=5 done_masters=2 done_without_a_row=1" in capsys.readouterr().out
 
     def test_the_numbers_alone_never_turn_it_red(self, landing, lake, trino, monkeypatch, capsys):
         job(landing, 1)
@@ -322,7 +354,6 @@ class TestMaintenance:
             {
                 "SHOW TABLES FROM lake.alice": [[["job_info"]]],
                 size: [[[10, 5, 1000, 7]], [[10, 1, 900, 3]]],
-                'SELECT count(*) FROM lake.alice."job_info$files"': [[[5]], [[1]]],
                 "ALTER TABLE lake.alice.job_info EXECUTE optimize": [[]],
                 f"ALTER TABLE lake.alice.job_info EXECUTE expire_snapshots({keep})": [[]],
                 f"ALTER TABLE lake.alice.job_info EXECUTE remove_orphan_files({keep})": [[]],
@@ -334,6 +365,7 @@ class TestMaintenance:
         found = counted(
             landing, lambda: maintenance.run_trino({"TRINO_URI": "http://trino", "MAINTENANCE_FORCE": "1"})
         )
+        assert not [sql for sql in client.statements if sql.startswith("SELECT count(*)")]  # asked once, not twice
         assert found["job_info"] == {
             "lake_rows_before": 10, "lake_files_before": 5, "lake_bytes_before": 1000, "lake_snapshots_before": 7,
             "lake_rows": 10, "lake_files": 1, "lake_bytes": 900, "lake_snapshots": 3,
@@ -371,8 +403,44 @@ class TestViews:
         assert found["job_info"] == {"unmapped": 0, "unseen": 0}
         assert found[""] == {"views": len(views.TABLE_SPECS)}
 
-        columns["mon_jdls_parsed"] = [r for r in columns["mon_jdls_parsed"] if r[0] != "jdl__new_field"]
         columns["mon_jdls_parsed"] = _known_live_rows(views.TABLE_SPECS["mon_jdls_parsed"])
         found = counted(landing, lambda: views.run({"TRINO_URI": "http://trino:8080"}))
         assert found["mon_jdls_parsed"] == {"unmapped": 0, "unseen": 0}
         assert found[""] == {"views": len(views.TABLE_SPECS)}
+
+    @pytest.mark.parametrize("env", [{}, {"APPLY_VIEWS_ALLOW_UNSEEN": "true"}], ids=["strict columns", "unseen allowed"])
+    def test_what_was_applied_and_what_no_job_has_had(self, landing, monkeypatch, env):
+        from test_views import _known_live_rows
+
+        columns = {table: _known_live_rows(spec) for table, spec in views.TABLE_SPECS.items()}
+        passthrough = views.TABLE_SPECS["mon_jdls_parsed"].passthrough
+        gone = next(name for name in passthrough if name.startswith("jdl__"))
+        columns["mon_jdls_parsed"] = [r for r in columns["mon_jdls_parsed"] if r[0] not in ("jdl__hy_train", gone)]
+        applied = []
+
+        class Client:
+            def __init__(self, base_uri=None):
+                pass
+
+            def run(self, sql, poll_interval=1.0):
+                if sql.startswith("CREATE OR REPLACE VIEW"):
+                    if len(applied) == 2:
+                        raise views.TrinoQueryError("no more")
+                    applied.append(sql)
+                return next((rows for t, rows in columns.items() if sql == f"SHOW COLUMNS FROM lake.alice.{t}"), [])
+
+        monkeypatch.setattr(views, "TrinoClient", Client)
+        failed = []
+
+        def apply():
+            try:
+                views.run({"TRINO_URI": "http://trino:8080", **env})
+            except views.TrinoQueryError:
+                failed.append(True)
+            return 1
+
+        found = counted(landing, apply)
+        assert found["mon_jdls_parsed"]["unseen"] == 2  # a contract field and a column beside the contract
+        # without APPLY_VIEWS_ALLOW_UNSEEN a column that is missing stops every view before the first
+        assert found[""] == {"views": 2 if env else 0}
+        assert bool(failed) == bool(env)
