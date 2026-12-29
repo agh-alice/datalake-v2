@@ -199,7 +199,7 @@ NO_SEQ = (
 )
 
 
-# `_dlt_load_id` of the tables that get it since 29 December 2026 (`_stamp_rows_with_their_load`). dlt declares it
+# `_dlt_load_id` of the tables that get it since 31 December 2026 (`_stamp_rows_with_their_load`). dlt declares it
 # NOT NULL, and pyiceberg adds no such column to a table that has rows ("Incompatible change: cannot add required
 # column"): without this hint every load of a lake from before would fail. Not for mon_jdls_parsed, which has had
 # the column from the start as dlt declares it: `data_type: freeze` would take the hint for a change of type.
