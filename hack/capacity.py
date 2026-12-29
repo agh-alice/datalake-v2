@@ -267,7 +267,7 @@ def forecast_table() -> list[str]:
     return lines + [line(name, [show(f) for f in columns]) for name, show in rows.items()]
 
 
-PROM = "/api/v1/namespaces/monitoring/services/monitoring-kube-prometheus-prometheus:9090/proxy/api/v1/query?query="
+PROM = "/api/v1/namespaces/monitoring/services/prom-stack-prometheus:9090/proxy/api/v1/query?query="
 
 
 def measure() -> None:

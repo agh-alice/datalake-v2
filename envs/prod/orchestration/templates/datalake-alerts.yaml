@@ -193,7 +193,9 @@ spec:
         # header comment's claim, not assumed from memory; the literal is
         # retargeted to `datalake-orchestration` here per Plan 5 Task 1).
         - alert: WorkflowChronicFailure
-          expr: sum without (pod, instance, phase) (sum without () (last_over_time({{ $failed }}[7d]) unless {{ $failed }} offset 7d) or increase({{ $failed }}[7d])) >= 3
+          # by, not without: the collectors that fetch the metrics since 2026-12-29 add labels of their own (the
+          # machine, the target's address), and a restarted controller would start a new count with each
+          expr: sum by (exported_namespace) (sum without () (last_over_time({{ $failed }}[7d]) unless {{ $failed }} offset 7d) or increase({{ $failed }}[7d])) >= 3
           for: 5m
           labels:
             severity: critical
