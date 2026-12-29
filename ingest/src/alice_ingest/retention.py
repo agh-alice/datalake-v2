@@ -79,6 +79,7 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Iterator, Mapping, Protocol, Sequence
 
 from alice_ingest import lake as lake_tables
+from alice_ingest import runs
 from alice_ingest.jdl import UNPARSEABLE, decode_jdl, needs_text, values_by_column
 from alice_ingest.pipeline import (
     DEFAULT_RETENTION_DAYS,
@@ -642,6 +643,7 @@ def _delete_jobs(conn, versions, job_ids: set[int], cutoffs: Mapping[str, dateti
             conn.commit()
             return deleted
         conn.rollback()
+        runs.add("", "changed_meanwhile", len(left))
         logger.info("RETENTION: %d job(s) changed since they were compared, kept: %s", len(left), sorted(left)[:20])
         job_ids = job_ids - left
     return dict.fromkeys(versions, 0)
@@ -655,6 +657,7 @@ def _log_superseded_jdls(landing: Mapping[int, list[dict]], unverified: Mapping[
         for job_id, rows in landing.items()
         if job_id not in unverified and any(row["full_jdl"] != rows[0]["full_jdl"] for row in rows[1:])
     ]
+    runs.add("mon_jdls", "superseded", len(differing))
     if differing:
         logger.warning(
             "RETENTION table=mon_jdls: %d job(s) had an older, different JDL, superseded by the last one: %s",
@@ -670,11 +673,17 @@ def run_retention_pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dic
     tables = _tables(conn)
     job_ids = select_old_job_ids(conn, cutoffs, tables)
     conn.commit()
+    runs.put("", "old_jobs", len(job_ids))
     lake.expect(job_ids)
     totals = {table: TableResult(kept=0, deleted=0, unverified=0) for table in tables}
     for i in range(0, len(job_ids), BATCH_SIZE):
         for table, result in retain_batch(conn, lake, job_ids[i : i + BATCH_SIZE], cutoffs, tables).items():
             totals[table] += result
+            # Batch by batch: a pass that dies part-way has said how far it got.
+            for name in ("kept", "deleted", "unverified"):
+                runs.add(table, name, getattr(result, name))
+            if table == "job_info":
+                runs.add(table, "done_kept", result.done_kept)
     return totals
 
 
@@ -729,6 +738,7 @@ def run(env: Mapping[str, str] | None = None) -> int:
             # deleted. Print the distinct, grep-friendly abort message and
             # exit non-zero instead of the normal RETENTION summary line.
             print(str(exc))
+            runs.add("", "aborted", 1)
             return 1
 
     for table in OPTIONAL_TABLES:
@@ -743,5 +753,6 @@ def run(env: Mapping[str, str] | None = None) -> int:
         total = total + result
     print(format_summary(total))
     print(format_held_back(total.held))
+    runs.put("", "held_back", len(total.held))
     print(done_kept_line(total.done_kept))
     return exit_code(total)

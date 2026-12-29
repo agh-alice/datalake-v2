@@ -167,6 +167,7 @@ from typing import Any, Mapping, Sequence
 
 import requests
 
+from alice_ingest import runs
 from alice_ingest.contract_columns import (
     JOB_INFO_COLUMNS,
     JOB_INFO_LATER,
@@ -239,6 +240,11 @@ class TrinoClient:
 
     def run(self, sql: str, poll_interval: float = 1.0) -> list[list[Any]]:
         headers = {"X-Trino-User": self.user, "Content-Type": "text/plain"}
+        # For Trino's list of queries: which step asks, of which run (https://trino.io/docs/current/develop/
+        # client-protocol.html#client-request-headers). The names are from the chart and the CLI.
+        if asking := runs.who():
+            step, run = asking
+            headers |= {"X-Trino-Source": f"{self.user}/{step}", "X-Trino-Client-Tags": f"run={run}"}
         resp = requests.post(
             f"{self.base_uri}/v1/statement", data=sql, headers=headers, timeout=self.timeout
         )
@@ -391,6 +397,7 @@ def apply_views(client: TrinoClient, specs: Mapping[str, _TableSpec] | None = No
         ddl = _view_ddl(table, spec)
         client.run(ddl)
         executed.append(ddl)
+        runs.put("", "views", len(executed))  # counted as they are applied
     return executed
 
 
@@ -529,12 +536,17 @@ def apply_seen_columns(client: Any, strict: bool = False) -> int:
     any_jdl_drift = _report_drift(drift_results)
 
     sound = [plan for plan in plans if not plan.broken]
+    applied = 0
+    runs.put("", "views", applied)  # those that were, one by one
     for plan in plans:
+        runs.put(plan.table, "unseen", len(plan.unseen) + len(plan.left_out))  # contract fields, and beside it
         view = f"{CATALOG}.{CONTRACT_SCHEMA}.{plan.table}"
         if plan.broken:
             print(f"ERROR: {view} NOT applied, contract broken: {'; '.join(plan.broken)}", file=sys.stderr)
             continue
         client.run(_view_ddl(plan.table, plan.spec))
+        applied += 1
+        runs.put("", "views", applied)
         print(f"CONTRACT VIEW applied: {view}")
         if plan.unseen:
             print(
@@ -667,6 +679,7 @@ def _report_drift(results: list[DriftResult]) -> bool:
     on."""
     any_jdl_drift = False
     for result in results:
+        runs.put(result.table, "unmapped", len(result.unmapped_jdl_columns) + len(result.other_unmapped_columns))
         if result.unmapped_jdl_columns:
             any_jdl_drift = True
             cols = ", ".join(f"{name}:{col_type}" for name, col_type in result.unmapped_jdl_columns)
@@ -725,7 +738,10 @@ def run(env: Mapping[str, str], strict: bool = False) -> int:
     client = TrinoClient(base_uri=trino_uri.rstrip("/"))
     if env.get(ALLOW_UNSEEN_ENV) == "true":
         return apply_seen_columns(client, strict=strict)
+    runs.put("", "views", 0)  # until they are applied
     drift_results = check_drift(client)
+    for result in drift_results:
+        runs.put(result.table, "unseen", len(result.missing_mapped_columns))
     any_missing_mapped = any(r.has_missing_mapped for r in drift_results)
     any_jdl_drift = _report_drift(drift_results)
     if any_missing_mapped:

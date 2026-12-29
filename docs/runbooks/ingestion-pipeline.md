@@ -140,6 +140,7 @@ Optional, with defaults:
 | `SITESONAR_URL` | `http://alimonitor.cern.ch/download/kalana/` | `sitesonar.py` |
 | `SITESONAR_LIMIT` | unset (no limit) | `sitesonar.py`'s `_resolve_limit()`: the newest files one `run-sitesonar` fetches, like its `--limit` option, which wins if both are given. The CronWorkflow always sets it, from `ingest.sitesonarLimit` (7 in production, 5 on kind). Unlimited, a first run fetches five years: 1,903 files, about 300 GB unpacked (2026-12-22). Files older than the newest one fetched are never fetched later. |
 | `MAINTENANCE_OLDER_THAN_DAYS` | `7` | `maintenance.py` (snapshot-expiry cutoff, distinct from `RETENTION_DAYS`) |
+| `RUN_NAME`, `IMAGE` | the pod's name; none | the step's row in the logbook (section 9) and Trino's `X-Trino-Client-Tags`. The chart gives every step `{{workflow.name}}` and its image. |
 | `TRINO_MAINTENANCE_RETENTION_THRESHOLD` | `7d` | `maintenance.py`'s `run_trino()` (Trino `expire_snapshots`/`remove_orphan_files` retention arg -- `7d` sits exactly at Trino's connector-enforced minimum, see `maintenance.py`'s module docstring, "Retention floor") |
 | `MAINTENANCE_FORCE` | unset | `maintenance.py`'s `run_trino()` -- set to `1` to skip the P3T3 review Important 1 nightly-vs-maintenance overlap guard (`check_nightly_overlap_guard()`) and proceed with Trino maintenance regardless of whether `ingest-nightly` is currently Running. An operator's explicit "I know what I'm doing" override for a manual trigger (e.g. after confirming nightly is idle, or accepting the Iceberg-OCC-mediated conflict risk for a one-off run); the guard itself already fails open (proceeds with a warning) if the Kubernetes API is unreachable, so this var is for a KNOWN-running nightly, not a broken guard. |
 | `FRESHNESS_MAX_AGE_HOURS` | `26` | `maintenance.py`'s `run_freshness_check()` (`check-freshness`): how old the latest commit of each table, and the newest row of `job_info` and `trace`, may be. Default `26` = the 24h nightly cadence plus a 2h buffer, matching `IcebergIngestStale`'s window in `envs/prod/orchestration/templates/datalake-alerts.yaml`. |
@@ -708,3 +709,70 @@ next week: a joined partition has one file and is left alone.
 
 A table from before the partitions keeps working, slowly: on kind, reset the
 pipeline (section 6).
+
+## 9. The logbook: what each step did
+
+Every step of the pipeline, and every try of it, has a row in `landing.pipeline_runs` (`runs.py`): opened when
+it starts, closed when it ends. **A row whose `ended_at` is NULL is a step that is at work, or was killed.** The
+step itself never depends on it: both writes are best effort and hold it up by 9 s at the most, and without the
+table or the right to make it the log says so once. The lake has the table as `lake.alice.pipeline_runs`, as far
+as the last load of the history (`run-events`); a load or a check of it that fails turns nothing red.
+
+| Column | |
+|---|---|
+| `pod`, `started_at` | the key: one row a try |
+| `run`, `step` | the workflow (without one, the pod) and the command; the tries of a step of a run share both |
+| `scheduled` | one of our CronWorkflows started it (`ingest-...-<seconds>`); false for a run by hand |
+| `image` | which code ran |
+| `ended_at`, `outcome`, `exit_code` | `ok` or `failed` |
+| `error` | the class of the exception, never its text |
+| `numbers` | `{table: {name: number}}`; the table `""` is the step as a whole |
+| `trace_id` | the step's trace, where tracing is on |
+
+The last scheduled night, step by step:
+
+```sql
+SELECT step, outcome, exit_code, error, started_at, round(extract(epoch FROM ended_at - started_at)) AS seconds
+FROM pipeline_runs
+WHERE run = (SELECT run FROM pipeline_runs WHERE step = 'run-nightly' AND scheduled ORDER BY started_at DESC LIMIT 1)
+ORDER BY started_at;
+```
+
+What the last loads wrote, table by table (why did a night take longer: rows new and rows read again):
+
+```sql
+SELECT started_at, t.key AS "table", t.value ->> 'rows' AS rows, t.value ->> 'there_already' AS there_already,
+       t.value ->> 'bytes_written' AS bytes_written, t.value ->> 'bytes_replaced' AS bytes_replaced
+FROM pipeline_runs, jsonb_each(numbers) AS t
+WHERE step = 'run-nightly' AND t.value ? 'rows'
+ORDER BY started_at DESC, t.key LIMIT 30;
+```
+
+**A load by hand that exits at once because another is running is the newest row of its step, and hides the one
+at work** in the metrics (and in any query for "the newest"): look for the open row.
+
+Steps that never ended:
+
+```sql
+SELECT run, step, pod, started_at FROM pipeline_runs WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 10;
+```
+
+The numbers (`runs.NAMES` is the whole list; another name is never written):
+
+| Of | Names (**added up** over the tries of a run; *states*, of which the last counts, in italics) |
+|---|---|
+| what a load wrote | `rows`, `there_already` (rows that took the place of one of the same job), `files_written`, `bytes_written`, `files_replaced`, `bytes_replaced`, `slices` |
+| how a load went | `resumed` (passes that went on where a killed run stopped), *`caught_up`* (read by time again, after a failover), *`xids_since_last_load`*, `done_kept`, `unparsed` (descriptions), `not_loaded` (texts) |
+| the history | `rows`, `kept_from_lake`, `days_replaced`, *`days_in_landing`*, `failed` |
+| retention | *`old_jobs`*, `kept`, `deleted`, `unverified`, *`held_back`*, `superseded`, `changed_meanwhile`, `aborted` |
+| the check | *`asked`*, *`missing`*, *`older_in_lake`*, *`committed_age_seconds`*, *`newest_row_age_seconds`*, *`judged`*, *`unreadable`*, *`empty`*, *`withheld`*, *`not_made`*, *`rows_landing`*, *`rows_lake`*, *`days_lacking`*, *`lake_rows`*, *`lake_files`*, *`lake_bytes`*, *`lake_snapshots`* |
+| the check, against CERN | *`done`* (jobs DONE on the last whole day), *`done_masters`*, *`done_without_a_row`* |
+| maintenance | *`lake_rows_before`*, *`lake_files_before`*, *`lake_bytes_before`*, *`lake_snapshots_before`*, `snapshots_expired` |
+| the views | *`views`* (applied), *`unmapped`* (lake columns no view serves), *`unseen`* (contract fields and columns beside them that no job has had) |
+
+Retention counts under `landing`'s names (`mon_jdls`); a load and the check under the lake's (`mon_jdls_parsed`).
+
+**Against CERN** (`CERN day=... done=... done_masters=... done_without_a_row=...`): of the jobs the history says
+ended DONE that day, how many have no row in the lake's `job_info`: masters, which have none, and the others, which
+should be 0. Jobs that ended otherwise (`ERROR_*`, `KILLED`) are not counted. It and the sizes (`SIZE table=...`)
+are counted after all that the check judges, and never turn a night red.
