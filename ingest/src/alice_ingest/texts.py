@@ -25,7 +25,7 @@ from typing import Mapping
 import dlt
 import sqlalchemy as sa
 
-from alice_ingest import events, pipeline
+from alice_ingest import events, pipeline, runs
 from alice_ingest.descriptions import NEWEST_IDS, RED_AT_LEAST, RED_SHARE
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_missing_table
 
@@ -116,6 +116,7 @@ def _plain_rows(batch, words: Mapping[int, bytes], through):
     through.most = SLICE_BYTES * seen // held + 1 if held else None
     if strings:
         into_arrow()
+    runs.add(pipeline.TEXT_TABLE, "not_loaded", len(refused))
     if refused:
         shown = "; ".join(f"{job_id} {why}" for job_id, why in refused[:SHOWN])
         print(f"TEXT table={pipeline.TEXT_TABLE} not_loaded={len(refused)}: {shown}")

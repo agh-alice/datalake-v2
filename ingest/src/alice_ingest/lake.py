@@ -22,6 +22,8 @@ from bisect import bisect_left
 from datetime import datetime, timedelta
 from typing import Iterator, Sequence
 
+from alice_ingest import runs
+
 KEY = "job_id"
 
 # Job ids per partition, by lake table. After the weekly OPTIMIZE a partition is
@@ -246,11 +248,13 @@ def replace_rows(table, data) -> None:
     data, given = _plain(data), pa.array(job_ids, pa.int64())
 
     old_files, new_files, commit, numbers = [], [], uuid.uuid4(), itertools.count()
+    there_already = 0  # rows that the new ones take the place of
     at_most = REWRITE_BYTES if table.name()[-1] in READ_BY_PARTS else math.inf
     for part, rows, tasks in _by_partition(table, data, files_with(table, job_ids)):
         held = sum(piece.nbytes for piece in rows)
         for task in tasks:
-            if pc.any(_is_one_of(read_file(table, task, (KEY,)), given)).as_py():
+            if found := pc.sum(_is_one_of(read_file(table, task, (KEY,)), given)).as_py():  # None: no row at all
+                there_already += found
                 old_files.append(task.file)
                 # Piece by piece: a partition can be a gigabyte, and this copies.
                 for batch in batches_of(table, task):
@@ -263,7 +267,15 @@ def replace_rows(table, data) -> None:
         if rows:
             new_files += _write_together(table, part, rows, commit, numbers)
 
+    unparsed = None
+    if "jdl_parse_ok" in data.column_names:  # descriptions that the parser could not read (jdl.py)
+        unparsed = runs.reckon(lambda: pc.sum(pc.equal(data["jdl_parse_ok"], False)).as_py() or 0)
     swap_files(table, old_files, new_files)
+    # Counted only once they are committed: a commit that fails is tried again with the same rows.
+    name = table.name()[-1]
+    runs.add(name, "rows", data.num_rows)
+    runs.add(name, "there_already", there_already)
+    runs.add(name, "unparsed", unparsed)
 
 
 def _write_together(table, part, pieces: list, commit: uuid.UUID, numbers) -> list:
@@ -278,12 +290,19 @@ def _write_together(table, part, pieces: list, commit: uuid.UUID, numbers) -> li
 
 def swap_files(table, old_files: list, new_files: list) -> None:
     """One commit: `old_files` go and `new_files` come."""
+    # Reckoned before it: after the commit nothing that is only counted stands before what has to follow.
+    written = runs.reckon(lambda: sum(file.file_size_in_bytes for file in new_files))
+    replaced = runs.reckon(lambda: sum(file.file_size_in_bytes for file in old_files))
     with table.transaction() as transaction:
         with _snapshot(transaction, table.io, replaces=bool(old_files)) as snapshot:
             for file in old_files:
                 snapshot.delete_data_file(file)
             for file in new_files:
                 snapshot.append_data_file(file)
+    name = table.name()[-1]
+    for what, files, size in (("written", new_files, written), ("replaced", old_files, replaced)):
+        runs.add(name, f"files_{what}", len(files))
+        runs.add(name, f"bytes_{what}", size)
 
 
 def _without(batch, job_ids):

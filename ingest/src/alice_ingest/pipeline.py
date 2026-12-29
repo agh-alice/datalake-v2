@@ -125,7 +125,7 @@ import sqlalchemy as sa
 from dlt.destinations.impl.filesystem.iceberg_adapter import PARTITION_HINT, TABLE_PROPERTIES_HINT, iceberg_partition
 from dlt.sources.sql_database import sql_database, sql_table
 
-from alice_ingest import lake
+from alice_ingest import lake, runs
 from alice_ingest.jdl import parse_jdl
 
 logger = logging.getLogger(__name__)
@@ -452,6 +452,11 @@ def _slice(table: str, wanted: str | None, after: int | None = None, up_to: int 
     return " AND ".join(conditions) or "TRUE"
 
 
+def _lake_name(table: str) -> str:
+    """The name in the lake of a landing table, under which a load counts."""
+    return "mon_jdls_parsed" if table == "mon_jdls" else table
+
+
 def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[str, str]) -> str | None:
     """SQL condition for the rows this nightly has to read (module docstring);
     None for all of them."""
@@ -459,6 +464,7 @@ def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[st
         return None
     if position["system"] != current.system:
         logger.warning("%s: this is not the database of the last load, reading the whole table", table)
+        runs.put(_lake_name(table), "caught_up", 1)
         return None
 
     conditions = []
@@ -467,6 +473,7 @@ def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[st
     if comparable := 0 <= distance < 2**31 - XID_SAFETY_MARGIN:
         conditions.append(_written_since(table, position["xid"] - XID_SAFETY_MARGIN))
     if not comparable or position["timeline"] != current.timeline:
+        runs.put(_lake_name(table), "caught_up", 1)
         since = datetime.fromisoformat(position["at"]) - timedelta(days=CATCH_UP_DAYS)
         logger.warning(
             "%s: transaction ids do not tell what was written since the last load (failover, restore or "
@@ -487,12 +494,23 @@ def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[st
     return " OR ".join(conditions)
 
 
+def _note_the_distance(table: str, position: Mapping | None, current) -> None:
+    """The transactions since the last load, for the logbook; only where the two can be compared (module
+    docstring): the same database and timeline, and no further apart than age() can say."""
+    if position is None or (position["system"], position["timeline"]) != (current.system, current.timeline):
+        return
+    if 0 <= (distance := current.next - position["xid"]) < 2**31 - XID_SAFETY_MARGIN:
+        runs.put(_lake_name(table), "xids_since_last_load", distance)
+
+
 class _Pass:
     """One way through one table, slice by slice (module docstring). Each slice
     is a dlt load of its own; `begin` is called when its query is made, `loaded`
     after it has completed."""
 
-    def __init__(self):
+    def __init__(self, first: bool = False):
+        #: the run's first pass through the table: it notes how far the database has gone since the last load
+        self.first = first
         self.done = False
         #: whether it goes on where a run that was killed has stopped
         self.resumed = False
@@ -504,11 +522,14 @@ class _Pass:
         self._live: dict | None = None
         #: rows the next slice reads at the most, where the last one's texts told (texts.py)
         self.most: int | None = None
+        #: the landing table, from the first slice on
+        self.table: str | None = None
 
     def begin(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
         """SQL condition for the rows of the next slice. Puts into `state` what
         will be true once they are loaded."""
         at = _now().replace(tzinfo=None)
+        self.table = table
         # Before the rows are read, so whatever is written meanwhile is read
         # twice rather than never.
         current = conn.execute(_POSITION_SQL).one()
@@ -518,6 +539,7 @@ class _Pass:
         unfinished = self._state.get("unfinished")
         if self._bounds is None and unfinished:
             self.resumed = True
+            runs.add(_lake_name(table), "resumed", 1)
             logger.warning("%s: a run has stopped after job %s, going on there", table, unfinished["up_to"])
         noted = {
             "system": current.system,
@@ -530,6 +552,8 @@ class _Pass:
         if unfinished:
             noted, after = unfinished["position"], unfinished["up_to"]
         wanted = _rows_to_read(table, self._state.get("landing_position"), current, env)
+        if self.first and self._bounds is None:
+            _note_the_distance(table, self._state.get("landing_position"), current)
         if self._bounds is None:
             self._bounds = list(conn.execute(_last_of_each_slice(table, _slice(table, wanted, after))).scalars())
             logger.info("%s: %d slice(s)", table, len(self._bounds) + 1)
@@ -915,6 +939,7 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
         _done_kept.clear()
         code = _load_all_tables(env)
         print(done_kept_line(len(_done_kept)))
+        runs.add("job_info", "done_kept", len(_done_kept))
         return code
 
 
@@ -1019,14 +1044,16 @@ def _check_the_merge_was_ours(info) -> None:
 
 def _load_table(pipeline, build, pg_url: str, env: Mapping[str, str]) -> None:
     """One pass, or two: what a killed run has left, then this one's own."""
+    first = True
     while True:
-        through = _Pass()
+        through, first = _Pass(first), False
         while not through.done:
             _replaced.clear()
             info = pipeline.run(build(pg_url, env, through))
             print(info)
             _check_the_merge_was_ours(info)
             through.loaded()
+            runs.add(_lake_name(through.table), "slices", 1)
         if not through.resumed:
             return
 
@@ -1164,6 +1191,13 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+    # The step's row in the logbook (runs.py), whatever becomes of the step.
+    with runs.book(args.command, os.environ) as book:
+        book.code = _run_command(args)
+    return book.code
+
+
+def _run_command(args: argparse.Namespace) -> int:
     if args.command == "run-sitesonar":
         return run_sitesonar(limit=args.limit)
     if args.command == "apply-views":

@@ -26,6 +26,33 @@ def templates():
     return {t["name"]: t for t in nightly()["workflowSpec"]["templates"]}
 
 
+def steps_of_the_ingest(env: str) -> dict[tuple[str, str], dict]:
+    """{(CronWorkflow, template): its container}, for every step that runs the ingest."""
+    return {
+        (workflow["metadata"]["name"], template["name"]): template["container"]
+        for workflow in r.of_kind(r.render_env(env, "orchestration"), "CronWorkflow")
+        if workflow["metadata"]["name"].startswith("ingest-")
+        for template in workflow["spec"]["workflowSpec"]["templates"]
+        if "container" in template
+    }
+
+
+class Logbook(unittest.TestCase):
+    """What each step writes into its row of the logbook (ingest/src/alice_ingest/runs.py) and tells Trino."""
+
+    def test_every_step_is_told_its_run_and_its_image(self):
+        rendered = {env: steps_of_the_ingest(env) for env in r.ENVIRONMENTS}
+        self.assertEqual(
+            {name for name, _ in rendered["prod"]}, {"ingest-nightly", "ingest-sitesonar", "ingest-maintenance"}
+        )
+        for env, steps in rendered.items():
+            for step, container in steps.items():
+                with self.subTest(env=env, step=step):
+                    given = {e["name"]: e.get("value") for e in container["env"]}
+                    self.assertEqual(given.get("RUN_NAME"), "{{workflow.name}}")  # Argo fills it in
+                    self.assertEqual(given.get("IMAGE"), container["image"])
+
+
 class Nightly(unittest.TestCase):
     def test_only_the_loads_are_tried_again_and_not_after_a_kill_for_memory(self):
         retried = {name: t["retryStrategy"] for name, t in templates().items() if "retryStrategy" in t}

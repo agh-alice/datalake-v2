@@ -19,10 +19,15 @@ later. The lake only ever grows.
 `landing` drops the old days of `job_status_changes`, so all it has are compared.
 It drops none of `job_counts`, so only the days from two before the lake's newest
 are: rows are added there up to an hour back, after a start or a gap.
+`pipeline_runs`, the pipeline's own logbook (runs.py), is compared from seven days
+before the lake's newest: a row is written again when its step ends, and a run by
+hand can take days. No consumer needs it, so it is loaded after everything else,
+and what goes wrong with it turns neither the step nor the night red.
 `site_names` is no table of events: a few rows, corrected by hand, taken over whole.
 
 The sum is over `seq`, `job_id` and `status_id` (of `job_counts`, over the second
-each row was written: as many rows of a day can be other ones). `seq` alone would do if a number
+each row was written: as many rows of a day can be other ones; of `pipeline_runs`,
+over the seconds a step started and ended, 0 while it has not). `seq` alone would do if a number
 were never given twice; `landing` commits without waiting for the disk, and after
 a crash or a failover a sequence can give one again (PostgreSQL, "Sequence
 Manipulation Functions").
@@ -41,7 +46,7 @@ from typing import Iterator, Mapping
 
 import sqlalchemy as sa
 
-from alice_ingest import lake
+from alice_ingest import lake, runs
 from alice_ingest.pipeline import DATASET_NAME, has_table
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_missing_table
 
@@ -61,11 +66,19 @@ class Events:
     seconds: tuple[str, ...] = ()
     #: the days before the lake's newest that are still compared; None: every day `landing` has
     back: int | None = None
+    #: when a row was written, or written again: the check asks about what was written before the night began
+    written: str = "written_at"
+    #: a load or a check of it that fails is said, and turns nothing red
+    never_red: bool = False
 
 
 TABLES = (
     Events("job_status_changes", "status_time", ("job_id", "status_time", "status_id"), ("seq", "job_id", "status_id")),
     Events("job_counts", "at", ("at", "site"), seconds=("written_at",), back=2),
+    Events(
+        "pipeline_runs", "started_at", ("pod", "started_at"), seconds=("started_at", "ended_at"), back=7,
+        written="coalesce(ended_at, started_at)", never_red=True,
+    ),
 )
 #: taken over as a whole every night
 WHOLE = ("site_names",)
@@ -99,7 +112,8 @@ def _of_day(events: Events, day: date):
 def _summed(events: Events, seconds_of) -> str:
     """What is summed over a row, in the words of whoever counts."""
     terms = [f'"{name}"' for name in events.checksum]
-    terms += [f"CAST(floor({seconds_of(name)}) AS bigint)" for name in events.seconds]
+    # A time that is not there yet counts as 0, in every row by itself: the lake's sum skips it too.
+    terms += [f"coalesce(CAST(floor({seconds_of(name)}) AS bigint), 0)" for name in events.seconds]
     return " + ".join(terms) or "0"
 
 
@@ -257,12 +271,16 @@ def _load(env: Mapping[str, str], events: Events) -> None:
             since = newest - timedelta(days=events.back)
         found = landing_days(conn, events, since)
     replaced = 0
+    runs.put(events.name, "days_in_landing", len(found))
+    runs.add(events.name, "days_replaced", 0)
     for day, theirs in found.items():
         if lake_day(table, events, day) != theirs:
             table, rows, kept = _replace_day(catalog, table, events, day, theirs[0], pg_url)
             if rows:
                 print(f"EVENTS table={events.name} day={day} rows={rows} kept_from_lake={kept}")
                 replaced += 1
+                for name, number in (("rows", rows), ("kept_from_lake", kept), ("days_replaced", 1)):
+                    runs.add(events.name, name, number)
     print(f"EVENTS table={events.name} days_in_landing={len(found)} days_replaced={replaced}")
 
 
@@ -302,21 +320,30 @@ def _load_whole(env: Mapping[str, str], name: str) -> None:
         print(f"EVENTS table={name} rows={rows.num_rows} unchanged")
         return
     table.overwrite(lake._plain(rows))
+    runs.add(name, "rows", rows.num_rows)
     print(f"EVENTS table={name} rows={rows.num_rows}")
+
+
+def _loads() -> list[tuple]:
+    """(name, how, what, never_red) of everything the history's step loads, in order: the pipeline's own last, so
+    that a load of it that hangs or kills the step costs no table of a consumer's."""
+    loads = [(events.name, _load, events, events.never_red) for events in TABLES]
+    loads += [(name, _load_whole, name, False) for name in WHOLE]
+    return sorted(loads, key=lambda load: load[3])  # stable: otherwise in the order above
 
 
 def load_all(env: Mapping[str, str]) -> int:
     """Every table is tried, and 1 comes back when one failed: the step is then red,
     and is tried again."""
     failed = 0
-    loads = [(events.name, _load, events) for events in TABLES] + [(name, _load_whole, name) for name in WHOLE]
-    for name, load, what in loads:
+    for name, load, what, never_red in _loads():
         try:
             load(env, what)
         except Exception as exc:  # whatever it is: it is said, and the next table is tried
             logger.exception("EVENTS table=%s", name)
             print(f"EVENTS table={name} FAILED: {type(exc).__name__}: {str(exc)[:500]}")
-            failed = 1
+            runs.add(name, "failed", 1)
+            failed = failed if never_red else 1
     return failed
 
 
@@ -393,7 +420,7 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
     ours = client.run(
         _in_landing(
             f"SELECT {day_of} AS day, count(*) AS n, CAST(sum({summed}) AS bigint) AS total FROM {events.name} "
-            f"WHERE written_at < {_landing_time(before)} AND {over(_landing_time)} GROUP BY 1"
+            f"WHERE {events.written} < {_landing_time(before)} AND {over(_landing_time)} GROUP BY 1"
         )
     )
     ours = {_day(day): (rows, total) for day, rows, total in ours}
@@ -403,7 +430,7 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
         try:
             theirs = client.run(
                 f"SELECT {day_of}, count(*), sum({_summed(events, _trino_seconds)}) FROM {lake_table} "
-                f"WHERE written_at < {_trino_time(before)} "
+                f"WHERE {events.written} < {_trino_time(before)} "
                 f"AND {over(_trino_time)} AND {column} >= {since} GROUP BY 1"
             )
         except TrinoQueryError as exc:
@@ -440,7 +467,7 @@ def _keys_lacking(client, events: Events, day: date, before: datetime, rows: int
     for start, end in _cut(day, rows):
         landing = _in_landing(
             f"SELECT {keys} FROM {events.name} WHERE {column} >= {_landing_time(start)} "
-            f"AND {column} < {_landing_time(end)} AND written_at < {_landing_time(before)}"
+            f"AND {column} < {_landing_time(end)} AND {events.written} < {_landing_time(before)}"
         )
         ((found,),) = client.run(
             f"SELECT count(*) FROM ({landing}) p LEFT JOIN {CATALOG}.{SOURCE_SCHEMA}.{events.name} l ON {same} "
