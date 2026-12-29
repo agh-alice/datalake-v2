@@ -15,9 +15,8 @@ mon_jdls_parsed holds a tenth of what one of job_info holds, and it makes 4 to 5
 a few hours would already be among those from before, and nothing said. A break that lasts gets there after some five
 days of jobs; the logbook keeps the day it began.
 
-A column without a count (not in the file, or no
-metrics written for it) is unknown, and never empty. Numbers and a line, and no reason for a red night: after two
-weeks of nights it is decided anew.
+A column without a count (not in the file, or no metrics written for it) is unknown, and never empty. Numbers and a
+line, and no reason for a red night: after two weeks of nights it is decided anew.
 """
 
 from __future__ import annotations

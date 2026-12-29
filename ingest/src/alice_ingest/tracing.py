@@ -8,9 +8,8 @@ A few spans of our own and no automatic instrumentation: there is none for what 
 dlt, pyiceberg, pyarrow), and it knows nothing of tables and slices. A few hundred spans a night, never one a job.
 
 Off without TRACES_URL, or with OTEL_SDK_DISABLED=true: nothing of OpenTelemetry is even imported. TRACES_URL is our
-own and not one of
-OTEL_EXPORTER_OTLP_*: Argo's controller puts its address of the collector into every step, for gRPC, and the
-exporter here speaks HTTP. So no OTEL_EXPORTER_* variable is there while it is made.
+own and not one of OTEL_EXPORTER_OTLP_*: Argo's controller puts its address of the collector into every step, for
+gRPC, and the exporter here speaks HTTP. So no OTEL_EXPORTER_* variable is there while it is made.
 
 Never at the cost of the step: a thread of the exporter's sends the spans, a full queue drops them, the end waits
 FLUSH_SECONDS at the most, nothing here raises in production, and what goes wrong is one line.
