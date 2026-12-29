@@ -45,3 +45,5 @@ data:
       metrics:
         - jobs_heard_of: {usage: GAUGE, description: "Of the newest 100,000 jobs, those the collector has had a report of in the last minute"}
     {{- end }}
+    {{- /* What each step of the pipeline did last (files/pipeline-metrics.yaml says what and how). */}}
+    {{- .Files.Get "files/pipeline-metrics.yaml" | nindent 4 }}
