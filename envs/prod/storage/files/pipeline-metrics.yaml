@@ -1,0 +1,78 @@
+# The metrics of the pipeline's logbook, `pipeline_runs` (ingest/src/alice_ingest/runs.py): a part of the ConfigMap
+# landing-metrics (templates/landing-metrics.yaml), tried against PostgreSQL by ingest/tests/test_pipeline_metrics.py.
+# CloudNativePG's custom queries (https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/docs/src/monitoring.md):
+# run on the primary as cnpg_metrics_exporter, which may read the table by the pipeline's own grant. Until the
+# table is there and granted, the predicate_query keeps a query from being asked at all. No run's or pod's name
+# is a label: every night would add series that never end. Only the last 30 days are read: a step that is not run
+# any more, or a run by hand, goes from the metrics then. Prometheus names: cnpg_pipeline_step_<column> and
+# cnpg_pipeline_number_value. `trigger`: "schedule" for a run of a CronWorkflow, "hand" for any other, so that a
+# load by hand does not stand for the night.
+pipeline_step:
+  primary: true
+  target_databases: [mon_data]
+  predicate_query: SELECT coalesce(has_table_privilege(to_regclass('public.pipeline_runs'), 'SELECT'), false)
+  # The newest row of each step, and how many tries its run has had. Never good: 0 and not NULL, which the exporter
+  # would make NaN, and no alert compares that. No time below 0: a pod's clock and the database's can differ.
+  query: |
+    SELECT newest.step, CASE WHEN newest.scheduled THEN 'schedule' ELSE 'hand' END AS "trigger",
+           extract(epoch FROM newest.started_at)::float8 AS started,
+           greatest(extract(epoch FROM coalesce(newest.ended_at, now()) - newest.started_at), 0)::float8 AS seconds,
+           (newest.ended_at IS NULL)::int AS open,
+           coalesce(newest.outcome = 'ok', false)::int AS ok,
+           (SELECT count(*) FROM public.pipeline_runs same
+            WHERE same.step = newest.step AND same.scheduled = newest.scheduled AND same.run = newest.run
+              AND same.started_at > now() - interval '30 days')::int AS tries,
+           coalesce(extract(epoch FROM (
+             SELECT good.started_at FROM public.pipeline_runs good
+             WHERE good.step = newest.step AND good.scheduled = newest.scheduled AND good.outcome = 'ok'
+               AND good.started_at > now() - interval '30 days'
+             ORDER BY good.started_at DESC LIMIT 1))::float8, 0) AS last_good
+    FROM (SELECT DISTINCT ON (step, scheduled) * FROM public.pipeline_runs
+          WHERE started_at > now() - interval '30 days' ORDER BY step, scheduled, started_at DESC) newest
+  metrics:
+    - step: {usage: LABEL, description: The command of the pipeline}
+    - trigger: {usage: LABEL, description: "schedule or hand: what started it"}
+    - started: {usage: GAUGE, description: When the newest try of the step started (seconds since 1970)}
+    - seconds: {usage: GAUGE, description: How long it took, or has been open}
+    - open: {usage: GAUGE, description: "1 while it has not ended: at work, or killed"}
+    - ok: {usage: GAUGE, description: 1 when it ended with exit code 0}
+    - tries: {usage: GAUGE, description: The tries that the step has had in the run of the newest one}
+    - last_good: {usage: GAUGE, description: "When the newest good try of the step started; 0 if none in 30 days"}
+pipeline_number:
+  primary: true
+  target_databases: [mon_data]
+  predicate_query: SELECT coalesce(has_table_privilege(to_regclass('public.pipeline_runs'), 'SELECT'), false)
+  # What the newest run of each step counted, over all its tries: a night with a second try is the one somebody
+  # looks at. A number that is added up over the tries is their sum; a state (the list: runs.STATES, held together by
+  # ingest/tests/test_pipeline_metrics.py) is the word of the last try that has it. The newest run with a try that
+  # has ENDED: a killed try has no numbers, and while the first try of a night is at work the last night's stand.
+  query: |
+    WITH newest AS (
+      SELECT DISTINCT ON (step, scheduled) step, scheduled, run FROM public.pipeline_runs
+      WHERE ended_at IS NOT NULL AND started_at > now() - interval '30 days'
+      ORDER BY step, scheduled, started_at DESC
+    ), counted AS (
+      SELECT newest.step, newest.scheduled, tries.started_at, of_tables.key AS relname, of_table.key AS name,
+             of_table.value::text::float8 AS value
+      FROM newest
+      JOIN public.pipeline_runs tries ON tries.step = newest.step AND tries.scheduled = newest.scheduled
+        AND tries.run = newest.run AND tries.started_at > now() - interval '30 days'
+      CROSS JOIN LATERAL jsonb_each(tries.numbers) AS of_tables
+      CROSS JOIN LATERAL jsonb_each(of_tables.value) AS of_table
+    )
+    SELECT step, CASE WHEN scheduled THEN 'schedule' ELSE 'hand' END AS "trigger", relname, name,
+           CASE WHEN name IN (
+      'caught_up', 'xids_since_last_load', 'days_in_landing', 'old_jobs', 'held_back', 'asked',
+      'missing', 'older_in_lake', 'newest_row_age_seconds', 'committed_age_seconds', 'judged',
+      'unreadable', 'empty', 'withheld', 'not_made', 'rows_landing', 'rows_lake', 'days_lacking',
+      'lake_rows', 'lake_files', 'lake_bytes', 'lake_snapshots', 'done', 'done_masters',
+      'done_without_a_row', 'lake_rows_before', 'lake_files_before', 'lake_bytes_before',
+      'lake_snapshots_before', 'views', 'unmapped', 'unseen')
+           THEN (array_agg(value ORDER BY started_at DESC))[1] ELSE sum(value) END AS value
+    FROM counted GROUP BY step, scheduled, relname, name
+  metrics:
+    - step: {usage: LABEL, description: The command of the pipeline}
+    - trigger: {usage: LABEL, description: "schedule or hand: what started it"}
+    - relname: {usage: LABEL, description: "Table; empty for a number of the step as a whole"}
+    - name: {usage: LABEL, description: What is counted (runs.NAMES)}
+    - value: {usage: GAUGE, description: The number}
