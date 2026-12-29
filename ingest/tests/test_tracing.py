@@ -1,0 +1,730 @@
+"""The trace of a step (tracing.py): step > table > slice > what takes the time, under Argo's span where there is
+one, sent by OTLP over HTTP, and never at the cost of the step."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import weakref
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+import requests
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from test_completeness import Trino, check, job
+from test_events import change, day, history  # noqa: F401  (history: a fixture)
+from test_ingest import JDL, NOW, add_jdl, add_job, clock, nightly  # noqa: F401  (clock: autouse)
+from test_trace_text import add_text, old_jobs, text_table  # noqa: F401  (text_table: a fixture)
+from test_trace_usage import add_usage, usage_table  # noqa: F401  (usage_table: a fixture)
+
+from alice_ingest import lake as lake_tables
+from alice_ingest import pipeline, retention, runs, tracing, views
+from alice_ingest.maintenance import run_trino_table_maintenance
+
+PARENT = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+ON = {"TRACES_URL": "http://unused:4318/v1/traces"}
+SECRET = "zzsecretuser"
+
+
+class Kept(InMemorySpanExporter):
+    def shutdown(self):
+        pass  # it takes the next step's spans, too
+
+
+@pytest.fixture
+def exported(monkeypatch) -> InMemorySpanExporter:
+    """The spans, kept here instead of sent."""
+    memory = Kept()
+    monkeypatch.setattr(tracing, "_exporter_for", lambda url: memory)
+    return memory
+
+
+def traced(memory, step: str, call, env=ON):
+    """One step, traced as `main` traces it: (what `call` returned, the finished spans)."""
+    memory.clear()
+    tracing.begin(step, env)
+    try:
+        result = call()
+    except BaseException as exc:
+        tracing.end(None, type(exc).__name__)
+        raise
+    tracing.end(0, None)
+    return result, list(memory.get_finished_spans())
+
+
+def named(spans, name: str) -> list:
+    return [span for span in spans if span.name == name]
+
+
+def one(spans, name: str):
+    (span,) = named(spans, name)
+    return span
+
+
+def path_of(spans, span) -> tuple[str, ...]:
+    """The names from the root down to this span."""
+    by_id = {each.context.span_id: each for each in spans}
+    names = []
+    while span is not None:
+        names.append(span.name)
+        span = by_id.get(span.parent.span_id) if span.parent else None
+    return tuple(reversed(names))
+
+
+def seconds(span) -> float:
+    return (span.end_time - span.start_time) / 1e9
+
+
+def everything_in(spans) -> str:
+    """All that a span carries away with it."""
+    return json.dumps(
+        [
+            [
+                span.name, dict(span.attributes), span.status.description,
+                [[event.name, dict(event.attributes)] for event in span.events],
+                dict(span.resource.attributes),
+            ]
+            for span in spans
+        ],
+        default=str,
+    )  # fmt: skip
+
+
+def attributes_are_of_the_list(spans) -> None:
+    for span in spans:
+        assert set(span.attributes) <= tracing.ATTRIBUTES, (span.name, set(span.attributes) - tracing.ATTRIBUTES)
+        assert not span.events, span.name  # where OpenTelemetry would put an exception's text and stack
+
+
+class TestOff:
+    def test_without_an_address_nothing_happens(self):
+        tracing.begin("run-nightly", {"TRACEPARENT": PARENT, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://x:4317"})
+        assert tracing.trace_id() is None and tracing.headers() == {} and tracing.dlt_hooks() == {}
+        with tracing.span("anything", rows=1):
+            tracing.wrote(rows=1)
+        same = len
+        assert tracing.timing("parse", same) is same  # the data's way is not touched
+        tracing.past("anything", datetime.now(timezone.utc), datetime.now(timezone.utc))
+        tracing.end(0, None)
+
+    def test_and_nothing_of_opentelemetry_is_loaded(self):
+        script = (
+            "import sys\n"
+            "from alice_ingest import pipeline, tracing\n"
+            "tracing.begin('run-nightly', {})\n"
+            "tracing.end(0, None)\n"
+            "print(sorted(m for m in sys.modules if m.startswith('opentelemetry.sdk')))\n"
+        )
+        done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+        assert done.stdout.strip() == "[]", done.stderr
+
+
+class TestTheRoot:
+    def test_under_the_span_of_argo(self, exported):
+        _, spans = traced(exported, "run-events", lambda: None, {**ON, "TRACEPARENT": PARENT, "RUN_NAME": "night-1"})
+        root = one(spans, "run-events")
+        assert format(root.context.trace_id, "032x") == "0af7651916cd43dd8448eb211c80319c"
+        assert format(root.parent.span_id, "016x") == "b7ad6b7169203331"
+        assert dict(root.attributes) == {"step": "run-events", "run": "night-1", "exit_code": 0}
+        assert root.resource.attributes["service.name"] == "alice-ingest"
+
+    def test_a_root_of_its_own_without_one(self, exported):
+        tracing.begin("run-events", {**ON, "OTEL_SERVICE_NAME": "alice-ingest"})
+        trace_id = tracing.trace_id()
+        tracing.end(0, None)
+        root = one(exported.get_finished_spans(), "run-events")
+        assert root.parent is None and format(root.context.trace_id, "032x") == trace_id
+
+    def test_a_step_that_fails_says_so_by_its_class(self, exported):
+        def fails():
+            with tracing.span("table", table="job_info"):
+                raise ValueError(f"/alice/cern.ch/user/{SECRET}")
+
+        with pytest.raises(ValueError):
+            traced(exported, "run-nightly", fails)
+        spans = exported.get_finished_spans()
+        for name in ("run-nightly", "table"):
+            span = one(spans, name)
+            assert span.attributes["error"] == "ValueError" and not span.status.is_ok
+        assert SECRET not in everything_in(spans)
+        attributes_are_of_the_list(spans)
+
+    def test_an_attribute_that_is_not_in_the_list(self, exported):
+        with pytest.raises(ValueError, match="no attribute of the trace"):
+            traced(exported, "run-nightly", lambda: tracing.span("x", user="me").__enter__())
+
+    def test_past(self, exported):
+        start = datetime(2026, 12, 29, 2, 0, tzinfo=timezone.utc)
+        _, spans = traced(exported, "s", lambda: tracing.past("then", start, start + timedelta(seconds=3), rows=2))
+        then = one(spans, "then")
+        assert (seconds(then), then.start_time, dict(then.attributes)) == (3.0, int(start.timestamp() * 1e9), {"rows": 2})
+        assert path_of(spans, then) == ("s", "then")
+
+    def test_the_logbook_has_the_trace_of_its_row(self, landing, exported, monkeypatch):
+        """From the opening on: a step that is killed has sent what it had, and its row says where to look."""
+        for name, value in {"PG_URL": landing.url, **ON, "TRACEPARENT": PARENT}.items():
+            monkeypatch.setenv(name, value)
+        seen = []
+
+        def step(env=None):
+            seen.extend(landing.rows("SELECT trace_id FROM pipeline_runs"))
+            return 0
+
+        monkeypatch.setitem(pipeline._COMMANDS, "run-events", step)
+        assert pipeline.main(["run-events"]) == 0
+        ((trace_id, counted),) = landing.rows("SELECT trace_id, numbers FROM pipeline_runs")
+        assert seen == [(trace_id,)] and trace_id == "0af7651916cd43dd8448eb211c80319c"
+        assert counted[""] == {"spans": 1, "spans_not_sent": 0}
+
+
+class TestALoad:
+    def load(self, landing, lake, exported, **env):
+        _, spans = traced(exported, "run-nightly", lambda: nightly(landing, lake, **env))
+        attributes_are_of_the_list(spans)
+        return spans
+
+    def test_the_shape(self, landing, lake, exported):
+        for job_id in (3, 7, 9):
+            add_job(landing, job_id)
+        spans = self.load(landing, lake, exported)
+        for table in ("job_info", "trace", "mon_jdls_parsed"):
+            (slice_,) = [s for s in named(spans, "slice") if s.attributes["table"] == table]
+            assert path_of(spans, slice_) == ("run-nightly", table, "slice")
+            found = dict(slice_.attributes)
+            assert (found["rows"], found["there_already"], found["first_job"], found["last_job"]) == (3, 0, 3, 9)
+            assert found["bytes"] > 0
+            parts = {s.name: s for s in spans if s.parent and s.parent.span_id == slice_.context.span_id}
+            assert set(parts) == {"build", "prepare", "extract", "normalize", "load"}, table
+            # The parts of a slice add up to its duration.
+            whole, together = seconds(slice_), sum(seconds(part) for part in parts.values())
+            assert whole * 0.95 - 0.1 <= together <= whole * 1.001, (table, whole, together)
+            extract = parts["extract"].attributes
+            assert extract["find_seconds"] > 0 and extract["rest_seconds"] > 0
+            assert extract["find_seconds"] + extract.get("parse_seconds", 0) + extract["rest_seconds"] == pytest.approx(
+                seconds(parts["extract"]), rel=0.05
+            )
+            assert ("parse_seconds" in extract) == (table == "mon_jdls_parsed")
+            # dlt loads in a thread of its own: what happens there hangs under the load all the same.
+            in_load = [s for s in spans if s.parent and s.parent.span_id == parts["load"].context.span_id]
+            assert sorted(s.name for s in in_load) == ["commit", "read old files", "write files"], table
+
+    def test_never_one_span_a_job(self, landing, lake, exported):
+        add_job(landing, 1)
+        few = len(self.load(landing, lake, exported))
+        for job_id in range(2, 60):
+            add_job(landing, job_id)
+        many = len(self.load(landing, lake, exported, INGEST_REREAD_SINCE=str(NOW - timedelta(days=2))))
+        assert many == few  # one slice a table either way
+
+    def test_a_slice_has_its_own_numbers(self, landing, lake, exported, monkeypatch):
+        monkeypatch.setattr(pipeline, "SLICE_ROWS", dict.fromkeys(pipeline.SLICE_ROWS, 2))
+        for job_id in range(1, 6):
+            add_job(landing, job_id)
+        spans = self.load(landing, lake, exported)
+        slices = [s for s in named(spans, "slice") if s.attributes["table"] == "job_info"]
+        found = [(s.attributes["rows"], s.attributes["first_job"], s.attributes["last_job"]) for s in slices]
+        assert found == [(2, 1, 2), (2, 3, 4), (1, 5, 5)]
+
+
+def plant(landing):
+    """A name of a user in every text field that the pipeline reads."""
+    jdl = json.dumps({"User": SECRET, "Executable": f"/alice/cern.ch/user/{SECRET}", SECRET: SECRET})
+    for job_id in (1, 2):
+        add_job(landing, job_id)
+        landing.execute("UPDATE job_info SET status = %s, site = %s WHERE job_id = %s", (SECRET, SECRET, job_id))
+        landing.execute(
+            "UPDATE trace SET host = %s, site = %s, cpuefficiency = %s WHERE job_id = %s", (SECRET,) * 3 + (job_id,)
+        )
+        landing.execute("UPDATE mon_jdls SET full_jdl = %s, lpmjobtypeid = %s WHERE job_id = %s", (jdl, SECRET, job_id))
+        add_usage(landing, job_id)
+        add_text(landing, job_id, f"Job of {SECRET} started")
+    change(landing, 1, day(1), SECRET, host=SECRET)
+
+
+def test_no_contents_in_any_span_or_row(
+    history, usage_table, text_table, landing, lake, exported, monkeypatch, capsys
+):  # fmt: skip
+    plant(landing)
+    old_jobs(landing, 30)
+    landing.execute("UPDATE job_info SET status = %s WHERE job_id = 30", (SECRET,))
+    trino = Trino(landing, lake)
+    spans = []
+
+    def step(name, call):
+        with runs.book(name, landing.env) as book:
+            _, found = traced(exported, name, call)
+            book.code = 0
+        spans.extend(found)
+
+    step("run-nightly", lambda: nightly(landing, lake))
+    step("run-events", lambda: pipeline.run_events(landing.env))
+    step("run-texts", lambda: (lake.fresh_pod(), pipeline.run_texts(landing.env)))
+    step("run-retention", lambda: pipeline.run_retention(landing.env))
+    step("check-freshness", lambda: check(trino, monkeypatch))
+
+    attributes_are_of_the_list(spans)
+    assert len({span.name for span in spans}) > 15  # the steps did run
+    assert SECRET not in everything_in(spans)
+    assert SECRET not in str(landing.dicts("SELECT * FROM pipeline_runs"))
+
+
+class TestTheOtherSteps:
+    def test_retention_one_span_a_phase_however_many_batches(self, landing, lake, exported, monkeypatch):
+        monkeypatch.setattr(retention, "BATCH_SIZE", 1)
+        old_jobs(landing, 1, 2, 3)
+        nightly(landing, lake)
+        _, spans = traced(exported, "run-retention", lambda: pipeline.run_retention(landing.env))
+        attributes_are_of_the_list(spans)
+        phases = ["select", "read landing", "read lake", "compare", "delete"]
+        for name in phases:
+            assert path_of(spans, one(spans, name)) == ("run-retention", name)
+            assert one(spans, name).attributes["added_up"] is True
+        assert len(spans) == 1 + len(phases)
+
+    def test_the_history_by_table_and_day(self, history, landing, lake, exported):
+        change(landing, 1, day(1))
+        change(landing, 1, day(0))
+        _, spans = traced(exported, "run-events", lambda: pipeline.run_events(landing.env))
+        attributes_are_of_the_list(spans)
+        days = named(spans, "day")
+        assert [(d.attributes["day"], d.attributes["rows"]) for d in days] == [
+            (str(day(1).date()), 1), (str(day(0).date()), 1),
+        ]  # fmt: skip
+        for found in days:
+            assert path_of(spans, found) == ("run-events", "job_status_changes", "day")
+            inside = {s.name for s in spans if s.parent and s.parent.span_id == found.context.span_id}
+            assert inside == {"read landing", "write files", "commit"}
+
+    def test_the_texts(self, text_table, landing, lake, exported):
+        add_job(landing, 1)
+        add_text(landing, 1)
+        nightly(landing, lake)
+        lake.fresh_pod()
+        _, spans = traced(exported, "run-texts", lambda: pipeline.run_texts(landing.env))
+        attributes_are_of_the_list(spans)
+        extract = one(spans, "extract")
+        assert path_of(spans, extract) == ("run-texts", "trace_text", "slice", "extract")
+        assert extract.attributes["unpack_seconds"] > 0 and extract.attributes["read_seconds"] > 0
+
+    def test_the_check_by_what_it_asks(self, landing, lake, exported, monkeypatch):
+        job(landing, 1)
+        nightly(landing, lake)
+        trino = Trino(landing, lake)
+        _, spans = traced(exported, "check-freshness", lambda: check(trino, monkeypatch))
+        attributes_are_of_the_list(spans)
+        for name in ("freshness", "completeness", "descriptions", "texts", "history", "cern", "columns", "sizes"):
+            assert path_of(spans, one(spans, name)) == ("check-freshness", name)
+
+
+class TestTrinoJoinsTheTrace:
+    @pytest.fixture
+    def sent(self, monkeypatch):
+        headers: list[dict] = []
+
+        class Answer:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"data": []}
+
+        def post(url, data, headers, timeout):
+            sent.append(dict(headers))
+            return Answer()
+
+        sent = headers
+        monkeypatch.setattr(views.requests, "post", post)
+        return headers
+
+    def test_a_question_carries_the_span_it_is_asked_in(self, sent, exported):
+        def ask():
+            with tracing.span("completeness"):
+                views.TrinoClient("http://trino:8080").run("SELECT 1")
+
+        _, spans = traced(exported, "check-freshness", ask)
+        asking = one(spans, "completeness").context
+        # the last byte is the flags: sampled, and in this SDK also "the trace id is random"
+        assert sent[0]["traceparent"].rsplit("-", 1)[0] == f"00-{asking.trace_id:032x}-{asking.span_id:016x}"
+
+    def test_none_without_a_trace(self, sent):
+        views.TrinoClient("http://trino:8080").run("SELECT 1")
+        assert "traceparent" not in sent[0]
+
+
+class Collector:
+    """What stands where the cluster's collector would: keeps what is posted, answers `status`; None: takes the
+    request and never answers."""
+
+    def __init__(self, status: int | None = 200, reason: str | None = None):
+        collector = self
+        self.status, self.posted, self.headers, self.let_go = status, [], [], threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                collector.posted.append((self.path, body))
+                collector.headers.append({name.lower(): value for name, value in self.headers.items()})
+                if collector.status is None:
+                    collector.let_go.wait(60)
+                    return
+                self.send_response(collector.status, reason)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1/traces"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.let_go.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def collector():
+    made: list[Collector] = []
+
+    def make(status: int | None = 200, reason: str | None = None) -> Collector:
+        made.append(Collector(status, reason))
+        return made[-1]
+
+    yield make
+    for each in made:
+        each.close()
+
+
+def closed_port() -> str:
+    with contextlib.closing(socket.socket()) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    return f"http://127.0.0.1:{port}/v1/traces"
+
+
+def some_work(env=None):
+    for table in ("job_info", "trace"):
+        with tracing.span(table, table=table):
+            with tracing.span("slice", table=table):
+                pass
+    return 5
+
+
+class TestSending:
+    def main(self, monkeypatch, url: str) -> float:
+        monkeypatch.delenv("PG_URL", raising=False)
+        monkeypatch.setenv("TRACES_URL", url)
+        monkeypatch.setitem(pipeline._COMMANDS, "run-events", some_work)
+        began = time.monotonic()
+        assert pipeline.main(["run-events"]) == 5
+        return time.monotonic() - began
+
+    def test_to_the_collector_over_http_whatever_argo_says_of_grpc(self, collector, monkeypatch):
+        """Argo's controller puts its own address into every step, for gRPC."""
+        ours, grpc = collector(), collector()
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", grpc.url.replace("/v1/traces", ""))
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", grpc.url.replace("/v1/traces", ""))
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc")
+        monkeypatch.setenv("OTEL_TRACES_SAMPLER", "always_off")
+        self.main(monkeypatch, ours.url)
+        assert [path for path, _ in ours.posted] == ["/v1/traces"] and grpc.posted == []
+        assert b"run-events" in ours.posted[0][1] and b"job_info" in ours.posted[0][1]
+
+    @pytest.mark.parametrize("how", ["away", "silent", "500", "503", "not a name", "not an address"])
+    def test_a_collector_that_does_not_take_them(self, collector, monkeypatch, caplog, capfd, how):
+        url = {
+            "away": closed_port,
+            "silent": lambda: collector(None).url,
+            "500": lambda: collector(500).url,
+            "503": lambda: collector(503).url,
+            "not a name": lambda: "http://no.such.host.invalid:4318/v1/traces",
+            "not an address": lambda: "nonsense",
+        }[how]()
+        with caplog.at_level(logging.DEBUG):
+            took = self.main(monkeypatch, url)
+        assert took < 10
+        out = capfd.readouterr()
+        said = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert "Traceback" not in out.out + out.err + caplog.text
+        assert len(said) == 1 and said[0].startswith("TRACE "), said
+        assert not [r for r in caplog.records if r.name.startswith("opentelemetry")]
+
+    def test_a_step_that_fails_is_not_held_up_or_changed(self, collector, monkeypatch):
+        failure = RuntimeError("the step's own")
+
+        def fails(env=None):
+            raise failure
+
+        monkeypatch.delenv("PG_URL", raising=False)
+        monkeypatch.setenv("TRACES_URL", collector(None).url)
+        monkeypatch.setitem(pipeline._COMMANDS, "run-events", fails)
+        began = time.monotonic()
+        with pytest.raises(RuntimeError) as raised:
+            pipeline.main(["run-events"])
+        assert raised.value is failure and time.monotonic() - began < 10
+
+
+@pytest.fixture
+def production(monkeypatch):
+    """As in production: whatever goes wrong in the trace is swallowed."""
+    monkeypatch.setattr(runs, "STRICT", False)
+
+
+def broken(*args, **kwargs):
+    raise RuntimeError(f"broken {SECRET}")
+
+
+class TestNothingOfItEndsAStep:
+    """What stands where a step would end by it: in `main` before the book is opened, in each question to Trino,
+    where a pipeline of dlt's is made, and in the middle of a load."""
+
+    def test_headers_and_trace_id(self, exported, production, monkeypatch):
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+        tracing.begin("run-events", ON)
+        monkeypatch.setattr(TraceContextTextMapPropagator, "inject", broken)
+        assert tracing.headers() == {}
+        monkeypatch.setattr(tracing._trace, "root", None)
+        assert tracing.trace_id() is None
+        monkeypatch.undo()
+        tracing._trace = None
+
+    def test_the_hooks_of_dlt(self, exported, production, monkeypatch):
+        tracing.begin("run-nightly", ON)
+        steps = tracing.dlt_hooks()["progress"]
+        steps.on_end_trace_step(None, object(), None, None, False)  # a dlt that says it another way
+        monkeypatch.setitem(sys.modules, "dlt.common.runtime.collector", None)  # or has no such module
+        assert tracing.dlt_hooks() == {}
+        tracing.end(0, None)
+
+    def test_the_timers(self, exported, production, monkeypatch):
+        tracing.begin("run-nightly", ON)
+        monkeypatch.setattr(tracing, "_adding", broken)
+        with tracing.timed("find"):
+            pass
+        timed = tracing.timing("parse", lambda record, extra=0: record + extra)
+        assert timed(1, extra=2) == 3  # by name, too
+        tracing.end(0, None)
+
+    def test_what_is_timed_is_let_go_before_it_is_used(self, exported):
+        class Thing:
+            pass
+
+        def made():
+            yield Thing()
+            yield Thing()
+
+        def go():
+            items = tracing.timed_each("read old files", made())
+            first = next(items)
+            kept = weakref.ref(first)
+            del first
+            assert kept() is None  # or lake.replace_rows would hold a piece twice
+            list(items)
+
+        traced(exported, "run-nightly", go)
+
+    def test_a_span_that_cannot_end_takes_nothing_with_it(self, exported, production, monkeypatch):
+        def go():
+            with tracing.span("first"):
+                monkeypatch.setattr(tracing.trace_of().open_spans[-1], "end", broken)
+            tracing.past("then", datetime.now(timezone.utc), "no time")
+            with tracing.span("second"):
+                pass
+
+        _, spans = traced(exported, "run-nightly", go)
+        assert path_of(spans, one(spans, "second")) == ("run-nightly", "second")
+        assert not named(spans, "then")
+
+    @pytest.mark.parametrize("how", ["raises", "hangs"])
+    def test_a_shutdown_that_does_not_go_well(self, production, monkeypatch, capfd, caplog, how):
+        let_go = threading.Event()
+
+        class Shutdown(Kept):
+            def shutdown(self):
+                if how == "raises":
+                    broken()
+                let_go.wait(30)
+
+        monkeypatch.setattr(tracing, "_exporter_for", lambda url: Shutdown())
+        monkeypatch.setattr(tracing, "FLUSH_SECONDS", 0.5)
+        library = logging.getLogger("opentelemetry")
+        tracing.begin("run-nightly", ON)
+        began = time.monotonic()
+        tracing.end(0, None)
+        assert time.monotonic() - began < 5
+        assert "Exception in thread" not in capfd.readouterr().err
+        if how == "hangs":
+            assert library.propagate is False  # it is still at work, and what it says stays out of the log
+            library.propagate = True
+            library.handlers.clear()
+        let_go.set()
+
+
+class TestNothingOfAnothersGetsIn:
+    def test_no_setting_of_the_environment(self, collector, monkeypatch):
+        """Argo's controller puts its own into every step; the pipeline's are the ones it is given."""
+        ours = collector()
+        for name, value in {
+            "OTEL_EXPORTER_OTLP_HEADERS": "x-another=1", "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "x-another=2",
+            "OTEL_EXPORTER_OTLP_CERTIFICATE": "/nowhere/ca.crt", "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION": "gzip",
+            "OTEL_RESOURCE_ATTRIBUTES": f"user={SECRET}", "OTEL_SERVICE_NAME": "another",
+        }.items():  # fmt: skip
+            monkeypatch.setenv(name, value)
+        before = dict(os.environ)
+        tracing.begin("run-events", {"TRACES_URL": ours.url})
+        assert dict(tracing.trace_of().provider.resource.attributes) == {"service.name": "alice-ingest"}
+        tracing.end(0, None)
+        ((_, body),) = ours.posted
+        assert b"run-events" in body  # and not zipped
+        (headers,) = ours.headers
+        assert "x-another" not in headers and "content-encoding" not in headers
+        assert dict(os.environ) == before  # taken away only while the exporter is made
+
+    @pytest.mark.parametrize(
+        ("how", "expected"), [("500", "HTTP 500"), ("503", "HTTP 503"), ("away", "ConnectionError")]
+    )
+    def test_of_what_opentelemetry_says_only_the_class_or_the_status(
+        self, collector, monkeypatch, caplog, how, expected
+    ):
+        url = closed_port() if how == "away" else collector(int(how), reason=SECRET).url
+        tracing.begin("run-events", {"TRACES_URL": url})
+        with caplog.at_level(logging.WARNING):
+            tracing.end(0, None)
+        (line,) = [r.getMessage() for r in caplog.records if r.name == "alice_ingest.tracing"]
+        assert line.endswith(f": {expected}"), line
+        assert SECRET not in line and "127.0.0.1" not in line
+
+
+class TestWhatFailedSaysSo:
+    def status(self, spans, name: str) -> tuple:
+        span = one(spans, name)
+        return span.status.is_ok, span.attributes.get("error")
+
+    def test_a_step_of_dlt(self, landing, lake, exported, monkeypatch):
+        def fails(table, data):
+            raise RuntimeError(f"no commit for {SECRET}")
+
+        monkeypatch.setattr(lake_tables, "replace_rows", fails)
+        add_job(landing, 1)
+        with pytest.raises(Exception):
+            traced(exported, "run-nightly", lambda: nightly(landing, lake))
+        spans = exported.get_finished_spans()
+        assert not one(spans, "load").status.is_ok and one(spans, "load").attributes["error"] == "failed"
+        assert one(spans, "extract").status.is_ok or one(spans, "extract").status.status_code.name == "UNSET"
+        assert SECRET not in everything_in(spans)
+
+    def test_a_statement_of_the_maintenance(self, exported):
+        from test_maintenance import ScriptedTrinoClient
+
+        client = ScriptedTrinoClient(
+            {
+                'SELECT count(*) FROM lake.alice."trace$files"': [[[2]], [[2]]],
+                "ALTER TABLE lake.alice.trace EXECUTE optimize": [[]],
+                "ALTER TABLE lake.alice.trace EXECUTE expire_snapshots(retention_threshold => '7d')": [
+                    views.TrinoQueryError(f"no {SECRET}")
+                ],
+                "ALTER TABLE lake.alice.trace EXECUTE remove_orphan_files(retention_threshold => '7d')": [[]],
+            }
+        )
+        _, spans = traced(exported, "run-trino-maintenance", lambda: run_trino_table_maintenance(client, "trace"))
+        assert self.status(spans, "expire_snapshots") == (False, "TrinoQueryError")
+        assert self.status(spans, "optimize")[1] is None and self.status(spans, "remove_orphan_files")[1] is None
+        assert SECRET not in everything_in(spans)
+
+    def test_a_section_of_the_check_that_could_not_ask(self, landing, lake, exported, monkeypatch):
+        job(landing, 1)
+        nightly(landing, lake)
+        trino = Trino(landing, lake)
+        asked = trino.run
+
+        def away(sql):
+            if "$snapshots" in sql or "jdl_parse_ok" in sql or "readable_metrics" in sql:
+                raise requests.exceptions.ConnectionError(SECRET)
+            return asked(sql)
+
+        trino.run = away
+        _, spans = traced(exported, "check-freshness", lambda: check(trino, monkeypatch))
+        for name in ("freshness", "descriptions", "columns"):
+            assert self.status(spans, name) == (False, "ConnectionError"), name
+        assert self.status(spans, "completeness")[1] is None
+        assert SECRET not in everything_in(spans)
+
+    @pytest.mark.parametrize(
+        ("raised", "code", "error"),
+        [(SystemExit("another run"), 1, "SystemExit"), (SystemExit(0), 0, None), (SystemExit(3), 3, "SystemExit")],
+    )
+    def test_system_exit_as_the_logbook_reads_it(self, exported, monkeypatch, raised, code, error):
+        def leaves(env=None):
+            raise raised
+
+        monkeypatch.delenv("PG_URL", raising=False)
+        monkeypatch.setenv("TRACES_URL", ON["TRACES_URL"])
+        monkeypatch.setitem(pipeline._COMMANDS, "run-events", leaves)
+        with pytest.raises(SystemExit):
+            pipeline.main(["run-events"])
+        root = one(exported.get_finished_spans(), "run-events")
+        assert (root.attributes.get("exit_code"), root.attributes.get("error")) == (code, error)
+        assert root.status.status_code.name == ("UNSET" if code == 0 else "ERROR")
+
+    def test_a_red_step_without_an_exception(self, exported):
+        tracing.begin("check-freshness", ON)
+        tracing.end(3, None)
+        root = one(exported.get_finished_spans(), "check-freshness")
+        assert root.status.status_code.name == "ERROR" and "error" not in root.attributes
+
+
+class TestTheParts:
+    def test_load_adds_up_too_and_what_run_does_before_is_prepare(self, landing, lake, exported):
+        add_job(landing, 1)
+        _, spans = traced(exported, "run-nightly", lambda: nightly(landing, lake))
+        for slice_ in named(spans, "slice"):
+            parts = {s.name: s for s in spans if s.parent and s.parent.span_id == slice_.context.span_id}
+            assert set(parts) == {"build", "prepare", "extract", "normalize", "load"}
+            load = parts["load"]
+            inside = sum(seconds(s) for s in spans if s.parent and s.parent.span_id == load.context.span_id)
+            assert inside + load.attributes["rest_seconds"] == pytest.approx(seconds(load), rel=0.05)
+
+    def test_the_rows_of_a_day_that_the_lake_keeps(self, history, landing, lake, exported):
+        change(landing, 1, day(1))
+        change(landing, 2, day(1) + timedelta(hours=1))
+        traced(exported, "run-events", lambda: pipeline.run_events(landing.env))
+        landing.execute("DELETE FROM job_status_changes WHERE job_id = 2")
+        change(landing, 3, day(1) + timedelta(hours=2))
+        _, spans = traced(exported, "run-events", lambda: pipeline.run_events(landing.env))
+        (of_the_history,) = [s for s in named(spans, "day") if s.attributes["table"] == "job_status_changes"]
+        assert of_the_history.attributes["rows"] == 3  # two of landing's and one that only the lake has
+        inside = [s.name for s in spans if s.parent and s.parent.span_id == of_the_history.context.span_id]
+        assert {"read old files", "write files"} <= set(inside)
+
+    def test_site_sonar_has_the_steps_too(self, exported, monkeypatch):
+        import alice_ingest.sitesonar as sitesonar
+
+        made = []
+
+        class Stop(Exception):
+            pass
+
+        def pipeline_of(**kwargs):
+            made.append(kwargs)
+            raise Stop
+
+        monkeypatch.setattr(sitesonar.dlt, "pipeline", pipeline_of)
+        monkeypatch.setattr(sitesonar, "configure_dlt", lambda env: None)
+        tracing.begin("run-sitesonar", ON)
+        with pytest.raises(Stop):
+            sitesonar.run({})
+        tracing.end(0, None)
+        assert "progress" in made[0]

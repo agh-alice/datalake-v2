@@ -65,6 +65,7 @@ from urllib.parse import urlsplit, urlunsplit
 import dlt
 import requests
 
+from alice_ingest import tracing
 from alice_ingest.pipeline import DATASET_NAME, configure_dlt
 
 DEFAULT_SITESONAR_URL = "http://alimonitor.cern.ch/download/kalana/"
@@ -237,6 +238,7 @@ def run(env: Mapping[str, str] | None = None, limit: int | None = None) -> int:
         pipeline_name="alice_ingest_sitesonar",
         destination="filesystem",
         dataset_name=DATASET_NAME,
+        **tracing.dlt_hooks(),
     )
     resource = build_site_sonar_resource(env, limit=limit)
     load_info = pipeline.run(resource)
