@@ -5,6 +5,7 @@ changed, cut by day. `job_status_changes` is every change of status of every job
 from __future__ import annotations
 
 import contextlib
+import io
 import logging
 import socket
 import struct
@@ -62,7 +63,12 @@ def change(landing, job_id: int, when: datetime, status: str = "RUNNING", status
 def load(landing, lake, code=0):
     """A night: the jobs' tables, then the history's own step."""
     nightly(landing, lake)
-    assert pipeline.run_events(landing.env) == code
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        got = pipeline.run_events(landing.env)
+    print(said.getvalue(), end="")
+    # With what failed in the message: once, on 29 December 2026, a table failed under load and nobody saw which.
+    assert got == code, [line for line in said.getvalue().splitlines() if " FAILED: " in line]
 
 
 def held(rows) -> set:

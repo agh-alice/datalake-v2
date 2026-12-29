@@ -973,13 +973,13 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
             if result.is_stale(now, max_age):
                 bad.append(f"no commit for {result.table} within {max_age_hours} h")
             if result.max_committed_at is not None:
-                runs.put(result.table, "committed_age_seconds", (now - result.max_committed_at).total_seconds())
+                runs.put(result.table, "committed_age_seconds", lambda: (now - result.max_committed_at).total_seconds())
             if result.missing or result.table not in NEWEST_ROW:
                 continue
             newest = newest_row(client, result.table, now)
             stale = newest is None or now - newest > max_age
             if newest is not None:
-                runs.put(result.table, "newest_row_age_seconds", (now - newest).total_seconds())
+                runs.put(result.table, "newest_row_age_seconds", lambda: (now - newest).total_seconds())
             print(
                 f"FRESHNESS table={result.table} data={'STALE' if stale else 'FRESH'} "
                 f"newest_row={newest.isoformat() if newest else 'none'}"

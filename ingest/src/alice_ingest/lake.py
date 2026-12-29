@@ -273,7 +273,7 @@ def replace_rows(table, data) -> None:
     runs.add(name, "rows", data.num_rows)
     runs.add(name, "there_already", there_already)
     if "jdl_parse_ok" in data.column_names:  # descriptions that the parser could not read (jdl.py)
-        runs.add(name, "unparsed", pc.sum(pc.equal(data["jdl_parse_ok"], False)).as_py() or 0)
+        runs.add(name, "unparsed", lambda: pc.sum(pc.equal(data["jdl_parse_ok"], False)).as_py() or 0)
 
 
 def _write_together(table, part, pieces: list, commit: uuid.UUID, numbers) -> list:
@@ -297,7 +297,7 @@ def swap_files(table, old_files: list, new_files: list) -> None:
     name = table.name()[-1]
     for what, files in (("written", new_files), ("replaced", old_files)):
         runs.add(name, f"files_{what}", len(files))
-        runs.add(name, f"bytes_{what}", sum(file.file_size_in_bytes for file in files))
+        runs.add(name, f"bytes_{what}", lambda: sum(file.file_size_in_bytes for file in files))
 
 
 def _without(batch, job_ids):

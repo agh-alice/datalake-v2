@@ -311,6 +311,28 @@ class TestNumbers:
         assert self.numbers(landing) == {"job_info": {"rows": 1}}
         assert len([r for r in caplog.records if r.name == "alice_ingest.runs"]) == 1
 
+    def test_a_number_that_is_worked_out_where_it_cannot_stop_anything(self, landing, monkeypatch, caplog):
+        """What is only counted must not stop what is done."""
+
+        def broken():
+            raise TypeError("a column of another type")
+
+        runs.add("job_info", "rows", broken)  # without a book it is not even asked
+        with runs.book("run-nightly", env(landing)):
+            runs.put("job_info", "lake_rows", lambda: 3)
+            with pytest.raises(TypeError):  # in the tests it is seen
+                runs.add("job_info", "rows", broken)
+            monkeypatch.setattr(runs, "STRICT", False)
+            with caplog.at_level(logging.WARNING, logger="alice_ingest.runs"):
+                runs.add("job_info", "bytes_written", broken)
+                runs.put(["no", "name"], "rows", 1)
+            runs.add("job_info", "rows", 2)
+        assert self.numbers(landing) == {"job_info": {"lake_rows": 3, "rows": 2}}
+        assert [r.getMessage() for r in caplog.records if r.name == "alice_ingest.runs"] == [
+            "LOGBOOK: the number 'bytes_written' is left out: TypeError",
+            "LOGBOOK: the number 'rows' is left out: TypeError",
+        ]
+
     @pytest.mark.parametrize("value", [float("nan"), float("inf"), None, "many"])
     def test_what_is_no_number_does_not_cost_the_others(self, landing, monkeypatch, value):
         monkeypatch.setattr(runs, "STRICT", False)

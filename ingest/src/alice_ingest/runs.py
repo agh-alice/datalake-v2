@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Iterator, Mapping
+from typing import Callable, Iterator, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -215,30 +215,38 @@ def who() -> tuple[str, str] | None:
     return (entry.step, entry.run) if entry else None
 
 
-def add(table: str, name: str, n: int) -> None:
-    """Add `n` to a number of the step under way. Without one, nothing happens."""
+def add(table: str, name: str, n: int | Callable[[], int]) -> None:
+    """Add `n` to a number of the step under way. Without one, nothing happens. A function is asked for the number
+    here, where nothing it raises reaches the step: for whatever has to be worked out."""
     _count(table, name, n, adding=True)
 
 
-def put(table: str, name: str, value: int | float) -> None:
-    """Set a number of the step under way; the last one counts."""
+def put(table: str, name: str, value: int | float | Callable[[], int | float]) -> None:
+    """Set a number of the step under way; the last one counts. A function: as in `add`."""
     _count(table, name, value, adding=False)
 
 
 def _count(table: str, name: str, value, adding: bool) -> None:
-    if name not in NAMES:
-        if STRICT:
+    """Never raises in production: what is only counted must not stop what is done."""
+    try:
+        if name not in NAMES:
             raise ValueError(f"{name!r} is no number of the logbook (runs.NAMES)")
-        if name not in _refused:
+        if (entry := _book) is None:
+            return
+        if callable(value):
+            value = value()
+        if isinstance(value, Decimal):  # PostgreSQL's numeric, as a sum of bigints is one
+            value = float(value) if value % 1 else int(value)
+        # What is no finite number would cost the whole row: jsonb has no NaN.
+        if not isinstance(value, numbers.Real) or not math.isfinite(value):
+            return
+        value = int(value) if isinstance(value, numbers.Integral) else float(value)
+        with _lock:
+            counted = entry.numbers.setdefault(table, {})
+            counted[name] = counted.get(name, 0) + value if adding else value
+    except Exception as exc:
+        if STRICT:
+            raise
+        if name not in _refused:  # one line a name
             _refused.add(name)
-            logger.warning("LOGBOOK: %r is not in the list of the numbers, left out", name)
-        return
-    if isinstance(value, Decimal):  # PostgreSQL's numeric, as a sum of bigints is one
-        value = float(value) if value % 1 else int(value)
-    # What is no finite number would cost the whole row: jsonb has no NaN.
-    if (entry := _book) is None or not isinstance(value, numbers.Real) or not math.isfinite(value):
-        return
-    value = int(value) if isinstance(value, numbers.Integral) else float(value)
-    with _lock:
-        counted = entry.numbers.setdefault(table, {})
-        counted[name] = counted.get(name, 0) + value if adding else value
+            logger.warning("LOGBOOK: the number %r is left out: %s", name, type(exc).__name__)
