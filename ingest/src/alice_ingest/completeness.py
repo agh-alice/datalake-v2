@@ -219,9 +219,10 @@ def ask_further(client, table: str, before: datetime) -> Further | None:
 # --------------------------------------------------------------------------
 # Complete against CERN: of the jobs that the history (events.py) says ended DONE on the last whole day,
 # which have no row in the lake's job_info. A number for the logbook, never a reason for a red night. A
-# master job never runs and has no row of its own: SPLIT or SPLITTING in its history, or, split before the
-# history began, neither a host nor STARTED. On 28 December 2026: 857,648 ended, 20,334 masters, none of
-# the others without a row.
+# master job never runs and has no row of its own, so of those without one the masters are counted apart:
+# SPLIT or SPLITTING in their history, or, split before the history began, neither a host nor STARTED (a job
+# that ran before the history began has neither too, and its row). So the four add up: ended = with a row +
+# masters + without a row. On 28 December 2026: 857,648 = 837,314 + 20,334 + 0.
 # --------------------------------------------------------------------------
 
 HISTORY = f"{LAKE}.job_status_changes"
@@ -233,7 +234,9 @@ HISTORY_BEFORE = timedelta(days=14)
 class Ended:
     day: date
     ended: int
+    #: of those without a row, the masters, which have none
     masters: int
+    #: of the others without a row
     without_a_row: int
 
     def summary(self) -> str:
@@ -270,7 +273,7 @@ def ask_ended(client, day: date) -> Ended | None:
             f"FROM {HISTORY} h JOIN ended e ON e.job_id = h.job_id "
             f"WHERE h.status_time >= {_utc(start - HISTORY_BEFORE)} AND h.status_time < {_utc(end)} "
             f"AND h.job_id >= {low} AND h.job_id < {high} GROUP BY h.job_id) "
-            "SELECT count(*), count_if(jobs.master), count_if(NOT jobs.master AND l.job_id IS NULL) "
+            "SELECT count(*), count_if(jobs.master AND l.job_id IS NULL), count_if(NOT jobs.master AND l.job_id IS NULL) "
             f"FROM jobs LEFT JOIN {LAKE}.job_info l ON l.job_id = jobs.job_id AND l.job_id >= {low} AND l.job_id < {high}"
         )
         totals = [total + found for total, found in zip(totals, (ended, masters, without))]

@@ -15,6 +15,7 @@ from test_retention import CUTOFFS, FakeLake
 from test_trace_text import OLD, add_row, add_text, old_jobs, text_table  # noqa: F401  (text_table: a fixture)
 
 from alice_ingest import events, maintenance, pipeline, retention, runs, views
+from alice_ingest import lake as lake_tables
 
 JOB_TABLES = ("job_info", "trace", "mon_jdls_parsed")
 
@@ -111,6 +112,23 @@ class TestLoad:
         postgres.fail_over()
         found = loaded(landing, lake)
         assert found["job_info"]["caught_up"] == 1
+
+
+def test_a_count_that_fails_after_the_commit_fails_nothing(landing, lake, monkeypatch):
+    """The rows are in the lake when they are counted: a column of another type than expected must not turn
+    the load red."""
+    import pyarrow as pa
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import LongType, NestedField, StringType
+
+    monkeypatch.setattr(runs, "STRICT", False)
+    lake.catalog().create_namespace_if_not_exists("alice")
+    fields = (NestedField(1, "job_id", LongType()), NestedField(2, "jdl_parse_ok", StringType()))
+    table = lake.catalog().create_table("alice.mon_jdls_parsed", schema=Schema(*fields))
+    data = pa.table({"job_id": pa.array([1], pa.int64()), "jdl_parse_ok": ["yes"]})
+    found = counted(landing, lambda: lake_tables.replace_rows(table, data) or 0)
+    assert len(lake.rows("mon_jdls_parsed")) == 1
+    assert found["mon_jdls_parsed"]["rows"] == 1 and "unparsed" not in found["mon_jdls_parsed"]
 
 
 class TestRetention:
@@ -250,8 +268,9 @@ class TestCheck:
 
     def test_complete_against_cern(self, history, landing, lake, trino, monkeypatch, capsys):
         """Of the jobs that ended DONE on the last whole day, one of each kind: one that ran and is in the lake,
-        a master by its status, a master split before the history began (neither a host nor STARTED), and one that
-        ran and is not there."""
+        a master by its status, a master split before the history began (neither a host nor STARTED), one that
+        ran and is not there, and one that is in the lake though neither a host nor STARTED is in its history
+        (it ran before the history began)."""
         yesterday = day(1) + timedelta(hours=5)
         for job_id in (1, 4):
             change(landing, job_id, yesterday, "STARTED", host="wn1")
@@ -259,19 +278,22 @@ class TestCheck:
         change(landing, 2, day(2), "SPLIT", 2, host=None)
         change(landing, 2, yesterday, "DONE", 5, host="wn1")
         change(landing, 3, yesterday, "DONE", 5, host=None)
+        change(landing, 8, yesterday, "DONE", 5, host=None)
         change(landing, 5, yesterday, "STARTED", host="wn1")  # not ended
         change(landing, 6, day(2), "DONE", 5)  # ended the day before
         change(landing, 7, day(0) + timedelta(hours=1), "DONE", 5)  # and after the day
         add_job(landing, 1)
+        add_job(landing, 8)
         nightly(landing, lake)
         assert pipeline.run_events(landing.env) == 0
         capsys.readouterr()
 
         code, found = self.checked(landing, trino, monkeypatch)
+        # ended = with a row (1 and 8) + masters (2 and 3) + without a row (4)
         assert (found["job_info"]["ended"], found["job_info"]["ended_masters"], found["job_info"]["ended_without_a_row"]) == (
-            4, 2, 1,
+            5, 2, 1,
         )  # fmt: skip
-        assert f"CERN day={day(1).date()} ended=4 ended_masters=2 ended_without_a_row=1" in capsys.readouterr().out
+        assert f"CERN day={day(1).date()} ended=5 ended_masters=2 ended_without_a_row=1" in capsys.readouterr().out
 
     def test_the_numbers_alone_never_turn_it_red(self, landing, lake, trino, monkeypatch, capsys):
         job(landing, 1)
