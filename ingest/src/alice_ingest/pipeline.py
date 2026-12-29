@@ -452,6 +452,11 @@ def _slice(table: str, wanted: str | None, after: int | None = None, up_to: int 
     return " AND ".join(conditions) or "TRUE"
 
 
+def _lake_name(table: str) -> str:
+    """The name in the lake of a landing table, under which a load counts."""
+    return "mon_jdls_parsed" if table == "mon_jdls" else table
+
+
 def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[str, str]) -> str | None:
     """SQL condition for the rows this nightly has to read (module docstring);
     None for all of them."""
@@ -459,14 +464,17 @@ def _rows_to_read(table: str, position: Mapping | None, current, env: Mapping[st
         return None
     if position["system"] != current.system:
         logger.warning("%s: this is not the database of the last load, reading the whole table", table)
+        runs.put(_lake_name(table), "caught_up", 1)
         return None
 
     conditions = []
     distance = current.next - position["xid"]
+    runs.put(_lake_name(table), "xids_since_last_load", distance)
     # age() is a 32-bit distance: beyond that it says nothing any more.
     if comparable := 0 <= distance < 2**31 - XID_SAFETY_MARGIN:
         conditions.append(_written_since(table, position["xid"] - XID_SAFETY_MARGIN))
     if not comparable or position["timeline"] != current.timeline:
+        runs.put(_lake_name(table), "caught_up", 1)
         since = datetime.fromisoformat(position["at"]) - timedelta(days=CATCH_UP_DAYS)
         logger.warning(
             "%s: transaction ids do not tell what was written since the last load (failover, restore or "
@@ -504,11 +512,14 @@ class _Pass:
         self._live: dict | None = None
         #: rows the next slice reads at the most, where the last one's texts told (texts.py)
         self.most: int | None = None
+        #: the landing table, from the first slice on
+        self.table: str | None = None
 
     def begin(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
         """SQL condition for the rows of the next slice. Puts into `state` what
         will be true once they are loaded."""
         at = _now().replace(tzinfo=None)
+        self.table = table
         # Before the rows are read, so whatever is written meanwhile is read
         # twice rather than never.
         current = conn.execute(_POSITION_SQL).one()
@@ -518,6 +529,7 @@ class _Pass:
         unfinished = self._state.get("unfinished")
         if self._bounds is None and unfinished:
             self.resumed = True
+            runs.add(_lake_name(table), "resumed", 1)
             logger.warning("%s: a run has stopped after job %s, going on there", table, unfinished["up_to"])
         noted = {
             "system": current.system,
@@ -915,6 +927,7 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
         _done_kept.clear()
         code = _load_all_tables(env)
         print(done_kept_line(len(_done_kept)))
+        runs.put("job_info", "done_kept", len(_done_kept))
         return code
 
 
@@ -1027,6 +1040,7 @@ def _load_table(pipeline, build, pg_url: str, env: Mapping[str, str]) -> None:
             print(info)
             _check_the_merge_was_ours(info)
             through.loaded()
+            runs.add(_lake_name(through.table), "slices", 1)
         if not through.resumed:
             return
 

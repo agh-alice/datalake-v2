@@ -315,8 +315,8 @@ from typing import Mapping
 
 import requests
 
-from alice_ingest import completeness, descriptions, events, texts
-from alice_ingest.pipeline import DATASET_NAME, OPTIONAL_TABLES
+from alice_ingest import completeness, descriptions, events, runs, texts
+from alice_ingest.pipeline import DATASET_NAME, OPTIONAL_TABLES, TEXT_TABLE
 from alice_ingest.retention import load_iceberg_catalog
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoClient, TrinoQueryError
 
@@ -427,6 +427,7 @@ def run(env: Mapping[str, str] | None = None) -> int:
         if result is not None:
             print(format_table_summary(result))
             total_expired += result.expired
+            runs.put(table_identifier.rsplit(".", 1)[-1], "snapshots_expired", result.expired)
 
     print(f"MAINTENANCE tables={len(identifiers)} total_expired={total_expired}")
     return _end("MAINTENANCE", failed)
@@ -486,6 +487,33 @@ def list_trino_alice_tables(client) -> list[str]:
 def _trino_files_count(client, table: str) -> int:
     rows = client.run(f'SELECT count(*) FROM {CATALOG}.{SOURCE_SCHEMA}."{table}$files"')
     return int(rows[0][0])
+
+
+def size_query(table: str) -> str:
+    """Rows, data files and their bytes, and snapshots of one table of the lake: from Iceberg's own lists, no
+    data is read."""
+    name = f'{CATALOG}.{SOURCE_SCHEMA}."{table}'
+    return (
+        "SELECT f.n_rows, f.n_files, f.n_bytes, s.n_snapshots FROM (SELECT coalesce(sum(record_count), 0) AS n_rows, "
+        "count(*) AS n_files, coalesce(sum(file_size_in_bytes), 0) AS n_bytes "
+        f'FROM {name}$files" WHERE content = 0) f CROSS JOIN (SELECT count(*) AS n_snapshots FROM {name}$snapshots") s'
+    )
+
+
+def measure_tables(client, tables: list[str], suffix: str = "") -> None:
+    """How large each table is, as numbers of the step (`lake_rows`, ... with `suffix`). Numbers only: whatever
+    goes wrong here is said and changes nothing about the step."""
+    for table in tables:
+        try:
+            ((rows, files, size, snapshots),) = client.run(size_query(table))
+        except Exception as exc:
+            print(f"SIZE NOT MEASURED, {table}: {type(exc).__name__}: {str(exc)[:200]}")
+            if isinstance(exc, requests.exceptions.RequestException):
+                return  # Trino is away: no use in asking about the others
+            continue
+        for name, value in (("rows", rows), ("files", files), ("bytes", size), ("snapshots", snapshots)):
+            runs.put(table, f"lake_{name}{suffix}", value)
+        print(f"SIZE{suffix.upper()} table={table} rows={rows} files={files} bytes={size} snapshots={snapshots}")
 
 
 def _width(table, spec) -> int | None:
@@ -778,11 +806,13 @@ def run_trino(env: Mapping[str, str] | None = None) -> int:
         return 0
 
     failed: list[str] = []
+    measure_tables(client, tables, "_before")
     # Only for the widths of the partitions. Without it each table gets one `optimize` for all of it.
     catalog = _go_on(failed, "TRINO MAINTENANCE", "catalogue", load_iceberg_catalog, env)
     results = run_trino_maintenance(client, tables, retention_threshold=retention_threshold, failed=failed, catalog=catalog)
     total_removed = sum(result.files_removed for result in results)
     print(f"TRINO MAINTENANCE tables={len(results)} total_files_removed={total_removed}")
+    measure_tables(client, tables)
     return _end("TRINO MAINTENANCE", list(dict.fromkeys(failed)))
 
 
@@ -901,6 +931,26 @@ def newest_row(client, table: str, now: datetime) -> datetime | None:
     return datetime.fromisoformat(value.removesuffix(" UTC")).replace(tzinfo=timezone.utc)
 
 
+def count_for_the_logbook(client, env: Mapping[str, str], now: datetime) -> None:
+    """What the check counts and judges nothing by: the jobs that ended at CERN without a row, and the size of
+    every table of the lake. Whatever goes wrong here is said, and changes neither the verdict nor the exit."""
+    try:
+        day = completeness.quiet_before(env, now).date() - timedelta(days=1)
+        if (ended := completeness.ask_ended(client, day)) is not None:
+            print(ended.summary())
+            runs.put("job_info", "ended", ended.ended)
+            runs.put("job_info", "ended_masters", ended.masters)
+            runs.put("job_info", "ended_without_a_row", ended.without_a_row)
+    except Exception as exc:
+        print(f"CERN NOT COUNTED: {type(exc).__name__}: {str(exc)[:200]}")
+    try:
+        tables = list_trino_alice_tables(client)
+    except Exception as exc:
+        print(f"SIZE NOT MEASURED: {type(exc).__name__}: {str(exc)[:200]}")
+        return
+    measure_tables(client, tables)
+
+
 def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> int:
     """Entry point wired from pipeline.py's `check-freshness` CLI command, the nightly
     ingest-nightly CronWorkflow's step after run-nightly: are the tables fresh, and is
@@ -922,10 +972,14 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
             print(format_freshness_summary(result, now, max_age))
             if result.is_stale(now, max_age):
                 bad.append(f"no commit for {result.table} within {max_age_hours} h")
+            if result.max_committed_at is not None:
+                runs.put(result.table, "committed_age_seconds", (now - result.max_committed_at).total_seconds())
             if result.missing or result.table not in NEWEST_ROW:
                 continue
             newest = newest_row(client, result.table, now)
             stale = newest is None or now - newest > max_age
+            if newest is not None:
+                runs.put(result.table, "newest_row_age_seconds", (now - newest).total_seconds())
             print(
                 f"FRESHNESS table={result.table} data={'STALE' if stale else 'FRESH'} "
                 f"newest_row={newest.isoformat() if newest else 'none'}"
@@ -940,6 +994,14 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
         before = completeness.quiet_before(env, now)
         answer = completeness.ask(client, before)
         print(answer.summary())
+        for table, asked, gone in (
+            ("job_info", answer.jobs, answer.jobs_missing),
+            ("trace", answer.traces, answer.traces_missing),
+            ("mon_jdls", answer.jdls, answer.jdls_missing),
+        ):
+            runs.put(table, "asked", asked)
+            runs.put(table, "missing", gone)
+        runs.put("job_info", "older_in_lake", answer.jobs_older)
         lacking = answer.lacking
         if lacking:
             bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
@@ -955,6 +1017,8 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
                 print(f"FRESHNESS {table}: landing has no such table (yet)")
                 continue
             print(found.summary())
+            runs.put(table, "asked", found.rows)
+            runs.put(table, "missing", found.missing)
             if found.missing and not lacking:
                 bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
                 lacking = True  # said once
@@ -962,10 +1026,16 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
             not_asked.append(f"completeness: {table}: {str(exc)[:500]}")
 
     # Of their own: they read only the lake, and can answer when landing is away.
-    for name, ask in (("descriptions", descriptions.ask), ("texts", texts.ask)):
+    for name, ask, table, judged, counts in (
+        ("descriptions", descriptions.ask, "mon_jdls_parsed", "jdls", ("unreadable", "empty")),
+        ("texts", texts.ask, TEXT_TABLE, "texts", ("withheld", "not_made")),
+    ):
         try:
             found = ask(client)
             print(found.summary())
+            runs.put(table, "judged", getattr(found, judged))
+            for count in counts:
+                runs.put(table, count, getattr(found, count))
             bad += [f"{fault} (docs/runbooks/ingestion-pipeline.md, 5d)" for fault in found.faults]
         except away as exc:
             not_asked.append(f"{name}: {str(exc)[:500]}")
@@ -977,6 +1047,9 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
                 print(f"EVENTS table={kind.name}: landing has no such table (yet)")
                 continue
             print("\n".join(found.lines()))
+            runs.put(kind.name, "rows_landing", found.rows_landing)
+            runs.put(kind.name, "rows_lake", found.rows_lake)
+            runs.put(kind.name, "days_lacking", len(found.lacking))
             if found.lacking:
                 bad.append(
                     f"the lake lacks rows of {kind.name} for {len(found.lacking)} day(s), the first "
@@ -985,6 +1058,7 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
         except (*away, ValueError) as exc:
             not_asked.append(f"{kind.name}: {str(exc)[:500]}")
 
+    count_for_the_logbook(client, env, now)
     for line in not_asked:
         print(f"CHECK NOT MADE, {line}")
     if bad:

@@ -41,7 +41,7 @@ from typing import Iterator, Mapping
 
 import sqlalchemy as sa
 
-from alice_ingest import lake
+from alice_ingest import lake, runs
 from alice_ingest.pipeline import DATASET_NAME, has_table
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_missing_table
 
@@ -257,12 +257,16 @@ def _load(env: Mapping[str, str], events: Events) -> None:
             since = newest - timedelta(days=events.back)
         found = landing_days(conn, events, since)
     replaced = 0
+    runs.put(events.name, "days_in_landing", len(found))
+    runs.add(events.name, "days_replaced", 0)
     for day, theirs in found.items():
         if lake_day(table, events, day) != theirs:
             table, rows, kept = _replace_day(catalog, table, events, day, theirs[0], pg_url)
             if rows:
                 print(f"EVENTS table={events.name} day={day} rows={rows} kept_from_lake={kept}")
                 replaced += 1
+                for name, number in (("rows", rows), ("kept_from_lake", kept), ("days_replaced", 1)):
+                    runs.add(events.name, name, number)
     print(f"EVENTS table={events.name} days_in_landing={len(found)} days_replaced={replaced}")
 
 
@@ -302,6 +306,7 @@ def _load_whole(env: Mapping[str, str], name: str) -> None:
         print(f"EVENTS table={name} rows={rows.num_rows} unchanged")
         return
     table.overwrite(lake._plain(rows))
+    runs.put(name, "rows", rows.num_rows)
     print(f"EVENTS table={name} rows={rows.num_rows}")
 
 
@@ -316,6 +321,7 @@ def load_all(env: Mapping[str, str]) -> int:
         except Exception as exc:  # whatever it is: it is said, and the next table is tried
             logger.exception("EVENTS table=%s", name)
             print(f"EVENTS table={name} FAILED: {type(exc).__name__}: {str(exc)[:500]}")
+            runs.put(name, "failed", 1)
             failed = 1
     return failed
 

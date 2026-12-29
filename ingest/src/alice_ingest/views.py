@@ -535,7 +535,9 @@ def apply_seen_columns(client: Any, strict: bool = False) -> int:
     any_jdl_drift = _report_drift(drift_results)
 
     sound = [plan for plan in plans if not plan.broken]
+    runs.put("", "views", len(sound))
     for plan in plans:
+        runs.put(plan.table, "unseen", len(plan.unseen))
         view = f"{CATALOG}.{CONTRACT_SCHEMA}.{plan.table}"
         if plan.broken:
             print(f"ERROR: {view} NOT applied, contract broken: {'; '.join(plan.broken)}", file=sys.stderr)
@@ -673,6 +675,7 @@ def _report_drift(results: list[DriftResult]) -> bool:
     on."""
     any_jdl_drift = False
     for result in results:
+        runs.put(result.table, "unmapped", len(result.unmapped_jdl_columns) + len(result.other_unmapped_columns))
         if result.unmapped_jdl_columns:
             any_jdl_drift = True
             cols = ", ".join(f"{name}:{col_type}" for name, col_type in result.unmapped_jdl_columns)
@@ -731,7 +734,10 @@ def run(env: Mapping[str, str], strict: bool = False) -> int:
     client = TrinoClient(base_uri=trino_uri.rstrip("/"))
     if env.get(ALLOW_UNSEEN_ENV) == "true":
         return apply_seen_columns(client, strict=strict)
+    runs.put("", "views", 0)  # until they are applied
     drift_results = check_drift(client)
+    for result in drift_results:
+        runs.put(result.table, "unseen", len(result.missing_mapped_columns))
     any_missing_mapped = any(r.has_missing_mapped for r in drift_results)
     any_jdl_drift = _report_drift(drift_results)
     if any_missing_mapped:
@@ -774,6 +780,7 @@ def run(env: Mapping[str, str], strict: bool = False) -> int:
 
     served = {result.table: _as_far_as_there(result.table, result.not_yet) for result in drift_results}
     executed = apply_views(client, served)
+    runs.put("", "views", len(executed))
     for table in served:
         print(f"CONTRACT VIEW applied: {CATALOG}.{CONTRACT_SCHEMA}.{table}")
     print(f"apply-views: {len(executed)} view(s) applied")

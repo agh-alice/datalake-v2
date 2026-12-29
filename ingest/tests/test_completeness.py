@@ -27,7 +27,10 @@ COLUMNS = {
     "mon_jdls_parsed": [("jdl_parse_ok", "boolean"), ("jdl__ttl", "text"), ("jdl__executable", "text")],
     "trace_usage": [],
     "trace_text": [("text", "text")],
-    "job_status_changes": [("status_id", "integer"), ("status_time", "timestamptz"), ("written_at", "timestamptz"), ("seq", "bigint")],
+    "job_status_changes": [
+        ("status_id", "integer"), ("status_time", "timestamptz"), ("written_at", "timestamptz"), ("seq", "bigint"),
+        ("status", "text"), ("host", "text"),
+    ],
 }
 COLUMNS["job_counts"] = [("at", "timestamptz"), ("site", "text"), ("written_at", "timestamptz")]
 NOT_ALWAYS_THERE = ("trace_usage", "trace_text", "job_status_changes", "job_counts")
@@ -62,8 +65,14 @@ class Trino:
             types = [t for _, t in columns]
             self.landing.execute(
                 f"CREATE TABLE lake_alice.{table} ({', '.join(f'{n} {t}' for n, t in zip(names, types))}); "
-                f'CREATE TABLE lake_alice."{table}$snapshots" (committed_at timestamptz, operation text)'
+                f'CREATE TABLE lake_alice."{table}$snapshots" (committed_at timestamptz, operation text); '
+                f'CREATE TABLE lake_alice."{table}$files" (content integer, record_count bigint, file_size_in_bytes bigint)'
             )
+            for task in found.scan().plan_files():
+                self.landing.execute(
+                    f'INSERT INTO lake_alice."{table}$files" VALUES (0, %s, %s)',
+                    (task.file.record_count, task.file.file_size_in_bytes),
+                )
             for row in found.scan().to_arrow().to_pylist():
                 values = [row[name] for name in names]
                 values = [v.replace(tzinfo=None) if isinstance(v, datetime) and t == "timestamp" else v for v, t in zip(values, types)]
@@ -77,6 +86,8 @@ class Trino:
 
     def run(self, sql):
         self.copy_the_lake()
+        if sql == "SHOW TABLES FROM lake.alice":
+            return [[name] for _, name in self.lake.catalog().list_tables("alice")]
         if sql.startswith("SHOW COLUMNS FROM lake.alice."):
             return [list(row) for row in self.landing.rows(
                 "SELECT column_name FROM information_schema.columns WHERE table_schema = 'lake_alice' AND table_name = %s",

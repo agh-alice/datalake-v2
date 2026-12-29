@@ -16,7 +16,7 @@ are old, so they are asked about.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Mapping
 
 from alice_ingest.pipeline import OPTIONAL_TABLES
@@ -214,3 +214,64 @@ def ask_further(client, table: str, before: datetime) -> Further | None:
             raise
         (rows, missing), (first,) = _add_up(client, table, 2, before, portions, further_in_lake=False)
     return Further(table, rows, missing, first)
+
+
+# --------------------------------------------------------------------------
+# Complete against CERN: of the jobs that the history (events.py) says ended DONE on the last whole day,
+# which have no row in the lake's job_info. A number for the logbook, never a reason for a red night. A
+# master job never runs and has no row of its own: SPLIT or SPLITTING in its history, or, split before the
+# history began, neither a host nor STARTED. On 28 December 2026: 857,648 ended, 20,334 masters, none of
+# the others without a row.
+# --------------------------------------------------------------------------
+
+HISTORY = f"{LAKE}.job_status_changes"
+# How far back a job's changes are read, from the day it ended.
+HISTORY_BEFORE = timedelta(days=14)
+
+
+@dataclass(frozen=True)
+class Ended:
+    day: date
+    ended: int
+    masters: int
+    without_a_row: int
+
+    def summary(self) -> str:
+        """One line."""
+        return (
+            f"CERN day={self.day} ended={self.ended} ended_masters={self.masters} "
+            f"ended_without_a_row={self.without_a_row}"
+        )
+
+
+def _utc(moment: datetime) -> str:
+    return f"TIMESTAMP '{moment:%Y-%m-%d %H:%M:%S} UTC'"
+
+
+def ask_ended(client, day: date) -> Ended | None:
+    """None where the lake has no history. In portions of job_id, as the rest of the check."""
+    start = datetime.combine(day, time())
+    end = start + timedelta(days=1)
+    of_day = f"status = 'DONE' AND status_time >= {_utc(start)} AND status_time < {_utc(end)}"
+    try:
+        portions = client.run(f"SELECT job_id / {PORTION} FROM {HISTORY} WHERE {of_day} GROUP BY 1")
+    except TrinoQueryError as exc:
+        if not _is_missing_table(exc):
+            raise
+        return None
+    totals = [0, 0, 0]
+    for (portion,) in sorted(portions):
+        low, high = portion * PORTION, (portion + 1) * PORTION
+        of_portion = f"job_id >= {low} AND job_id < {high}"
+        ((ended, masters, without),) = client.run(
+            f"WITH ended AS (SELECT DISTINCT job_id FROM {HISTORY} WHERE {of_day} AND {of_portion}), "
+            "jobs AS (SELECT h.job_id, count_if(h.status IN ('SPLIT', 'SPLITTING')) > 0 "
+            "OR (count(h.host) = 0 AND count_if(h.status = 'STARTED') = 0) AS master "
+            f"FROM {HISTORY} h JOIN ended e ON e.job_id = h.job_id "
+            f"WHERE h.status_time >= {_utc(start - HISTORY_BEFORE)} AND h.status_time < {_utc(end)} "
+            f"AND h.job_id >= {low} AND h.job_id < {high} GROUP BY h.job_id) "
+            "SELECT count(*), count_if(jobs.master), count_if(NOT jobs.master AND l.job_id IS NULL) "
+            f"FROM jobs LEFT JOIN {LAKE}.job_info l ON l.job_id = jobs.job_id AND l.job_id >= {low} AND l.job_id < {high}"
+        )
+        totals = [total + found for total, found in zip(totals, (ended, masters, without))]
+    return Ended(day, *totals)

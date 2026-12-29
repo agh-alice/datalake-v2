@@ -24,6 +24,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Iterator, Mapping
 
 logger = logging.getLogger(__name__)
@@ -78,7 +79,8 @@ NAMES = frozenset({
     # retention
     "old_jobs", "kept", "deleted", "unverified", "held_back", "superseded", "changed_meanwhile", "aborted",
     # the check: what was asked and is missing, and how good what is there is
-    "asked", "missing", "older_in_lake", "newest_row_age_seconds", "unreadable", "empty", "withheld", "not_made",
+    "asked", "missing", "older_in_lake", "newest_row_age_seconds", "committed_age_seconds",
+    "judged", "unreadable", "empty", "withheld", "not_made",
     "rows_landing", "rows_lake", "days_lacking",
     "lake_rows", "lake_files", "lake_bytes", "lake_snapshots",
     "ended", "ended_masters", "ended_without_a_row",
@@ -231,6 +233,8 @@ def _count(table: str, name: str, value, adding: bool) -> None:
             _refused.add(name)
             logger.warning("LOGBOOK: %r is not in the list of the numbers, left out", name)
         return
+    if isinstance(value, Decimal):  # PostgreSQL's numeric, as a sum of bigints is one
+        value = float(value) if value % 1 else int(value)
     # What is no finite number would cost the whole row: jsonb has no NaN.
     if (entry := _book) is None or not isinstance(value, numbers.Real) or not math.isfinite(value):
         return

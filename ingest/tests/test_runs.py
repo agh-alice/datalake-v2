@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -263,10 +264,11 @@ class TestNumbers:
             runs.put("job_info", "lake_rows", 4)
             runs.put("", "held_back", 0)
             runs.put("trace", "newest_row_age_seconds", 1.5)
+            runs.put("trace", "lake_rows", Decimal(7))  # as psycopg2 gives a sum
         assert self.numbers(landing) == {
             "job_info": {"rows": 5, "lake_rows": 4},
             "": {"held_back": 0},
-            "trace": {"newest_row_age_seconds": 1.5},
+            "trace": {"newest_row_age_seconds": 1.5, "lake_rows": 7},
         }
 
     def test_from_several_threads_at_once(self, landing):
