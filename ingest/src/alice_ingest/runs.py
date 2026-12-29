@@ -88,6 +88,8 @@ NAMES = frozenset({
     "lake_rows_before", "lake_files_before", "lake_bytes_before", "lake_snapshots_before", "snapshots_expired",
     # the views (views.py)
     "views", "unmapped", "unseen",
+    # the trace (tracing.py): spans of the step, and those that did not reach the collector
+    "spans", "spans_not_sent",
 })  # fmt: skip
 # Tests set it: there a name that is not in the list is an error, in production it is left out with a line.
 STRICT = False

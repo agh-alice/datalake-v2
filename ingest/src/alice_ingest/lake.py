@@ -22,7 +22,7 @@ from bisect import bisect_left
 from datetime import datetime, timedelta
 from typing import Iterator, Sequence
 
-from alice_ingest import runs
+from alice_ingest import runs, tracing
 
 KEY = "job_id"
 
@@ -250,24 +250,32 @@ def replace_rows(table, data) -> None:
     old_files, new_files, commit, numbers = [], [], uuid.uuid4(), itertools.count()
     there_already = 0  # rows that the new ones take the place of
     at_most = REWRITE_BYTES if table.name()[-1] in READ_BY_PARTS else math.inf
-    for part, rows, tasks in _by_partition(table, data, files_with(table, job_ids)):
-        held = sum(piece.nbytes for piece in rows)
-        for task in tasks:
-            if found := pc.sum(_is_one_of(read_file(table, task, (KEY,)), given)).as_py():  # None: no row at all
-                there_already += found
-                old_files.append(task.file)
-                # Piece by piece: a partition can be a gigabyte, and this copies.
-                for batch in batches_of(table, task):
-                    rows.append(_without(batch, given))
-                    del batch  # or the last one is still held while the next partition is read
-                    held += rows[-1].nbytes
-                    if held >= at_most:
-                        new_files += _write_together(table, part, rows, commit, numbers)
-                        held = 0
-        if rows:
-            new_files += _write_together(table, part, rows, commit, numbers)
+    with tracing.phases():  # reading and writing take turns, a partition at a time: a span for each, added up
+        with tracing.timed("read old files"):
+            found_files = files_with(table, job_ids)
+        for part, rows, tasks in _by_partition(table, data, found_files):
+            held = sum(piece.nbytes for piece in rows)
+            for task in tasks:
+                with tracing.timed("read old files"):
+                    found = pc.sum(_is_one_of(read_file(table, task, (KEY,)), given)).as_py()  # None: no row at all
+                if found:
+                    there_already += found
+                    old_files.append(task.file)
+                    # Piece by piece: a partition can be a gigabyte, and this copies.
+                    for batch in tracing.timed_each("read old files", batches_of(table, task)):
+                        rows.append(_without(batch, given))
+                        del batch  # or the last one is still held while the next partition is read
+                        held += rows[-1].nbytes
+                        if held >= at_most:
+                            with tracing.timed("write files"):
+                                new_files += _write_together(table, part, rows, commit, numbers)
+                            held = 0
+            if rows:
+                with tracing.timed("write files"):
+                    new_files += _write_together(table, part, rows, commit, numbers)
 
-    swap_files(table, old_files, new_files)
+        swap_files(table, old_files, new_files)
+    tracing.wrote(rows=data.num_rows, there_already=there_already, first_job=job_ids[0], last_job=job_ids[-1])
     # Counted only once they are committed: a commit that fails is tried again with the same rows.
     name = table.name()[-1]
     runs.add(name, "rows", data.num_rows)
@@ -288,12 +296,14 @@ def _write_together(table, part, pieces: list, commit: uuid.UUID, numbers) -> li
 
 def swap_files(table, old_files: list, new_files: list) -> None:
     """One commit: `old_files` go and `new_files` come."""
-    with table.transaction() as transaction:
-        with _snapshot(transaction, table.io, replaces=bool(old_files)) as snapshot:
-            for file in old_files:
-                snapshot.delete_data_file(file)
-            for file in new_files:
-                snapshot.append_data_file(file)
+    with tracing.span("commit"):
+        with table.transaction() as transaction:
+            with _snapshot(transaction, table.io, replaces=bool(old_files)) as snapshot:
+                for file in old_files:
+                    snapshot.delete_data_file(file)
+                for file in new_files:
+                    snapshot.append_data_file(file)
+    tracing.wrote(bytes=lambda: sum(file.file_size_in_bytes for file in new_files))
     name = table.name()[-1]
     for what, files in (("written", new_files), ("replaced", old_files)):
         runs.add(name, f"files_{what}", len(files))

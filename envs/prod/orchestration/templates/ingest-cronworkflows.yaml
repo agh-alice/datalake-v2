@@ -25,6 +25,10 @@ reject. hack/lake-warehouse.sh checks the warehouse with the same two settings. 
 {{- define "datalake.ingest.settingsEnv" -}}
 - {name: RUN_NAME, value: '{{ "{{workflow.name}}" }}'}
 - {name: IMAGE, value: {{ .Values.images.ingest | quote }}}
+{{- with .Values.ingest.tracesUrl }}
+- {name: TRACES_URL, value: {{ . | quote }}}
+- {name: OTEL_SERVICE_NAME, value: alice-ingest}
+{{- end }}
 {{- range $name, $value := .Values.ingest.settings }}
 - {name: {{ $name }}, value: {{ $value | quote }}}
 {{- end }}

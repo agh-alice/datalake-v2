@@ -45,7 +45,7 @@ from typing import Iterator, Mapping
 
 import sqlalchemy as sa
 
-from alice_ingest import lake, runs
+from alice_ingest import lake, runs, tracing
 from alice_ingest.pipeline import DATASET_NAME, has_table
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_missing_table
 
@@ -222,7 +222,7 @@ def _replace_day(catalog, table, events: Events, day: date, count: int, pg_url: 
     new_files, keys, rows, kept = [], [], 0, 0
     planned = _snapshot_id(table)
     old = list(table.scan(row_filter=_of_day(events, day)).plan_files()) if table is not None else []
-    for part in _portions(pg_url, events, day, count):
+    for part in tracing.timed_each("read landing", _portions(pg_url, events, day, count)):
         if table is None:
             table = _create(catalog, events, part.schema)
         if set(part.schema.names) - set(table.schema().column_names):  # a column that came later
@@ -231,7 +231,8 @@ def _replace_day(catalog, table, events: Events, day: date, count: int, pg_url: 
         if old:
             keys.append(part.select(list(events.key)))
         rows += part.num_rows
-        new_files += lake._write_files(table, number, part, commit, numbers)
+        with tracing.timed("write files"):
+            new_files += lake._write_files(table, number, part, commit, numbers)
     if not rows:
         return table, 0, 0  # dropped since it was counted: the lake keeps what it has
     if _snapshot_id(table) != planned:
@@ -241,7 +242,8 @@ def _replace_day(catalog, table, events: Events, day: date, count: int, pg_url: 
 
     theirs = pa.concat_tables(keys) if old else None
     for task in old:
-        mine = lake.read_file(table, task, events.key).select(list(events.key))
+        with tracing.timed("read old files"):
+            mine = lake.read_file(table, task, events.key).select(list(events.key))
         lacking = mine.join(theirs.cast(mine.schema), keys=list(events.key), join_type="left anti")
         if lacking.num_rows:  # rare: the whole file is read for them
             stay = lake.read_file(table, task).join(lacking, keys=list(events.key), join_type="left semi")
@@ -273,8 +275,12 @@ def _load(env: Mapping[str, str], events: Events) -> None:
     runs.put(events.name, "days_in_landing", len(found))
     runs.add(events.name, "days_replaced", 0)
     for day, theirs in found.items():
-        if lake_day(table, events, day) != theirs:
-            table, rows, kept = _replace_day(catalog, table, events, day, theirs[0], pg_url)
+        with tracing.timed("compare days"):
+            differs = lake_day(table, events, day) != theirs
+        if differs:
+            with tracing.portion("day", table=events.name, day=str(day)), tracing.phases():
+                table, rows, kept = _replace_day(catalog, table, events, day, theirs[0], pg_url)
+                tracing.wrote(rows=rows)
             if rows:
                 print(f"EVENTS table={events.name} day={day} rows={rows} kept_from_lake={kept}")
                 replaced += 1
@@ -331,7 +337,8 @@ def load_all(env: Mapping[str, str]) -> int:
     loads += [(name, _load_whole, name, False) for name in WHOLE]
     for name, load, what, never_red in loads:
         try:
-            load(env, what)
+            with tracing.span(name, table=name), tracing.phases():
+                load(env, what)
         except Exception as exc:  # whatever it is: it is said, and the next table is tried
             logger.exception("EVENTS table=%s", name)
             print(f"EVENTS table={name} FAILED: {type(exc).__name__}: {str(exc)[:500]}")

@@ -167,7 +167,7 @@ from typing import Any, Mapping, Sequence
 
 import requests
 
-from alice_ingest import runs
+from alice_ingest import runs, tracing
 from alice_ingest.contract_columns import (
     JOB_INFO_COLUMNS,
     JOB_INFO_LATER,
@@ -245,6 +245,9 @@ class TrinoClient:
         if asking := runs.who():
             step, run = asking
             headers |= {"X-Trino-Source": f"{self.user}/{step}", "X-Trino-Client-Tags": f"run={run}"}
+        # With tracing on, Trino's spans of the question go under ours (https://trino.io/docs/484/admin/
+        # opentelemetry.html; its own tracing is switched on separately).
+        headers |= tracing.headers()
         resp = requests.post(
             f"{self.base_uri}/v1/statement", data=sql, headers=headers, timeout=self.timeout
         )
