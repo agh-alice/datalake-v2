@@ -84,6 +84,15 @@ def test_a_partition_of_several_files_and_a_small_one():
     assert (found.always_full, found.no_longer) == (1, ())
 
 
+def test_only_the_twenty_big_partitions_before_count():
+    """One bad partition in the past must not keep a column from being judged for ever."""
+    gone = [1] * 28 + [0.8, 0.8]
+    old = [0.0] * 8 + gone[8:]  # before the window of 20
+    assert dict(fill.ask(lake(partitions=30, a=old), "job_info").no_longer) == {"a": pytest.approx(0.8)}
+    inside = gone[:8] + [0.0] + gone[9:]  # the oldest of the 20
+    assert fill.ask(lake(partitions=30, a=inside), "job_info").always_full == 0
+
+
 def test_with_too_few_partitions_nothing_is_said():
     assert fill.ask(lake(partitions=6, a=[1] * 6), "job_info") is None  # four big ones before the newest two
     assert fill.ask(lake(partitions=8, rows=40_000, a=[1] * 8), "job_info") is None

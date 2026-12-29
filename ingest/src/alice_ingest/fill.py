@@ -6,8 +6,9 @@ that cannot be read; a column that stays empty from a day on (a field renamed at
 collector that no longer writes it) shows in neither.
 
 Most columns come and go with the kind of jobs, 0 to 100% from one partition to the next (mon_jdls_parsed, 29
-December 2026), so only those count that were ALWAYS full: in every partition of BIG rows and more but the NEWEST
-ones, of which there have to be PARTITIONS; else nothing is said. A column without a count (not in the file, or no
+December 2026), so only those count that were ALWAYS full: in each of the last WINDOW partitions of BIG rows and more
+before the NEWEST ones. There have to be PARTITIONS of those that count the column; else nothing is said. Only the
+latest, or one bad partition would keep a column from being judged for good. A column without a count (not in the file, or no
 metrics written for it) is unknown, and never empty. Numbers and a line, and no reason for a red night: after two
 weeks of nights it is decided anew.
 """
@@ -24,6 +25,7 @@ ALWAYS = 0.99  # of a column's values are there
 BIG = 50_000  # rows of a partition that says something
 NEWEST = 2  # partitions: what is judged, together
 PARTITIONS = 5  # big ones before those, or nothing is said
+WINDOW = 20  # of those, the latest
 
 
 def query(table: str) -> str:
@@ -78,7 +80,7 @@ def ask(client, table: str) -> Fill | None:
             known[1] += int(empty)
     order = sorted(rows)
     newest = order[len(order) - NEWEST :]
-    before = [partition for partition in order[: len(order) - NEWEST] if rows[partition] >= BIG]
+    before = [partition for partition in order[: len(order) - NEWEST] if rows[partition] >= BIG][-WINDOW:]
     if len(before) < PARTITIONS or not order:
         return None
 
