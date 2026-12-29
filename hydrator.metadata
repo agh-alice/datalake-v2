@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "0eccd0a1a2be68ff2bbc945af15dbd112eed8d89",
+  "drySha": "13f9682dd2201a4e83646689d69dd61a26719183",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-28T17:27:37Z",
-  "subject": "Merge: the texts of the traces: empty tables, and the killed jobs' traces (PR #135)",
-  "body": "Tables for the texts of the traces, and killed jobs' traces (0.9.0)\n"
+  "date": "2026-12-29T03:09:56Z",
+  "subject": "Merge: what the new monitoring changes for the datalake (PR #137)",
+  "body": "fix: what the new monitoring changes for the datalake\n"
 }

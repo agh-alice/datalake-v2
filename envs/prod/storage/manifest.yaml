@@ -1877,7 +1877,7 @@ metadata:
   namespace: datalake-storage
 spec:
   endpoints:
-    - interval: 5m
+    - interval: 2m
       port: metrics
   selector:
     matchLabels:
