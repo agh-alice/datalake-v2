@@ -7,8 +7,15 @@ collector that no longer writes it) shows in neither.
 
 Most columns come and go with the kind of jobs, 0 to 100% from one partition to the next (mon_jdls_parsed, 29
 December 2026), so only those count that were ALWAYS full: in each of the last WINDOW partitions of BIG rows and more
-before the NEWEST ones. There have to be PARTITIONS of those that count the column; else nothing is said. Only the
-latest, or one bad partition would keep a column from being judged for good. A column without a count (not in the file, or no
+before the newest job ids. There have to be PARTITIONS of those that count the column; else nothing is said. Only the
+latest, or one bad partition would keep a column from being judged for good.
+
+The newest is a range of NEWEST_IDS job ids, judged together, not a number of partitions: a partition of
+mon_jdls_parsed holds a tenth of what one of job_info holds, and it makes 4 to 5 a day. With two partitions a break of
+a few hours would already be among those from before, and nothing said. A break that lasts gets there after some five
+days of jobs; the logbook keeps the day it began.
+
+A column without a count (not in the file, or no
 metrics written for it) is unknown, and never empty. Numbers and a line, and no reason for a red night: after two
 weeks of nights it is decided anew.
 """
@@ -23,7 +30,7 @@ from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_miss
 TABLES = ("job_info", "trace", "trace_usage", "mon_jdls_parsed")
 ALWAYS = 0.99  # of a column's values are there
 BIG = 50_000  # rows of a partition that says something
-NEWEST = 2  # partitions: what is judged, together
+NEWEST_IDS = 4_000_000  # what is judged: 2 partitions of job_info or trace, 8 of trace_usage, 20 of mon_jdls_parsed
 PARTITIONS = 5  # big ones before those, or nothing is said
 WINDOW = 20  # of those, the latest
 
@@ -79,9 +86,11 @@ def ask(client, table: str) -> Fill | None:
             known[0] += found
             known[1] += int(empty)
     order = sorted(rows)
-    newest = order[len(order) - NEWEST :]
-    before = [partition for partition in order[: len(order) - NEWEST] if rows[partition] >= BIG][-WINDOW:]
-    if len(before) < PARTITIONS or not order:
+    if not order:
+        return None
+    newest = [partition for partition in order if partition > order[-1] - NEWEST_IDS]
+    before = [partition for partition in order if partition not in newest and rows[partition] >= BIG][-WINDOW:]
+    if len(before) < PARTITIONS:
         return None
 
     def share(known: list[int]) -> float:

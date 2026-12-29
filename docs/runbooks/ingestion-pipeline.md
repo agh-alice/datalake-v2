@@ -792,8 +792,10 @@ whole day for the texts is 30 December. Never red.
 **Is a column still full** (`fill.py`, `COLUMNS table=... columns=... always_full=... no_longer=<names, with their
 share now>`): of `job_info`, `trace`, `trace_usage` and `mon_jdls_parsed`, from Iceberg's counts of the empty values
 of each file. Most columns come and go with the kind of jobs, so only those are judged that were at least 99% there
-in each of the last 20 partitions of 50,000 rows and more before the newest two (at least five). `no_longer` names
-those that are not in the newest two: a field renamed at CERN, a parser that misses it, a collector that no longer writes it.
+in each of the last 20 partitions of 50,000 rows and more (at least five) before the newest 4,000,000 job ids.
+`no_longer` names those that are not in the newest (two partitions of `job_info`, twenty of `mon_jdls_parsed`, which
+makes 4 to 5 a day); a break that lasts is named for some five days of jobs, and after that is part of what was
+before: a field renamed at CERN, a parser that misses it, a collector that no longer writes it.
 Not red; to be decided after two weeks of nights. The counts stay in the lake's metadata, so any past night can be
 asked about again.
 

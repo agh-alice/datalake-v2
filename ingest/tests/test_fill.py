@@ -11,7 +11,8 @@ from test_ingest import add_job, clock, nightly  # noqa: F401  (clock: autouse)
 
 from alice_ingest import fill, runs
 
-WIDTH = 200_000
+WIDTH = 2_000_000  # job_info's and trace's partitions
+NARROW = 200_000  # mon_jdls_parsed's
 
 
 class Files:
@@ -25,18 +26,18 @@ class Files:
         return [list(found) for found in self.files]
 
 
-def file(partition: int, rows: int, **empty) -> tuple:
+def file(partition: int, rows: int, width: int = WIDTH, **empty) -> tuple:
     """`empty`: {column: how many of its values are empty, or None where Iceberg has no count}. As Trino sends it:
     the partition as JSON text, and each count as JSON."""
     metrics = {name: {"null_value_count": None if count is None else str(count)} for name, count in empty.items()}
-    return json.dumps({"job_id_trunc_200000": partition * WIDTH}), rows, metrics
+    return json.dumps({"job_id_trunc": partition * width}), rows, metrics
 
 
-def lake(partitions: int = 8, rows: int = 60_000, **columns) -> Files:
+def lake(partitions: int = 8, rows: int = 60_000, width: int = WIDTH, **columns) -> Files:
     """`partitions` partitions of one file; a column is the share of its values that are there in each, oldest first."""
     return Files(
         *(
-            file(p, rows, **{n: None if s[p] is None else round(rows * (1 - s[p])) for n, s in columns.items()})
+            file(p, rows, width, **{n: None if s[p] is None else round(rows * (1 - s[p])) for n, s in columns.items()})
             for p in range(partitions)
         )
     )
@@ -82,6 +83,21 @@ def test_a_partition_of_several_files_and_a_small_one():
     files += [file(8, 1_000, a=1_000), file(9, 60_000, a=0), file(10, 60_000, a=0)]  # a small one is not judged
     found = fill.ask(Files(*files), "job_info")
     assert (found.always_full, found.no_longer) == (1, ())
+
+
+@pytest.mark.parametrize("bad", [1, 3, 5, 19])
+def test_a_break_of_many_narrow_partitions_is_named(bad):
+    """mon_jdls_parsed makes 4 to 5 partitions a day, so a break is several of them by the next check: what is judged
+    is the newest 4,000,000 job ids, 20 of these partitions, and not the newest two."""
+    found = fill.ask(lake(partitions=40, width=NARROW, a=[1] * (40 - bad) + [0.0] * bad), "mon_jdls_parsed")
+    assert dict(found.no_longer) == {"a": pytest.approx((20 - bad) / 20)}
+
+
+def test_a_break_that_lasts_becomes_part_of_before():
+    """Named for some five days of jobs; after that the broken partitions are among those from before, and a column
+    that was not always full is not judged. The logbook keeps the day it began."""
+    found = fill.ask(lake(partitions=40, width=NARROW, a=[1] * 19 + [0.0] * 21), "mon_jdls_parsed")
+    assert (found.always_full, found.no_longer) == (0, ())
 
 
 def test_only_the_twenty_big_partitions_before_count():
@@ -152,7 +168,7 @@ class TestInTheCheck:
         files = RealFiles(lake)
         monkeypatch.setattr(fill, "BIG", 1)
         monkeypatch.setattr(fill, "PARTITIONS", 0)
-        monkeypatch.setattr(fill, "NEWEST", 0)
+        monkeypatch.setattr(fill, "NEWEST_IDS", 0)
 
         def run(sql):
             if "readable_metrics" in sql:
