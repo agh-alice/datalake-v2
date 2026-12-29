@@ -6,8 +6,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -36,8 +36,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -66,8 +66,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -108,8 +108,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -128,8 +128,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 ---
@@ -161,8 +161,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 ---
@@ -595,8 +595,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: job-details-fetcher
   namespace: datalake-orchestration
 ---
@@ -644,8 +644,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -665,8 +665,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -686,8 +686,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -791,8 +791,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
 spec:
@@ -874,8 +874,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: jobs-collector
   namespace: datalake-orchestration
 spec:
@@ -1017,8 +1017,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
   name: job-details-fetcher
   namespace: datalake-orchestration
 spec:
@@ -1095,7 +1095,7 @@ spec:
                 secretKeyRef:
                   key: password
                   name: landing-mon-user
-          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:ffc5dacd28de3265a40f4a9c8ffde97874894ab93e01c0ff28c5c60b2bd846c5
+          image: ghcr.io/agh-alice/cern-jobs-collector@sha256:01a7e2d19e71e632209c3d860a18e9ed4c424a249fdf2bff050306b3cfedcaad
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
@@ -1817,8 +1817,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
     release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -1871,8 +1871,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
     release: monitoring
   name: jobs-collector
   namespace: datalake-orchestration
@@ -2010,8 +2010,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
     release: monitoring
   name: job-details-fetcher
   namespace: datalake-orchestration
@@ -2175,8 +2175,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
     release: monitoring
   name: mlclient-cert-exporter
   namespace: datalake-orchestration
@@ -2196,8 +2196,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
     release: monitoring
   name: jobs-collector
   namespace: datalake-orchestration
@@ -2217,8 +2217,8 @@ metadata:
     app.kubernetes.io/instance: datalake-orchestration
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: cern-jobs-collector
-    app.kubernetes.io/version: 0.9.0
-    helm.sh/chart: cern-jobs-collector-0.9.0
+    app.kubernetes.io/version: 0.9.1
+    helm.sh/chart: cern-jobs-collector-0.9.1
     release: monitoring
   name: job-details-fetcher
   namespace: datalake-orchestration

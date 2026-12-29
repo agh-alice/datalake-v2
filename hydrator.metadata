@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "13f9682dd2201a4e83646689d69dd61a26719183",
+  "drySha": "1cc8b3ed3bab60bab7e28e296791e3e0b093cc4e",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-29T03:09:56Z",
-  "subject": "Merge: what the new monitoring changes for the datalake (PR #137)",
-  "body": "fix: what the new monitoring changes for the datalake\n"
+  "date": "2026-12-29T11:30:16Z",
+  "subject": "Merge: the fetcher's log never quotes a trace (0.9.1) (PR #138)",
+  "body": "The fetcher's log never quotes a trace (0.9.1)\n"
 }
