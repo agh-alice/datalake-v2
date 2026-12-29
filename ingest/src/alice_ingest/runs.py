@@ -101,6 +101,7 @@ STATES = frozenset({
     "rows_landing", "rows_lake", "days_lacking",
     "lake_rows", "lake_files", "lake_bytes", "lake_snapshots",
     "done", "done_masters", "done_without_a_row",
+    "traces", "without_usage", "usage_without_lines", "without_text",
     # maintenance: the sizes before it
     "lake_rows_before", "lake_files_before", "lake_bytes_before", "lake_snapshots_before",
     # the views (views.py)

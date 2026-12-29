@@ -334,7 +334,8 @@ class TestTheOtherSteps:
         trino = Trino(landing, lake)
         _, spans = traced(exported, "check-freshness", lambda: check(trino, monkeypatch))
         attributes_are_of_the_list(spans)
-        for name in ("freshness", "completeness", "descriptions", "texts", "history", "cern", "columns", "sizes"):
+        sections = ("freshness", "completeness", "descriptions", "texts", "history", "cern", "companions", "columns", "sizes")
+        for name in sections:
             assert path_of(spans, one(spans, name)) == ("check-freshness", name)
 
 

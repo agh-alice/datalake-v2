@@ -768,6 +768,7 @@ The numbers (`runs.NAMES` is the whole list; another name is never written):
 | retention | *`old_jobs`*, `kept`, `deleted`, `unverified`, *`held_back`*, `superseded`, `changed_meanwhile`, `aborted` |
 | the check | *`asked`*, *`missing`*, *`older_in_lake`*, *`committed_age_seconds`*, *`newest_row_age_seconds`*, *`judged`*, *`unreadable`*, *`empty`*, *`withheld`*, *`not_made`*, *`rows_landing`*, *`rows_lake`*, *`days_lacking`*, *`lake_rows`*, *`lake_files`*, *`lake_bytes`*, *`lake_snapshots`* |
 | the check, against CERN | *`done`* (jobs DONE on the last whole day), *`done_masters`*, *`done_without_a_row`* |
+| the check, of the traces read that day | *`traces`*, *`without_usage`*, *`usage_without_lines`*, *`without_text`* |
 | maintenance | *`lake_rows_before`*, *`lake_files_before`*, *`lake_bytes_before`*, *`lake_snapshots_before`*, `snapshots_expired` |
 | the views | *`views`* (applied), *`unmapped`* (lake columns no view serves), *`unseen`* (contract fields and columns beside them that no job has had) |
 | columns | *`columns`*, *`columns_always_full`*, *`columns_no_longer_full`* |
@@ -778,6 +779,15 @@ Retention counts under `landing`'s names (`mon_jdls`); a load and the check unde
 ended DONE that day, how many have no row in the lake's `job_info`: masters, which have none, and the others, which
 should be 0. Jobs that ended otherwise (`ERROR_*`, `KILLED`) are not counted. It and the sizes (`SIZE table=...`)
 are counted after all that the check judges, and never turn a night red.
+
+**Does every trace have its companions** (`COMPANIONS day=... traces=... without_usage=... usage_without_lines=...
+without_text=...`): of the traces read on that day (`job_info.trace_read_at`, UTC) that are in the lake's `trace`,
+those without a row in `trace_usage`, those whose row there has no line (of those with a row, in percent: the job's
+agent never watched it), and those without a row in `trace_text`. The fetcher counts the same in `landing`
+(cern-jobs-collector, `scripts/sql`). `trace_read_at` moves also where a trace was only confirmed and its row left
+alone, and then nothing is written beside it: a trace from before its companion (`trace_usage`: 27 December 2026,
+`trace_text`: 29 December, 08:52 UTC) that is only confirmed counts as without one, and is no loss. So the first
+whole day for the texts is 30 December. Never red.
 
 **Is a column still full** (`fill.py`, `COLUMNS table=... columns=... always_full=... no_longer=<names, with their
 share now>`): of `job_info`, `trace`, `trace_usage` and `mon_jdls_parsed`, from Iceberg's counts of the empty values
@@ -827,7 +837,7 @@ What is in it:
     run-retention
       select, read landing, read lake, compare, delete      one span a phase of the pass, added up over the batches
     check-freshness
-      freshness, completeness, descriptions, texts, history, cern, columns, sizes      one span a section
+      freshness, completeness, descriptions, texts, history, cern, companions, columns, sizes      one span a section
 
 The weekly maintenance has a span a table (`expire snapshots`; in Trino `optimize`, `expire_snapshots`,
 `remove_orphan_files`). A span with `added_up` stands for several stretches of time: its length is right, where it

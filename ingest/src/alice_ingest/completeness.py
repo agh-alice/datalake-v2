@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Mapping
+from typing import Collection, Mapping
 
 from alice_ingest.pipeline import OPTIONAL_TABLES
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_missing_table
@@ -279,3 +279,72 @@ def ask_done(client, day: date) -> Done | None:
         )
         totals = [total + found for total, found in zip(totals, (done, masters, without))]
     return Done(day, *totals)
+
+
+# --------------------------------------------------------------------------
+# Does every trace have its companions? The fetcher (cern-jobs-collector) writes the course of a trace
+# (`trace_usage`, with empty lists where nothing was measured) and its text (`trace_text`) in the statement that
+# writes the row of `trace`. A number for the logbook, never a reason for a red night.
+#
+# `job_info.trace_read_at` is when the question was sent that CERN last answered with a trace. It moves too where the
+# trace was only confirmed and its row left alone, and then nothing is written beside it. So a trace from before its
+# companion (trace_usage: 27 December 2026; trace_text: 29 December, 08:52 UTC) that is only confirmed counts as
+# without one, and is no loss.
+
+# {table: (its name in the statement, {the number: how it is counted})}
+COMPANIONS = {
+    "trace_usage": ("u", {
+        "without_usage": "count_if(u.job_id IS NULL)",
+        # a row and nothing measured in it: the job's agent never watched it
+        "usage_without_lines": "count_if(cardinality(u.run_seconds) = 0)",
+    }),
+    "trace_text": ("x", {"without_text": "count_if(x.job_id IS NULL)"}),
+}  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Companions:
+    day: date
+    #: `traces`, and of the companions that the lake has a table for, the numbers of COMPANIONS
+    numbers: dict[str, int]
+
+    def summary(self) -> str:
+        """In percent as the fetcher counts them: a row without lines, of those that have a row."""
+        traces = self.numbers["traces"]
+        line = f"COMPANIONS day={self.day} traces={traces}"
+        for name, found in self.numbers.items():
+            if name == "traces" or not traces:
+                continue
+            of = traces - self.numbers["without_usage"] if name == "usage_without_lines" else traces
+            line += f" {name}={found}" + (f" ({found / of:.1%})" if of else "")
+        return line
+
+
+def ask_companions(client, day: date, tables: Collection[str]) -> Companions:
+    """Of the traces read on this day (UTC) that are in the lake's `trace`. `tables`: what the lake has. In portions
+    of job_id, as the rest of the check; the fetcher's own queries (scripts/sql) count the same."""
+    start = datetime.combine(day, time())
+    of_day = f"j.trace_read_at >= {_utc(start)} AND j.trace_read_at < {_utc(start + timedelta(days=1))}"
+    there = {table: found for table, found in COMPANIONS.items() if table in tables}
+    counts = {"traces": "count(*)"}
+    for _, numbers in there.values():
+        counts.update(numbers)
+    portions = client.run(f"SELECT j.job_id / {PORTION} FROM {LAKE}.job_info j WHERE {of_day} GROUP BY 1")
+    totals = [0] * len(counts)
+    for (portion,) in sorted(portions):
+        low, high = portion * PORTION, (portion + 1) * PORTION
+
+        def of_portion(alias: str) -> str:
+            return f"{alias}.job_id >= {low} AND {alias}.job_id < {high}"
+
+        joins = "".join(
+            f" LEFT JOIN {LAKE}.{table} {alias} ON {alias}.job_id = t.job_id AND {of_portion(alias)}"
+            for table, (alias, _) in there.items()
+        )
+        (found,) = client.run(
+            f"SELECT {', '.join(counts.values())} FROM {LAKE}.job_info j "
+            f"JOIN {LAKE}.trace t ON t.job_id = j.job_id AND {of_portion('t')}{joins} "
+            f"WHERE {of_day} AND {of_portion('j')}"
+        )
+        totals = [total + more for total, more in zip(totals, found)]
+    return Companions(day, dict(zip(counts, totals)))
