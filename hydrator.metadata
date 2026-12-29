@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "1cc8b3ed3bab60bab7e28e296791e3e0b093cc4e",
+  "drySha": "72de904bd6412a1847bd6e00e4a35da53eae05c4",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-29T11:30:16Z",
-  "subject": "Merge: the fetcher's log never quotes a trace (0.9.1) (PR #138)",
-  "body": "The fetcher's log never quotes a trace (0.9.1)\n"
+  "date": "2026-12-29T11:36:43Z",
+  "subject": "Merge: Trino tells where a query's time goes, and who has asked what (PR #140)",
+  "body": "feat: Trino tells where a query's time goes, and who has asked what\n"
 }
