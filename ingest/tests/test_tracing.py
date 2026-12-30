@@ -115,6 +115,20 @@ class TestOff:
         tracing.past("anything", datetime.now(timezone.utc), datetime.now(timezone.utc))
         tracing.end(0, None)
 
+    @pytest.mark.parametrize("parent", [None, PARENT], ids=["alone", "under Argo's"])
+    def test_the_sdks_own_switch(self, monkeypatch, caplog, exported, parent):
+        """OTEL_SDK_DISABLED=true: the SDK would record nothing, and a step would keep an id and send `traceparent`
+        for a trace that is not there."""
+        monkeypatch.setenv("OTEL_SDK_DISABLED", " True ")  # as the SDK reads it
+        with caplog.at_level(logging.WARNING):
+            tracing.begin("run-events", {**ON, **({"TRACEPARENT": parent} if parent else {})})
+            assert tracing.trace_id() is None and tracing.headers() == {} and tracing.dlt_hooks() == {}
+            with tracing.span("job_status_changes", table="job_status_changes"):
+                pass
+            tracing.end(0, None)
+        assert [r.getMessage() for r in caplog.records] == ["TRACE off: OTEL_SDK_DISABLED is set"]
+        assert not exported.get_finished_spans()
+
     def test_and_nothing_of_opentelemetry_is_loaded(self):
         script = (
             "import sys\n"
@@ -320,7 +334,8 @@ class TestTheOtherSteps:
         trino = Trino(landing, lake)
         _, spans = traced(exported, "check-freshness", lambda: check(trino, monkeypatch))
         attributes_are_of_the_list(spans)
-        for name in ("freshness", "completeness", "descriptions", "texts", "history", "cern", "sizes"):
+        sections = ("freshness", "completeness", "descriptions", "texts", "history", "cern", "companions", "columns", "sizes")
+        for name in sections:
             assert path_of(spans, one(spans, name)) == ("check-freshness", name)
 
 
@@ -651,13 +666,13 @@ class TestWhatFailedSaysSo:
         asked = trino.run
 
         def away(sql):
-            if "$snapshots" in sql or "jdl_parse_ok" in sql:
+            if "$snapshots" in sql or "jdl_parse_ok" in sql or "readable_metrics" in sql:
                 raise requests.exceptions.ConnectionError(SECRET)
             return asked(sql)
 
         trino.run = away
         _, spans = traced(exported, "check-freshness", lambda: check(trino, monkeypatch))
-        for name in ("freshness", "descriptions"):
+        for name in ("freshness", "descriptions", "columns"):
             assert self.status(spans, name) == (False, "ConnectionError"), name
         assert self.status(spans, "completeness")[1] is None
         assert SECRET not in everything_in(spans)
@@ -683,7 +698,7 @@ class TestWhatFailedSaysSo:
         tracing.begin("check-freshness", ON)
         tracing.end(3, None)
         root = one(exported.get_finished_spans(), "check-freshness")
-        assert root.status.status_code.name == "ERROR" and "error" not in root.attributes
+        assert root.status.status_code.name == "ERROR" and root.attributes["error"] == "exit 3"
 
 
 class TestTheParts:

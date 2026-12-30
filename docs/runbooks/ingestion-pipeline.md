@@ -140,8 +140,8 @@ Optional, with defaults:
 | `SITESONAR_URL` | `http://alimonitor.cern.ch/download/kalana/` | `sitesonar.py` |
 | `SITESONAR_LIMIT` | unset (no limit) | `sitesonar.py`'s `_resolve_limit()`: the newest files one `run-sitesonar` fetches, like its `--limit` option, which wins if both are given. The CronWorkflow always sets it, from `ingest.sitesonarLimit` (7 in production, 5 on kind). Unlimited, a first run fetches five years: 1,903 files, about 300 GB unpacked (2026-12-22). Files older than the newest one fetched are never fetched later. |
 | `MAINTENANCE_OLDER_THAN_DAYS` | `7` | `maintenance.py` (snapshot-expiry cutoff, distinct from `RETENTION_DAYS`) |
-| `RUN_NAME`, `IMAGE` | the pod's name; none | the step's row in the logbook (section 9) and Trino's `X-Trino-Client-Tags`. The chart gives every step `{{workflow.name}}` and its image. |
-| `TRACES_URL` | none: no trace | where the step's spans go (section 10); the chart's `ingest.tracesUrl`. Our own variable: Argo's controller puts `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` into every step, for gRPC, and the pipeline sends over HTTP. `OTEL_SERVICE_NAME` names the service, `TRACEPARENT` (Argo's) the span to go under. |
+| `RUN_NAME`, `IMAGE` | the pod's name; none | the step's row in the logbook (section 9) and Trino's `X-Trino-Client-Tags`. The chart gives every step `{{workflow.name}}` and its image; `hack/try-ingest.sh` its own name, and the image with the commit whose source it lays over it. |
+| `TRACES_URL` | none: no trace | where the step's spans go (section 10); the chart's `ingest.tracesUrl`. `OTEL_SDK_DISABLED=true`, the SDK's own switch, turns the trace off too, with one line. Our own variable: Argo's controller puts `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` into every step, for gRPC, and the pipeline sends over HTTP. `OTEL_SERVICE_NAME` names the service, `TRACEPARENT` (Argo's) the span to go under. |
 | `TRINO_MAINTENANCE_RETENTION_THRESHOLD` | `7d` | `maintenance.py`'s `run_trino()` (Trino `expire_snapshots`/`remove_orphan_files` retention arg -- `7d` sits exactly at Trino's connector-enforced minimum, see `maintenance.py`'s module docstring, "Retention floor") |
 | `MAINTENANCE_FORCE` | unset | `maintenance.py`'s `run_trino()` -- set to `1` to skip the P3T3 review Important 1 nightly-vs-maintenance overlap guard (`check_nightly_overlap_guard()`) and proceed with Trino maintenance regardless of whether `ingest-nightly` is currently Running. An operator's explicit "I know what I'm doing" override for a manual trigger (e.g. after confirming nightly is idle, or accepting the Iceberg-OCC-mediated conflict risk for a one-off run); the guard itself already fails open (proceeds with a warning) if the Kubernetes API is unreachable, so this var is for a KNOWN-running nightly, not a broken guard. |
 | `FRESHNESS_MAX_AGE_HOURS` | `26` | `maintenance.py`'s `run_freshness_check()` (`check-freshness`): how old the latest commit of each table, and the newest row of `job_info` and `trace`, may be. Default `26` = the 24h nightly cadence plus a 2h buffer, matching `IcebergIngestStale`'s window in `envs/prod/orchestration/templates/datalake-alerts.yaml`. |
@@ -768,8 +768,10 @@ The numbers (`runs.NAMES` is the whole list; another name is never written):
 | retention | *`old_jobs`*, `kept`, `deleted`, `unverified`, *`held_back`*, `superseded`, `changed_meanwhile`, `aborted` |
 | the check | *`asked`*, *`missing`*, *`older_in_lake`*, *`committed_age_seconds`*, *`newest_row_age_seconds`*, *`judged`*, *`unreadable`*, *`empty`*, *`withheld`*, *`not_made`*, *`rows_landing`*, *`rows_lake`*, *`days_lacking`*, *`lake_rows`*, *`lake_files`*, *`lake_bytes`*, *`lake_snapshots`* |
 | the check, against CERN | *`done`* (jobs DONE on the last whole day), *`done_masters`*, *`done_without_a_row`* |
+| the check, of the traces read that day | *`traces`*, *`without_usage`*, *`usage_without_lines`*, *`without_text`* |
 | maintenance | *`lake_rows_before`*, *`lake_files_before`*, *`lake_bytes_before`*, *`lake_snapshots_before`*, `snapshots_expired` |
 | the views | *`views`* (applied), *`unmapped`* (lake columns no view serves), *`unseen`* (contract fields and columns beside them that no job has had) |
+| columns | *`columns`*, *`columns_always_full`*, *`columns_no_longer_full`* |
 
 Retention counts under `landing`'s names (`mon_jdls`); a load and the check under the lake's (`mon_jdls_parsed`).
 
@@ -777,6 +779,26 @@ Retention counts under `landing`'s names (`mon_jdls`); a load and the check unde
 ended DONE that day, how many have no row in the lake's `job_info`: masters, which have none, and the others, which
 should be 0. Jobs that ended otherwise (`ERROR_*`, `KILLED`) are not counted. It and the sizes (`SIZE table=...`)
 are counted after all that the check judges, and never turn a night red.
+
+**Does every trace have its companions** (`COMPANIONS day=... traces=... without_usage=... usage_without_lines=...
+without_text=...`): of the traces read on that day (`job_info.trace_read_at`, UTC) that are in the lake's `trace`,
+those without a row in `trace_usage`, those whose row there has no line (of those with a row, in percent: the job's
+agent never watched it), and those without a row in `trace_text`. The fetcher counts the same in `landing`
+(cern-jobs-collector, `scripts/sql`). `trace_read_at` moves also where a trace was only confirmed and its row left
+alone, and then nothing is written beside it: a trace from before its companion (`trace_usage`: 27 December 2026,
+`trace_text`: 29 December, 08:52 UTC) that is only confirmed counts as without one, and is no loss. So the first
+whole day for the texts is 30 December. A text that `run-texts` refused (`not_loaded`) is in `without_text` too: that
+one is a loss, and the check is red for it by itself. These numbers never turn it red.
+
+**Is a column still full** (`fill.py`, `COLUMNS table=... columns=... always_full=... no_longer=<names, with their
+share now>`): of `job_info`, `trace`, `trace_usage` and `mon_jdls_parsed`, from Iceberg's counts of the empty values
+of each file. Most columns come and go with the kind of jobs, so only those are judged that were at least 99% there
+in each of the last 20 partitions of 50,000 rows and more (at least five) before the newest 4,000,000 job ids.
+`no_longer` names those that are not in the newest (two partitions of `job_info`, twenty of `mon_jdls_parsed`, which
+makes 4 to 5 a day); a break that lasts is named for some five days of jobs, and after that is part of what was
+before: a field renamed at CERN, a parser that misses it, a collector that no longer writes it.
+Not red; to be decided after two weeks of nights. The counts stay in the lake's metadata, so any past night can be
+asked about again.
 
 ## 10. The trace of a step: where its time goes
 
@@ -818,12 +840,12 @@ What is in it:
     run-retention
       select, read landing, read lake, compare, delete      one span a phase of the pass, added up over the batches
     check-freshness
-      freshness, completeness, descriptions, texts, history, cern, sizes      one span a section, of several questions
+      freshness, completeness, descriptions, texts, history, cern, companions, columns, sizes      one span a section
 
 The weekly maintenance has a span a table (`expire snapshots`; in Trino `optimize`, `expire_snapshots`,
 `remove_orphan_files`). A span with `added_up` stands for several stretches of time: its length is right, where it
 lies is not. **A span that failed is marked so**, also where the step goes on: `error` is the class of the
-exception, or `failed` for a step of dlt's; never a text. A step that ends red without one has the status alone.
+exception, `failed` for a step of dlt's, `exit N` on a step that ended red without one; never a text.
 The questions to Trino carry the `traceparent`, so Trino's spans join the trace once its own tracing is on.
 
 A collector that is away, slow or refusing costs a step 5 s at the most at its end and one line in its log

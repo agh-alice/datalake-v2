@@ -13,6 +13,7 @@ from test_events import change, day, history  # noqa: F401  (history: a fixture)
 from test_ingest import JDL, NOW, add_jdl, add_job, clock, nightly  # noqa: F401  (clock: autouse)
 from test_retention import CUTOFFS, FakeLake
 from test_trace_text import OLD, add_row, add_text, old_jobs, text_table  # noqa: F401  (text_table: a fixture)
+from test_trace_usage import add_usage, usage_table  # noqa: F401  (usage_table: a fixture)
 
 from alice_ingest import events, maintenance, pipeline, retention, runs, views
 from alice_ingest import lake as lake_tables
@@ -342,6 +343,81 @@ class TestCheck:
         assert code == 0
         assert "lake_rows" not in found["job_info"]
         assert "SIZE" in capsys.readouterr().out  # said, at the least
+
+
+class TestCompanions:
+    """Of the traces asked for on the last whole day, those without their row of the course or of the text."""
+
+    YESTERDAY = day(1) + timedelta(hours=12)
+
+    @pytest.fixture
+    def read_at(self, landing):
+        landing.execute("ALTER TABLE job_info ADD COLUMN trace_read_at timestamptz")
+
+    def trace(self, landing, job_id, at=YESTERDAY, usage: int | None = 2, text: bool = True):
+        job(landing, job_id)
+        landing.execute("UPDATE job_info SET trace_read_at = %s WHERE job_id = %s", (at, job_id))
+        if usage is not None:
+            add_usage(landing, job_id, lines=usage)
+        if text:
+            add_text(landing, job_id)
+
+    def load(self, landing, lake):
+        nightly(landing, lake)
+        lake.fresh_pod()
+        assert pipeline.run_texts(landing.env) == 0
+
+    def counted_by_the_check(self, landing, lake, monkeypatch) -> dict:
+        trino = Trino(landing, lake)
+        found = counted(landing, lambda: check(trino, monkeypatch) and 0)
+        return found.get("trace", {})
+
+    def of_companions(self, found: dict) -> dict:
+        names = ("traces", "without_usage", "usage_without_lines", "without_text")
+        return {name: found[name] for name in names if name in found}
+
+    def test_as_the_collectors_own_queries_count_them(
+        self, read_at, usage_table, text_table, landing, lake, monkeypatch, capsys
+    ):
+        for job_id in (1, 5_000_000_007):  # far apart: two portions, added up
+            self.trace(landing, job_id)
+        self.trace(landing, 2, usage=0)  # never measured: a row with empty lists
+        self.trace(landing, 3, usage=None)
+        self.trace(landing, 4, text=False)
+        self.trace(landing, 5, at=day(2) + timedelta(hours=23), usage=None, text=False)  # asked for the day before
+        self.trace(landing, 6, at=day(0) + timedelta(hours=1), usage=None, text=False)  # and after the day
+        self.trace(landing, 7, usage=None, text=False)
+        landing.execute("DELETE FROM trace WHERE job_id = 7")  # asked for, and no row of trace
+        self.load(landing, lake)
+        capsys.readouterr()
+        found = self.counted_by_the_check(landing, lake, monkeypatch)
+        assert self.of_companions(found) == {
+            "traces": 5, "without_usage": 1, "usage_without_lines": 1, "without_text": 1,
+        }  # fmt: skip
+        line = f"COMPANIONS day={day(1).date()} traces=5 without_usage=1 (20.0%) usage_without_lines=1 (25.0%) without_text=1 (20.0%)"
+        assert line in capsys.readouterr().out
+
+    def test_a_table_that_the_lake_lacks_costs_only_its_own_numbers(
+        self, read_at, usage_table, landing, lake, monkeypatch
+    ):
+        self.trace(landing, 1, text=False)
+        nightly(landing, lake)
+        found = self.counted_by_the_check(landing, lake, monkeypatch)
+        assert self.of_companions(found) == {"traces": 1, "without_usage": 0, "usage_without_lines": 0}
+
+    def test_a_lake_that_does_not_say_when_they_were_read(self, landing, lake, monkeypatch, capsys):
+        job(landing, 1)
+        nightly(landing, lake)
+        trino = Trino(landing, lake)
+        assert check(trino, monkeypatch) == 0  # never red
+        assert "COMPANIONS NOT COUNTED" in capsys.readouterr().out
+
+    def test_no_trace_read_that_day(self, read_at, landing, lake, monkeypatch, capsys):
+        job(landing, 1)
+        nightly(landing, lake)
+        found = self.counted_by_the_check(landing, lake, monkeypatch)
+        assert found["traces"] == 0
+        assert f"COMPANIONS day={day(1).date()} traces=0\n" in capsys.readouterr().out
 
 
 class TestMaintenance:

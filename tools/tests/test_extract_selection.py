@@ -192,6 +192,31 @@ class TestExtraction(unittest.TestCase):
         for value in secrets.values():
             self.assertNotIn(value, everything)
 
+    def test_dlts_own_columns_are_left_out_of_the_lakes_tables(self):
+        """`_dlt_load_id` and `_dlt_id` say which load wrote a row, and no contract view of a job table serves them.
+        A table without them is taken as it is."""
+
+        def columns(manifest, table):
+            path = self.directory / str(len(list(self.directory.iterdir())) - 1) / manifest["tables"][table]["output_file"]
+            return [row[0] for row in duckdb.connect().execute(f"DESCRIBE SELECT * FROM '{path}'").fetchall()]
+
+        plain = lake_of
+
+        def with_them(tables):
+            con = plain(tables)
+            con.execute("ALTER TABLE lake.alice.trace ADD COLUMN _dlt_load_id VARCHAR")
+            con.execute("ALTER TABLE lake.alice.mon_jdls_parsed ADD COLUMN _dlt_load_id VARCHAR")
+            con.execute("ALTER TABLE lake.alice.mon_jdls_parsed ADD COLUMN _dlt_id VARCHAR")
+            return con
+
+        with mock.patch(f"{__name__}.lake_of", with_them):
+            code, _said, manifest, rows = self.run_tool("--tables", "job_info,trace,mon_jdls_parsed", "--job-ids", "2:3")
+        self.assertEqual(code, 0)
+        self.assertEqual(columns(manifest, "trace"), ["job_id", "walltime"])
+        self.assertEqual(columns(manifest, "mon_jdls_parsed"), ["job_id", "jdl__user"])
+        self.assertEqual(columns(manifest, "job_info"), ["job_id", "status", "last_update"])
+        self.assertEqual(self.jobs(rows, "trace"), [2, 3])
+
     def test_a_table_that_is_asked_for_by_name_has_to_be_there(self):
         with self.assertRaisesRegex(RuntimeError, "trace_usage"):
             self.run_tool("--tables", "job_info,trace_usage", lake=("job_info", "trace", "mon_jdls_parsed"))

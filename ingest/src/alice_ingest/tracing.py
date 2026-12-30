@@ -7,9 +7,9 @@ there is one (`TRACEPARENT`).
 A few spans of our own and no automatic instrumentation: there is none for what takes the time here (connectorx,
 dlt, pyiceberg, pyarrow), and it knows nothing of tables and slices. A few hundred spans a night, never one a job.
 
-Off without TRACES_URL: nothing of OpenTelemetry is even imported. The variable is our own and not one of
-OTEL_EXPORTER_OTLP_*: Argo's controller puts its address of the collector into every step, for gRPC, and the
-exporter here speaks HTTP. So no OTEL_EXPORTER_* variable is there while it is made.
+Off without TRACES_URL, or with OTEL_SDK_DISABLED=true: nothing of OpenTelemetry is even imported. TRACES_URL is our
+own and not one of OTEL_EXPORTER_OTLP_*: Argo's controller puts its address of the collector into every step, for
+gRPC, and the exporter here speaks HTTP. So no OTEL_EXPORTER_* variable is there while it is made.
 
 Never at the cost of the step: a thread of the exporter's sends the spans, a full queue drops them, the end waits
 FLUSH_SECONDS at the most, nothing here raises in production, and what goes wrong is one line.
@@ -135,7 +135,8 @@ class _Trace:
                 self.exporter.shutdown()
 
         self.counted = Counted(_exporter_for(url))
-        # ALWAYS_ON, and everything said here: no OTEL_* variable of another's turns the trace off or adds to it.
+        # ALWAYS_ON, and everything said here: no OTEL_* variable of another's thins the trace or adds to it
+        # (OTEL_SDK_DISABLED, which does switch it off, is read in `begin`).
         self.provider = TracerProvider(
             resource=Resource({"service.name": env.get("OTEL_SERVICE_NAME") or "alice-ingest"}),  # not .create()
             sampler=sampling.ALWAYS_ON,
@@ -220,15 +221,11 @@ class _Trace:
 
     def finish(self, code: int | None, error: str | None) -> bool:
         """Closes what is open, sends what is left; returns whether that is still going on."""
-        from opentelemetry.trace import Status, StatusCode
-
         for opened, _ in reversed(list(self.steps.values())):  # a step of dlt's that never said it ended
             self.close(opened, "failed")
         if code is not None:
             self.root[0].set_attribute("exit_code", code)
-        if code and not error:  # a red step that raised nothing
-            self.root[0].set_status(Status(StatusCode.ERROR, f"exit {code}"))
-        self.close(self.root, error)
+        self.close(self.root, error or (f"exit {code}" if code else None))  # red without raising: the exit says so
 
         def send() -> None:
             try:
@@ -288,6 +285,11 @@ def begin(step: str, env: Mapping[str, str]) -> None:
     """The provider and the root span, under `TRACEPARENT`; nothing without TRACES_URL."""
     global _trace
     if not (url := env.get(ENV_URL)):
+        return
+    # The SDK's own switch, read as it reads it. It would record nothing, and the step would still keep an id for the
+    # logbook and send `traceparent` to Trino, for a trace that is nowhere.
+    if os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true":
+        logger.warning("TRACE off: OTEL_SDK_DISABLED is set")
         return
     try:
         _trace = _Trace(step, url, env)
