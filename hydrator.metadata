@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "9ca71ee9e984d7e9f08a47dec3f83282e69f425c",
+  "drySha": "0a8aa8de3002d942438e5b409b28e749fabd70ca",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-29T15:23:39Z",
-  "subject": "Merge: the fetcher tells where its time goes (0.10.0) (PR #148)",
-  "body": "Where the time of a question to CERN goes, as traces (0.10.0)\n"
+  "date": "2026-12-30T03:10:51Z",
+  "subject": "Merge: a trace of every step of the pipeline (PR #143)",
+  "body": "feat: a trace of every step of the pipeline\n"
 }
