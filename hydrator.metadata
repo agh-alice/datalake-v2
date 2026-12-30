@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "1380119605da4f7c0d0c2e916a4a3719977d9284",
+  "drySha": "91a58aca263dd55f980772c78d37e6a2ace4b885",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-30T10:49:23Z",
-  "subject": "Merge: landing gets 130 GiB and says which statements take the time (PR #152)",
-  "body": "feat: landing gets 130 GiB and says which statements take the time\n"
+  "date": "2026-12-30T11:38:01Z",
+  "subject": "Merge: the ingest image with the trace of each step (PR #151)",
+  "body": "chore: the ingest image with the trace of each step\n"
 }
