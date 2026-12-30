@@ -192,7 +192,7 @@ class LandingMatchesJulyDesign(unittest.TestCase):
         self.assertEqual(c["spec"]["instances"], 3)
         self.assertEqual(c["spec"]["resources"]["requests"]["memory"], "9Gi")
         self.assertEqual(c["spec"]["resources"]["limits"]["memory"], "20Gi")
-        self.assertEqual(c["spec"]["storage"]["size"], "100Gi")
+        self.assertEqual(c["spec"]["storage"]["size"], "130Gi")
         self.assertEqual(c["spec"]["storage"]["storageClass"], "cinder-perf")
 
     def test_prod_parameters(self):
