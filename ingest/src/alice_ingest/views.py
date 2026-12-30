@@ -227,13 +227,13 @@ class TrinoQueryError(RuntimeError):
     """Raised when a Trino statement's JSON response carries an `error`
     field, at any point in the POST/GET(nextUri) chain."""
 
+
 def _operation(sql: str) -> str:
     """What a statement does, the name of its span: its first word, where it is one of those that are sent. Never
     anything else of it."""
     word = (sql.split(None, 1) or [""])[0].upper()
     word = {"WITH": "SELECT"}.get(word, word)
     return word if word in ("SELECT", "SHOW", "ALTER", "CREATE", "DROP", "DESCRIBE") else "QUERY"
-
 
 @dataclass(frozen=True)
 class TrinoClient:

@@ -1087,8 +1087,9 @@ def _load_table(pipeline, build, pg_url: str, env: Mapping[str, str]) -> None:
             while not through.done:
                 _replaced.clear()
                 with tracing.portion("slice", table=table):
-                    # dlt looks the landing table up
-                    with tracing.span("build", table="mon_jdls" if table == "mon_jdls_parsed" else table):
+                    # dlt looks the landing table up; the texts' resource (texts.py) asks nothing when it is made
+                    asks = {"peer": None} if table == TEXT_TABLE else {}
+                    with tracing.span("build", table="mon_jdls" if table == "mon_jdls_parsed" else table, **asks):
                         source = build(pg_url, env, through)
                     info = pipeline.run(source)
                     print(info)

@@ -39,7 +39,7 @@ from alice_ingest import runs
 logger = logging.getLogger(__name__)
 
 ENV_URL = "TRACES_URL"
-# What the collector's three senders of ours have in common (cern-jobs-collector's spans, Trino's, these).
+# `service.namespace` of all that is ours in Tempo: these spans, and with time the fetcher's, the collectors', Trino's.
 NAMESPACE = "alice-datalake"
 # The image's digest, and after it the commit whose source a trial runs in it (hack/try-ingest.sh).
 _IMAGE = re.compile(r"sha256:([0-9a-f]{12})[0-9a-f]*(?: with the source of ([0-9a-f]+))?")
@@ -248,10 +248,12 @@ class _Trace:
     def start(self, name: str, attributes: Mapping, parent, start_time: int | None = None):
         from opentelemetry.trace import SpanKind
 
-        if peer := attributes.get("peer") or PEERS.get(name):
+        # (`peer=None`: this time the span of that name asks nobody)
+        if peer := attributes["peer"] if "peer" in attributes else PEERS.get(name):
             attributes = {**attributes, "peer": peer}
             if peer == LANDING:
-                attributes |= {"db_system": "postgresql", "db_namespace": self.database, "db_operation": OPERATIONS[name]}
+                database = {"db_system": "postgresql", "db_namespace": self.database, "db_operation": OPERATIONS.get(name)}
+                attributes |= database
         span = self.tracer.start_span(
             name, context=parent, kind=SpanKind.CLIENT if peer else SpanKind.INTERNAL, attributes=_checked(attributes),
             start_time=start_time,

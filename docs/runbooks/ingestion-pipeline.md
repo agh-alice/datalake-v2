@@ -883,7 +883,9 @@ such a span is of kind CLIENT and names the other in `peer.service`, one of four
 | `cyfronet-s3` | `read old files`, `write files`, `read lake`, `compare days`, `restore`, `remove old load records` |
 | `trino` | one a question: `SELECT`, `SHOW`, `ALTER`, `CREATE`..., which Trino's own spans go under |
 
-Most of them add up many calls, so **an edge's count and time are of phases, not of requests**.
+Most of them add up many calls, so **an edge's count and time are of phases, not of requests**. A question to Trino
+is as long as we wait for it, and we look once a second (`TrinoClient.run`); only its first request carries the
+`traceparent`.
 
 `extract` reads and parses. Where the rows come in one piece (the tables connectorx reads, and the texts), their
 reading is a span of its own, `read landing`, with `db.response.returned_rows`. The descriptions come in pieces

@@ -194,6 +194,10 @@ def test_the_names_are_the_conventions_or_ours():
     assert tracing.ATTRIBUTES == THEIRS | OURS
 
 
+def test_every_span_that_talks_to_landing_says_what_it_does():
+    assert {name for name, peer in tracing.PEERS.items() if peer == tracing.LANDING} == set(tracing.OPERATIONS)
+
+
 class TestTheRoot:
     def test_under_the_span_of_argo(self, exported):
         _, spans = traced(exported, "run-events", lambda: None, {**ON, "TRACEPARENT": PARENT, "RUN_NAME": "night-1"})
@@ -407,6 +411,8 @@ class TestTheOtherSteps:
         attributes_are_of_the_list(spans)
         extract = one(spans, "extract")
         assert path_of(spans, extract) == ("run-texts", "trace_text", "slice", "extract")
+        build = one(spans, "build")  # the texts' resource asks `landing` nothing when it is made
+        assert (build.kind.name, "peer.service" in build.attributes) == ("INTERNAL", False)
         read = one(spans, "read landing")
         assert read.parent.span_id == extract.context.span_id
         assert (read.attributes["db.collection.name"], read.attributes["db.response.returned_rows"]) == ("trace_text", 1)
