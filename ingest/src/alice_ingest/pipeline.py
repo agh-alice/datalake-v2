@@ -529,12 +529,23 @@ class _Pass:
         self.most: int | None = None
         #: the landing table, from the first slice on
         self.table: str | None = None
+        #: when the slice's rows were asked for, until they are there (`has_read`)
+        self.reading_since: datetime | None = None
 
     def begin(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
         """SQL condition for the rows of the next slice. Puts into `state` what
         will be true once they are loaded."""
         with tracing.span("find", table=table), tracing.timed("find"):
-            return self._find(table, conn, state, env)
+            wanted = self._find(table, conn, state, env)
+        self.reading_since = datetime.now(timezone.utc)
+        return wanted
+
+    def has_read(self, rows: int) -> None:
+        """The slice's rows are here, in one piece: a span of their reading alone, from the question for them."""
+        if self.reading_since:
+            now = datetime.now(timezone.utc)
+            tracing.past("read landing", self.reading_since, now, table=self.table, returned_rows=rows)
+            self.reading_since = None
 
     def _find(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
         at = _now().replace(tzinfo=None)
@@ -760,7 +771,12 @@ def _with_work_mem(pg_url: str) -> str:
 
 def _build_arrow_source(pg_url: str, table: str, env: Mapping[str, str], through: _Pass, shape, reflected=None):
     """connectorx backend (fast, columnar): a whole slice as one Arrow table."""
-    return sql_database(
+
+    def read(batch):
+        through.has_read(batch.num_rows)
+        return batch
+
+    source = sql_database(
         credentials=_with_work_mem(pg_url),
         # Without it dlt reflects the whole schema, which has some twenty tables
         # of the collector's own library in it.
@@ -770,6 +786,8 @@ def _build_arrow_source(pg_url: str, table: str, env: Mapping[str, str], through
         table_adapter_callback=reflected,
         query_adapter_callback=_next_slice(env, through, shape),
     )
+    source.resources[table].add_map(read)  # before any other map: what they take is not reading
+    return source
 
 
 def build_job_info_source(pg_url: str, env: Mapping[str, str] | None = None, through: _Pass | None = None):

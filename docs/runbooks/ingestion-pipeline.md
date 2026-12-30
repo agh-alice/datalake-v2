@@ -842,7 +842,7 @@ What is in it:
           build                          dlt looks the landing table up
           prepare                        what dlt's `run` does before it extracts
           extract                        alice.find_seconds, alice.parse_seconds, alice.rest_seconds
-            find, read lake              (read lake: job_info only, what the lake has of the jobs that were read)
+            find, read landing, read lake    (read lake: job_info only, what the lake has of the jobs that were read)
           normalize
           load                           alice.rest_seconds (dlt's own work beside what follows)
             read old files, write files, commit
@@ -884,6 +884,10 @@ such a span is of kind CLIENT and names the other in `peer.service`, one of four
 | `trino` | one a question: `SELECT`, `SHOW`, `ALTER`, `CREATE`..., which Trino's own spans go under |
 
 Most of them add up many calls, so **an edge's count and time are of phases, not of requests**.
+
+`extract` reads and parses. Where the rows come in one piece (the tables connectorx reads, and the texts), their
+reading is a span of its own, `read landing`, with `db.response.returned_rows`. The descriptions come in pieces
+between being parsed, so they have none: what their reading takes is in `alice.rest_seconds` of the `extract`.
 The questions to Trino carry the `traceparent`, so Trino's spans join the trace once its own tracing is on.
 
 A collector that is away, slow or refusing costs a step 5 s at the most at its end and one line in its log

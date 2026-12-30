@@ -139,6 +139,7 @@ def build_source(pg_url: str, env: Mapping[str, str], through):
                 wanted = through.begin(pipeline.TEXT_TABLE, conn, dlt.current.resource_state(), env)
                 with tracing.timed("read"):
                     batch = _read(url, wanted, through.most)
+                through.has_read(batch.num_rows)
                 numbers = batch.column("dictionary").unique().to_pylist()
                 rows = conn.execute(
                     sa.text("SELECT dictionary, words FROM trace_text_dictionary WHERE dictionary = ANY(:numbers)"),

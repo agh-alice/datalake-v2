@@ -180,8 +180,8 @@ class TestWhoSendsThem:
 # Every name a span may carry: OpenTelemetry's where a convention has one, else ours under `alice.`, in the words of
 # the fetcher's spans (cern-jobs-collector, Spans.Key) where they mean the same.
 THEIRS = {
-    "db.collection.name", "db.namespace", "db.operation.name", "db.system.name", "error.type", "peer.service",
-    "process.exit.code",
+    "db.collection.name", "db.namespace", "db.operation.name", "db.response.returned_rows", "db.system.name",
+    "error.type", "peer.service", "process.exit.code",
 }  # fmt: skip
 OURS = {
     "alice.step", "alice.run", "alice.day", "alice.added_up",
@@ -285,6 +285,21 @@ class TestALoad:
             # dlt loads in a thread of its own: what happens there hangs under the load all the same.
             in_load = [s for s in spans if s.parent and s.parent.span_id == parts["load"].context.span_id]
             assert sorted(s.name for s in in_load) == ["commit", "read old files", "write files"], table
+
+    def test_the_reading_where_it_can_be_measured_alone(self, landing, lake, exported, monkeypatch):
+        """connectorx brings a slice in one piece: its own span, from the question to the rows. Descriptions come in
+        pieces between being parsed: no span of their reading, which is what `rest` of the extract says."""
+        monkeypatch.setattr(pipeline, "SLICE_ROWS", dict.fromkeys(pipeline.SLICE_ROWS, 2))
+        for job_id in (1, 2, 3):
+            add_job(landing, job_id)
+        spans = self.load(landing, lake, exported)
+        reads = [s for s in spans if s.name == "read landing"]
+        found = [(s.attributes["db.collection.name"], s.attributes["db.response.returned_rows"]) for s in reads]
+        assert found == [("job_info", 2), ("job_info", 1), ("trace", 2), ("trace", 1)]
+        for read in reads:
+            (extract,) = [s for s in named(spans, "extract") if s.context.span_id == read.parent.span_id]
+            finds = [s for s in named(spans, "find") if s.parent.span_id == extract.context.span_id]
+            assert max(s.end_time for s in finds) <= read.start_time < read.end_time <= extract.end_time
 
     def test_never_one_span_a_job(self, landing, lake, exported):
         add_job(landing, 1)
@@ -392,6 +407,9 @@ class TestTheOtherSteps:
         attributes_are_of_the_list(spans)
         extract = one(spans, "extract")
         assert path_of(spans, extract) == ("run-texts", "trace_text", "slice", "extract")
+        read = one(spans, "read landing")
+        assert read.parent.span_id == extract.context.span_id
+        assert (read.attributes["db.collection.name"], read.attributes["db.response.returned_rows"]) == ("trace_text", 1)
         assert extract.attributes["alice.unpack_seconds"] > 0 and extract.attributes["alice.read_seconds"] > 0
 
     def test_the_check_by_what_it_asks(self, landing, lake, exported, monkeypatch):

@@ -78,6 +78,8 @@ NAMES = {
     # written to the lake: rows, of them those that took the place of one of the same job, and bytes
     "rows": "alice.write.rows", "there_already": "alice.write.replaced", "bytes": "alice.write.bytes",
     "first_job": "alice.job.first_id", "last_job": "alice.job.last_id",
+    # read from `landing`
+    "returned_rows": "db.response.returned_rows",
     # of the reading (`extract`): what its time was spent on
     "find_seconds": "alice.find_seconds", "parse_seconds": "alice.parse_seconds", "read_seconds": "alice.read_seconds",
     "unpack_seconds": "alice.unpack_seconds", "rest_seconds": "alice.rest_seconds",
