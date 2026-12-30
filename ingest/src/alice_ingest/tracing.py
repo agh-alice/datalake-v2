@@ -48,6 +48,25 @@ _IMAGE = re.compile(r"sha256:([0-9a-f]{12})[0-9a-f]*(?: with the source of ([0-9
 FLUSH_SECONDS = 5.0
 REQUEST_SECONDS = 2.0
 
+# Whom a span talks to: `peer.service`, with these names and no others, and the span is then of kind CLIENT, so that
+# the service graph has an edge for it. The key is deprecated in OpenTelemetry's registry, and is what Tempo's graph
+# reads (its default peer attributes: peer.service, db.name, db.system, db.system.name).
+LANDING, LAKEKEEPER, TRINO, S3 = "landing", "lakekeeper", "trino", "cyfronet-s3"
+# The spans that talk to one of them, by their names; a question to Trino says it itself (views.TrinoClient). One a
+# span: where two are used, the one the work is for. Most of them add up many calls (`phases`), so an edge's count
+# and time are of phases, not of requests.
+PEERS = {
+    "find": LANDING, "build": LANDING, "select": LANDING, "read landing": LANDING, "delete": LANDING,
+    "restore": S3, "read lake": S3, "compare days": S3, "read old files": S3, "write files": S3,
+    "remove old load records": S3,
+    "commit": LAKEKEEPER,  # the manifests go to S3 first
+    "expire snapshots": LAKEKEEPER,
+}
+# Of those of `landing`, with the database's own attributes
+# (https://opentelemetry.io/docs/specs/semconv/db/database-spans/). Trino's spans get none of them: Tempo would take
+# a span with one for a database's, and not wait for Trino's own span to pair it with.
+OPERATIONS = {"find": "SELECT", "build": "SELECT", "select": "SELECT", "read landing": "SELECT", "delete": "DELETE"}
+
 # What a span may say, {what the code says: the name on the span}. OpenTelemetry's name where a convention has one
 # (https://opentelemetry.io/docs/specs/semconv/registry/attributes/), else ours under `alice.`, in the words of the
 # fetcher's spans (cern-jobs-collector, Spans.Key) where they mean the same.
@@ -64,6 +83,9 @@ NAMES = {
     "unpack_seconds": "alice.unpack_seconds", "rest_seconds": "alice.rest_seconds",
     # a span that adds up several stretches of time: its length is right, where it lies is not
     "added_up": "alice.added_up",
+    # whom it talks to
+    "peer": "peer.service", "db_system": "db.system.name", "db_namespace": "db.namespace",
+    "db_operation": "db.operation.name",
 }  # fmt: skip
 ATTRIBUTES = frozenset(NAMES.values())
 
@@ -131,6 +153,17 @@ def _who(env: Mapping[str, str]) -> dict[str, str]:
     return who
 
 
+def _database(url: str | None) -> str | None:
+    """The database's name, from the address and nothing else of it: the address holds the password."""
+    import sqlalchemy as sa
+
+    try:
+        name = sa.make_url(url).database
+    except Exception:
+        return None
+    return name if name and re.fullmatch(r"[\w-]{1,63}", name) else None
+
+
 class _Trace:
     """The trace of the step under way."""
 
@@ -191,6 +224,7 @@ class _Trace:
         self.run_began: int | None = None
         self.steps: dict = {}  # of dlt, open: {name: (opened, began)}
         self.inside: dict[int, float] = {}  # {span_id: seconds of the spans under it that have ended}
+        self.database = _database(env.get("PG_URL"))  # `db.namespace` of the spans that talk to `landing`
 
         carrier = {name: env[name.upper()] for name in ("traceparent", "tracestate") if env.get(name.upper())}
         attributes = {"step": step}
@@ -210,7 +244,16 @@ class _Trace:
         return parent
 
     def start(self, name: str, attributes: Mapping, parent, start_time: int | None = None):
-        span = self.tracer.start_span(name, context=parent, attributes=_checked(attributes), start_time=start_time)
+        from opentelemetry.trace import SpanKind
+
+        if peer := attributes.get("peer") or PEERS.get(name):
+            attributes = {**attributes, "peer": peer}
+            if peer == LANDING:
+                attributes |= {"db_system": "postgresql", "db_namespace": self.database, "db_operation": OPERATIONS[name]}
+        span = self.tracer.start_span(
+            name, context=parent, kind=SpanKind.CLIENT if peer else SpanKind.INTERNAL, attributes=_checked(attributes),
+            start_time=start_time,
+        )  # fmt: skip
         with self.lock:
             self.made += 1
         return span
@@ -509,23 +552,26 @@ def _ns(moment: datetime) -> int:
     return int(moment.timestamp() * 1e9)
 
 
-def _adding(trace: _Trace) -> dict[str, float]:
-    found = getattr(_local, "phases", None)
-    return trace.times if found is None else found
+def _adding(trace: _Trace, what: str, table: str | None) -> tuple[dict, object]:
+    """Where the time of `what` is added up: a phase of `phases()`, which becomes a span, one a table where it is told;
+    else an attribute of the `extract` under way."""
+    phases = getattr(_local, "phases", None)
+    return (trace.times, what) if phases is None else (phases, (what, table))
 
 
-def _add(trace: _Trace, what: str, began: float) -> None:
+def _add(trace: _Trace, what: str, began: float, table: str | None = None) -> None:
     try:  # by itself and not with _quietly: once a description
-        times = _adding(trace)
-        times[what] = times.get(what, 0.0) + time.perf_counter() - began
+        times, key = _adding(trace, what, table)
+        times[key] = times.get(key, 0.0) + time.perf_counter() - began
     except Exception:
         if runs.STRICT:
             raise
 
 
 @contextlib.contextmanager
-def timed(what: str) -> Iterator[None]:
-    """Adds the time spent inside to `what`: a span of `phases()`, or an attribute of the `extract` under way."""
+def timed(what: str, table: str | None = None) -> Iterator[None]:
+    """Adds the time spent inside to `what`: a span of `phases()`, or an attribute of the `extract` under way. With a
+    `table`, a span of its own for it."""
     if (trace := _trace) is None:
         yield
         return
@@ -533,7 +579,7 @@ def timed(what: str) -> Iterator[None]:
     try:
         yield
     finally:
-        _add(trace, what, began)
+        _add(trace, what, began, table)
 
 
 def timing(what: str, function: Callable) -> Callable:
@@ -571,9 +617,10 @@ def _timed_each(trace: _Trace, what: str, items: Iterator) -> Iterator:
 
 
 @contextlib.contextmanager
-def phases() -> Iterator[None]:
+def phases(**of_each) -> Iterator[None]:
     """What `timed` adds up in here, in this thread, becomes one span each at the end, however often the same was
-    done: one a phase of a pass, not one a batch. Laid one after the other from the start (`added_up`)."""
+    done: one a phase of a pass, not one a batch. Laid one after the other from the start (`added_up`). `of_each`:
+    attributes of every one of them."""
     if _trace is None:
         yield
         return
@@ -585,9 +632,9 @@ def phases() -> Iterator[None]:
     finally:
         _local.phases = outer
         with _quietly("phases"):
-            for name, seconds in found.items():
+            for (name, table), seconds in found.items():
                 until = at + timedelta(seconds=seconds)
-                past(name, at, until, added_up=True)
+                past(name, at, until, **{**of_each, "added_up": True, **({"table": table} if table else {})})
                 at = until
 
 

@@ -842,6 +842,7 @@ What is in it:
           build                          dlt looks the landing table up
           prepare                        what dlt's `run` does before it extracts
           extract                        alice.find_seconds, alice.parse_seconds, alice.rest_seconds
+            find, read lake              (read lake: job_info only, what the lake has of the jobs that were read)
           normalize
           load                           alice.rest_seconds (dlt's own work beside what follows)
             read old files, write files, commit
@@ -849,16 +850,19 @@ What is in it:
       remove old load records
     run-events
       job_status_changes, job_counts, pipeline_runs
-        compare days
+        find, compare days
         day                              alice.day, alice.write.rows
           read landing, read old files, write files, commit
-      site_names
+      site_names                         read landing, read lake, write files
     run-texts
       trace_text > slice > the same; `extract` has alice.read_seconds and alice.unpack_seconds
     run-retention
-      select, read landing, read lake, compare, delete      one span a phase of the pass, added up over the batches
+      select, read landing, read lake, compare, delete      one span a phase of the pass, added up over the batches;
+                                                            reading and comparing, one a table
     check-freshness
-      freshness, completeness, descriptions, texts, history, cern, companions, columns, sizes      one span a section
+      freshness, completeness, descriptions, texts, history, cern, companions, columns, sizes      one span a section,
+                                                                                                and one a question
+                                                                                                to Trino under it
 
 The weekly maintenance has a span a table (`expire snapshots`; in Trino `optimize`, `expire_snapshots`,
 `remove_orphan_files`). A span with `alice.added_up` stands for several stretches of time: its length is right, where
@@ -868,6 +872,18 @@ is the class of the exception, `_OTHER` for a step of dlt's, `exit N` on a step 
 **The names** are OpenTelemetry's where a convention has one (`db.collection.name`, `error.type`,
 `process.exit.code`), else ours under `alice.`, in the words of the fetcher's spans; the table's column in a span is
 `db.collection.name` also where it is the lake's. All of them: `tracing.NAMES`.
+
+**Whom a span talks to**, for the edges of the [service graph](https://grafana.com/docs/tempo/latest/metrics-from-traces/service_graphs/):
+such a span is of kind CLIENT and names the other in `peer.service`, one of four:
+
+| `peer.service` | spans |
+|---|---|
+| `landing` | `find`, `build`, `select`, `read landing`, `delete`; with `db.system.name`, `db.namespace`, `db.operation.name` |
+| `lakekeeper` | `commit` (the manifests go to S3 first), `expire snapshots` |
+| `cyfronet-s3` | `read old files`, `write files`, `read lake`, `compare days`, `restore`, `remove old load records` |
+| `trino` | one a question: `SELECT`, `SHOW`, `ALTER`, `CREATE`..., which Trino's own spans go under |
+
+Most of them add up many calls, so **an edge's count and time are of phases, not of requests**.
 The questions to Trino carry the `traceparent`, so Trino's spans join the trace once its own tracing is on.
 
 A collector that is away, slow or refusing costs a step 5 s at the most at its end and one line in its log

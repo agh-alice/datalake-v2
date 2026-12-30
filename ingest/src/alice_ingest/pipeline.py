@@ -533,7 +533,7 @@ class _Pass:
     def begin(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
         """SQL condition for the rows of the next slice. Puts into `state` what
         will be true once they are loaded."""
-        with tracing.timed("find"):
+        with tracing.span("find", table=table), tracing.timed("find"):
             return self._find(table, conn, state, env)
 
     def _find(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
@@ -637,25 +637,27 @@ def _keep_what_the_lake_knows(env: Mapping[str, str], through: _Pass):
 
         from alice_ingest import retention
 
-        table = lake.open_table(retention.load_iceberg_catalog(env), f"{DATASET_NAME}.job_info")
-        if table is None or not batch.num_rows:
-            return batch
+        with tracing.span("read lake", table="job_info"):  # what the lake has of the jobs that were read
+            table = lake.open_table(retention.load_iceberg_catalog(env), f"{DATASET_NAME}.job_info")
+            if table is None or not batch.num_rows:
+                return batch
 
-        # The lake cannot know more about a job that is DONE, complete, and has
-        # had an event later than any in the lake: most jobs of a night. "In the
-        # lake" as of the beginning of the pass: a slice brings no job of another
-        # one, and with the new rows there every job would look doubtful.
-        if through.latest_event is None:
-            through.latest_event = lake.latest(table, "last_update")
-        blank = [pc.equal(batch[name], empty[name]) for name in empty]  # NULL: unknown, so in doubt
-        doubts = [pc.not_equal(batch["status"], "DONE"), *blank]
-        if through.latest_event is not None:
-            doubts.append(pc.less_equal(batch["last_update"], pa.scalar(through.latest_event, batch["last_update"].type)))
-            doubtful = batch.filter(functools.reduce(pc.or_, [pc.fill_null(doubt, True) for doubt in doubts]))
-        else:
-            doubtful = batch
-        names = ("job_id", "status", "last_update", *empty)
-        known = {row["job_id"]: row for row in retention.read_lake_rows(table, doubtful["job_id"].to_pylist(), names)}
+            # The lake cannot know more about a job that is DONE, complete, and has
+            # had an event later than any in the lake: most jobs of a night. "In the
+            # lake" as of the beginning of the pass: a slice brings no job of another
+            # one, and with the new rows there every job would look doubtful.
+            if through.latest_event is None:
+                through.latest_event = lake.latest(table, "last_update")
+            blank = [pc.equal(batch[name], empty[name]) for name in empty]  # NULL: unknown, so in doubt
+            doubts = [pc.not_equal(batch["status"], "DONE"), *blank]
+            if through.latest_event is not None:
+                doubts.append(pc.less_equal(batch["last_update"], pa.scalar(through.latest_event, batch["last_update"].type)))
+                doubtful = batch.filter(functools.reduce(pc.or_, [pc.fill_null(doubt, True) for doubt in doubts]))
+            else:
+                doubtful = batch
+            names = ("job_id", "status", "last_update", *empty)
+            known = {row["job_id"]: row for row in retention.read_lake_rows(table, doubtful["job_id"].to_pylist(), names)}
+
         if not known:
             return batch
 
@@ -1067,7 +1069,8 @@ def _load_table(pipeline, build, pg_url: str, env: Mapping[str, str]) -> None:
             while not through.done:
                 _replaced.clear()
                 with tracing.portion("slice", table=table):
-                    with tracing.span("build"):  # dlt looks the landing table up
+                    # dlt looks the landing table up
+                    with tracing.span("build", table="mon_jdls" if table == "mon_jdls_parsed" else table):
                         source = build(pg_url, env, through)
                     info = pipeline.run(source)
                     print(info)

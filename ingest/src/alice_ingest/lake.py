@@ -250,7 +250,7 @@ def replace_rows(table, data) -> None:
     old_files, new_files, commit, numbers = [], [], uuid.uuid4(), itertools.count()
     there_already = 0  # rows that the new ones take the place of
     at_most = REWRITE_BYTES if table.name()[-1] in READ_BY_PARTS else math.inf
-    with tracing.phases():  # reading and writing take turns, a partition at a time: a span for each, added up
+    with tracing.phases(table=table.name()[-1]):  # reading and writing take turns, a partition at a time: a span for each, added up
         with tracing.timed("read old files"):
             found_files = files_with(table, job_ids)
         for part, rows, tasks in _by_partition(table, data, found_files):
@@ -301,7 +301,7 @@ def swap_files(table, old_files: list, new_files: list) -> None:
     # Reckoned before it: after the commit nothing that is only counted stands before what has to follow.
     written = runs.reckon(lambda: sum(file.file_size_in_bytes for file in new_files))
     replaced = runs.reckon(lambda: sum(file.file_size_in_bytes for file in old_files))
-    with tracing.span("commit"):
+    with tracing.span("commit", table=table.name()[-1]):
         with table.transaction() as transaction:
             with _snapshot(transaction, table.io, replaces=bool(old_files)) as snapshot:
                 for file in old_files:

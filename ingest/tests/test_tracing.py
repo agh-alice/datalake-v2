@@ -20,13 +20,13 @@ import pytest
 import requests
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from test_completeness import Trino, check, job
-from test_events import change, day, history  # noqa: F401  (history: a fixture)
+from test_events import SITES_DDL, change, day, history  # noqa: F401  (history: a fixture)
 from test_ingest import JDL, NOW, add_jdl, add_job, clock, nightly  # noqa: F401  (clock: autouse)
 from test_trace_text import add_text, old_jobs, text_table  # noqa: F401  (text_table: a fixture)
 from test_trace_usage import add_usage, usage_table  # noqa: F401  (usage_table: a fixture)
 
 from alice_ingest import lake as lake_tables
-from alice_ingest import pipeline, retention, runs, tracing, views
+from alice_ingest import maintenance, pipeline, retention, runs, tracing, views
 from alice_ingest.maintenance import run_trino_table_maintenance
 
 PARENT = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
@@ -98,9 +98,17 @@ def everything_in(spans) -> str:
     )  # fmt: skip
 
 
+PEERS = {"landing", "lakekeeper", "trino", "cyfronet-s3"}
+
+
 def attributes_are_of_the_list(spans) -> None:
     for span in spans:
         assert set(span.attributes) <= tracing.ATTRIBUTES, (span.name, set(span.attributes) - tracing.ATTRIBUTES)
+        # a span that talks to another is a CLIENT and names it; only `landing` is called a database
+        peer = span.attributes.get("peer.service")
+        assert (span.kind.name == "CLIENT") == (peer is not None), (span.name, span.kind)
+        assert peer in {None, *PEERS}, (span.name, peer)
+        assert ("db.system.name" in span.attributes) == (peer == "landing"), span.name
         assert not span.events, span.name  # where OpenTelemetry would put an exception's text and stack
 
 
@@ -171,7 +179,10 @@ class TestWhoSendsThem:
 
 # Every name a span may carry: OpenTelemetry's where a convention has one, else ours under `alice.`, in the words of
 # the fetcher's spans (cern-jobs-collector, Spans.Key) where they mean the same.
-THEIRS = {"db.collection.name", "error.type", "process.exit.code"}
+THEIRS = {
+    "db.collection.name", "db.namespace", "db.operation.name", "db.system.name", "error.type", "peer.service",
+    "process.exit.code",
+}  # fmt: skip
 OURS = {
     "alice.step", "alice.run", "alice.day", "alice.added_up",
     "alice.write.rows", "alice.write.replaced", "alice.write.bytes", "alice.job.first_id", "alice.job.last_id",
@@ -337,17 +348,26 @@ def test_no_contents_in_any_span_or_row(
 
 
 class TestTheOtherSteps:
-    def test_retention_one_span_a_phase_however_many_batches(self, landing, lake, exported, monkeypatch):
+    def test_retention_one_span_a_phase_and_table_however_many_batches(self, landing, lake, exported, monkeypatch):
         monkeypatch.setattr(retention, "BATCH_SIZE", 1)
         old_jobs(landing, 1, 2, 3)
         nightly(landing, lake)
         _, spans = traced(exported, "run-retention", lambda: pipeline.run_retention(landing.env))
         attributes_are_of_the_list(spans)
-        phases = ["select", "read landing", "read lake", "compare", "delete"]
-        for name in phases:
-            assert path_of(spans, one(spans, name)) == ("run-retention", name)
-            assert one(spans, name).attributes["alice.added_up"] is True
-        assert len(spans) == 1 + len(phases)
+        root = one(spans, "run-retention")
+        assert all(span.parent.span_id == root.context.span_id for span in spans if span is not root)
+        phases = [(span.name, span.attributes.get("db.collection.name")) for span in spans if span is not root]
+        in_landing = ("job_info", "trace", "mon_jdls")
+        in_the_lake = ("job_info", "trace", "mon_jdls_parsed")
+        assert sorted(phases, key=str) == sorted(
+            [
+                ("select", None), ("delete", None),  # one question, and one transaction, over all tables
+                *(("read landing", table) for table in in_landing), *(("compare", table) for table in in_landing),
+                *(("read lake", table) for table in in_the_lake),
+            ],
+            key=str,
+        )  # fmt: skip
+        assert all(span.attributes["alice.added_up"] for span in spans if span is not root)
 
     def test_the_history_by_table_and_day(self, history, landing, lake, exported):
         change(landing, 1, day(1))
@@ -385,6 +405,86 @@ class TestTheOtherSteps:
             assert path_of(spans, one(spans, name)) == ("check-freshness", name)
 
 
+class TestWhomASpanTalksTo:
+    """Kind CLIENT and `peer.service`, so that the service graph has an edge
+    (https://grafana.com/docs/tempo/latest/metrics-from-traces/service_graphs/)."""
+
+    def whom(self, spans) -> set:
+        found = (s for s in spans if s.kind.name == "CLIENT")
+        return {(s.name, s.attributes["peer.service"], s.attributes.get("db.collection.name")) for s in found}
+
+    def database(self, spans) -> set:
+        names = ("db.system.name", "db.namespace", "db.operation.name")
+        return {(s.name, *(s.attributes.get(n) for n in names)) for s in spans if s.attributes.get("peer.service") == "landing"}
+
+    def test_a_load(self, landing, lake, exported):
+        add_job(landing, 1)
+        _, spans = traced(exported, "run-nightly", lambda: nightly(landing, lake), {**ON, "PG_URL": landing.url})
+        attributes_are_of_the_list(spans)
+        whom = self.whom(spans)
+        for table in ("job_info", "trace", "mon_jdls"):  # landing's names
+            assert {("build", "landing", table), ("find", "landing", table)} <= whom
+        for table in ("job_info", "trace", "mon_jdls_parsed"):  # the lake's
+            assert {
+                ("commit", "lakekeeper", table), ("read old files", "cyfronet-s3", table), ("write files", "cyfronet-s3", table),
+            } <= whom  # fmt: skip
+        assert {
+            ("restore", "cyfronet-s3", None), ("remove old load records", "cyfronet-s3", None),
+            ("read lake", "cyfronet-s3", "job_info"),  # what the lake knows of the jobs that were read
+        } <= whom  # fmt: skip
+        assert {(system, namespace, operation) for _, system, namespace, operation in self.database(spans)} == {
+            ("postgresql", landing.name, "SELECT")
+        }
+        others = {s.name for s in spans if s.kind.name != "CLIENT"}
+        assert others == {
+            "run-nightly", "job_info", "trace", "mon_jdls_parsed", "slice", "prepare", "extract", "normalize", "load",
+        }  # fmt: skip
+
+    def test_the_history_and_a_table_taken_whole(self, history, landing, lake, exported):
+        change(landing, 1, day(0))
+        landing.execute(SITES_DDL)
+        landing.execute("INSERT INTO site_names VALUES ('ALICE::FZK::HTC', 'FZK')")
+        env = {**ON, "PG_URL": landing.url}
+        _, spans = traced(exported, "run-events", lambda: pipeline.run_events(landing.env), env)
+        attributes_are_of_the_list(spans)
+        history_of = "job_status_changes"
+        assert {
+            ("find", "landing", history_of), ("read landing", "landing", history_of),
+            ("compare days", "cyfronet-s3", history_of), ("write files", "cyfronet-s3", history_of),
+            ("commit", "lakekeeper", history_of),
+            ("read landing", "landing", "site_names"), ("write files", "cyfronet-s3", "site_names"),
+        } <= self.whom(spans)  # fmt: skip
+        _, spans = traced(exported, "run-events", lambda: pipeline.run_events(landing.env), env)
+        assert ("read lake", "cyfronet-s3", "site_names") in self.whom(spans)  # to see whether it says the same
+
+    def test_retention_deletes(self, landing, lake, exported):
+        old_jobs(landing, 1)
+        nightly(landing, lake)
+        env = {**ON, "PG_URL": landing.url}
+        _, spans = traced(exported, "run-retention", lambda: pipeline.run_retention(landing.env), env)
+        assert ("delete", "postgresql", landing.name, "DELETE") in self.database(spans)
+
+    def test_the_weekly_maintenance_commits_to_the_catalogue(self, landing, lake, exported, monkeypatch):
+        add_job(landing, 1)
+        nightly(landing, lake)
+        monkeypatch.setattr(maintenance, "load_iceberg_catalog", lambda env: lake.catalog())
+        _, spans = traced(exported, "run-maintenance", lambda: maintenance.run(landing.env))
+        attributes_are_of_the_list(spans)
+        assert ("expire snapshots", "lakekeeper", "job_info") in self.whom(spans)
+
+    @pytest.mark.parametrize(
+        "url", [f"postgresql://{SECRET}:{SECRET}@landing:5432/mon_data", f"host=landing password={SECRET}", f"nonsense {SECRET}"]
+    )
+    def test_of_the_address_only_the_database_s_name(self, exported, url):
+        def ask():
+            with tracing.span("build", table="job_info"):
+                pass
+
+        _, spans = traced(exported, "run-nightly", ask, {**ON, "PG_URL": url})
+        assert SECRET not in everything_in(spans)
+        assert one(spans, "build").attributes.get("db.namespace") == ("mon_data" if url.startswith("postgresql") else None)
+
+
 class TestTrinoJoinsTheTrace:
     @pytest.fixture
     def sent(self, monkeypatch):
@@ -405,15 +505,43 @@ class TestTrinoJoinsTheTrace:
         monkeypatch.setattr(views.requests, "post", post)
         return headers
 
-    def test_a_question_carries_the_span_it_is_asked_in(self, sent, exported):
+    def test_a_question_is_a_span_of_its_own_and_carries_it(self, sent, exported):
         def ask():
             with tracing.span("completeness"):
                 views.TrinoClient("http://trino:8080").run("SELECT 1")
 
         _, spans = traced(exported, "check-freshness", ask)
-        asking = one(spans, "completeness").context
+        asked = one(spans, "SELECT")
         # the last byte is the flags: sampled, and in this SDK also "the trace id is random"
-        assert sent[0]["traceparent"].rsplit("-", 1)[0] == f"00-{asking.trace_id:032x}-{asking.span_id:016x}"
+        wanted = f"00-{asked.context.trace_id:032x}-{asked.context.span_id:016x}"
+        assert sent[0]["traceparent"].rsplit("-", 1)[0] == wanted  # so Trino's spans go under it: an edge
+        assert path_of(spans, asked) == ("check-freshness", "completeness", "SELECT")
+        # no db.*: Tempo would take it for a database's span, and not wait for Trino's own
+        assert (asked.kind.name, dict(asked.attributes)) == ("CLIENT", {"peer.service": "trino"})
+
+    @pytest.mark.parametrize(
+        ("sql", "name"),
+        [
+            ("  with x as (SELECT 1) SELECT * FROM x", "SELECT"), ("SHOW TABLES FROM lake.alice", "SHOW"),
+            ("ALTER TABLE lake.alice.trace EXECUTE optimize", "ALTER"), ("CREATE OR REPLACE VIEW v AS SELECT 1", "CREATE"),
+            (f"{SECRET} of another kind", "QUERY"), ("", "QUERY"),
+        ],
+    )  # fmt: skip
+    def test_a_question_is_named_by_what_it_does(self, sent, exported, sql, name):
+        _, spans = traced(exported, "check-freshness", lambda: views.TrinoClient("http://trino:8080").run(sql))
+        assert [span.name for span in spans] == [name, "check-freshness"]
+        assert SECRET not in everything_in(spans)
+
+    def test_a_question_that_fails(self, sent, exported, monkeypatch):
+        monkeypatch.setattr(views.requests, "post", lambda *a, **k: (_ for _ in ()).throw(requests.ConnectionError(SECRET)))
+
+        def ask():
+            with contextlib.suppress(requests.ConnectionError):
+                views.TrinoClient("http://trino:8080").run("SELECT 1")
+
+        _, spans = traced(exported, "check-freshness", ask)
+        assert one(spans, "SELECT").attributes["error.type"] == "ConnectionError"
+        assert SECRET not in everything_in(spans)
 
     def test_none_without_a_trace(self, sent):
         views.TrinoClient("http://trino:8080").run("SELECT 1")

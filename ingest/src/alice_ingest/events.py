@@ -273,7 +273,8 @@ def _load(env: Mapping[str, str], events: Events) -> None:
         today = pipeline._now().date()
         if events.back is not None and table is not None and (newest := newest_day(table, today)) is not None:
             since = newest - timedelta(days=events.back)
-        found = landing_days(conn, events, since)
+        with tracing.span("find", table=events.name):
+            found = landing_days(conn, events, since)
     replaced = 0
     runs.put(events.name, "days_in_landing", len(found))
     runs.add(events.name, "days_replaced", 0)
@@ -281,7 +282,7 @@ def _load(env: Mapping[str, str], events: Events) -> None:
         with tracing.timed("compare days"):
             differs = lake_day(table, events, day) != theirs
         if differs:
-            with tracing.portion("day", table=events.name, day=str(day)), tracing.phases():
+            with tracing.portion("day", table=events.name, day=str(day)), tracing.phases(table=events.name):
                 table, rows, kept = _replace_day(catalog, table, events, day, theirs[0], pg_url)
                 tracing.wrote(rows=rows + kept)  # what the day's files now hold
             if rows:
@@ -314,7 +315,8 @@ def _load_whole(env: Mapping[str, str], name: str) -> None:
         if not has_table(conn, name):
             print(f"EVENTS table={name}: landing has no such table (yet)")
             return
-    rows = connectorx.read_sql(pg_url, f"SELECT * FROM {name}", return_type="arrow", protocol="binary")
+    with tracing.span("read landing", table=name):
+        rows = connectorx.read_sql(pg_url, f"SELECT * FROM {name}", return_type="arrow", protocol="binary")
     if not rows.num_rows:  # as after a new beginning of the database: fewer rows are corrections, none are not
         print(f"EVENTS table={name}: landing has no rows, the lake keeps what it has")
         return
@@ -324,10 +326,13 @@ def _load_whole(env: Mapping[str, str], name: str) -> None:
     if set(rows.schema.names) - set(table.schema().column_names):
         with table.update_schema() as update:
             update.union_by_name(rows.schema)
-    if _says_the_same(table, rows):
+    with tracing.span("read lake", table=name):
+        same = _says_the_same(table, rows)
+    if same:
         print(f"EVENTS table={name} rows={rows.num_rows} unchanged")
         return
-    table.overwrite(lake._plain(rows))
+    with tracing.span("write files", table=name):  # and one commit, to the catalogue
+        table.overwrite(lake._plain(rows))
     runs.add(name, "rows", rows.num_rows)
     print(f"EVENTS table={name} rows={rows.num_rows}")
 
@@ -346,7 +351,7 @@ def load_all(env: Mapping[str, str]) -> int:
     failed = 0
     for name, load, what, never_red in _loads():
         try:
-            with tracing.span(name, table=name), tracing.phases():
+            with tracing.span(name, table=name), tracing.phases(table=name):
                 load(env, what)
         except Exception as exc:  # whatever it is: it is said, and the next table is tried
             logger.exception("EVENTS table=%s", name)

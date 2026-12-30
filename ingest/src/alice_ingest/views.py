@@ -227,6 +227,13 @@ class TrinoQueryError(RuntimeError):
     """Raised when a Trino statement's JSON response carries an `error`
     field, at any point in the POST/GET(nextUri) chain."""
 
+def _operation(sql: str) -> str:
+    """What a statement does, the name of its span: its first word, where it is one of those that are sent. Never
+    anything else of it."""
+    word = (sql.split(None, 1) or [""])[0].upper()
+    word = {"WITH": "SELECT"}.get(word, word)
+    return word if word in ("SELECT", "SHOW", "ALTER", "CREATE", "DROP", "DESCRIBE") else "QUERY"
+
 
 @dataclass(frozen=True)
 class TrinoClient:
@@ -245,26 +252,27 @@ class TrinoClient:
         if asking := runs.who():
             step, run = asking
             headers |= {"X-Trino-Source": f"{self.user}/{step}", "X-Trino-Client-Tags": f"run={run}"}
-        # With tracing on, Trino's spans of the question go under ours (https://trino.io/docs/484/admin/
-        # opentelemetry.html; its own tracing is switched on separately).
-        headers |= tracing.headers()
-        resp = requests.post(
-            f"{self.base_uri}/v1/statement", data=sql, headers=headers, timeout=self.timeout
-        )
-        resp.raise_for_status()
-        result = resp.json()
-        rows: list[list[Any]] = []
-        while True:
-            if "error" in result:
-                raise TrinoQueryError(str(result["error"]))
-            rows.extend(result.get("data") or [])
-            next_uri = result.get("nextUri")
-            if not next_uri:
-                return rows
-            time.sleep(poll_interval)
-            resp = requests.get(next_uri, timeout=self.timeout)
+        # A span of the question, and with tracing on Trino's spans of it go under it (https://trino.io/docs/484/
+        # admin/opentelemetry.html; its own tracing is switched on separately): the service graph's edge to Trino.
+        with tracing.span(_operation(sql), peer=tracing.TRINO):
+            headers |= tracing.headers()
+            resp = requests.post(
+                f"{self.base_uri}/v1/statement", data=sql, headers=headers, timeout=self.timeout
+            )
             resp.raise_for_status()
             result = resp.json()
+            rows: list[list[Any]] = []
+            while True:
+                if "error" in result:
+                    raise TrinoQueryError(str(result["error"]))
+                rows.extend(result.get("data") or [])
+                next_uri = result.get("nextUri")
+                if not next_uri:
+                    return rows
+                time.sleep(poll_interval)
+                resp = requests.get(next_uri, timeout=self.timeout)
+                resp.raise_for_status()
+                result = resp.json()
 
 
 # --------------------------------------------------------------------------
