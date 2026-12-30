@@ -48,16 +48,24 @@ _IMAGE = re.compile(r"sha256:([0-9a-f]{12})[0-9a-f]*(?: with the source of ([0-9
 FLUSH_SECONDS = 5.0
 REQUEST_SECONDS = 2.0
 
-ATTRIBUTES = frozenset({
+# What a span may say, {what the code says: the name on the span}. OpenTelemetry's name where a convention has one
+# (https://opentelemetry.io/docs/specs/semconv/registry/attributes/), else ours under `alice.`, in the words of the
+# fetcher's spans (cern-jobs-collector, Spans.Key) where they mean the same.
+NAMES = {
     # of the step
-    "step", "run", "exit_code", "error",
+    "step": "alice.step", "run": "alice.run", "exit_code": "process.exit.code", "error": "error.type",
     # of a table, a slice or a day of the history
-    "table", "day", "rows", "there_already", "bytes", "first_job", "last_job",
+    "table": "db.collection.name", "day": "alice.day",
+    # written to the lake: rows, of them those that took the place of one of the same job, and bytes
+    "rows": "alice.write.rows", "there_already": "alice.write.replaced", "bytes": "alice.write.bytes",
+    "first_job": "alice.job.first_id", "last_job": "alice.job.last_id",
     # of the reading (`extract`): what its time was spent on
-    "find_seconds", "parse_seconds", "read_seconds", "unpack_seconds", "rest_seconds",
+    "find_seconds": "alice.find_seconds", "parse_seconds": "alice.parse_seconds", "read_seconds": "alice.read_seconds",
+    "unpack_seconds": "alice.unpack_seconds", "rest_seconds": "alice.rest_seconds",
     # a span that adds up several stretches of time: its length is right, where it lies is not
-    "added_up",
-})  # fmt: skip
+    "added_up": "alice.added_up",
+}  # fmt: skip
+ATTRIBUTES = frozenset(NAMES.values())
 
 _trace: _Trace | None = None
 _local = threading.local()  # .phases: what `timed` adds up inside `phases()`, one a thread
@@ -246,9 +254,9 @@ class _Trace:
     def finish(self, code: int | None, error: str | None) -> bool:
         """Closes what is open, sends what is left; returns whether that is still going on."""
         for opened, _ in reversed(list(self.steps.values())):  # a step of dlt's that never said it ended
-            self.close(opened, "failed")
+            self.close(opened, "_OTHER")  # the conventions' word for a failure without a class
         if code is not None:
-            self.root[0].set_attribute("exit_code", code)
+            self.root[0].set_attributes(_checked({"exit_code": code}))
         self.close(self.root, error or (f"exit {code}" if code else None))  # red without raising: the exit says so
 
         def send() -> None:
@@ -331,17 +339,19 @@ def _length(span) -> float:
 
 
 def _mark(span, error: str) -> None:
+    """Failed, as the conventions have it: `error.type`, and a status that does not say it again
+    (https://opentelemetry.io/docs/specs/semconv/general/recording-errors/)."""
     from opentelemetry.trace import Status, StatusCode
 
-    span.set_attribute("error", error)
-    span.set_status(Status(StatusCode.ERROR, error))
+    span.set_attributes(_checked({"error": error}))
+    span.set_status(Status(StatusCode.ERROR))
 
 
 def _checked(attributes: Mapping) -> dict:
-    """Those of ATTRIBUTES that have a value. Another name is an error in the tests (runs.STRICT)."""
-    if runs.STRICT and (unknown := set(attributes) - ATTRIBUTES):
-        raise ValueError(f"{sorted(unknown)} is no attribute of the trace (tracing.ATTRIBUTES)")
-    return {name: value for name, value in attributes.items() if name in ATTRIBUTES and value is not None}
+    """Those of NAMES that have a value, under their names on a span. Another is an error in the tests (runs.STRICT)."""
+    if runs.STRICT and (unknown := set(attributes) - NAMES.keys()):
+        raise ValueError(f"{sorted(unknown)} is no attribute of the trace (tracing.NAMES)")
+    return {NAMES[name]: value for name, value in attributes.items() if name in NAMES and value is not None}
 
 
 @contextlib.contextmanager
@@ -483,7 +493,7 @@ def wrote(**numbers: int | None) -> None:
         if trace.numbers is None:
             return
         for name, value in _checked(numbers).items():
-            joined = {"first_job": min, "last_job": max}.get(name, lambda a, b: a + b)
+            joined = {NAMES["first_job"]: min, NAMES["last_job"]: max}.get(name, lambda a, b: a + b)
             trace.numbers[name] = joined(trace.numbers[name], value) if name in trace.numbers else value
 
 
@@ -631,4 +641,4 @@ def _step_ended(name: str, failed: bool) -> None:
         if name == "load":  # beside what has a span of its own under it
             rest = (time.time_ns() - step.start_time) / 1e9 - trace.inside.get(step.get_span_context().span_id, 0.0)
             step.set_attributes(_checked({"rest_seconds": round(rest, 6)}))
-        trace.close(opened, "failed" if failed else None)
+        trace.close(opened, "_OTHER" if failed else None)

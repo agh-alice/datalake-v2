@@ -992,7 +992,7 @@ def count_for_the_logbook(client, env: Mapping[str, str], now: datetime) -> None
             print(f"SIZE NOT MEASURED: {type(exc).__name__}: {str(exc)[:200]}")
             return
         if len(measure_tables(client, tables)) < len(tables):
-            tracing.failed("failed")
+            tracing.failed("_OTHER")
 
 
 def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> int:

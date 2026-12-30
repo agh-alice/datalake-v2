@@ -169,13 +169,27 @@ class TestWhoSendsThem:
         assert self.resource(exported, IMAGE="alice-ingest:dev") == self.OURS
 
 
+# Every name a span may carry: OpenTelemetry's where a convention has one, else ours under `alice.`, in the words of
+# the fetcher's spans (cern-jobs-collector, Spans.Key) where they mean the same.
+THEIRS = {"db.collection.name", "error.type", "process.exit.code"}
+OURS = {
+    "alice.step", "alice.run", "alice.day", "alice.added_up",
+    "alice.write.rows", "alice.write.replaced", "alice.write.bytes", "alice.job.first_id", "alice.job.last_id",
+    "alice.find_seconds", "alice.parse_seconds", "alice.read_seconds", "alice.unpack_seconds", "alice.rest_seconds",
+}  # fmt: skip
+
+
+def test_the_names_are_the_conventions_or_ours():
+    assert tracing.ATTRIBUTES == THEIRS | OURS
+
+
 class TestTheRoot:
     def test_under_the_span_of_argo(self, exported):
         _, spans = traced(exported, "run-events", lambda: None, {**ON, "TRACEPARENT": PARENT, "RUN_NAME": "night-1"})
         root = one(spans, "run-events")
         assert format(root.context.trace_id, "032x") == "0af7651916cd43dd8448eb211c80319c"
         assert format(root.parent.span_id, "016x") == "b7ad6b7169203331"
-        assert dict(root.attributes) == {"step": "run-events", "run": "night-1", "exit_code": 0}
+        assert dict(root.attributes) == {"alice.step": "run-events", "alice.run": "night-1", "process.exit.code": 0}
         assert root.resource.attributes["service.name"] == "alice-ingest"
 
     def test_a_root_of_its_own_without_one(self, exported):
@@ -195,7 +209,8 @@ class TestTheRoot:
         spans = exported.get_finished_spans()
         for name in ("run-nightly", "table"):
             span = one(spans, name)
-            assert span.attributes["error"] == "ValueError" and not span.status.is_ok
+            assert span.attributes["error.type"] == "ValueError" and not span.status.is_ok
+            assert span.status.description is None  # not said twice, as the conventions have it
         assert SECRET not in everything_in(spans)
         attributes_are_of_the_list(spans)
 
@@ -207,7 +222,7 @@ class TestTheRoot:
         start = datetime(2026, 12, 29, 2, 0, tzinfo=timezone.utc)
         _, spans = traced(exported, "s", lambda: tracing.past("then", start, start + timedelta(seconds=3), rows=2))
         then = one(spans, "then")
-        assert (seconds(then), then.start_time, dict(then.attributes)) == (3.0, int(start.timestamp() * 1e9), {"rows": 2})
+        assert (seconds(then), then.start_time, dict(then.attributes)) == (3.0, int(start.timestamp() * 1e9), {"alice.write.rows": 2})
         assert path_of(spans, then) == ("s", "then")
 
     def test_the_logbook_has_the_trace_of_its_row(self, landing, exported, monkeypatch):
@@ -238,22 +253,24 @@ class TestALoad:
             add_job(landing, job_id)
         spans = self.load(landing, lake, exported)
         for table in ("job_info", "trace", "mon_jdls_parsed"):
-            (slice_,) = [s for s in named(spans, "slice") if s.attributes["table"] == table]
+            (slice_,) = [s for s in named(spans, "slice") if s.attributes["db.collection.name"] == table]
             assert path_of(spans, slice_) == ("run-nightly", table, "slice")
             found = dict(slice_.attributes)
-            assert (found["rows"], found["there_already"], found["first_job"], found["last_job"]) == (3, 0, 3, 9)
-            assert found["bytes"] > 0
+            names = ("alice.write.rows", "alice.write.replaced", "alice.job.first_id", "alice.job.last_id")
+            assert [found[name] for name in names] == [3, 0, 3, 9]
+            assert found["alice.write.bytes"] > 0
             parts = {s.name: s for s in spans if s.parent and s.parent.span_id == slice_.context.span_id}
             assert set(parts) == {"build", "prepare", "extract", "normalize", "load"}, table
             # The parts of a slice add up to its duration.
             whole, together = seconds(slice_), sum(seconds(part) for part in parts.values())
             assert whole * 0.95 - 0.1 <= together <= whole * 1.001, (table, whole, together)
             extract = parts["extract"].attributes
-            assert extract["find_seconds"] > 0 and extract["rest_seconds"] > 0
-            assert extract["find_seconds"] + extract.get("parse_seconds", 0) + extract["rest_seconds"] == pytest.approx(
+            assert extract["alice.find_seconds"] > 0 and extract["alice.rest_seconds"] > 0
+            parsed = extract.get("alice.parse_seconds", 0)
+            assert extract["alice.find_seconds"] + parsed + extract["alice.rest_seconds"] == pytest.approx(
                 seconds(parts["extract"]), rel=0.05
             )
-            assert ("parse_seconds" in extract) == (table == "mon_jdls_parsed")
+            assert ("alice.parse_seconds" in extract) == (table == "mon_jdls_parsed")
             # dlt loads in a thread of its own: what happens there hangs under the load all the same.
             in_load = [s for s in spans if s.parent and s.parent.span_id == parts["load"].context.span_id]
             assert sorted(s.name for s in in_load) == ["commit", "read old files", "write files"], table
@@ -271,8 +288,9 @@ class TestALoad:
         for job_id in range(1, 6):
             add_job(landing, job_id)
         spans = self.load(landing, lake, exported)
-        slices = [s for s in named(spans, "slice") if s.attributes["table"] == "job_info"]
-        found = [(s.attributes["rows"], s.attributes["first_job"], s.attributes["last_job"]) for s in slices]
+        slices = [s for s in named(spans, "slice") if s.attributes["db.collection.name"] == "job_info"]
+        names = ("alice.write.rows", "alice.job.first_id", "alice.job.last_id")
+        found = [tuple(s.attributes[name] for name in names) for s in slices]
         assert found == [(2, 1, 2), (2, 3, 4), (1, 5, 5)]
 
 
@@ -328,7 +346,7 @@ class TestTheOtherSteps:
         phases = ["select", "read landing", "read lake", "compare", "delete"]
         for name in phases:
             assert path_of(spans, one(spans, name)) == ("run-retention", name)
-            assert one(spans, name).attributes["added_up"] is True
+            assert one(spans, name).attributes["alice.added_up"] is True
         assert len(spans) == 1 + len(phases)
 
     def test_the_history_by_table_and_day(self, history, landing, lake, exported):
@@ -337,7 +355,7 @@ class TestTheOtherSteps:
         _, spans = traced(exported, "run-events", lambda: pipeline.run_events(landing.env))
         attributes_are_of_the_list(spans)
         days = named(spans, "day")
-        assert [(d.attributes["day"], d.attributes["rows"]) for d in days] == [
+        assert [(d.attributes["alice.day"], d.attributes["alice.write.rows"]) for d in days] == [
             (str(day(1).date()), 1), (str(day(0).date()), 1),
         ]  # fmt: skip
         for found in days:
@@ -354,7 +372,7 @@ class TestTheOtherSteps:
         attributes_are_of_the_list(spans)
         extract = one(spans, "extract")
         assert path_of(spans, extract) == ("run-texts", "trace_text", "slice", "extract")
-        assert extract.attributes["unpack_seconds"] > 0 and extract.attributes["read_seconds"] > 0
+        assert extract.attributes["alice.unpack_seconds"] > 0 and extract.attributes["alice.read_seconds"] > 0
 
     def test_the_check_by_what_it_asks(self, landing, lake, exported, monkeypatch):
         job(landing, 1)
@@ -656,7 +674,7 @@ class TestNothingOfAnothersGetsIn:
 class TestWhatFailedSaysSo:
     def status(self, spans, name: str) -> tuple:
         span = one(spans, name)
-        return span.status.is_ok, span.attributes.get("error")
+        return span.status.is_ok, span.attributes.get("error.type")
 
     def test_a_step_of_dlt(self, landing, lake, exported, monkeypatch):
         def fails(table, data):
@@ -667,7 +685,7 @@ class TestWhatFailedSaysSo:
         with pytest.raises(Exception):
             traced(exported, "run-nightly", lambda: nightly(landing, lake))
         spans = exported.get_finished_spans()
-        assert not one(spans, "load").status.is_ok and one(spans, "load").attributes["error"] == "failed"
+        assert not one(spans, "load").status.is_ok and one(spans, "load").attributes["error.type"] == "_OTHER"
         assert one(spans, "extract").status.is_ok or one(spans, "extract").status.status_code.name == "UNSET"
         assert SECRET not in everything_in(spans)
 
@@ -721,14 +739,14 @@ class TestWhatFailedSaysSo:
         with pytest.raises(SystemExit):
             pipeline.main(["run-events"])
         root = one(exported.get_finished_spans(), "run-events")
-        assert (root.attributes.get("exit_code"), root.attributes.get("error")) == (code, error)
+        assert (root.attributes.get("process.exit.code"), root.attributes.get("error.type")) == (code, error)
         assert root.status.status_code.name == ("UNSET" if code == 0 else "ERROR")
 
     def test_a_red_step_without_an_exception(self, exported):
         tracing.begin("check-freshness", ON)
         tracing.end(3, None)
         root = one(exported.get_finished_spans(), "check-freshness")
-        assert root.status.status_code.name == "ERROR" and root.attributes["error"] == "exit 3"
+        assert root.status.status_code.name == "ERROR" and root.attributes["error.type"] == "exit 3"
 
 
 class TestTheParts:
@@ -740,7 +758,7 @@ class TestTheParts:
             assert set(parts) == {"build", "prepare", "extract", "normalize", "load"}
             load = parts["load"]
             inside = sum(seconds(s) for s in spans if s.parent and s.parent.span_id == load.context.span_id)
-            assert inside + load.attributes["rest_seconds"] == pytest.approx(seconds(load), rel=0.05)
+            assert inside + load.attributes["alice.rest_seconds"] == pytest.approx(seconds(load), rel=0.05)
 
     def test_the_rows_of_a_day_that_the_lake_keeps(self, history, landing, lake, exported):
         change(landing, 1, day(1))
@@ -749,8 +767,8 @@ class TestTheParts:
         landing.execute("DELETE FROM job_status_changes WHERE job_id = 2")
         change(landing, 3, day(1) + timedelta(hours=2))
         _, spans = traced(exported, "run-events", lambda: pipeline.run_events(landing.env))
-        (of_the_history,) = [s for s in named(spans, "day") if s.attributes["table"] == "job_status_changes"]
-        assert of_the_history.attributes["rows"] == 3  # two of landing's and one that only the lake has
+        (of_the_history,) = [s for s in named(spans, "day") if s.attributes["db.collection.name"] == "job_status_changes"]
+        assert of_the_history.attributes["alice.write.rows"] == 3  # two of landing's and one that only the lake has
         inside = [s.name for s in spans if s.parent and s.parent.span_id == of_the_history.context.span_id]
         assert {"read old files", "write files"} <= set(inside)
 

@@ -835,35 +835,39 @@ Without a trace the lines and the requests are as before.
 
 What is in it:
 
-    run-nightly                          step, run, exit_code, error
+    run-nightly                          alice.step, alice.run, process.exit.code, error.type
       restore                            the state and schema of the last load, taken back from the lake
       job_info                           one span a table
-        slice                            rows, there_already, bytes, first_job, last_job
+        slice                            alice.write.rows/replaced/bytes, alice.job.first_id/last_id
           build                          dlt looks the landing table up
           prepare                        what dlt's `run` does before it extracts
-          extract                        find_seconds, parse_seconds, rest_seconds (reading, and what has no name)
+          extract                        alice.find_seconds, alice.parse_seconds, alice.rest_seconds
           normalize
-          load                           rest_seconds (dlt's own work beside what follows)
+          load                           alice.rest_seconds (dlt's own work beside what follows)
             read old files, write files, commit
       trace, mon_jdls_parsed, trace_usage > slice > the same
       remove old load records
     run-events
       job_status_changes, job_counts, pipeline_runs
         compare days
-        day                              day, rows
+        day                              alice.day, alice.write.rows
           read landing, read old files, write files, commit
       site_names
     run-texts
-      trace_text > slice > the same; `extract` has read_seconds and unpack_seconds
+      trace_text > slice > the same; `extract` has alice.read_seconds and alice.unpack_seconds
     run-retention
       select, read landing, read lake, compare, delete      one span a phase of the pass, added up over the batches
     check-freshness
       freshness, completeness, descriptions, texts, history, cern, companions, columns, sizes      one span a section
 
 The weekly maintenance has a span a table (`expire snapshots`; in Trino `optimize`, `expire_snapshots`,
-`remove_orphan_files`). A span with `added_up` stands for several stretches of time: its length is right, where it
-lies is not. **A span that failed is marked so**, also where the step goes on: `error` is the class of the
-exception, `failed` for a step of dlt's, `exit N` on a step that ended red without one; never a text.
+`remove_orphan_files`). A span with `alice.added_up` stands for several stretches of time: its length is right, where
+it lies is not. **A span that failed is marked so**, also where the step goes on: status error and `error.type`, which
+is the class of the exception, `_OTHER` for a step of dlt's, `exit N` on a step that ended red without one; never a text.
+
+**The names** are OpenTelemetry's where a convention has one (`db.collection.name`, `error.type`,
+`process.exit.code`), else ours under `alice.`, in the words of the fetcher's spans; the table's column in a span is
+`db.collection.name` also where it is the lake's. All of them: `tracing.NAMES`.
 The questions to Trino carry the `traceparent`, so Trino's spans join the trace once its own tracing is on.
 
 A collector that is away, slow or refusing costs a step 5 s at the most at its end and one line in its log
