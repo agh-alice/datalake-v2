@@ -82,10 +82,9 @@ class Paths(unittest.TestCase):
             self.assertEqual(labels, {"service.namespace": "alice-datalake", "service.version": version, "deployment.environment.name": "development"}, part)
 
     def test_whom_they_talk_to_has_the_name_that_all_programs_use(self):
-        host = settings("prod")["database"]["host"]
+        # CERN's only: the platform's gateway names the database, whose address changes with a recovery (test_backups).
         for part, theirs in (("fetcher", "cern-jalien"), ("collector", "cern-monalisa")):
             names = dict(one.split("=") for one in settings("prod")[part]["otel"]["OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING"].split(","))
-            self.assertEqual(names.pop(host), "landing", part)
             self.assertEqual(list(names.values()), [theirs], part)
 
 

@@ -85,8 +85,9 @@ cern-jobs-collector:
       # The same three labels on the spans of every program of ours. service.version is that of the image this one runs from
       # (hack/tests/test_job_details_fetcher.py holds it). On spans only: Prometheus would make a job's name of the first.
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=alice-datalake,service.version=0.12.0,deployment.environment.name=development
-      # Whom it talks to, by the names that all of our programs use, for one map of services: address=name.
-      OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING: landing-rw.datalake-storage.svc=landing,alice-jcentral.cern.ch=cern-jalien
+      # Whom it talks to, by the names that all of our programs use, for one map of services: address=name. Not the database:
+      # the platform's gateway names it by db.namespace, and an address here would not follow a recovery.
+      OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING: alice-jcentral.cern.ch=cern-jalien
   # The new collector, in MLClient's place: two pods side by side (docs/runbooks/mlclient.md). It writes tables of its own,
   # job_status_changes and job_counts, and since 2026-12-27 job_info, from which the fetcher takes its work.
   collector:
@@ -120,7 +121,7 @@ cern-jobs-collector:
     otel:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=alice-datalake,service.version=0.12.0,deployment.environment.name=development
-      OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING: landing-rw.datalake-storage.svc=landing,monalisa.cern.ch=cern-monalisa
+      OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING: monalisa.cern.ch=cern-monalisa
   certificateWatch:
     enabled: true
     fullnameOverride: mlclient-cert-exporter
