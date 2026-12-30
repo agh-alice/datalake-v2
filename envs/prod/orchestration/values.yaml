@@ -75,6 +75,13 @@ cern-jobs-collector:
     # Only if CERN wants us to stop altogether: allows MLClient's loops to be off while the limits are 0. Job details are
     # lost after a day of that.
     nobodyAsks: false
+    # The way of each question to CERN and what comes of it, as traces of OpenTelemetry (there called paths, decision 14 of
+    # cern-jobs-collector), to the collector of the pod's own machine. All are sent: what is kept, the platform's gateway
+    # decides when a path is complete (every error, every slow one, a share of the rest). Without the endpoint nothing is
+    # recorded; a receiver that is away costs spans and nothing else.
+    otel:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318
+      OTEL_TRACES_SAMPLER: parentbased_always_on
   # The new collector, in MLClient's place: two pods side by side (docs/runbooks/mlclient.md). It writes tables of its own,
   # job_status_changes and job_counts, and since 2026-12-27 job_info, from which the fetcher takes its work.
   collector:
@@ -109,12 +116,12 @@ cern-jobs-collector:
     renewalNote: >-
       Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in
       namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.
-  # What the fetcher (and MLClient, where it runs) run from: 0.9.0 of cern-jobs-collector, MLClient's image plus our classes.
+  # What the fetcher (and MLClient, where it runs) run from: 0.10.0 of cern-jobs-collector, MLClient's image plus our classes.
   # Until 27 December 2026 it was datalake-v2-collector, built here (collector/, in the history). It belongs to the version of the chart
   # (Chart.yaml): the chart adds the columns that this fetcher writes. A new one restarts the fetcher (and MLClient).
   image:
     repository: ghcr.io/agh-alice/cern-jobs-collector
-    digest: sha256:ffc5dacd28de3265a40f4a9c8ffde97874894ab93e01c0ff28c5c60b2bd846c5
+    digest: sha256:661b632b5d3aa4caad460b94cccfdc9b1aa1c5d7976ae365dd62c3710f15e8a5
   # The landing cluster's own PostgreSQL image, so that client and server cannot drift. hack/tests/test_mlclient.py asserts
   # that it equals the storage chart's. Tag and digest change together.
   psql:
@@ -175,7 +182,7 @@ echoReceiver:
 # (via `yq -r '.images.ingest' <values file>`).
 images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
-  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419"
+  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582"
 
 # CronWorkflow scheduling (Plan 2 Task 4). Consumed by
 # templates/ingest-cronworkflows.yaml's `.Values.ingest.schedules.*`.

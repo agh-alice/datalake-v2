@@ -8,6 +8,10 @@ global:
     enabled: false
 
 trino:
+  # No collector of traces and no receiver of events on kind.
+  additionalConfigProperties: []
+  eventListenerProperties: []
+
   # Image digest override (NOT a values.yaml bug -- a genuine, verified
   # hardware constraint). values.yaml pins Trino 480 (appVersion 480,
   # ubi10-micro runtime base, requires x86-64-v3/AVX2 -- see that file's
