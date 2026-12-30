@@ -258,15 +258,16 @@ class _Trace:
 
 
 class _Lines:
-    """sys.stdout or sys.stderr while a trace is on: a line ends with the ids of the span it was written in, by the
+    """sys.stdout or sys.stderr while a trace is on: each line ends with the ids of the span it was written in, by the
     names OpenTelemetry has for logs that are not OTLP
     (https://opentelemetry.io/docs/specs/otel/compatibility/logging_trace_context/). One place for our prints, for
     `logging` and for dlt's logger, which keeps the stderr it saw when it was made. OpenTelemetry's own integration
     (opentelemetry-instrumentation-logging 0.67b2) marks `logging`'s records only, through a format of its own that
     dlt's handler does not take, and finds no span in a thread of dlt's.
 
-    Nothing is held back: each write goes on at once, with the ids put before its first line end, so that one write
-    of many lines, as a traceback is, gets them on the first. Whatever goes wrong here, it goes on as it came."""
+    Each row that says something gets them, not only the first of a write: the check prints several `KEY=value` lines
+    at once, and in the log every row is an entry of its own, a traceback's too. Nothing is held back: each write
+    goes on at once. Whatever goes wrong here, it goes on as it came."""
 
     def __init__(self, stream):
         self.stream = stream
@@ -278,10 +279,10 @@ class _Lines:
     def write(self, text: str) -> int:
         written = text
         try:
-            first = 0 if self.begun else len(text) - len(text.lstrip("\n"))  # empty lines are left as they are
-            end = text.find("\n", first)
-            if end >= 0 and (ids := _ids()):
-                written = text[:end] + ids + text[end:]
+            if "\n" in text and (ids := _ids()):
+                *rows, rest = text.split("\n")  # the first may end a row that an earlier write began
+                marked = [row + ids if row or (at == 0 and self.begun) else row for at, row in enumerate(rows)]
+                written = "\n".join([*marked, rest])
             if text:
                 self.begun = not text.endswith("\n")
         except Exception:

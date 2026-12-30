@@ -818,11 +818,14 @@ In Grafana: Explore, the Tempo data source, paste the `trace_id`. All runs of th
 **The same id elsewhere**, so that each can be found from the other. While a step has a trace:
 
 - **its log:** each line ends with `trace_id=<32 hex> span_id=<16 hex>`, the names OpenTelemetry has for logs that
-  are not OTLP (https://opentelemetry.io/docs/specs/otel/compatibility/logging_trace_context/). A line of several
-  rows, as a traceback, has them on its first; before the traceback of a step that failed stands
-  `TRACE step failed: <class>`, which has them. In Loki, search for the id.
+  are not OTLP (https://opentelemetry.io/docs/specs/otel/compatibility/logging_trace_context/), each row of a
+  traceback too. Python prints the traceback of a step that failed after the trace has ended, so that one has none;
+  the line before it, `TRACE step failed: <class>`, has them. In Loki, search for the id.
 - **Lakekeeper's lines** about the step's requests: `request_id` is the trace's id, sent as `x-request-id`
   (https://docs.lakekeeper.io/docs/nightly/logging/).
+
+  Under Argo the trace is the workflow's, so all steps of a night have one trace id: their lines differ in
+  `span_id`, their connections in the step's name, and Lakekeeper's lines about them only in their time.
 - **PostgreSQL:** `application_name` of the step's connections to `landing` is `alice-ingest/<step>:<trace id>`, in
   `pg_stat_activity` and in the server's log records. Without a trace it is `alice-ingest/<step>`. A long step's name
   is cut so that the id stays whole. CNPG's metric `cnpg_backends_total` has the name as a label, so each step makes

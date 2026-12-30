@@ -157,7 +157,9 @@ class TestTheWrapper:
             (["a line", "\n"], "a line ID\n"),  # print
             (["a", " ", "b", "\n"], "a b ID\n"),
             (["without an end"], "without an end"),
-            (["first\nsecond\nthird\n"], "first ID\nsecond\nthird\n"),  # a traceback in one write
+            (["first\nsecond\nthird\n"], "first ID\nsecond ID\nthird ID\n"),  # a traceback, or several lines at once
+            (["a\nb\nc", "\n"], "a ID\nb ID\nc ID\n"),  # and the same through print
+            (["a\n\nb\n"], "a ID\n\nb ID\n"),
             (["\n"], "\n"),  # an empty line
             (["\n\nx\n"], "\n\nx ID\n"),
             (["begun", "\nmore"], "begun ID\nmore"),
