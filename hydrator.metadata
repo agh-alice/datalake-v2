@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "d8cb1b0e6ebb30f28ce5deb4e09f5d12ec6ace70",
+  "drySha": "d98423ac471d7c078406b41567dba318533c651f",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-30T03:22:50Z",
-  "subject": "Merge: is a column still full, and what nobody would notice (PR #146, with #145)",
-  "body": "What nobody would notice: traces without companions, and fixes\n"
+  "date": "2026-12-30T10:03:27Z",
+  "subject": "Merge: the catalogue's volumes get 12 GiB, the rehearsal for landing (PR #153)",
+  "body": "feat: the catalogue's volumes get 12 GiB, the rehearsal for landing\n"
 }
