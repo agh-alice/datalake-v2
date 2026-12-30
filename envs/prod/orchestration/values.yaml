@@ -86,11 +86,11 @@ cern-jobs-collector:
   # job_status_changes and job_counts, and since 2026-12-27 job_info, from which the fetcher takes its work.
   collector:
     enabled: true  # since 2026-12-25
-    # 0.6.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
+    # 0.11.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
     # what the fetcher (and MLClient, where it runs) run from: named here, a new one does not restart those.
     image:
       repository: ghcr.io/agh-alice/cern-jobs-collector
-      digest: sha256:6f0c651c966674d5ecee59a0c18a64214698c8e3c3666a4c155a135dff31f6ea
+      digest: sha256:02eeb64403c725cf1a47903deda6a9fb260a31fc16087b954364fd799a59cc39
     # The chart's own (rather not two on one node), and never on the nodes of the databases.
     affinity:
       nodeAffinity:
@@ -110,6 +110,10 @@ cern-jobs-collector:
       # Days that job_status_changes keeps, whole ones. The lake is to keep all of them for good (the owner's word of
       # 2026-12-27), and this clean-up does not ask whether it has them: so many days there are to notice that it has not.
       KEEP_DAYS: 14
+    # As the fetcher's, above: a path for each batch that is written, some ten a minute a pod, and for each rare thing (a
+    # silence, a break, a gap, what is refused or lost). The gateway keeps all of them, by this service's name.
+    otel:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318
   certificateWatch:
     enabled: true
     fullnameOverride: mlclient-cert-exporter
