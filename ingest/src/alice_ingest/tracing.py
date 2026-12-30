@@ -14,6 +14,9 @@ gRPC, and the exporter here speaks HTTP. So no OTEL_EXPORTER_* variable is there
 Never at the cost of the step: a thread of the exporter's sends the spans, a full queue drops them, the end waits
 FLUSH_SECONDS at the most, nothing here raises in production, and what goes wrong is one line.
 
+While a trace is on, each line the program writes ends with `trace_id=... span_id=...` (`_Lines`), and the trace's
+id is what the catalogue gets as `x-request-id` (pipeline.py) and the database in `application_name`.
+
 No contents: attributes are named in ATTRIBUTES and hold numbers, times and table names; of an exception only its
 class is kept, so OpenTelemetry's own recording of exceptions (their text and stack) is never used.
 """
@@ -24,6 +27,7 @@ import contextlib
 import functools
 import logging
 import os
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -150,10 +154,11 @@ class _Trace:
         )
         self.tracer = self.provider.get_tracer("alice_ingest")
         self.thread = threading.current_thread()
+        self.streams: tuple | None = None  # what stood where `_Lines` stand now
         #: the spans the step's own thread has open, the innermost last: a thread of dlt's hangs under that one
         self.open_spans: list = []
         self.made = 0
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()  # every line written asks `under`, wherever it is written
         self.numbers: dict | None = None  # of the slice under way
         self.times: dict[str, float] = {}  # of the `extract` under way
         self.run_began: int | None = None
@@ -252,6 +257,55 @@ class _Trace:
         library.propagate = propagate
 
 
+class _Lines:
+    """sys.stdout or sys.stderr while a trace is on: a line ends with the ids of the span it was written in, by the
+    names OpenTelemetry has for logs that are not OTLP
+    (https://opentelemetry.io/docs/specs/otel/compatibility/logging_trace_context/). One place for our prints, for
+    `logging` and for dlt's logger, which keeps the stderr it saw when it was made. OpenTelemetry's own integration
+    (opentelemetry-instrumentation-logging 0.67b2) marks `logging`'s records only, through a format of its own that
+    dlt's handler does not take, and finds no span in a thread of dlt's.
+
+    Nothing is held back: each write goes on at once, with the ids put before its first line end, so that one write
+    of many lines, as a traceback is, gets them on the first. Whatever goes wrong here, it goes on as it came."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.begun = False  # part of a line is written, and not yet its end
+
+    def __getattr__(self, name: str):  # flush, fileno, isatty, encoding, buffer and the rest are the stream's own
+        return getattr(self.stream, name)
+
+    def write(self, text: str) -> int:
+        written = text
+        try:
+            first = 0 if self.begun else len(text) - len(text.lstrip("\n"))  # empty lines are left as they are
+            end = text.find("\n", first)
+            if end >= 0 and (ids := _ids()):
+                written = text[:end] + ids + text[end:]
+            if text:
+                self.begun = not text.endswith("\n")
+        except Exception:
+            written = text
+        self.stream.write(written)
+        return len(text)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
+
+
+def _ids() -> str:
+    """Of the span that what is written now belongs to, as `span` finds it; "" without a trace."""
+    if (trace := _trace) is None:
+        return ""
+    from opentelemetry import trace as api
+
+    context = api.get_current_span(trace.under()).get_span_context()
+    if not context.is_valid:  # the root is closed, and what is said about sending it is still the step's
+        context = trace.root[0].get_span_context()
+    return f" trace_id={context.trace_id:032x} span_id={context.span_id:016x}"
+
+
 def _length(span) -> float:
     return (span.end_time - span.start_time) / 1e9
 
@@ -282,7 +336,8 @@ def _quietly(what: str) -> Iterator[None]:
 
 
 def begin(step: str, env: Mapping[str, str]) -> None:
-    """The provider and the root span, under `TRACEPARENT`; nothing without TRACES_URL."""
+    """The provider and the root span, under `TRACEPARENT`, and the ids on what is written from here on; nothing
+    without TRACES_URL."""
     global _trace
     if not (url := env.get(ENV_URL)):
         return
@@ -293,23 +348,29 @@ def begin(step: str, env: Mapping[str, str]) -> None:
         return
     try:
         _trace = _Trace(step, url, env)
+        _trace.streams = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = _Lines(sys.stdout), _Lines(sys.stderr)
     except Exception as exc:
         logger.warning("TRACE not made, the step goes on without it: %s", type(exc).__name__)
 
 
 def end(code: int | None, error: str | None) -> None:
-    """Closes the root and sends what is left, for FLUSH_SECONDS at the most. `code`, `error`: as the logbook's
-    (runs.how_it_ended)."""
+    """Closes the root and sends what is left, for FLUSH_SECONDS at the most, and puts the streams back. `code`,
+    `error`: as the logbook's (runs.how_it_ended)."""
     global _trace
     if (trace := _trace) is None:
         return
     at_work = False
     try:
+        if error:  # Python prints the traceback when the trace is over: this line is the one with its ids
+            logger.warning("TRACE step failed: %s", error)
         at_work = trace.finish(code, error)
     except Exception as exc:
         logger.warning("TRACE not sent, the step is as without it: %s", type(exc).__name__)
     finally:
         _trace = None
+        if trace.streams:
+            sys.stdout, sys.stderr = trace.streams
         if not at_work:  # else what it still says stays out of the log
             trace.let_go()
 

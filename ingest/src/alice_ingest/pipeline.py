@@ -118,7 +118,7 @@ import logging
 import os
 import sys
 from datetime import datetime, timedelta, timezone
-from typing import Mapping
+from typing import Mapping, MutableMapping
 
 import dlt
 import sqlalchemy as sa
@@ -351,7 +351,7 @@ def iceberg_catalog_properties(env: Mapping[str, str]) -> dict[str, str]:
     catalog_uri = _require_env(env, "LAKEKEEPER_URI").rstrip("/") + "/catalog"
     # Here, because whoever makes a catalogue asks for these first.
     _time_out_catalog_requests()
-    return {
+    properties = {
         "uri": catalog_uri,
         "type": "rest",
         "warehouse": warehouse,
@@ -362,6 +362,11 @@ def iceberg_catalog_properties(env: Mapping[str, str]) -> dict[str, str]:
         "s3.secret-access-key": s3_secret_key,
         "s3.region": s3_region,
     }
+    # Lakekeeper keeps a caller's x-request-id, of any form, on every line about the request
+    # (https://docs.lakekeeper.io/docs/nightly/logging/): the trace's id, the same on all of a step's.
+    if trace := tracing.trace_id():
+        properties["header.x-request-id"] = trace
+    return properties
 
 
 def configure_dlt(env: Mapping[str, str]) -> None:
@@ -1188,6 +1193,23 @@ _COMMANDS = {
 }
 
 
+def name_connections(env: MutableMapping[str, str], step: str, trace: str | None) -> None:
+    """`application_name` of what a step opens on `landing`, so that pg_stat_activity and the server's log say which
+    step, and of which trace: `alice-ingest/<step>:<trace id>`. Put into the address, where psycopg2, SQLAlchemy and
+    connectorx all read it. No space: on its way the address is written anew (`_with_work_mem`, dlt), and a space
+    would arrive as `+`."""
+    if not (url := env.get("PG_URL")):
+        return
+    name = f"alice-ingest/{step}"
+    if trace:  # PostgreSQL cuts a name after 63 bytes: the step's gives way, never the id
+        name = f"{name[:62 - len(trace)]}:{trace}"
+    try:
+        address = sa.make_url(url).update_query_dict({"application_name": name})
+        env["PG_URL"] = address.render_as_string(hide_password=False)
+    except Exception as exc:  # its class and no more: the address holds the password
+        logger.warning("PG_URL left as it is, without an application_name: %s", type(exc).__name__)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="alice-ingest")
     parser.add_argument("command", choices=sorted(_COMMANDS))
@@ -1215,6 +1237,7 @@ def main(argv: list[str] | None = None) -> int:
     # The step's trace (tracing.py) and its row in the logbook (runs.py), whatever becomes of the step. The trace
     # first: the row has its id from the start, so that of a killed step, too, the spans can be found.
     tracing.begin(args.command, os.environ)
+    name_connections(os.environ, args.command, tracing.trace_id())  # before the first connection, the logbook's
     with runs.book(args.command, os.environ, trace_id=tracing.trace_id()) as book:
         raised = None
         try:

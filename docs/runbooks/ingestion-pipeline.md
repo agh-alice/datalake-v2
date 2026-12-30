@@ -122,7 +122,7 @@ missing -- `pipeline.py`'s `_REQUIRED_ENV_VARS` / `_check_required_env`):
 
 | Var | Meaning | kind value |
 |---|---|---|
-| `PG_URL` | landing PostgreSQL connection string (the landing cluster) | CNPG `landing-app` secret's `uri` |
+| `PG_URL` | landing PostgreSQL connection string (the landing cluster); a step adds its `application_name` (section 10) | CNPG `landing-app` secret's `uri` |
 | `S3_ENDPOINT` | S3-compatible endpoint | `http://minio.minio.svc:9000` |
 | `S3_ACCESS_KEY` | S3 access key id; from the remote Secret `lake-s3`, not `ingest-env` | `minio-creds` Secret |
 | `S3_SECRET_KEY` | S3 secret access key; likewise | `minio-creds` Secret |
@@ -814,6 +814,21 @@ SELECT run, step, started_at, trace_id FROM pipeline_runs WHERE step = 'run-nigh
 
 In Grafana: Explore, the Tempo data source, paste the `trace_id`. All runs of the pipeline: the search
 `{resource.service.name = "alice-ingest"}`.
+
+**The same id elsewhere**, so that each can be found from the other. While a step has a trace:
+
+- **its log:** each line ends with `trace_id=<32 hex> span_id=<16 hex>`, the names OpenTelemetry has for logs that
+  are not OTLP (https://opentelemetry.io/docs/specs/otel/compatibility/logging_trace_context/). A line of several
+  rows, as a traceback, has them on its first; before the traceback of a step that failed stands
+  `TRACE step failed: <class>`, which has them. In Loki, search for the id.
+- **Lakekeeper's lines** about the step's requests: `request_id` is the trace's id, sent as `x-request-id`
+  (https://docs.lakekeeper.io/docs/nightly/logging/).
+- **PostgreSQL:** `application_name` of the step's connections to `landing` is `alice-ingest/<step>:<trace id>`, in
+  `pg_stat_activity` and in the server's log records. Without a trace it is `alice-ingest/<step>`. A long step's name
+  is cut so that the id stays whole. CNPG's metric `cnpg_backends_total` has the name as a label, so each step makes
+  series of its own: some hundreds in the 30 days Prometheus keeps.
+
+Without a trace the lines and the requests are as before.
 
 What is in it:
 
