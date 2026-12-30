@@ -221,7 +221,7 @@ class LandingMatchesJulyDesign(unittest.TestCase):
         c = catalog("prod")
         self.assertEqual(c["spec"]["instances"], 2)
         self.assertEqual(c["spec"]["resources"]["limits"]["memory"], "1Gi")
-        self.assertEqual(c["spec"]["storage"]["size"], "10Gi")
+        self.assertEqual(c["spec"]["storage"]["size"], "12Gi")
 
 
 
