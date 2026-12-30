@@ -17,8 +17,9 @@ FLUSH_SECONDS at the most, nothing here raises in production, and what goes wron
 While a trace is on, each line the program writes ends with `trace_id=... span_id=...` (`_Lines`), and the trace's
 id is what the catalogue gets as `x-request-id` (pipeline.py) and the database in `application_name`.
 
-No contents: attributes are named in ATTRIBUTES and hold numbers, times and table names; of an exception only its
-class is kept, so OpenTelemetry's own recording of exceptions (their text and stack) is never used.
+No contents: attributes are named in ATTRIBUTES and hold numbers, times and names of the settings' and the program's
+(tables, hosts, the bucket, the database); of an exception only its class is kept, and PostgreSQL's code of it, so
+OpenTelemetry's own recording of exceptions (their text and stack) is never used.
 """
 
 from __future__ import annotations
