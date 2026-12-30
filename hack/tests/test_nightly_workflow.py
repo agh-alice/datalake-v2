@@ -52,6 +52,18 @@ class Logbook(unittest.TestCase):
                     self.assertEqual(given.get("RUN_NAME"), "{{workflow.name}}")  # Argo fills it in
                     self.assertEqual(given.get("IMAGE"), container["image"])
 
+    def test_where_the_spans_go(self):
+        """A variable of our own: Argo puts OTEL_EXPORTER_OTLP_TRACES_ENDPOINT into every step, for gRPC, and the
+        pipeline sends over HTTP (tracing.py). Kind has no collector."""
+        collector = "http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces"
+        for env in r.ENVIRONMENTS:
+            expected = (None, None) if env.startswith("kind") else (collector, "alice-ingest")
+            for step, container in steps_of_the_ingest(env).items():
+                with self.subTest(env=env, step=step):
+                    given = {e["name"]: e.get("value") for e in container["env"]}
+                    self.assertEqual((given.get("TRACES_URL"), given.get("OTEL_SERVICE_NAME")), expected)
+                    self.assertEqual([name for name in given if name.startswith("OTEL_EXPORTER")], [])
+
 
 class Nightly(unittest.TestCase):
     def test_only_the_loads_are_tried_again_and_not_after_a_kill_for_memory(self):

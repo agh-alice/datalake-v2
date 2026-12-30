@@ -25,7 +25,7 @@ from typing import Mapping
 import dlt
 import sqlalchemy as sa
 
-from alice_ingest import events, pipeline, runs
+from alice_ingest import events, pipeline, runs, tracing
 from alice_ingest.descriptions import NEWEST_IDS, RED_AT_LEAST, RED_SHARE
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoQueryError, _is_missing_table
 
@@ -90,6 +90,7 @@ def _plain_rows(batch, words: Mapping[int, bytes], through):
         strings.clear()
 
     columns = [batch.column(name).to_pylist() for name in ("job_id", "dictionary", "packed", "md5")]
+    unpack = tracing.timing("unpack", unpacked)
     seen = 0
     for job_id, dictionary, packed, md5 in zip(*columns):
         if held >= SLICE_BYTES:
@@ -98,7 +99,7 @@ def _plain_rows(batch, words: Mapping[int, bytes], through):
         seen += 1
         last = job_id
         try:
-            text, size = unpacked(packed, words.get(dictionary), md5)
+            text, size = unpack(packed, words.get(dictionary), md5)
         except ValueError as exc:
             refused.append((job_id, str(exc)))
             continue
@@ -136,7 +137,8 @@ def build_source(pg_url: str, env: Mapping[str, str], through):
         try:
             with engine.connect() as conn:
                 wanted = through.begin(pipeline.TEXT_TABLE, conn, dlt.current.resource_state(), env)
-                batch = _read(url, wanted, through.most)
+                with tracing.timed("read"):
+                    batch = _read(url, wanted, through.most)
                 numbers = batch.column("dictionary").unique().to_pylist()
                 rows = conn.execute(
                     sa.text("SELECT dictionary, words FROM trace_text_dictionary WHERE dictionary = ANY(:numbers)"),
@@ -153,6 +155,9 @@ def build_source(pg_url: str, env: Mapping[str, str], through):
         columns={"job_id": {"data_type": "bigint", "nullable": False}, "text": {"data_type": "text", "nullable": True}},
     )
     return resource
+
+
+build_source.lake_table = pipeline.TEXT_TABLE
 
 
 # --------------------------------------------------------------------------

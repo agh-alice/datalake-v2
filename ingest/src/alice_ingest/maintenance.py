@@ -315,7 +315,7 @@ from typing import Mapping
 
 import requests
 
-from alice_ingest import completeness, descriptions, events, runs, texts
+from alice_ingest import completeness, descriptions, events, runs, texts, tracing
 from alice_ingest.pipeline import DATASET_NAME, OPTIONAL_TABLES, TEXT_TABLE
 from alice_ingest.retention import load_iceberg_catalog
 from alice_ingest.views import CATALOG, SOURCE_SCHEMA, TrinoClient, TrinoQueryError
@@ -423,7 +423,8 @@ def run(env: Mapping[str, str] | None = None) -> int:
 
     total_expired, failed = 0, []
     for table_identifier in sorted(identifiers):
-        result = _go_on(failed, "MAINTENANCE", table_identifier, expire_table_snapshots, catalog, table_identifier, cutoff)
+        with tracing.span("expire snapshots", table=table_identifier.rsplit(".", 1)[-1]):
+            result = _go_on(failed, "MAINTENANCE", table_identifier, expire_table_snapshots, catalog, table_identifier, cutoff)
         if result is not None:
             print(format_table_summary(result))
             total_expired += result.expired
@@ -439,6 +440,7 @@ def _go_on(failed: list[str], prefix: str, what: str, step, *args):
     try:
         return step(*args)
     except Exception as exc:  # whatever it is, it is reported and ends the run with 1
+        tracing.failed(type(exc).__name__)
         failed.append(what)
         print(f"{prefix} ERROR {what}: {type(exc).__name__}: {str(exc)[:500]}")
         return None
@@ -627,12 +629,14 @@ def run_trino_table_maintenance(
         return _go_on(failed, "TRINO MAINTENANCE", f"{table} count", _trino_files_count, client, table)
 
     files_before = count("_before")
-    _go_on(failed, "TRINO MAINTENANCE", f"{table} optimize", _optimize, client, catalog, table, failed)
+    with tracing.span("optimize", table=table):
+        _go_on(failed, "TRINO MAINTENANCE", f"{table} optimize", _optimize, client, catalog, table, failed)
     for name, call in (
         ("expire_snapshots", f"expire_snapshots({keep})"),
         ("remove_orphan_files", f"remove_orphan_files({keep})"),
     ):
-        _go_on(failed, "TRINO MAINTENANCE", f"{table} {name}", client.run, f"ALTER TABLE {qualified} EXECUTE {call}")
+        with tracing.span(name, table=table):
+            _go_on(failed, "TRINO MAINTENANCE", f"{table} {name}", client.run, f"ALTER TABLE {qualified} EXECUTE {call}")
     files_after = count("")
     return TrinoMaintenanceResult(table=table, files_before=files_before, files_after=files_after)
 
@@ -947,21 +951,26 @@ def newest_row(client, table: str, now: datetime) -> datetime | None:
 def count_for_the_logbook(client, env: Mapping[str, str], now: datetime) -> None:
     """What the check counts and judges nothing by: the jobs that ended at CERN without a row, and the size of
     every table of the lake. Whatever goes wrong here is said, and changes neither the verdict nor the exit."""
-    try:
-        day = completeness.quiet_before(env, now).date() - timedelta(days=1)
-        if (found := completeness.ask_done(client, day)) is not None:
-            print(found.summary())
-            runs.put("job_info", "done", found.done)
-            runs.put("job_info", "done_masters", found.masters)
-            runs.put("job_info", "done_without_a_row", found.without_a_row)
-    except Exception as exc:
-        print(f"CERN NOT COUNTED: {type(exc).__name__}: {str(exc)[:200]}")
-    try:
-        tables = list_trino_alice_tables(client)
-    except Exception as exc:
-        print(f"SIZE NOT MEASURED: {type(exc).__name__}: {str(exc)[:200]}")
-        return
-    measure_tables(client, tables)
+    with tracing.span("cern"):
+        try:
+            day = completeness.quiet_before(env, now).date() - timedelta(days=1)
+            if (found := completeness.ask_done(client, day)) is not None:
+                print(found.summary())
+                runs.put("job_info", "done", found.done)
+                runs.put("job_info", "done_masters", found.masters)
+                runs.put("job_info", "done_without_a_row", found.without_a_row)
+        except Exception as exc:
+            tracing.failed(type(exc).__name__)
+            print(f"CERN NOT COUNTED: {type(exc).__name__}: {str(exc)[:200]}")
+    with tracing.span("sizes"):
+        try:
+            tables = list_trino_alice_tables(client)
+        except Exception as exc:
+            tracing.failed(type(exc).__name__)
+            print(f"SIZE NOT MEASURED: {type(exc).__name__}: {str(exc)[:200]}")
+            return
+        if len(measure_tables(client, tables)) < len(tables):
+            tracing.failed("failed")
 
 
 def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> int:
@@ -980,101 +989,110 @@ def run_freshness_check(env: Mapping[str, str], now: datetime | None = None) -> 
     not_asked: list[str] = []
     away = (requests.exceptions.RequestException, TrinoQueryError)
 
-    try:
-        for result in check_freshness(client, now):
-            print(format_freshness_summary(result, now, max_age))
-            if result.is_stale(now, max_age):
-                bad.append(f"no commit for {result.table} within {max_age_hours} h")
-            if result.max_committed_at is not None:
-                runs.put(result.table, "committed_age_seconds", lambda: (now - result.max_committed_at).total_seconds())
-            if result.missing or result.table not in NEWEST_ROW:
-                continue
-            newest = newest_row(client, result.table, now)
-            stale = newest is None or now - newest > max_age
-            if newest is not None:
-                runs.put(result.table, "newest_row_age_seconds", lambda: (now - newest).total_seconds())
-            print(
-                f"FRESHNESS table={result.table} data={'STALE' if stale else 'FRESH'} "
-                f"newest_row={newest.isoformat() if newest else 'none'}"
-            )
-            if stale:
-                bad.append(f"no row of {result.table} is younger than {max_age_hours} h")
-    except away as exc:
-        not_asked.append(f"freshness: {str(exc)[:500]}")
-
-    lacking = False
-    try:
-        before = completeness.quiet_before(env, now)
-        answer = completeness.ask(client, before)
-        print(answer.summary())
-        for table, asked, gone in (
-            ("job_info", answer.jobs, answer.jobs_missing),
-            ("trace", answer.traces, answer.traces_missing),
-            ("mon_jdls_parsed", answer.jdls, answer.jdls_missing),
-        ):
-            runs.put(table, "asked", asked)
-            runs.put(table, "missing", gone)
-        runs.put("job_info", "older_in_lake", answer.jobs_older)
-        lacking = answer.lacking
-        if lacking:
-            bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
-        elif not answer.jobs:
-            not_asked.append("completeness: landing has no job old enough to be asked about, nothing was compared")
-    except (*away, ValueError) as exc:
-        not_asked.append(f"completeness: {str(exc)[:500]}")
-    # Each by itself, after the others have had their say: a failure of one hides nothing of another.
-    for table in OPTIONAL_TABLES:
+    with tracing.span("freshness"):
         try:
-            found = completeness.ask_further(client, table, completeness.quiet_before(env, now))
-            if found is None:
-                print(f"FRESHNESS {table}: landing has no such table (yet)")
-                continue
-            print(found.summary())
-            runs.put(table, "asked", found.rows)
-            runs.put(table, "missing", found.missing)
-            if found.missing and not lacking:
+            for result in check_freshness(client, now):
+                print(format_freshness_summary(result, now, max_age))
+                if result.is_stale(now, max_age):
+                    bad.append(f"no commit for {result.table} within {max_age_hours} h")
+                if result.max_committed_at is not None:
+                    runs.put(result.table, "committed_age_seconds", lambda: (now - result.max_committed_at).total_seconds())
+                if result.missing or result.table not in NEWEST_ROW:
+                    continue
+                newest = newest_row(client, result.table, now)
+                stale = newest is None or now - newest > max_age
+                if newest is not None:
+                    runs.put(result.table, "newest_row_age_seconds", lambda: (now - newest).total_seconds())
+                print(
+                    f"FRESHNESS table={result.table} data={'STALE' if stale else 'FRESH'} "
+                    f"newest_row={newest.isoformat() if newest else 'none'}"
+                )
+                if stale:
+                    bad.append(f"no row of {result.table} is younger than {max_age_hours} h")
+        except away as exc:
+            tracing.failed(type(exc).__name__)
+            not_asked.append(f"freshness: {str(exc)[:500]}")
+
+    with tracing.span("completeness"):
+        lacking = False
+        try:
+            before = completeness.quiet_before(env, now)
+            answer = completeness.ask(client, before)
+            print(answer.summary())
+            for table, asked, gone in (
+                ("job_info", answer.jobs, answer.jobs_missing),
+                ("trace", answer.traces, answer.traces_missing),
+                ("mon_jdls_parsed", answer.jdls, answer.jdls_missing),
+            ):
+                runs.put(table, "asked", asked)
+                runs.put(table, "missing", gone)
+            runs.put("job_info", "older_in_lake", answer.jobs_older)
+            lacking = answer.lacking
+            if lacking:
                 bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
-                lacking = True  # said once
+            elif not answer.jobs:
+                not_asked.append("completeness: landing has no job old enough to be asked about, nothing was compared")
         except (*away, ValueError) as exc:
-            not_asked.append(f"completeness: {table}: {str(exc)[:500]}")
+            tracing.failed(type(exc).__name__)
+            not_asked.append(f"completeness: {str(exc)[:500]}")
+        # Each by itself, after the others have had their say: a failure of one hides nothing of another.
+        for table in OPTIONAL_TABLES:
+            try:
+                found = completeness.ask_further(client, table, completeness.quiet_before(env, now))
+                if found is None:
+                    print(f"FRESHNESS {table}: landing has no such table (yet)")
+                    continue
+                print(found.summary())
+                runs.put(table, "asked", found.rows)
+                runs.put(table, "missing", found.missing)
+                if found.missing and not lacking:
+                    bad.append("the lake does not have what landing has (docs/runbooks/ingestion-pipeline.md, 5d)")
+                    lacking = True  # said once
+            except (*away, ValueError) as exc:
+                tracing.failed(type(exc).__name__)
+                not_asked.append(f"completeness: {table}: {str(exc)[:500]}")
 
     # Of their own: they read only the lake, and can answer when landing is away.
     for name, ask, table, judged, counts in (
         ("descriptions", descriptions.ask, "mon_jdls_parsed", "jdls", ("unreadable", "empty")),
         ("texts", texts.ask, TEXT_TABLE, "texts", ("withheld", "not_made")),
     ):
-        try:
-            found = ask(client)
-            print(found.summary())
-            runs.put(table, "judged", getattr(found, judged))
-            for count in counts:
-                runs.put(table, count, getattr(found, count))
-            bad += [f"{fault} (docs/runbooks/ingestion-pipeline.md, 5d)" for fault in found.faults]
-        except away as exc:
-            not_asked.append(f"{name}: {str(exc)[:500]}")
+        with tracing.span(name):
+            try:
+                found = ask(client)
+                print(found.summary())
+                runs.put(table, "judged", getattr(found, judged))
+                for count in counts:
+                    runs.put(table, count, getattr(found, count))
+                bad += [f"{fault} (docs/runbooks/ingestion-pipeline.md, 5d)" for fault in found.faults]
+            except away as exc:
+                tracing.failed(type(exc).__name__)
+                not_asked.append(f"{name}: {str(exc)[:500]}")
 
-    for kind in events.TABLES:
-        try:
-            found = events.ask(client, kind, completeness.quiet_before(env, now))
-            if found is None:
-                print(f"EVENTS table={kind.name}: landing has no such table (yet)")
-                continue
-            print("\n".join(found.lines()))
-            runs.put(kind.name, "rows_landing", found.rows_landing)
-            runs.put(kind.name, "rows_lake", found.rows_lake)
-            runs.put(kind.name, "days_lacking", len(found.lacking))
-            if found.lacking and not kind.never_red:
-                bad.append(
-                    f"the lake lacks rows of {kind.name} for {len(found.lacking)} day(s), the first "
-                    f"{found.lacking[0]} (docs/runbooks/ingestion-pipeline.md, 5d)"
-                )
-        except Exception as exc:
-            if kind.never_red:  # whatever it is: said, and judged by nothing
-                print(f"CHECK NOT MADE, {kind.name}: {type(exc).__name__}: {str(exc)[:500]}")
-            elif isinstance(exc, (*away, ValueError)):
-                not_asked.append(f"{kind.name}: {str(exc)[:500]}")
-            else:
-                raise
+    with tracing.span("history"):
+        for kind in events.TABLES:
+            try:
+                found = events.ask(client, kind, completeness.quiet_before(env, now))
+                if found is None:
+                    print(f"EVENTS table={kind.name}: landing has no such table (yet)")
+                    continue
+                print("\n".join(found.lines()))
+                runs.put(kind.name, "rows_landing", found.rows_landing)
+                runs.put(kind.name, "rows_lake", found.rows_lake)
+                runs.put(kind.name, "days_lacking", len(found.lacking))
+                if found.lacking and not kind.never_red:
+                    bad.append(
+                        f"the lake lacks rows of {kind.name} for {len(found.lacking)} day(s), the first "
+                        f"{found.lacking[0]} (docs/runbooks/ingestion-pipeline.md, 5d)"
+                    )
+            except Exception as exc:
+                tracing.failed(type(exc).__name__)
+                if kind.never_red:  # whatever it is: said, and judged by nothing
+                    print(f"CHECK NOT MADE, {kind.name}: {type(exc).__name__}: {str(exc)[:500]}")
+                elif isinstance(exc, (*away, ValueError)):
+                    not_asked.append(f"{kind.name}: {str(exc)[:500]}")
+                else:
+                    raise
 
     count_for_the_logbook(client, env, now)
     for line in not_asked:
