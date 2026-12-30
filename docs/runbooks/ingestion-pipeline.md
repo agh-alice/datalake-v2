@@ -122,7 +122,7 @@ missing -- `pipeline.py`'s `_REQUIRED_ENV_VARS` / `_check_required_env`):
 
 | Var | Meaning | kind value |
 |---|---|---|
-| `PG_URL` | landing PostgreSQL connection string (the landing cluster); a step adds its `application_name` (section 10) | CNPG `landing-app` secret's `uri` |
+| `PG_URL` | landing PostgreSQL connection string (the landing cluster); with a trace a step adds its `application_name` (section 10) | CNPG `landing-app` secret's `uri` |
 | `S3_ENDPOINT` | S3-compatible endpoint | `http://minio.minio.svc:9000` |
 | `S3_ACCESS_KEY` | S3 access key id; from the remote Secret `lake-s3`, not `ingest-env` | `minio-creds` Secret |
 | `S3_SECRET_KEY` | S3 secret access key; likewise | `minio-creds` Secret |
@@ -827,8 +827,8 @@ In Grafana: Explore, the Tempo data source, paste the `trace_id`. All runs of th
   Under Argo the trace is the workflow's, so all steps of a night have one trace id: their lines differ in
   `span_id`, their connections in the step's name, and Lakekeeper's lines about them only in their time.
 - **PostgreSQL:** `application_name` of the step's connections to `landing` is `alice-ingest/<step>:<trace id>`, in
-  `pg_stat_activity` and in the server's log records. Without a trace it is `alice-ingest/<step>`. A long step's name
-  is cut so that the id stays whole. CNPG's metric `cnpg_backends_total` has the name as a label, so each step makes
+  `pg_stat_activity` and in the server's log records. Without a trace the address is left as it is. Only its query is
+  touched, and a long step's name is cut so that the id stays whole. CNPG's metric `cnpg_backends_total` has the name as a label, so each step makes
   series of its own: some hundreds in the 30 days Prometheus keeps.
 
 Without a trace the lines and the requests are as before.

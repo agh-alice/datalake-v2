@@ -18,12 +18,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 import sqlalchemy as sa
+from psycopg2.extensions import parse_dsn
 from test_events import change, day, history  # noqa: F401  (history: a fixture)
 from test_ingest import add_job, clock  # noqa: F401  (clock: autouse)
 from test_trace_text import add_text, text_table  # noqa: F401  (text_table: a fixture)
 from test_tracing import ON, exported, one, traced  # noqa: F401  (exported: a fixture)
 
-from alice_ingest import pipeline, retention, tracing
+from alice_ingest import pipeline, retention, runs, tracing
 
 CLOSED = "http://127.0.0.1:9/v1/traces"  # a collector that is not there
 IDS = re.compile(r" trace_id=([0-9a-f]{32}) span_id=([0-9a-f]{16})$")
@@ -33,12 +34,12 @@ def ids(span) -> str:
     return f" trace_id={span.context.trace_id:032x} span_id={span.context.span_id:016x}"
 
 
-def alone(script: str, *args, **env) -> subprocess.CompletedProcess:
+def alone(script: str, *args, limit: int = 120, **env) -> subprocess.CompletedProcess:
     """A process of its own: its streams, its logging and dlt's logger are as in a step's pod."""
     given = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_") and k not in ("PG_URL", "TRACEPARENT")}
     given.pop("TRACES_URL", None)
     return subprocess.run(
-        [sys.executable, "-c", script, *args], env={**given, **env}, capture_output=True, text=True, timeout=120
+        [sys.executable, "-c", script, *args], env={**given, **env}, capture_output=True, text=True, timeout=limit
     )
 
 
@@ -118,6 +119,42 @@ sys.exit(pipeline.main(["run-events"]))
         assert line_with(done.stderr, "step failed").startswith("TRACE step failed: RuntimeError trace_id=")
         assert done.stderr.index("step failed") < done.stderr.index("Traceback")
 
+    def test_a_line_from_a_signal_beside_a_thread_that_logs(self):
+        """A thread that logs holds its handler's lock and asks under which span it is; the main thread is inside the
+        trace when SIGTERM comes, and the signal's handler logs on the same one. Neither may wait for the other."""
+        done = alone(
+            """
+import logging, signal, sys, threading, time
+from alice_ingest import tracing
+tracing.begin("run-nightly", {"TRACES_URL": sys.argv[1]})
+handler = logging.StreamHandler()  # as dlt's: on the stderr there is while the trace is
+log = logging.getLogger("theirs")
+log.addHandler(handler)
+log.propagate = False
+signal.signal(signal.SIGUSR1, lambda *_: log.warning("from-the-signal"))
+holds = threading.Event()
+
+def logs():
+    with handler.lock:  # as a thread that is logging holds it
+        holds.set()
+        time.sleep(0.2)
+        log.warning("from-the-thread")  # writes, and so asks for the span under way
+
+with tracing.span("job_info", table="job_info"):
+    thread = threading.Thread(target=logs, daemon=True)
+    with tracing.trace_of().lock:  # somewhere inside the trace
+        thread.start()
+        holds.wait()
+        time.sleep(1)  # the thread is at its line by now
+        signal.raise_signal(signal.SIGUSR1)
+    thread.join()
+tracing.end(0, None)
+""",
+            CLOSED, limit=30,
+        )  # fmt: skip
+        assert done.returncode == 0, done.stderr
+        assert IDS.search(line_with(done.stderr, "from-the-thread")) and IDS.search(line_with(done.stderr, "from-the-signal"))
+
     def test_without_a_trace_the_lines_are_as_they_were(self):
         done = alone(self.FAILS)
         assert (done.returncode, done.stdout) == (1, "inside\n")
@@ -160,6 +197,9 @@ class TestTheWrapper:
             (["first\nsecond\nthird\n"], "first ID\nsecond ID\nthird ID\n"),  # a traceback, or several lines at once
             (["a\nb\nc", "\n"], "a ID\nb ID\nc ID\n"),  # and the same through print
             (["a\n\nb\n"], "a ID\n\nb ID\n"),
+            (["a\r\nb\r\n"], "a ID\r\nb ID\r\n"),
+            (["a", "\r\n"], "a ID\r\n"),
+            (["\r\n"], "\r\n"),
             (["\n"], "\n"),  # an empty line
             (["\n\nx\n"], "\n\nx ID\n"),
             (["begun", "\nmore"], "begun ID\nmore"),
@@ -171,6 +211,35 @@ class TestTheWrapper:
         for text in writes:
             assert stream.write(text) == len(text)
         assert out.getvalue() == expected  # at once: nothing is held back
+
+    def test_each_thread_s_line_is_its_own(self, marked):
+        """`print` writes a line's text and its end by itself: another thread's line in between is not this one's."""
+        stream, out = marked
+
+        def between(text):
+            thread = threading.Thread(target=stream.write, args=(text,))
+            thread.start()
+            thread.join()
+
+        stream.write("a")
+        between("b\n")
+        stream.write("\n")
+        stream.write("c")
+        between("\n")  # that thread has written nothing: an empty line of its own
+        stream.write("\n")
+        assert out.getvalue() == "ab ID\n ID\nc\n ID\n"
+
+    def test_a_line_written_while_the_ids_are_looked_up_goes_as_it_came(self, monkeypatch):
+        out = io.StringIO()
+        stream = tracing._Lines(out)
+
+        def says_something():
+            stream.write("about to look\n")
+            return " ID"
+
+        monkeypatch.setattr(tracing, "_ids", says_something)
+        stream.write("a line\n")
+        assert out.getvalue() == "about to look\na line ID\n"
 
     def test_what_goes_wrong_in_it_costs_the_ids_and_nothing_else(self, monkeypatch):
         def broken():
@@ -246,6 +315,32 @@ class TestTheOldStreams:
         monkeypatch.setattr(tracing, "_exporter_for", broken)
         tracing.begin("run-events", ON)
         assert self.streams() == before
+
+    def test_begun_twice(self, exported, capsys):
+        before = self.streams()
+        tracing.begin("run-events", ON)
+        first = tracing.trace_of()
+        tracing.begin("run-events", ON)
+        assert tracing.trace_of() is first
+        print("once")
+        tracing.end(0, None)
+        assert self.streams() == before and capsys.readouterr().out.count("trace_id=") == 1
+
+    @pytest.mark.parametrize("where", ["naming the connections", "opening the logbook's row"])
+    def test_after_something_raised_before_the_step_began(self, exported, monkeypatch, where):
+        def interrupted(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        monkeypatch.setenv("TRACES_URL", ON["TRACES_URL"])
+        monkeypatch.delenv("PG_URL", raising=False)
+        target = (pipeline, "name_connections") if where == "naming the connections" else (runs, "book")
+        monkeypatch.setattr(*target, interrupted)
+        before = self.streams()
+        with pytest.raises(KeyboardInterrupt):
+            pipeline.main(["run-events"])
+        assert self.streams() == before and tracing.trace_of() is None
+        root = one(exported.get_finished_spans(), "run-events")
+        assert root.status.status_code.name == "ERROR"
 
     def test_without_a_trace_they_are_never_touched(self):
         before = self.streams()
@@ -330,16 +425,51 @@ class TestTheDatabase:
         assert step.startswith(cut) and len(cut) >= min(len(step), 17)  # cut no further than it has to be
         assert (address.password, address.query["sslmode"]) == ("secret", "require")  # the rest as it was
 
-    def test_without_a_trace_it_names_the_step(self):
-        assert self.named("run-trino-maintenance", None).query["application_name"] == "alice-ingest/run-trino-maintenance"
+    OURS = f"application_name=alice-ingest%2Frun-events%3A{TRACE}"
 
-    def test_an_address_that_cannot_be_read_is_left_alone(self, caplog):
-        env = {"PG_URL": "host=landing password=hunter2"}
-        with caplog.at_level(logging.WARNING):
-            pipeline.name_connections(env, "run-events", self.TRACE)
-        assert env == {"PG_URL": "host=landing password=hunter2"}
-        assert "hunter2" not in caplog.text and "application_name" in caplog.text
-        pipeline.name_connections({}, "run-events", None)  # and no address is no business of this
+    @pytest.mark.parametrize(
+        ("url", "wanted"),
+        [
+            ("postgresql://u:a%20b+c%40d@landing-rw:5432/mon_data", "postgresql://u:a%20b+c%40d@landing-rw:5432/mon_data?{}"),
+            (
+                "postgresql://u:pa?ss@landing-rw/mon_data?sslmode=require",
+                "postgresql://u:pa?ss@landing-rw/mon_data?sslmode=require&{}",
+            ),
+            (
+                "postgresql://u:p@h1:5432,h2:5432/mon_data?target_session_attrs=read-write",
+                "postgresql://u:p@h1:5432,h2:5432/mon_data?target_session_attrs=read-write&{}",
+            ),
+            ("postgresql://landing:5432/mon_data?options=-c%20app.x%3Da@other", "postgresql://landing:5432/mon_data?options=-c%20app.x%3Da@other&{}"),
+            (
+                "postgres://u@landing/mon_data?options=-c%20work_mem%3D1GB&application_name=theirs&sslmode=disable",
+                "postgres://u@landing/mon_data?options=-c%20work_mem%3D1GB&sslmode=disable&{}",
+            ),
+            ("postgresql://u:p@landing", "postgresql://u:p@landing?{}"),
+            ("postgresql://u:p@landing/mon_data?", "postgresql://u:p@landing/mon_data?{}"),
+        ],
+    )  # fmt: skip
+    def test_only_the_query_is_touched(self, url, wanted):
+        env = {"PG_URL": url}
+        pipeline.name_connections(env, "run-events", self.TRACE)
+        assert env["PG_URL"] == wanted.format(self.OURS)
+        # and libpq reads the same from it, the name apart
+        before, after = parse_dsn(url), parse_dsn(env["PG_URL"])
+        assert after.pop("application_name") == f"alice-ingest/run-events:{self.TRACE}"
+        before.pop("application_name", None)
+        assert after == before
+
+    def test_without_a_trace_the_address_is_not_touched(self):
+        url = "postgresql://u:p@landing/mon_data?options=-c%20work_mem%3D1GB&application_name=theirs"
+        env = {"PG_URL": url}
+        pipeline.name_connections(env, "run-trino-maintenance", None)
+        assert env == {"PG_URL": url}
+
+    @pytest.mark.parametrize("url", ["host=landing password=hunter2", "postgresql+psycopg2://u:p@landing/mon_data", ""])
+    def test_what_is_no_postgresql_address_stays_as_it_is(self, url, caplog):
+        env = {"PG_URL": url}
+        pipeline.name_connections(env, "run-events", self.TRACE)
+        assert env == {"PG_URL": url} and not caplog.records
+        pipeline.name_connections({}, "run-events", self.TRACE)  # and no address is no business of this
 
     @pytest.fixture
     def seen(self, postgres, landing):
@@ -392,10 +522,9 @@ class TestTheDatabase:
         seen_before = len(seen())
         assert pipeline.main([step]) == 0
         names = seen()[seen_before:]
-        wanted = f"alice-ingest/{step}"
+        wanted = None  # without a trace no name of ours: the switch switches all of it off
         if traced_:
-            root = one(exported.get_finished_spans(), step)
-            wanted += f":{root.context.trace_id:032x}"
+            wanted = f"alice-ingest/{step}:{one(exported.get_finished_spans(), step).context.trace_id:032x}"
         assert len(names) >= 3 and set(names) == {wanted}
         table = {"run-nightly": "job_info", "run-events": "job_status_changes", "run-texts": "trace_text"}[step]
         assert lake.rows(table), "nothing was read, so not every kind of connection was opened"

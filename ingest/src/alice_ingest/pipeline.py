@@ -116,9 +116,11 @@ import copy
 import functools
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from typing import Mapping, MutableMapping
+from urllib.parse import quote
 
 import dlt
 import sqlalchemy as sa
@@ -1194,20 +1196,24 @@ _COMMANDS = {
 
 
 def name_connections(env: MutableMapping[str, str], step: str, trace: str | None) -> None:
-    """`application_name` of what a step opens on `landing`, so that pg_stat_activity and the server's log say which
-    step, and of which trace: `alice-ingest/<step>:<trace id>`. Put into the address, where psycopg2, SQLAlchemy and
-    connectorx all read it. No space: on its way the address is written anew (`_with_work_mem`, dlt), and a space
-    would arrive as `+`."""
-    if not (url := env.get("PG_URL")):
+    """`application_name` of what a step with a trace opens on `landing`, so that pg_stat_activity and the server's log
+    say which step of which trace: `alice-ingest/<step>:<trace id>`. Put into the address, where psycopg2, SQLAlchemy
+    and connectorx all read it. No space: on its way the address is written anew (`_with_work_mem`, dlt), and a space
+    would arrive as `+`.
+
+    Of the address only the query is touched, as text, and everything else stays byte for byte: written anew by
+    SQLAlchemy, a space in an option came out as `+`, and an `@` in one could make another host of an address without
+    a user. Without a trace nothing is touched, and what is no postgresql:// address stays as it is."""
+    url = env.get("PG_URL", "")
+    if not trace or not url.startswith(("postgresql://", "postgres://")):
         return
-    name = f"alice-ingest/{step}"
-    if trace:  # PostgreSQL cuts a name after 63 bytes: the step's gives way, never the id
-        name = f"{name[:62 - len(trace)]}:{trace}"
-    try:
-        address = sa.make_url(url).update_query_dict({"application_name": name})
-        env["PG_URL"] = address.render_as_string(hide_password=False)
-    except Exception as exc:  # its class and no more: the address holds the password
-        logger.warning("PG_URL left as it is, without an application_name: %s", type(exc).__name__)
+    name = f"{f'alice-ingest/{step}'[:62 - len(trace)]}:{trace}"  # cut at 63 bytes: the step gives way, never the id
+    after = url.index("://") + 3
+    user = re.compile(r"[@/]").search(url, after)  # as libpq: a user and password end at an "@" before any "/"
+    query = url.find("?", user.end() if user and user[0] == "@" else after)
+    head, parts = (url, []) if query < 0 else (url[:query], url[query + 1 :].split("&"))
+    parts = [part for part in parts if part and not part.startswith("application_name=")]
+    env["PG_URL"] = f"{head}?{'&'.join([*parts, 'application_name=' + quote(name, safe='')])}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1237,17 +1243,22 @@ def main(argv: list[str] | None = None) -> int:
     # The step's trace (tracing.py) and its row in the logbook (runs.py), whatever becomes of the step. The trace
     # first: the row has its id from the start, so that of a killed step, too, the spans can be found.
     tracing.begin(args.command, os.environ)
-    name_connections(os.environ, args.command, tracing.trace_id())  # before the first connection, the logbook's
-    with runs.book(args.command, os.environ, trace_id=tracing.trace_id()) as book:
-        raised = None
-        try:
-            book.code = _run_command(args)
-        except BaseException as exc:
-            raised = exc
-            raise
-        finally:  # in the book: it notes the spans that were not sent
-            ended = runs.how_it_ended(book.code, raised)
-            tracing.end(ended["exit_code"], ended["error"])
+    try:
+        name_connections(os.environ, args.command, tracing.trace_id())  # before the first connection, the logbook's
+        with runs.book(args.command, os.environ, trace_id=tracing.trace_id()) as book:
+            raised = None
+            try:
+                book.code = _run_command(args)
+            except BaseException as exc:
+                raised = exc
+                raise
+            finally:  # in the book: it notes the spans that were not sent
+                ended = runs.how_it_ended(book.code, raised)
+                tracing.end(ended["exit_code"], ended["error"])
+    except BaseException as exc:  # raised before the step began, too: the streams go back (nothing, where ended)
+        ended = runs.how_it_ended(None, exc)
+        tracing.end(ended["exit_code"], ended["error"])
+        raise
     return book.code
 
 
