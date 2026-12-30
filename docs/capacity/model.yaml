@@ -20,10 +20,11 @@ tables:
   # The course of each job's CPU, memory and disk. 701 without the three lists of peaks (598,339 rows); a row with them has
   # 194 bytes more (collector's agent, 28 December 2026). `lake_bytes`: made-up rows of random numbers, 27 December, so likely high.
   trace_usage: {bytes: 900, lake_bytes: 242, rewritten_days: 6.5}  # written with trace
-  # The text of each trace without the lines we have already, packed with a dictionary (deflate). NOT LIVE YET (28 December
-  # 2026). 1,121 bytes on 583 real texts, 670 in the lake: collector's and pipeline's agents, 27 December.
-  # Written with trace, in partitions of 200,000 ids: the traces a night writes over lie in 10 of them, at the most.
-  trace_text: {bytes: 1120, lake_bytes: 670, packed: true, rewritten_days: 2.2}
+  # The text of each trace without the lines we have already, packed with a dictionary (deflate). Live since 29 December 2026,
+  # 08:52 UTC: 836 bytes a row, index and all, after 24 hours and 963,308 texts, none refused; 371 in the lake after the first night
+  # (766,414 texts). The estimates had been 1,120 and 670. Written with trace, in partitions of 200,000 ids: the traces a night writes
+  # over lie in 10 of them, at the most.
+  trace_text: {bytes: 836, lake_bytes: 371, packed: true, rewritten_days: 2.2}
 
 # Rows of job_info and trace that are written over, 67.5 a second at 7.9 jobs. No space in the tables, but change log.
 updates_per_job: 8.5
