@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "d98423ac471d7c078406b41567dba318533c651f",
+  "drySha": "1380119605da4f7c0d0c2e916a4a3719977d9284",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-30T10:03:27Z",
-  "subject": "Merge: the catalogue's volumes get 12 GiB, the rehearsal for landing (PR #153)",
-  "body": "feat: the catalogue's volumes get 12 GiB, the rehearsal for landing\n"
+  "date": "2026-12-30T10:49:23Z",
+  "subject": "Merge: landing gets 130 GiB and says which statements take the time (PR #152)",
+  "body": "feat: landing gets 130 GiB and says which statements take the time\n"
 }

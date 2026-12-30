@@ -531,7 +531,7 @@ data:
 
     ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
     NAMESPACE = "datalake-storage"
-    # What a file system of these sizes leaves of its volume: measured 0.979 of 100Gi, 0.974 of 10Gi.
+    # What a file system of these sizes leaves of its volume: measured 0.979 of 100Gi, 0.974 of 10Gi (a grown one: the same file system).
     USABLE = 0.97
     NOTHING = ["--version"]  # Barman then prints its version and reports success
     DRAINED_AFTER = 3600  # seconds: 45 GB are 2,700 files, 0.4 s each
@@ -1195,7 +1195,7 @@ spec:
                 - /script/wal_guard.py
               env:
                 - name: DATABASES
-                  value: '[{"cluster":"catalog-b","database":"catalog","directory":"catalog-b-19","metrics":"http://catalog-b-primary-metrics.datalake-storage.svc:9187/metrics","stopBelowGB":2,"store":"backup-catalog-b-19","volumeGi":12,"waitingWal":16},{"cluster":"landing","database":"landing","directory":"landing-19","metrics":"http://landing-primary-metrics.datalake-storage.svc:9187/metrics","stopBelowGB":15,"store":"backup-landing-19","volumeGi":100,"waitingWal":64}]'
+                  value: '[{"cluster":"catalog-b","database":"catalog","directory":"catalog-b-19","metrics":"http://catalog-b-primary-metrics.datalake-storage.svc:9187/metrics","stopBelowGB":2,"store":"backup-catalog-b-19","volumeGi":12,"waitingWal":16},{"cluster":"landing","database":"landing","directory":"landing-19","metrics":"http://landing-primary-metrics.datalake-storage.svc:9187/metrics","stopBelowGB":15,"store":"backup-landing-19","volumeGi":130,"waitingWal":64}]'
               image: ghcr.io/cloudnative-pg/plugin-barman-cloud-sidecar@sha256:c669259e20ed1e11fad821f735c396c19d929985aa05b9544b13ecc8b5a386d0
               name: guard
               resources:
@@ -1374,12 +1374,14 @@ spec:
       max_connections: "250"
       max_slot_wal_keep_size: 20GB
       max_wal_size: 4GB
+      pg_stat_statements.max: "5000"
       shared_buffers: 8GB
       synchronous_commit: "off"
       tcp_keepalives_count: "4"
       tcp_keepalives_idle: "60"
       tcp_keepalives_interval: "15"
       tcp_user_timeout: "180000"
+      track_io_timing: "on"
       wal_compression: lz4
       work_mem: 64MB
   primaryUpdateStrategy: unsupervised
@@ -1392,7 +1394,7 @@ spec:
   resourcesUpdateStrategy: inPlace
   smartShutdownTimeout: 15
   storage:
-    size: 100Gi
+    size: 130Gi
     storageClass: cinder-perf
 ---
 apiVersion: postgresql.cnpg.io/v1
