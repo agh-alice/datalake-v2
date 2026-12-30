@@ -122,7 +122,7 @@ missing -- `pipeline.py`'s `_REQUIRED_ENV_VARS` / `_check_required_env`):
 
 | Var | Meaning | kind value |
 |---|---|---|
-| `PG_URL` | landing PostgreSQL connection string (the landing cluster); with a trace a step adds its `application_name` (section 10) | CNPG `landing-app` secret's `uri` |
+| `PG_URL` | landing PostgreSQL connection string (the landing cluster); with a trace a step adds its `application_name` (section 10). **No option with a space in it** (`options=-c%20...`): the load writes the address anew on its way, and the space arrives as `+` | CNPG `landing-app` secret's `uri` |
 | `S3_ENDPOINT` | S3-compatible endpoint | `http://minio.minio.svc:9000` |
 | `S3_ACCESS_KEY` | S3 access key id; from the remote Secret `lake-s3`, not `ingest-env` | `minio-creds` Secret |
 | `S3_SECRET_KEY` | S3 secret access key; likewise | `minio-creds` Secret |
