@@ -14,6 +14,8 @@
 # ingest/src of this checkout laid over the image's copy.
 # The libraries are the image's: after a change of ingest/requirements.lock, build
 # an image instead (CI does on a merge; its digest goes into images.ingest).
+# It has its row in the logbook (pipeline_runs, under its own name: a run by hand, IMAGE saying whose source ran) and,
+# except on kind, which has no collector, its trace.
 #
 # It really writes: into the lake, and run-retention deletes from landing. That is
 # fine while V2 is in development, because generation 1 collects the same data.
@@ -87,7 +89,8 @@ disk="$(yq -r '.ingest.resources.nightly.limits["ephemeral-storage"]' envs/prod/
 lake="s3://$(yq -r .ingest.settings.S3_BUCKET envs/prod/orchestration/values.yaml)"
 # On the workers: the control plane has less free disk, and only the real night shares Trino's node (values.yaml). Kind has no pools.
 selector="{pool: $(yq -r .ingest.nodeSelector.pool envs/prod/orchestration/values.yaml)}"
-case "$(kubectl config current-context)" in kind-*) selector="{}" ;; esac
+traces="$(yq -r .ingest.tracesUrl envs/prod/orchestration/values.yaml)"
+case "$(kubectl config current-context)" in kind-*) selector="{}" traces="" ;; esac
 settings=""
 for key in $(yq -r '.ingest.settings | keys | .[]' envs/prod/orchestration/values.yaml); do
   settings+="        - {name: $key, value: \"$(yq -r ".ingest.settings.$key" envs/prod/orchestration/values.yaml)\"}"$'\n'
@@ -99,7 +102,8 @@ name="try-ingest-$(date +%H%M%S)"
 run='import sys, alice_ingest.pipeline as p; sys.exit(p.main(sys.argv[1:]))'
 quote() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
 
-echo "context $(kubectl config current-context), image ${image##*@}, source $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- ingest/src || echo ' with changes')"
+code="$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- ingest/src || echo ' with changes')"
+echo "context $(kubectl config current-context), image ${image##*@}, source $code"
 case "$1" in
   apply-views | check-freshness | run-trino-maintenance)
     # Trino itself is asked, through the address the ingest uses. Its ConfigMap may already name the next lake.
@@ -148,6 +152,10 @@ $settings        - {name: PYTHONPATH, value: /checkout}
         - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
         - {name: APPLY_VIEWS_ALLOW_UNSEEN, value: "$unseen"}
         - {name: RETENTION_DAYS, value: "$retention"}
+        # For the step's row and its trace. IMAGE says that the image's own source is not what ran.
+        - {name: RUN_NAME, value: "$name"}
+        - {name: IMAGE, value: "$image with the source of $code"}
+        - {name: TRACES_URL, value: "$traces"}
 $extra
       resources: {requests: {cpu: "1", memory: 2Gi, ephemeral-storage: 1Gi}, limits: {memory: $memory, ephemeral-storage: $disk}}
       volumeMounts: [{name: source, mountPath: /checkout/alice_ingest}]

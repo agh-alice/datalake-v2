@@ -170,7 +170,8 @@ current version) and has DuckDB run it.
 
 A table without a view (`job_counts`, `site_names`, `site_sonar`) is taken from `lake.alice` under its own names, and so
 is one whose view cannot be had: one line at the end names those tables, and `manifest.json` says why
-(`fallback_reason`: `apply-views` has not run, the catalogue did not answer, or DuckDB refused the SQL).
+(`fallback_reason`: `apply-views` has not run, the catalogue did not answer, or DuckDB refused the SQL). A table taken
+from `lake.alice` comes without dlt's two columns, `_dlt_load_id` and `_dlt_id`.
 
 ## 4. Athena/SLURM mapping (old sbatch pattern -> new)
 

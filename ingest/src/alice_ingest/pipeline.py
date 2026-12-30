@@ -125,7 +125,7 @@ import sqlalchemy as sa
 from dlt.destinations.impl.filesystem.iceberg_adapter import PARTITION_HINT, TABLE_PROPERTIES_HINT, iceberg_partition
 from dlt.sources.sql_database import sql_database, sql_table
 
-from alice_ingest import lake, runs
+from alice_ingest import lake, runs, tracing
 from alice_ingest.jdl import parse_jdl
 
 logger = logging.getLogger(__name__)
@@ -528,6 +528,10 @@ class _Pass:
     def begin(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
         """SQL condition for the rows of the next slice. Puts into `state` what
         will be true once they are loaded."""
+        with tracing.timed("find"):
+            return self._find(table, conn, state, env)
+
+    def _find(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
         at = _now().replace(tzinfo=None)
         self.table = table
         # Before the rows are read, so whatever is written meanwhile is read
@@ -847,7 +851,7 @@ def build_mon_jdls_resource(pg_url: str, env: Mapping[str, str] | None = None, t
         table_adapter_callback=_hide_seq,
         query_adapter_callback=_next_slice(env, through, _last_copy_per_job),
     )
-    resource.add_map(parse_jdl)
+    resource.add_map(tracing.timing("parse", parse_jdl))
     resource.apply_hints(
         **_upsert_hints("mon_jdls_parsed"),
         table_name="mon_jdls_parsed",
@@ -968,7 +972,10 @@ def run_texts(env: Mapping[str, str] | None = None) -> int:
     from alice_ingest import texts  # it imports from here
 
     with exclusive_run(env["PG_URL"], TEXTS_LOCK_KEY, "another load of the texts is going on"):
-        pipeline = dlt.pipeline(pipeline_name="alice_ingest_texts", destination="filesystem", dataset_name=DATASET_NAME)
+        pipeline = dlt.pipeline(
+            pipeline_name="alice_ingest_texts", destination="filesystem", dataset_name=DATASET_NAME,
+            **tracing.dlt_hooks(),
+        )
         _load_if_there(pipeline, TEXT_TABLE, texts.build_source, env["PG_URL"], env)
     return 0
 
@@ -992,18 +999,21 @@ def _load_all_tables(env: Mapping[str, str]) -> int:
         pipeline_name="alice_ingest_nightly",
         destination="filesystem",
         dataset_name=DATASET_NAME,
+        **tracing.dlt_hooks(),
     )
 
     # Refuses a mon_jdls without `seq`, before anything is loaded.
     build_mon_jdls_resource(pg_url, env)
-    _let_site_be_unknown(pipeline)
+    with tracing.span("restore"):  # the state and schema, taken back from the lake
+        _let_site_be_unknown(pipeline)
 
     for build in (build_job_info_source, build_trace_source, build_mon_jdls_resource):
         _load_table(pipeline, build, pg_url, env)
     # Asked only now: the three take long, and a table that appears meanwhile has to be in
     # the lake tonight, or the check that follows finds rows in landing that the lake lacks.
     _load_if_there(pipeline, USAGE_TABLE, build_trace_usage_source, pg_url, env)
-    _remove_old_load_records(pipeline)
+    with tracing.span("remove old load records"):
+        _remove_old_load_records(pipeline)
     return 0
 
 
@@ -1044,18 +1054,29 @@ def _check_the_merge_was_ours(info) -> None:
 
 def _load_table(pipeline, build, pg_url: str, env: Mapping[str, str]) -> None:
     """One pass, or two: what a killed run has left, then this one's own."""
-    first = True
-    while True:
-        through, first = _Pass(first), False
-        while not through.done:
-            _replaced.clear()
-            info = pipeline.run(build(pg_url, env, through))
-            print(info)
-            _check_the_merge_was_ours(info)
-            through.loaded()
-            runs.add(_lake_name(through.table), "slices", 1)
-        if not through.resumed:
-            return
+    table = getattr(build, "lake_table", build.__name__)
+    with tracing.span(table, table=table):
+        first = True
+        while True:
+            through, first = _Pass(first), False
+            while not through.done:
+                _replaced.clear()
+                with tracing.portion("slice", table=table):
+                    with tracing.span("build"):  # dlt looks the landing table up
+                        source = build(pg_url, env, through)
+                    info = pipeline.run(source)
+                    print(info)
+                    _check_the_merge_was_ours(info)
+                    through.loaded()
+                runs.add(_lake_name(through.table), "slices", 1)
+            if not through.resumed:
+                return
+
+
+build_job_info_source.lake_table = "job_info"
+build_trace_source.lake_table = "trace"
+build_mon_jdls_resource.lake_table = "mon_jdls_parsed"
+build_trace_usage_source.lake_table = USAGE_TABLE
 
 
 def run_sitesonar(env: Mapping[str, str] | None = None, limit: int | None = None) -> int:
@@ -1191,9 +1212,19 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
-    # The step's row in the logbook (runs.py), whatever becomes of the step.
-    with runs.book(args.command, os.environ) as book:
-        book.code = _run_command(args)
+    # The step's trace (tracing.py) and its row in the logbook (runs.py), whatever becomes of the step. The trace
+    # first: the row has its id from the start, so that of a killed step, too, the spans can be found.
+    tracing.begin(args.command, os.environ)
+    with runs.book(args.command, os.environ, trace_id=tracing.trace_id()) as book:
+        raised = None
+        try:
+            book.code = _run_command(args)
+        except BaseException as exc:
+            raised = exc
+            raise
+        finally:  # in the book: it notes the spans that were not sent
+            ended = runs.how_it_ended(book.code, raised)
+            tracing.end(ended["exit_code"], ended["error"])
     return book.code
 
 

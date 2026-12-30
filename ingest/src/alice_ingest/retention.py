@@ -79,7 +79,7 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Iterator, Mapping, Protocol, Sequence
 
 from alice_ingest import lake as lake_tables
-from alice_ingest import runs
+from alice_ingest import runs, tracing
 from alice_ingest.jdl import UNPARSEABLE, decode_jdl, needs_text, values_by_column
 from alice_ingest.pipeline import (
     DEFAULT_RETENTION_DAYS,
@@ -576,8 +576,9 @@ def retain_batch(
         # All the tables as of one moment: a job that comes back in between
         # would otherwise look old, with a JDL that the lake does not have.
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    landing = {table: _landing_rows(conn, table, job_ids) for table in tables}
-    conn.commit()  # no transaction stays open while the lake is read
+    with tracing.timed("read landing"):
+        landing = {table: _landing_rows(conn, table, job_ids) for table in tables}
+        conn.commit()  # no transaction stays open while the lake is read
     for job_id in _no_longer_old(landing, cutoffs):
         for rows in landing.values():
             rows.pop(job_id, None)
@@ -587,8 +588,10 @@ def retain_batch(
     done_kept = dict.fromkeys(tables, 0)
     for table in tables:
         present = list(landing[table])
-        served = lake.rows(table, present) if present else {}
-        unverified[table] = find_unverified(table, landing[table], served)
+        with tracing.timed("read lake"):
+            served = lake.rows(table, present) if present else {}
+        with tracing.timed("compare"):
+            unverified[table] = find_unverified(table, landing[table], served)
         if table == "job_info":
             done_kept[table] = sum(
                 any(done_stands_over(row["status"], other["status"]) for other in served.get(job_id, ()))
@@ -612,7 +615,8 @@ def retain_batch(
             )
 
     held = set().union(*unverified.values())
-    deleted = _delete_jobs(conn, versions, set().union(*versions.values()) - held, cutoffs)
+    with tracing.timed("delete"):
+        deleted = _delete_jobs(conn, versions, set().union(*versions.values()) - held, cutoffs)
     return {
         table: TableResult(
             kept=sum(len(rows) for job_id, rows in versions[table].items() if job_id in held),
@@ -668,11 +672,17 @@ def _log_superseded_jdls(landing: Mapping[int, list[dict]], unverified: Mapping[
 
 def run_retention_pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dict[str, TableResult]:
     """The whole rule (module docstring) for every old job."""
-    _read_real_as_32_bits(conn)
-    check_trace_plausibility(conn, cutoffs)
-    tables = _tables(conn)
-    job_ids = select_old_job_ids(conn, cutoffs, tables)
-    conn.commit()
+    with tracing.phases():  # one span a phase of the pass, however many batches
+        return _pass(conn, lake, cutoffs)
+
+
+def _pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dict[str, TableResult]:
+    with tracing.timed("select"):
+        _read_real_as_32_bits(conn)
+        check_trace_plausibility(conn, cutoffs)
+        tables = _tables(conn)
+        job_ids = select_old_job_ids(conn, cutoffs, tables)
+        conn.commit()
     runs.put("", "old_jobs", len(job_ids))
     lake.expect(job_ids)
     totals = {table: TableResult(kept=0, deleted=0, unverified=0) for table in tables}

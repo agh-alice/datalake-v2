@@ -193,7 +193,7 @@ echoReceiver:
 # (via `yq -r '.images.ingest' <values file>`).
 images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
-  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:c46d910e6a52dc78e4cbb4d9f093553e0100244b10e395a4784276daf9898582"
+  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:8633a2e87243c69c62822f315543b777442ebd93cd89bc5eb902fbbc4bb49a62"
 
 # CronWorkflow scheduling (Plan 2 Task 4). Consumed by
 # templates/ingest-cronworkflows.yaml's `.Values.ingest.schedules.*`.
@@ -232,6 +232,10 @@ ingest:
     LAKEKEEPER_URI: http://lakekeeper.datalake-storage.svc:8181
     LAKEKEEPER_WAREHOUSE: default
     TRINO_URI: http://trino.datalake-compute.svc:8080
+  # Where each step sends the trace of where its time goes (ingest/src/alice_ingest/tracing.py): the collector's
+  # OTLP/HTTP port, with the signal's path. Empty: no trace. A variable of our own, TRACES_URL: Argo's controller
+  # puts its own address into every step, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, for gRPC.
+  tracesUrl: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
   # The newest files one Site Sonar run fetches; one appears per day. Without a
   # limit the first run would fetch all 1,903 since 2021 in one go, about 300 GB
   # unpacked, on a node with 40 GB free (measured 2026-12-22). OLDER FILES ARE

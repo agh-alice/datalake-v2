@@ -195,6 +195,7 @@ ACCESS_KEY_ENV, SECRET_KEY_ENV, TOKEN_ENV = "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACC
 CATALOG_NAME = "lake"
 CONTRACT_SCHEMA = "contract"
 SOURCE_SCHEMA = "alice"
+DLT_COLUMNS = ("_dlt_load_id", "_dlt_id")  # which load wrote a row, and dlt's key of it: not training data
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 REST_TIMEOUT_SECONDS = 10.0
 
@@ -707,6 +708,12 @@ def extract_table(
         con, table, catalog_uri=catalog_uri, warehouse=warehouse, token=token
     )
 
+    columns = "*"
+    if schema == SOURCE_SCHEMA:  # the lake's own table, without dlt's columns where it has them
+        there = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {source_ref}").fetchall()}
+        if left_out := [name for name in DLT_COLUMNS if name in there]:
+            columns = f"* EXCLUDE ({', '.join(left_out)})"  # DuckDB refuses a name the table lacks
+
     output_file = f"{table}.parquet"
     output_path = output_dir / output_file
     # The nightly may commit while this reads. The manifest has to name the snapshot that is in the file, so
@@ -714,7 +721,7 @@ def extract_table(
     snapshot = current_snapshot(catalog_uri, warehouse, token, table)
     for _ in range(READS_AT_MOST):
         copy_result = con.execute(
-            f"COPY (SELECT * FROM {source_ref}{where}) TO '{escape_sql_literal(str(output_path))}' (FORMAT parquet)"
+            f"COPY (SELECT {columns} FROM {source_ref}{where}) TO '{escape_sql_literal(str(output_path))}' (FORMAT parquet)"
         ).fetchone()
         before, snapshot = snapshot, current_snapshot(catalog_uri, warehouse, token, table)
         if snapshot == before:

@@ -13,6 +13,9 @@ dependencies = [
   "connectorx",
   "pendulum",
   "requests",
+  # The trace of a load (tracing.py). Over HTTP: the collector's port 4318.
+  "opentelemetry-sdk",
+  "opentelemetry-exporter-otlp-proto-http",
 ]
 
 [project.optional-dependencies]

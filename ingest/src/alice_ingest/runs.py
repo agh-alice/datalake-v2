@@ -87,6 +87,8 @@ SUMS = frozenset({
     "kept", "deleted", "unverified", "superseded", "changed_meanwhile", "aborted",
     # maintenance
     "snapshots_expired",
+    # the trace (tracing.py): spans of the step, and those that did not reach the collector
+    "spans", "spans_not_sent",
 })  # fmt: skip
 # States (`put`): how something is; the last word counts.
 STATES = frozenset({
@@ -99,10 +101,13 @@ STATES = frozenset({
     "rows_landing", "rows_lake", "days_lacking",
     "lake_rows", "lake_files", "lake_bytes", "lake_snapshots",
     "done", "done_masters", "done_without_a_row",
+    "traces", "without_usage", "usage_without_lines", "without_text",
     # maintenance: the sizes before it
     "lake_rows_before", "lake_files_before", "lake_bytes_before", "lake_snapshots_before",
     # the views (views.py)
     "views", "unmapped", "unseen",
+    # columns that were always full (fill.py)
+    "columns", "columns_always_full", "columns_no_longer_full",
 })  # fmt: skip
 NAMES = SUMS | STATES
 # Tests set it: there a name that is not in the list is an error, in production it is left out with a line.
@@ -156,10 +161,12 @@ def book(step: str, env: Mapping[str, str], trace_id: str | None = None) -> Iter
         raise
     finally:
         _book = previous
-        _write(url, _CLOSE, entry, BUDGET_SECONDS - entry.waited, **_how_it_ended(entry.code, raised))
+        ended = {"ended_at": datetime.now(timezone.utc), **how_it_ended(entry.code, raised)}
+        _write(url, _CLOSE, entry, BUDGET_SECONDS - entry.waited, **ended)
 
 
-def _how_it_ended(code: int | None, raised: BaseException | None) -> dict:
+def how_it_ended(code: int | None, raised: BaseException | None) -> dict:
+    """outcome, exit_code and error of a step that returned `code` or raised: for its row, and its trace.""" 
     if raised is None:
         code = code or 0
     elif isinstance(raised, SystemExit):  # as the interpreter reads it: a text is printed, and the code is 1
@@ -167,7 +174,6 @@ def _how_it_ended(code: int | None, raised: BaseException | None) -> dict:
     else:
         code = 1
     return {
-        "ended_at": datetime.now(timezone.utc),
         "outcome": "ok" if code == 0 else "failed",
         "exit_code": code,
         "error": None if code == 0 or raised is None else type(raised).__name__,

@@ -208,7 +208,7 @@ class Chart(unittest.TestCase):
         self.assertFalse([d for d in rules if "annotations" in d["metadata"]])
 
     def test_the_mark_must_make_sense(self):
-        for value, message in (("backups.landing.stopBelowGB=0", "stopBelowGB of"), ("backups.catalog.stopBelowGB=6", "stopBelowGB of"),
+        for value, message in (("backups.landing.stopBelowGB=0", "stopBelowGB of"), ("backups.catalog.stopBelowGB=7", "stopBelowGB of"),
                                ("landingDb.storageSize=1Ti", "must be in Gi")):
             with self.assertRaisesRegex(AssertionError, message):
                 r.render("storage", tuple(r.ENVIRONMENTS["prod+backups"]["storage"]), (value,))

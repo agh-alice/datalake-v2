@@ -36,22 +36,22 @@ With `trace_text`, the packed text of each trace, which comes at the turn of the
 
 | | mean of the last year | busiest week + 20% | 5x V1 |
 |---|---|---|---|
-| `landing`, disk for 14 days of rows (the nightly may stand still for) | 68 of 65 GB (0.0 days) | 166 of 50 GB (0.0 days) | 288 of 31 GB (0.0 days) |
-| `landing`, disk for 10 days of rows (the nightly may stand still for) | 48 of 65 GB (4.6 days) | 119 of 50 GB (0.0 days) | 206 of 31 GB (0.0 days) |
-| `landing`, disk for 7 days of rows (the nightly may stand still for) | 34 of 65 GB (8.5 days) | 83 of 50 GB (0.0 days) | 144 of 31 GB (0.0 days) |
-| `landing`, disk for 5 days of rows (the nightly may stand still for) | 24 of 65 GB (11.1 days) | 59 of 50 GB (0.0 days) | 103 of 31 GB (0.0 days) |
-| a volume that holds 10 days with a quarter free | 112 GiB | 221 GiB | 354 GiB |
-| change log a day | 15 GB | 37 GB | 63 GB |
-| a replica that is away is lost after | 35 hours | 14 hours | 8 hours |
+| `landing`, disk for 14 days of rows (the nightly may stand still for) | 63 of 97 GB (9.6 days) | 156 of 82 GB (0.0 days) | 270 of 63 GB (0.0 days) |
+| `landing`, disk for 10 days of rows (the nightly may stand still for) | 45 of 97 GB (14.8 days) | 111 of 82 GB (0.0 days) | 193 of 63 GB (0.0 days) |
+| `landing`, disk for 7 days of rows (the nightly may stand still for) | 32 of 97 GB (18.7 days) | 78 of 82 GB (0.4 days) | 135 of 63 GB (0.0 days) |
+| `landing`, disk for 5 days of rows (the nightly may stand still for) | 23 of 97 GB (21.3 days) | 56 of 82 GB (3.0 days) | 96 of 63 GB (0.0 days) |
+| a volume that holds 10 days with a quarter free | 108 GiB | 211 GiB | 338 GiB |
+| change log a day | 14 GB | 36 GB | 62 GB |
+| a replica that is away is lost after | 36 hours | 14 hours | 8 hours |
 | `landing`, connections, of 250 | 35 | 35 | 35 |
 | `landing`, processors in peaks, of 8 | 0.2 | 0.5 | 0.8 |
 | changes of status a second in peaks, 2,180 tried | 68 | 167 | 289 |
 | questions to CERN a second (peaks), of 114 | 20 (28) | 50 (69) | 86 (120) |
 | nightly with retention, of 6 hours (the first after a failover) | 0.5 (1.0) | 1.3 (2.3) | 2.2 (4.1) |
-| S3, files in the backup bucket | 12,000 | 31,000 | 53,000 |
-| S3, database backups, of 2 TB for everything | 0.4 TB | 1.1 TB | 1.8 TB |
-| S3, the lake, per year | 0.32 TB | 0.79 TB | 1.36 TB |
-| ... and its old versions, constant | 0.08 TB | 0.20 TB | 0.35 TB |
+| S3, files in the backup bucket | 12,000 | 30,000 | 52,000 |
+| S3, database backups, of 2 TB for everything | 0.4 TB | 0.9 TB | 1.6 TB |
+| S3, the lake, per year | 0.23 TB | 0.57 TB | 0.98 TB |
+| ... and its old versions, constant | 0.07 TB | 0.17 TB | 0.29 TB |
 
 The nightly's hours are those of `avx2-0`; a worker needs twice as long. Old versions of the lake's files are an amount
 that does not add up over the years, so they have a line of their own.
@@ -60,29 +60,29 @@ that does not add up over the years, so they have a line of their own.
 
 | `ingest.retentionDays` | fits up to, as a mean over those days | with a quarter of the room to spare, up to |
 |---|---|---|
-| 14 | 9.2 jobs a second | 7.1 |
-| 10 | 12.2 | 9.6 |
-| 7 | 16.2 | 12.9 |
-| 5 | 20.8 | 16.8 |
+| 14 | 13.8 jobs a second | 10.7 |
+| 10 | 18.3 | 14.4 |
+| 7 | 24.2 | 19.3 |
+| 5 | 30.8 | 25.1 |
 
-[C], with the texts and 14 days of `job_status_changes`. Without the texts 14 days fit up to 11.7.
+[C], with 14 days of `job_status_changes` and the texts as measured in their first 24 hours (836 bytes a row; 1,120 had been planned).
+On 28 and 29 December 2026 CERN ended 11.1 and 12.7 jobs a second, 9.5 is the last year's mean.
 
 1. **Now: 14 days,** the owner's decision of 12 July 2026. `landing` is then the second copy of everything the lake has:
    on 27 December that made it possible to load the lake anew within an hour. The first deletion comes on 6 January 2027, 02:00 UTC.
 2. **12 days from the night of 8 January 2027, 10 from the night of the 10th** (the owner, 28 December: "yes. If we don't
    lose anything, of course"): each step only when the deletions before it have been seen to be clean, with a verified base
-   backup before it. Fourteen no longer fit when the texts are fourteen days old: 68 of 65 GB. With
-   twelve it is 58, and a nightly may stand still for 2 days; with ten 48, and 4.6 days, over a long weekend. Each of the
+   backup before it. That was decided for 100 GiB, where fourteen did not fit: 68 of 65 GB. In 130 GiB they
+   do, 63 of 97 GB, up to 13.8 jobs a second; at 12.7 it is 85, and ten days take 60. The owner's yes stands (30 December). Each of the
    two nights deletes three days of jobs, some 2.5 million: about an hour [C].
-3. **When a week brings more than 12 jobs a second as a mean: 7 days; more than 16: 5.** It is one line in
+3. **When, with ten days, a week brings more than 18 jobs a second as a mean: 7 days; more than 24: 5,** which is the setting for
+   a week like the busiest of 2026 plus 20% (23.4) if the nightly is to have a few days to spare. It is one line in
    `envs/prod/orchestration/values.yaml`, live within minutes, and it works the next night. In 2026 the busy weeks were in April and
    June. `DiskFullInThreeWeeks` says so in time, **once an alert reaches a person.**
-4. **Before production: volumes of 250 GiB instead of 100,** which hold 10 days in the busiest week plus 20% with a quarter
-   free; five times V1 needs 354. **No new cluster is needed for that,** as this guide said until December 2026: our
-   volume class cannot grow a volume, but CloudNativePG makes one instance after the other anew on a larger one, replicas first,
-   the primary after a switchover ([Re-creating storage](https://cloudnative-pg.io/documentation/current/storage/#re-creating-storage),
-   read 2026-12-28; `resizeInUseVolumes: false`, then delete the claim and the pod of one instance). **Not tried here yet: rehearse it.**
-   It takes 450 GB more of the project's volume quota, and 133 of 2,000 GB are free [M, 2026-12-28]. Ask weeks ahead.
+4. **Before production: volumes of 250 GiB instead of 130,** which hold 10 days in the busiest week plus 20% with a quarter
+   free; five times V1 needs 354. The volumes grow in place, but only while no pod has them: one instance after the other,
+   copies first, the primary after a switchover (platform repository, `addons/cluster-manifests/storageclass-typed.yaml`).
+   It takes 360 GB more of the project's volume quota, and some 50 of 2,000 GB are free after this step [M, 2026-12-30]. Ask weeks ahead.
 
 ## In full size, 26 and 27 December 2026
 
@@ -107,8 +107,8 @@ database: 2.1 processors, 7.2 MB/s. At that load it keeps 15 minutes in memory, 
 
 | Part | Limit | mean of the last year | 5x V1 | What to do then | How known |
 |---|---|---|---|---|---|
-| `landing`, disk | 100 GiB, of which 26 GB stay for the change log | 48 of 65 GB with 10 days | does not fit | the plan above | [C] |
-| ... when S3 refuses the change log | what is free then, less 15 GB: then `wal-guard` gives the backups up and the database goes on | 38 hours with 10 days, and 24 more until it is full | none | an alert that reaches a person; `docs/runbooks/volume-full.md` | [C]; the stop itself [M] |
+| `landing`, disk | 130 GiB, of which 26 GB stay for the change log | 48 of 97 GB with 10 days | does not fit | the plan above | [C] |
+| ... when S3 refuses the change log | what is free then, less 15 GB: then `wal-guard` gives the backups up and the database goes on | 96 hours with 10 days, and 24 more until it is full | none | an alert that reaches a person; `docs/runbooks/volume-full.md` | [C]; the stop itself [M] |
 | `landing`, connections | 250 | 11 in use at most, 35 with Trino's | the same: they do not grow with the jobs | | [M] |
 | `landing`, processors | 8, shared with the catalog and replicas | 0.11 as a mean, 0.43 in the busiest 5 minutes | 0.8 in peaks | | [M]; [C] |
 | `landing`, memory | 20 GiB, `shared_buffers` 8 GB | 9 GiB in use, the rest is file cache | same | a node has 31 GiB | [M] |
@@ -230,7 +230,7 @@ Cyfronet shut down db-2 (from 10:44 UTC), workers-1 and db-1 (11:04 to 13:04), i
   and a replaced file is held up to 28 days: 7 before the maintenance may remove it, up to 7 until that Sunday, 14 as an
   old version in the bucket. It is that much only if the bucket's rule does remove them
   (`docs/runbooks/lake-versioning.md`, "If old versions are not removed"). Manifests and table metadata are not counted.
-- Without ingest and retention `landing` only grows: full after about 18 days.
+- Without ingest and retention `landing` only grows: full after about 28 days.
 
 **Weakest:** the factor 1.3, because retention has not deleted anything yet (look on 13 January); `rewritten_days`, one
 day of changes on a lake three days old; one day of measurement, a Sunday and a Monday over Christmas; the size of

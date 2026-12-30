@@ -22,10 +22,10 @@ QUIET_BEFORE = NOW - timedelta(minutes=15)
 ENV = {"TRINO_URI": "http://trino:8080", "NIGHT_BEGAN": "2026-11-20T02:00:00Z"}
 # What the statements name of each lake table beside job_id. Each is copied where the lake table has it.
 COLUMNS = {
-    "job_info": [("last_update", "timestamp")],
+    "job_info": [("last_update", "timestamp"), ("trace_read_at", "timestamptz")],
     "trace": [("laststatuschangetimestamp", "bigint")],
     "mon_jdls_parsed": [("jdl_parse_ok", "boolean"), ("jdl__ttl", "text"), ("jdl__executable", "text")],
-    "trace_usage": [],
+    "trace_usage": [("run_seconds", "integer[]")],
     "trace_text": [("text", "text")],
     "job_status_changes": [
         ("status_id", "integer"), ("status_time", "timestamptz"), ("written_at", "timestamptz"), ("seq", "bigint"),
