@@ -247,10 +247,13 @@ class _Trace:
         self.tracer = self.provider.get_tracer("alice_ingest")
         self.thread = threading.current_thread()
         self.streams: tuple | None = None  # what stood where `_Lines` stand now
-        #: the spans the step's own thread has open, the innermost last: a thread of dlt's hangs under that one
-        self.open_spans: list = []
+        #: the spans the step's own thread has open, the innermost last: a thread of dlt's hangs under that one. Put
+        #: anew and never changed, so that `under` reads it without the lock
+        self.open_spans: tuple = ()
         self.made = 0
-        self.lock = threading.RLock()  # every line written asks `under`, wherever it is written
+        # Never taken on the way of a line that is written (`_Lines`, `under`): a thread that logs holds its handler's
+        # lock there, and the handler of a signal logs in the main thread while that one may hold this lock.
+        self.lock = threading.Lock()
         self.numbers: dict | None = None  # of the slice under way
         self.times: dict[str, float] = {}  # of the `extract` under way
         self.run_began: int | None = None
@@ -275,10 +278,8 @@ class _Trace:
         step's own thread has open."""
         from opentelemetry import trace
 
-        if parent is None and not trace.get_current_span().get_span_context().is_valid:
-            with self.lock:
-                if self.open_spans:
-                    parent = trace.set_span_in_context(self.open_spans[-1])
+        if parent is None and not trace.get_current_span().get_span_context().is_valid and (spans := self.open_spans):
+            parent = trace.set_span_in_context(spans[-1])
         return parent
 
     def start(self, name: str, attributes: Mapping, parent, start_time: int | None = None):
@@ -313,7 +314,7 @@ class _Trace:
         token = context.attach(trace.set_span_in_context(span, parent))
         if threading.current_thread() is self.thread:
             with self.lock:
-                self.open_spans.append(span)
+                self.open_spans = (*self.open_spans, span)
         return span, token
 
     def close(self, opened, error: str | None = None) -> None:
@@ -327,8 +328,7 @@ class _Trace:
         finally:  # whatever becomes of the span, nothing else may go under it
             context.detach(token)
             with self.lock:
-                if span in self.open_spans:
-                    self.open_spans.remove(span)
+                self.open_spans = tuple(other for other in self.open_spans if other is not span)
 
     def end(self, span, end_time: int | None = None) -> None:
         span.end(end_time)
@@ -388,7 +388,8 @@ class _Lines:
 
     def __init__(self, stream):
         self.stream = stream
-        self.begun = False  # part of a line is written, and not yet its end
+        # A thread's own: `begun`, part of its line is written and not yet the end; `inside`, it is in `write`.
+        self.thread = threading.local()
 
     def __getattr__(self, name: str):  # flush, fileno, isatty, encoding, buffer and the rest are the stream's own
         return getattr(self.stream, name)
@@ -396,16 +397,29 @@ class _Lines:
     def write(self, text: str) -> int:
         written = text
         try:
-            if "\n" in text and (ids := _ids()):
-                *rows, rest = text.split("\n")  # the first may end a row that an earlier write began
-                marked = [row + ids if row or (at == 0 and self.begun) else row for at, row in enumerate(rows)]
-                written = "\n".join([*marked, rest])
-            if text:
-                self.begun = not text.endswith("\n")
+            if not getattr(self.thread, "inside", False):  # or what is written while the ids are looked up asks again
+                self.thread.inside = True
+                try:
+                    written = self._marked(text)
+                finally:
+                    self.thread.inside = False
         except Exception:
             written = text
         self.stream.write(written)
         return len(text)
+
+    def _marked(self, text: str) -> str:
+        begun = getattr(self.thread, "begun", False)
+        if text:
+            self.thread.begun = not text.endswith("\n")
+        if "\n" not in text or not (ids := _ids()):
+            return text
+        *rows, rest = text.split("\n")  # the first may end a row that an earlier write began
+        for at, row in enumerate(rows):
+            if row.strip("\r") or (at == 0 and begun):
+                end = "\r" if row.endswith("\r") else ""  # before it, or a terminal writes the ids over the line
+                rows[at] = row.removesuffix("\r") + ids + end
+        return "\n".join([*rows, rest])
 
     def writelines(self, lines: Iterable[str]) -> None:
         for line in lines:
@@ -459,7 +473,7 @@ def begin(step: str, env: Mapping[str, str]) -> None:
     """The provider and the root span, under `TRACEPARENT`, and the ids on what is written from here on; nothing
     without TRACES_URL."""
     global _trace
-    if not (url := env.get(ENV_URL)):
+    if _trace is not None or not (url := env.get(ENV_URL)):  # one trace a process: a second would mark the lines twice
         return
     # The SDK's own switch, read as it reads it. It would record nothing, and the step would still keep an id for the
     # logbook and send `traceparent` to Trino, for a trace that is nowhere.
@@ -581,12 +595,14 @@ def wrote(**numbers: int | None) -> None:
     the highest."""
     if (trace := _trace) is None:
         return
-    with _quietly("wrote"), trace.lock:
-        if trace.numbers is None:
-            return
-        for name, value in _checked(numbers).items():
-            joined = {NAMES["first_job"]: min, NAMES["last_job"]: max}.get(name, lambda a, b: a + b)
-            trace.numbers[name] = joined(trace.numbers[name], value) if name in trace.numbers else value
+    with _quietly("wrote"):
+        found = _checked(numbers)
+        with trace.lock:
+            if trace.numbers is None:
+                return
+            for name, value in found.items():
+                joined = {NAMES["first_job"]: min, NAMES["last_job"]: max}.get(name, lambda a, b: a + b)
+                trace.numbers[name] = joined(trace.numbers[name], value) if name in trace.numbers else value
 
 
 def past(name: str, start: datetime, end: datetime, **attributes) -> None:
