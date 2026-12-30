@@ -82,15 +82,20 @@ cern-jobs-collector:
     otel:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318
       OTEL_TRACES_SAMPLER: parentbased_always_on
+      # The same three labels on the spans of every program of ours. service.version is that of the image this one runs from
+      # (hack/tests/test_job_details_fetcher.py holds it). On spans only: Prometheus would make a job's name of the first.
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=alice-datalake,service.version=0.12.0,deployment.environment.name=development
+      # Whom it talks to, by the names that all of our programs use, for one map of services: address=name.
+      OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING: landing-rw.datalake-storage.svc=landing,alice-jcentral.cern.ch=cern-jalien
   # The new collector, in MLClient's place: two pods side by side (docs/runbooks/mlclient.md). It writes tables of its own,
   # job_status_changes and job_counts, and since 2026-12-27 job_info, from which the fetcher takes its work.
   collector:
     enabled: true  # since 2026-12-25
-    # 0.11.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
+    # 0.12.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
     # what the fetcher (and MLClient, where it runs) run from: named here, a new one does not restart those.
     image:
       repository: ghcr.io/agh-alice/cern-jobs-collector
-      digest: sha256:02eeb64403c725cf1a47903deda6a9fb260a31fc16087b954364fd799a59cc39
+      digest: sha256:f22a3dfc3c852269e0fc2f28898bd816931122a7c605fb0f84f2e74ad46f131e
     # The chart's own (rather not two on one node), and never on the nodes of the databases.
     affinity:
       nodeAffinity:
@@ -114,18 +119,20 @@ cern-jobs-collector:
     # silence, a break, a gap, what is refused or lost). The gateway keeps all of them, by this service's name.
     otel:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=alice-datalake,service.version=0.12.0,deployment.environment.name=development
+      OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING: landing-rw.datalake-storage.svc=landing,monalisa.cern.ch=cern-monalisa
   certificateWatch:
     enabled: true
     fullnameOverride: mlclient-cert-exporter
     renewalNote: >-
       Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in
       namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.
-  # What the fetcher (and MLClient, where it runs) run from: 0.10.0 of cern-jobs-collector, MLClient's image plus our classes.
+  # What the fetcher (and MLClient, where it runs) run from: 0.12.0 of cern-jobs-collector, MLClient's image plus our classes.
   # Until 27 December 2026 it was datalake-v2-collector, built here (collector/, in the history). It belongs to the version of the chart
   # (Chart.yaml): the chart adds the columns that this fetcher writes. A new one restarts the fetcher (and MLClient).
   image:
     repository: ghcr.io/agh-alice/cern-jobs-collector
-    digest: sha256:661b632b5d3aa4caad460b94cccfdc9b1aa1c5d7976ae365dd62c3710f15e8a5
+    digest: sha256:ca103869f736f2cd415a26e539f61458d9bf17befe9175260d02f32ceb88309e
   # The landing cluster's own PostgreSQL image, so that client and server cannot drift. hack/tests/test_mlclient.py asserts
   # that it equals the storage chart's. Tag and digest change together.
   psql:

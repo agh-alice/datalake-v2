@@ -4,6 +4,7 @@ https://github.com/agh-alice/cern-jobs-collector, from which they come as a depe
 
 from __future__ import annotations
 
+import re
 import tempfile
 import unittest
 
@@ -66,6 +67,26 @@ class NewCollector(unittest.TestCase):
         (term,) = affinity["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
         self.assertEqual(term["matchExpressions"], [{"key": "pool", "operator": "NotIn", "values": ["db"]}])
         self.assertIn("preferredDuringSchedulingIgnoredDuringExecution", affinity["podAntiAffinity"])
+
+
+class Paths(unittest.TestCase):
+    """The traces of OpenTelemetry of both programs: the labels and names that all programs of the platform have alike."""
+
+    def test_each_says_the_version_of_its_own_image(self):
+        # A digest says no version: the comment beside it does, and whoever changes the one changes the other.
+        text = (r.REPO_ROOT / "envs/prod/orchestration/values.yaml").read_text()
+        images = {"collector": re.search(r"# (\d+\.\d+\.\d+)-collector: the new collector", text)[1],
+                  "fetcher": re.search(r"run from: (\d+\.\d+\.\d+) of cern-jobs-collector", text)[1]}
+        for part, version in images.items():
+            labels = dict(one.split("=") for one in settings("prod")[part]["otel"]["OTEL_RESOURCE_ATTRIBUTES"].split(","))
+            self.assertEqual(labels, {"service.namespace": "alice-datalake", "service.version": version, "deployment.environment.name": "development"}, part)
+
+    def test_whom_they_talk_to_has_the_name_that_all_programs_use(self):
+        host = settings("prod")["database"]["host"]
+        for part, theirs in (("fetcher", "cern-jalien"), ("collector", "cern-monalisa")):
+            names = dict(one.split("=") for one in settings("prod")[part]["otel"]["OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING"].split(","))
+            self.assertEqual(names.pop(host), "landing", part)
+            self.assertEqual(list(names.values()), [theirs], part)
 
 
 class Guards(unittest.TestCase):
