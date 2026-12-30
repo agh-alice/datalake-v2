@@ -64,7 +64,7 @@ _CONTAINER = "main"
 # span: where two are used, the one the work is for. Most of them add up many calls (`phases`), so an edge's count
 # and time are of phases, not of requests.
 PEERS = {
-    "find": LANDING, "build": LANDING, "select": LANDING, "read landing": LANDING, "delete": LANDING,
+    "find": LANDING, "build": LANDING, "find old jobs": LANDING, "read landing": LANDING, "delete": LANDING,
     "restore": S3, "read lake": S3, "compare days": S3, "read old files": S3, "write files": S3,
     "remove old load records": S3,
     "commit": LAKEKEEPER,  # the manifests go to S3 first
@@ -73,7 +73,9 @@ PEERS = {
 # Of those of `landing`, with the database's own attributes
 # (https://opentelemetry.io/docs/specs/semconv/db/database-spans/). Trino's spans get none of them: Tempo would take
 # a span with one for a database's, and not wait for Trino's own span to pair it with.
-OPERATIONS = {"find": "SELECT", "build": "SELECT", "select": "SELECT", "read landing": "SELECT", "delete": "DELETE"}
+OPERATIONS = {
+    "find": "SELECT", "build": "SELECT", "find old jobs": "SELECT", "read landing": "SELECT", "delete": "DELETE",
+}  # fmt: skip
 
 # What a span may say, {what the code says: the name on the span}. OpenTelemetry's name where a convention has one
 # (https://opentelemetry.io/docs/specs/semconv/registry/attributes/), else ours under `alice.load.`: one list for all

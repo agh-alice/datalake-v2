@@ -679,7 +679,7 @@ def run_retention_pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dic
 
 
 def _pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dict[str, TableResult]:
-    with tracing.timed("select"):
+    with tracing.timed("find old jobs"):
         _read_real_as_32_bits(conn)
         check_trace_plausibility(conn, cutoffs)
         tables = _tables(conn)

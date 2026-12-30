@@ -409,7 +409,7 @@ class TestTheOtherSteps:
         in_the_lake = ("job_info", "trace", "mon_jdls_parsed")
         assert sorted(phases, key=str) == sorted(
             [
-                ("select", None), ("delete", None),  # one question, and one transaction, over all tables
+                ("find old jobs", None), ("delete", None),  # one question, and one transaction, over all tables
                 *((f"SELECT {table}", table) for table in in_landing), *(("compare", table) for table in in_landing),
                 *(("read lake", table) for table in in_the_lake),
             ],

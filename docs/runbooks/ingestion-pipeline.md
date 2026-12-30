@@ -857,7 +857,7 @@ What is in it:
     run-texts
       trace_text > slice > the same; `extract` has alice.load.read_seconds and .unpack_seconds
     run-retention
-      select, SELECT <table>, read lake, compare, delete     one span a phase of the pass, added up over the batches;
+      find old jobs, SELECT <table>, read lake, compare, delete      one span a phase of the pass, added up;
                                                              reading and comparing, one a table
     check-freshness
       freshness, completeness, descriptions, texts, history, cern, companions, columns, sizes      one span a section,
@@ -868,7 +868,8 @@ The weekly maintenance has a span a table (`expire snapshots`; in Trino `optimiz
 `remove_orphan_files`). A span with `alice.load.added_up` stands for several stretches of time: its length is right,
 where it lies is not. **A span that failed is marked so**, also where the step goes on: status error and `error.type`,
 which is the class of the exception, `_OTHER` for a step of dlt's, `exit N` on a step that ended red without one; never
-a text. Where PostgreSQL refused, its code is `db.response.status_code`.
+a text. A span with `alice.load.added_up` is made after its work and never says that it failed: the spans around it do.
+Where PostgreSQL refused a span that was open meanwhile, its code is `db.response.status_code`.
 
 **The names** are OpenTelemetry's where a convention has one, else ours under `alice.load.`; `db.collection.name` is
 the table, also where it is the lake's. All of them: `tracing.NAMES`. On each span's resource: `service.namespace`,
@@ -886,7 +887,7 @@ where it is (`server.address`, `server.port`, from the settings):
 
 | `peer.service` | spans |
 |---|---|
-| `landing` | `find`, `build`, `select`, `delete`, `SELECT <table>`; with `db.system.name`, `db.namespace` (`mon_data\|public`), `db.operation.name` |
+| `landing` | `find`, `build`, `find old jobs`, `delete`, `SELECT <table>`; with `db.system.name`, `db.namespace` (`mon_data\|public`), `db.operation.name` |
 | `lakekeeper` | `commit` (the manifests go to S3 first), `expire snapshots` |
 | `cyfronet-s3` | `read old files`, `write files`, `read lake`, `compare days`, `restore`, `remove old load records`; with `aws.s3.bucket` |
 | `trino` | one a question: `SELECT`, `SHOW`, `ALTER`, `CREATE`..., which Trino's own spans go under |
