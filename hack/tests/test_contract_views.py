@@ -35,7 +35,7 @@ class FakeTrino:
         self.created: dict[str, str] = {}
         self.schema = False
 
-    def run(self, sql, poll_interval=1.0):
+    def run(self, sql, poll_interval=1.0, missing_ok=False):
         if sql == "CREATE SCHEMA IF NOT EXISTS lake.contract":
             self.schema = True
         if "information_schema.views" in sql:
@@ -178,7 +178,7 @@ class AllowUnseen(unittest.TestCase):
 
     def test_other_trino_errors_are_not_taken_for_a_missing_table(self):
         class Down(FakeTrino):
-            def run(self, sql, poll_interval=1.0):
+            def run(self, sql, poll_interval=1.0, missing_ok=False):
                 raise views.TrinoQueryError("{'errorName': 'GENERIC_INTERNAL_ERROR'}")
 
         with self.assertRaises(views.TrinoQueryError):
