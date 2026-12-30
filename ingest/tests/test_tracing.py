@@ -141,6 +141,34 @@ class TestOff:
         assert done.stdout.strip() == "[]", done.stderr
 
 
+class TestWhoSendsThem:
+    """The resource, by OpenTelemetry's conventions (https://opentelemetry.io/docs/specs/semconv/resource/service/):
+    what Grafana and Jaeger group and filter by."""
+
+    IMAGE = "ghcr.io/agh-alice/datalake-v2-ingest@sha256:" + "0123456789abcdef" * 4
+    OURS = {"service.name": "alice-ingest", "service.namespace": "alice-datalake"}
+
+    def resource(self, exported, **env) -> dict:
+        _, spans = traced(exported, "run-events", lambda: None, {**ON, **env})
+        return dict(one(spans, "run-events").resource.attributes)
+
+    def test_the_service_the_pod_the_image_and_the_environment(self, exported):
+        found = self.resource(
+            exported, IMAGE=self.IMAGE, HOSTNAME="ingest-nightly-1-run-events-2", DEPLOYMENT_ENVIRONMENT="development"
+        )
+        assert found == {
+            **self.OURS, "service.version": "0123456789ab", "service.instance.id": "ingest-nightly-1-run-events-2",
+            "deployment.environment.name": "development",
+        }  # fmt: skip
+
+    def test_a_trial_runs_other_code_than_its_image_has(self, exported):
+        found = self.resource(exported, IMAGE=f"{self.IMAGE} with the source of abc1234 with changes")
+        assert found["service.version"] == "0123456789ab+abc1234"
+
+    def test_what_is_not_known_is_not_said(self, exported):
+        assert self.resource(exported, IMAGE="alice-ingest:dev") == self.OURS
+
+
 class TestTheRoot:
     def test_under_the_span_of_argo(self, exported):
         _, spans = traced(exported, "run-events", lambda: None, {**ON, "TRACEPARENT": PARENT, "RUN_NAME": "night-1"})
@@ -600,7 +628,9 @@ class TestNothingOfAnothersGetsIn:
             monkeypatch.setenv(name, value)
         before = dict(os.environ)
         tracing.begin("run-events", {"TRACES_URL": ours.url})
-        assert dict(tracing.trace_of().provider.resource.attributes) == {"service.name": "alice-ingest"}
+        assert dict(tracing.trace_of().provider.resource.attributes) == {
+            "service.name": "alice-ingest", "service.namespace": "alice-datalake",
+        }  # fmt: skip
         tracing.end(0, None)
         ((_, body),) = ours.posted
         assert b"run-events" in body  # and not zipped

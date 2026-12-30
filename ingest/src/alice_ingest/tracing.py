@@ -27,6 +27,7 @@ import contextlib
 import functools
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -38,6 +39,10 @@ from alice_ingest import runs
 logger = logging.getLogger(__name__)
 
 ENV_URL = "TRACES_URL"
+# What the collector's three senders of ours have in common (cern-jobs-collector's spans, Trino's, these).
+NAMESPACE = "alice-datalake"
+# The image's digest, and after it the commit whose source a trial runs in it (hack/try-ingest.sh).
+_IMAGE = re.compile(r"sha256:([0-9a-f]{12})[0-9a-f]*(?: with the source of ([0-9a-f]+))?")
 # What the end of a step waits for the last spans at the most (the plan: a step is held up by 10 s at the most),
 # and what one request to the collector may take, its retries included.
 FLUSH_SECONDS = 5.0
@@ -104,6 +109,20 @@ class _Kept(logging.Handler):
             self.met = type(found).__name__
 
 
+def _who(env: Mapping[str, str]) -> dict[str, str]:
+    """The resource, by the conventions (https://opentelemetry.io/docs/specs/semconv/resource/service/): which
+    service, which pod, which image, where. What is not known is left out."""
+    # `service.namespace` for spans only, never on metrics: Prometheus builds `job` from it.
+    who = {"service.name": env.get("OTEL_SERVICE_NAME") or "alice-ingest", "service.namespace": NAMESPACE}
+    if image := _IMAGE.search(env.get("IMAGE") or ""):
+        who["service.version"] = "+".join(filter(None, image.groups()))
+    if pod := env.get("HOSTNAME"):
+        who["service.instance.id"] = pod
+    if where := env.get("DEPLOYMENT_ENVIRONMENT"):
+        who["deployment.environment.name"] = where
+    return who
+
+
 class _Trace:
     """The trace of the step under way."""
 
@@ -142,7 +161,7 @@ class _Trace:
         # ALWAYS_ON, and everything said here: no OTEL_* variable of another's thins the trace or adds to it
         # (OTEL_SDK_DISABLED, which does switch it off, is read in `begin`).
         self.provider = TracerProvider(
-            resource=Resource({"service.name": env.get("OTEL_SERVICE_NAME") or "alice-ingest"}),  # not .create()
+            resource=Resource(_who(env)),  # not .create(), which reads OTEL_RESOURCE_ATTRIBUTES
             sampler=sampling.ALWAYS_ON,
             shutdown_on_exit=False,  # it would wait 30 s at the exit for a collector that is away
         )

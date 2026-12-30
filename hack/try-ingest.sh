@@ -90,6 +90,7 @@ lake="s3://$(yq -r .ingest.settings.S3_BUCKET envs/prod/orchestration/values.yam
 # On the workers: the control plane has less free disk, and only the real night shares Trino's node (values.yaml). Kind has no pools.
 selector="{pool: $(yq -r .ingest.nodeSelector.pool envs/prod/orchestration/values.yaml)}"
 traces="$(yq -r .ingest.tracesUrl envs/prod/orchestration/values.yaml)"
+where="$(yq -r .ingest.environment envs/prod/orchestration/values.yaml)"
 case "$(kubectl config current-context)" in kind-*) selector="{}" traces="" ;; esac
 settings=""
 for key in $(yq -r '.ingest.settings | keys | .[]' envs/prod/orchestration/values.yaml); do
@@ -156,6 +157,7 @@ $settings        - {name: PYTHONPATH, value: /checkout}
         - {name: RUN_NAME, value: "$name"}
         - {name: IMAGE, value: "$image with the source of $code"}
         - {name: TRACES_URL, value: "$traces"}
+        - {name: DEPLOYMENT_ENVIRONMENT, value: "$where"}
 $extra
       resources: {requests: {cpu: "1", memory: 2Gi, ephemeral-storage: 1Gi}, limits: {memory: $memory, ephemeral-storage: $disk}}
       volumeMounts: [{name: source, mountPath: /checkout/alice_ingest}]

@@ -62,6 +62,7 @@ class TryIngest(unittest.TestCase):
         image = values["images"]["ingest"]
         self.assertRegex(env["IMAGE"], rf"^{image} with the source of [0-9a-f]{{7,}}( with changes)?$")
         self.assertEqual(env["TRACES_URL"], values["ingest"]["tracesUrl"])
+        self.assertEqual(env["DEPLOYMENT_ENVIRONMENT"], "development")
 
     def test_kind_has_no_collector(self):
         self.assertEqual(given(pod_of("kind-datalake-v2"))["TRACES_URL"], "")
