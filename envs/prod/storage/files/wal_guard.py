@@ -33,7 +33,7 @@ import urllib.request
 
 ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
 NAMESPACE = "datalake-storage"
-# What a file system of these sizes leaves of its volume: measured 0.979 of 100Gi, 0.974 of 10Gi.
+# What a file system of these sizes leaves of its volume: measured 0.979 of 100Gi, 0.974 of 10Gi (a grown one: the same file system).
 USABLE = 0.97
 NOTHING = ["--version"]  # Barman then prints its version and reports success
 DRAINED_AFTER = 3600  # seconds: 45 GB are 2,700 files, 0.4 s each

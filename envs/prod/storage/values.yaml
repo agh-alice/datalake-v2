@@ -108,18 +108,11 @@ landingDb:
   # when mlclient.enabled, by the managed role below -- the two cannot drift apart.
   owner: mon_user
   instances: 3
-  # 100Gi per instance, sized from the July design brief
-  # (deliverables/2026-07-12-cyfronet-cluster-requirements.md, "Projected at
-  # production scale": "Storage 100 Gi/instance (14-day retention keeps it
-  # bounded; gen-1's whole backlog was 22 GB)"). This is the ONE sizing
-  # decision that cannot be revisited later: cinder-perf cannot expand
-  # (allowVolumeExpansion: false, live-verified 2026-08-06) and a shrink is
-  # rejected once a volume exists, so it is sized for the full working set
-  # up front. (History: 25Gi in the first plan, 40Gi in Plan 5; both were
-  # below the brief's number.) 3 x 100Gi = 300Gi of the tenant's block
-  # storage -- confirm the datalake-storage ResourceQuota covers it before
-  # the first sync (not verifiable from this repo).
-  storageSize: 100Gi
+  # 130Gi per instance since 2026-12-30: ten days of rows at CERN's pace of that week (13 to 14 jobs ended a second, 9.5 in
+  # the last year's mean), and still a day and more without S3. More does not go into the volume quota (2,000 GB, 52 left).
+  # It can grow again, but only while no pod has the volume, so one instance after the other, copies first
+  # (platform repository, addons/cluster-manifests/storageclass-typed.yaml). It never shrinks.
+  storageSize: 130Gi
   storageClass: cinder-perf
   # 250, as the people from CERN set it on generation 1. The collector was measured holding up
   # to 43 at once, a second one comes at twice today's rate, and at 100 the trial of 2026-12-25
@@ -213,12 +206,18 @@ landingDb:
     # was none after 1.47 million jobs were deleted on a copy (2026-12-26).
     log_autovacuum_min_duration: "10s"
     # Caps the WAL a replication slot may pin. Unlimited by default: a replica
-    # that stays down would make the primary keep WAL until its 100Gi volume is
-    # full, and cinder-perf cannot expand. Past the cap the primary keeps
+    # that stays down would make the primary keep WAL until its volume is
+    # full. Past the cap the primary keeps
     # accepting writes, which is the priority, but that replica can never catch
     # up and is NOT re-cloned automatically: CNPGClusterUnhealthy fires after
     # 15 minutes, docs/runbooks/landing-replica-lost.md says what to do.
     max_slot_wal_keep_size: "20GB"
+    # Which statements take the time: calls, time, rows and pages of each, with $1 in place of the values. CloudNativePG loads
+    # the library and makes the extension as soon as one of its settings is here; that takes a restart, and so does
+    # taking it out. As postgres: SELECT ... FROM pg_stat_statements ORDER BY total_exec_time DESC. Others see no text.
+    pg_stat_statements.max: "5000"
+    # And how much of it was waiting for the disk.
+    track_io_timing: "on"
   # Read-only role for Trino's `landing` catalog, created DECLARATIVELY by
   # the Cluster (spec.managed.roles) -- no out-of-band SQL. `name` is the
   # PostgreSQL role; `secret` is the kubernetes.io/basic-auth Secret CNPG
