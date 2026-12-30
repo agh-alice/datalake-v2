@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "91a58aca263dd55f980772c78d37e6a2ace4b885",
+  "drySha": "5aa5a5173feb25d15bddd52fced23e95f52e1957",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-30T11:38:01Z",
-  "subject": "Merge: the ingest image with the trace of each step (PR #151)",
-  "body": "chore: the ingest image with the trace of each step\n"
+  "date": "2026-12-30T14:37:54Z",
+  "subject": "Merge: where the time of a change goes, and the collectors' paths (0.11.0) (PR #149)",
+  "body": "Where the time of a change goes, and the collectors' paths (0.11.0)\n"
 }
