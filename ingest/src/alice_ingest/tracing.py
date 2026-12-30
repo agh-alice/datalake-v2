@@ -97,7 +97,7 @@ NAMES = {
     # of the reading (`extract`): what its time was spent on
     "find_seconds": "alice.load.find_seconds", "parse_seconds": "alice.load.parse_seconds",
     "read_seconds": "alice.load.read_seconds", "unpack_seconds": "alice.load.unpack_seconds",
-    "rest_seconds": "alice.load.rest_seconds",
+    "lake_seconds": "alice.load.lake_seconds", "rest_seconds": "alice.load.rest_seconds",
     # a span that adds up several stretches of time: its length is right, where it lies is not
     "added_up": "alice.load.added_up",
     # whom it talks to, and where that is
@@ -173,12 +173,21 @@ def _who(env: Mapping[str, str]) -> dict[str, str]:
     return who
 
 
+def query_at(url: str) -> int:
+    """Where the query of an address begins (its "?"), as libpq finds it; -1 without one."""
+    after = url.find("://") + 3 if "://" in url else 0
+    user = re.compile(r"[@/]").search(url, after)  # a user and password end at an "@" that stands before any "/"
+    return url.find("?", user.end() if user and user[0] == "@" else after)
+
+
 def _read_address(url: str | None) -> tuple[tuple[str, int | None] | None, str | None]:
     """((host, port), database) of an address of the settings, and nothing else of it: some hold a password."""
     import sqlalchemy as sa
 
     try:
-        address = sa.make_url(url)  # of any scheme; a password with a "/" in it stays a password
+        # Without the query: an "@" in an option would make another host of an address without a user.
+        at = query_at(url)
+        address = sa.make_url(url if at < 0 else url[:at])  # of any scheme; a "/" in a password stays in it
         host, port, database = address.host, address.port, address.database
     except Exception:
         return None, None
@@ -210,6 +219,7 @@ class _Trace:
             raise
 
     def _start(self, step: str, url: str, env: Mapping[str, str]) -> None:
+        from opentelemetry import trace
         from opentelemetry.sdk.resources import Resource
         from opentelemetry.sdk.trace import TracerProvider, sampling
         from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
@@ -245,6 +255,7 @@ class _Trace:
             )
         )
         self.tracer = self.provider.get_tracer("alice_ingest")
+        self.api = trace  # for `under` and `_ids`, which every written line asks
         self.thread = threading.current_thread()
         self.streams: tuple | None = None  # what stood where `_Lines` stand now
         #: the spans the step's own thread has open, the innermost last: a thread of dlt's hangs under that one. Put
@@ -264,7 +275,7 @@ class _Trace:
         self.addresses = {peer: address for peer, (address, _) in read.items()}
         # `db.namespace` of the spans that talk to `landing`: database and schema, and the tables are all in `public`
         self.database = f"{read[LANDING][1]}|public" if read[LANDING][1] else None
-        self.bucket = env.get("S3_BUCKET")
+        self.bucket = (env.get("S3_BUCKET") or "").split("/", 1)[0] or None  # a prefix in it is no part of the name
 
         carrier = {name: env[name.upper()] for name in ("traceparent", "tracestate") if env.get(name.upper())}
         run = env.get("RUN_NAME") or env.get("HOSTNAME")
@@ -276,10 +287,8 @@ class _Trace:
     def under(self, parent=None):
         """The context a new span goes into: the current span's, or in a thread without one the innermost span the
         step's own thread has open."""
-        from opentelemetry import trace
-
-        if parent is None and not trace.get_current_span().get_span_context().is_valid and (spans := self.open_spans):
-            parent = trace.set_span_in_context(spans[-1])
+        if parent is None and not self.api.get_current_span().get_span_context().is_valid and (spans := self.open_spans):
+            parent = self.api.set_span_in_context(spans[-1])
         return parent
 
     def start(self, name: str, attributes: Mapping, parent, start_time: int | None = None):
@@ -430,9 +439,7 @@ def _ids() -> str:
     """Of the span that what is written now belongs to, as `span` finds it; "" without a trace."""
     if (trace := _trace) is None:
         return ""
-    from opentelemetry import trace as api
-
-    context = api.get_current_span(trace.under()).get_span_context()
+    context = trace.api.get_current_span(trace.under()).get_span_context()
     if not context.is_valid:  # the root is closed, and what is said about sending it is still the step's
         context = trace.root[0].get_span_context()
     return f" trace_id={context.trace_id:032x} span_id={context.span_id:016x}"
@@ -645,6 +652,22 @@ def timed(what: str, table: str | None = None) -> Iterator[None]:
         yield
     finally:
         _add(trace, what, began, table)
+
+
+def took(what: str, seconds: float) -> None:
+    """Adds a stretch of time that was measured here to `what`, as `timed` does."""
+    if (trace := _trace) is None:
+        return
+    with _quietly(what):
+        times, key = _adding(trace, what, None)
+        times[key] = times.get(key, 0.0) + seconds
+
+
+def note(span, **attributes) -> None:
+    """Of a span that is open (what `span` gave), what is known once it has done its work; nothing without a trace."""
+    if span is not None:
+        with _quietly("note"):
+            span.set_attributes(_checked(attributes))
 
 
 def timing(what: str, function: Callable) -> Callable:

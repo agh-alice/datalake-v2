@@ -578,7 +578,7 @@ class TestCheck:
         """The keys are compared in pieces: a day of millions of rows in one join takes Trino's memory."""
         monkeypatch.setattr(events, "FILE_ROWS", file_rows)
         asked, run = [], trino.run
-        trino.run = lambda sql: (asked.append(sql), run(sql))[1]
+        trino.run = lambda sql, **told: (asked.append(sql), run(sql))[1]
         landing.execute("DELETE FROM job_status_changes WHERE job_id IN (2, 3) AND status_id = 10")
         change(landing, 5, day(2) + timedelta(hours=5))  # of before the night, and not in the lake
         assert check(trino, monkeypatch) == 1
@@ -588,7 +588,7 @@ class TestCheck:
     def test_the_lake_is_asked_only_about_the_days_landing_has(self, night, landing, trino, monkeypatch):
         """The history in the lake grows for good."""
         asked, run = [], trino.run
-        trino.run = lambda sql: (asked.append(sql), run(sql))[1]
+        trino.run = lambda sql, **told: (asked.append(sql), run(sql))[1]
         def of_the_comparison():  # beside it, the jobs that ended yesterday are counted (completeness.ask_ended)
             return [sql for sql in asked if "lake.alice.job_status_changes" in sql and "status = 'DONE'" not in sql]
 

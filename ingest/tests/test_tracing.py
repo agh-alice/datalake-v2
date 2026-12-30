@@ -29,7 +29,7 @@ from test_trace_text import add_text, old_jobs, text_table  # noqa: F401  (text_
 from test_trace_usage import add_usage, usage_table  # noqa: F401  (usage_table: a fixture)
 
 from alice_ingest import lake as lake_tables
-from alice_ingest import maintenance, pipeline, retention, runs, tracing, views
+from alice_ingest import completeness, events, fill, maintenance, pipeline, retention, runs, texts, tracing, views
 from alice_ingest.maintenance import run_trino_table_maintenance
 
 PARENT = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
@@ -195,7 +195,7 @@ OURS = {
     f"alice.load.{name}"
     for name in (
         "day", "added_up", "rows", "replaced", "bytes", "first_job_id", "last_job_id",
-        "find_seconds", "parse_seconds", "read_seconds", "unpack_seconds", "rest_seconds",
+        "find_seconds", "parse_seconds", "read_seconds", "unpack_seconds", "lake_seconds", "rest_seconds",
     )
 }  # fmt: skip
 
@@ -310,11 +310,12 @@ class TestALoad:
             assert whole * 0.95 - 0.1 <= together <= whole * 1.001, (table, whole, together)
             extract = parts["extract"].attributes
             assert extract["alice.load.find_seconds"] > 0 and extract["alice.load.rest_seconds"] > 0
-            parsed = extract.get("alice.load.parse_seconds", 0)
-            assert extract["alice.load.find_seconds"] + parsed + extract["alice.load.rest_seconds"] == pytest.approx(
+            assert sum(v for k, v in extract.items() if k.endswith("_seconds")) == pytest.approx(
                 seconds(parts["extract"]), rel=0.05
             )
             assert ("alice.load.parse_seconds" in extract) == (table == "mon_jdls_parsed")
+            # the reading is measured where it is by itself, and `rest` then means the same for each of them
+            assert ("alice.load.read_seconds" in extract) == (table != "mon_jdls_parsed")
             # dlt loads in a thread of its own: what happens there hangs under the load all the same.
             in_load = [s for s in spans if s.parent and s.parent.span_id == parts["load"].context.span_id]
             assert sorted(s.name for s in in_load) == ["commit", "read old files", "write files"], table
@@ -331,13 +332,16 @@ class TestALoad:
         assert found == [("job_info", 2), ("job_info", 1), ("trace", 2), ("trace", 1)]
         for read in reads:
             (extract,) = [s for s in named(spans, "extract") if s.context.span_id == read.parent.span_id]
+            assert extract.attributes["alice.load.read_seconds"] == pytest.approx(seconds(read), abs=0.01)
             finds = [s for s in named(spans, "find") if s.parent.span_id == extract.context.span_id]
             assert max(s.end_time for s in finds) <= read.start_time < read.end_time <= extract.end_time
 
     def test_never_one_span_a_job(self, landing, lake, exported):
         add_job(landing, 1)
-        few = len(self.load(landing, lake, exported))
-        for job_id in range(2, 60):
+        self.load(landing, lake, exported)  # from here on the lake has tables to ask
+        add_job(landing, 2)
+        few = len(self.load(landing, lake, exported, INGEST_REREAD_SINCE=str(NOW - timedelta(days=2))))
+        for job_id in range(3, 60):
             add_job(landing, job_id)
         many = len(self.load(landing, lake, exported, INGEST_REREAD_SINCE=str(NOW - timedelta(days=2))))
         assert many == few  # one slice a table either way
@@ -447,6 +451,21 @@ class TestTheOtherSteps:
         assert (read.attributes["db.collection.name"], read.attributes["db.response.returned_rows"]) == ("trace_text", 1)
         assert extract.attributes["alice.load.unpack_seconds"] > 0 and extract.attributes["alice.load.read_seconds"] > 0
 
+    def test_a_reading_of_the_texts_that_fails(self, text_table, landing, lake, exported, monkeypatch):
+        def fails(url, wanted, most):
+            raise RuntimeError(f"no reading for {SECRET}")
+
+        monkeypatch.setattr(texts, "_read", fails)
+        add_job(landing, 1)
+        add_text(landing, 1)
+        nightly(landing, lake)
+        lake.fresh_pod()
+        with pytest.raises(Exception):
+            traced(exported, "run-texts", lambda: pipeline.run_texts(landing.env))
+        spans = exported.get_finished_spans()
+        assert one(spans, "SELECT trace_text").attributes["error.type"] == "RuntimeError"
+        assert SECRET not in everything_in(spans)
+
     def test_the_check_by_what_it_asks(self, landing, lake, exported, monkeypatch):
         job(landing, 1)
         nightly(landing, lake)
@@ -472,6 +491,9 @@ class TestWhomASpanTalksTo:
 
     def test_a_load(self, landing, lake, exported):
         add_job(landing, 1)
+        _, spans = traced(exported, "run-nightly", lambda: nightly(landing, lake), {**ON, "PG_URL": landing.url})
+        assert not named(spans, "read lake")  # nothing there yet to read: the catalogue alone was asked
+        add_job(landing, 2)
         _, spans = traced(exported, "run-nightly", lambda: nightly(landing, lake), {**ON, "PG_URL": landing.url})
         attributes_are_of_the_list(spans)
         whom = self.whom(spans)
@@ -511,6 +533,14 @@ class TestWhomASpanTalksTo:
         _, spans = traced(exported, "run-events", lambda: pipeline.run_events(landing.env), env)
         assert ("read lake", "cyfronet-s3", "site_names") in self.whom(spans)  # to see whether it says the same
 
+    def test_retention_reads_the_lake_only_where_it_has_something_to_ask(self, landing, lake, exported):
+        old_jobs(landing, 1)
+        landing.execute("DELETE FROM mon_jdls")  # no description of any old job
+        nightly(landing, lake)
+        _, spans = traced(exported, "run-retention", lambda: pipeline.run_retention(landing.env))
+        read = {s.attributes["db.collection.name"] for s in named(spans, "read lake")}
+        assert read == {"job_info", "trace"}
+
     def test_retention_deletes(self, landing, lake, exported):
         old_jobs(landing, 1)
         nightly(landing, lake)
@@ -544,9 +574,20 @@ class TestWhomASpanTalksTo:
             ["mon_data|public", "landing", 5432] if read else [None, None, None]
         )
 
+    def test_an_at_in_an_option_makes_no_other_host(self, exported):
+        env = {**ON, "PG_URL": "postgresql://landing-rw:5432/mon_data?options=-c%20app.x%3Da@other"}
+
+        def ask():
+            with tracing.span("build", table="job_info"):
+                pass
+
+        _, spans = traced(exported, "run-nightly", ask, env)
+        found = one(spans, "build").attributes
+        assert (found["server.address"], found["server.port"], found["db.namespace"]) == ("landing-rw", 5432, "mon_data|public")
+
     def test_each_at_the_address_of_the_settings(self, exported):
         env = {
-            **ON, "PG_URL": f"postgresql://u:{SECRET}@landing-rw:5432/mon_data", "S3_BUCKET": "the-lake",
+            **ON, "PG_URL": f"postgresql://u:{SECRET}@landing-rw:5432/mon_data", "S3_BUCKET": "the-lake/warehouse",  # as in production: a bucket and a prefix in it
             "LAKEKEEPER_URI": "http://lakekeeper.datalake-storage.svc:8181", "TRINO_URI": "http://trino:8080",
             "S3_ENDPOINT": "https://s3p.cloud.cyfronet.pl",
         }  # fmt: skip
@@ -633,6 +674,54 @@ class TestTrinoJoinsTheTrace:
         _, spans = traced(exported, "check-freshness", lambda: views.TrinoClient("http://trino:8080").run(sql))
         assert [span.name for span in spans] == [name, "check-freshness"]
         assert SECRET not in everything_in(spans)
+
+    @pytest.mark.parametrize(
+        ("error", "missing_ok", "failed"),
+        [("TABLE_NOT_FOUND", True, False), ("SCHEMA_NOT_FOUND", True, False), ("TABLE_NOT_FOUND", False, True),
+         ("PERMISSION_DENIED", True, True)],
+    )  # fmt: skip
+    def test_a_table_that_may_be_missing(self, exported, monkeypatch, error, missing_ok, failed):
+        class Answer:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"error": {"errorName": error}}
+
+        monkeypatch.setattr(views.requests, "post", lambda *a, **k: Answer())
+
+        def ask():
+            with pytest.raises(views.TrinoQueryError, match=error):  # the caller hears it either way
+                views.TrinoClient("http://trino:8080").run("SELECT 1", missing_ok=missing_ok)
+
+        _, spans = traced(exported, "check-freshness", ask)
+        asked = one(spans, "SELECT")
+        assert (asked.status.status_code.name == "ERROR", "error.type" in asked.attributes) == (failed, failed)
+
+    def test_who_expects_that_says_so(self, monkeypatch):
+        told = []
+
+        class NothingThere:
+            def run(self, sql, missing_ok=False):
+                told.append((sql, missing_ok))
+                if "lake.alice" not in sql:
+                    return [["2026-12-28", 1, 1]] if "landing" in sql else [[0]]  # landing has a day of its history
+                raise views.TrinoQueryError("TABLE_NOT_FOUND: not (yet)")
+
+        client = NothingThere()
+        assert texts.ask(client).texts == 0
+        assert fill.ask(client, "job_info") is None
+        assert completeness.ask_done(client, day(1).date()) is None
+        history = events.TABLES[0]
+        monkeypatch.setattr(events, "there", lambda kind: "SELECT 1")
+        events.ask(client, history, datetime(2026, 12, 29, 2, 0))
+        optional = next(table for table, spec in views.TABLE_SPECS.items() if spec.optional)
+        required = next(table for table, spec in views.TABLE_SPECS.items() if not spec.optional)
+        for table in (optional, required):
+            with pytest.raises(views.TrinoQueryError):
+                views.check_table_drift(client, table, views.TABLE_SPECS[table])
+        said = [(sql, ok) for sql, ok in told if "lake.alice" in sql]
+        assert [ok for _, ok in said] == [True, True, True, True, True, False], said
 
     def test_a_question_that_fails(self, sent, exported, monkeypatch):
         monkeypatch.setattr(views.requests, "post", lambda *a, **k: (_ for _ in ()).throw(requests.ConnectionError(SECRET)))
@@ -943,7 +1032,7 @@ class TestWhatFailedSaysSo:
         trino = Trino(landing, lake)
         asked = trino.run
 
-        def away(sql):
+        def away(sql, **told):
             if "$snapshots" in sql or "jdl_parse_ok" in sql or "readable_metrics" in sql:
                 raise requests.exceptions.ConnectionError(SECRET)
             return asked(sql)

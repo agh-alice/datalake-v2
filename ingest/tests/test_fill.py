@@ -21,7 +21,7 @@ class Files:
     def __init__(self, *files):
         self.files, self.asked = files, []
 
-    def run(self, sql):
+    def run(self, sql, missing_ok=False):
         self.asked.append(sql)
         return [list(found) for found in self.files]
 
@@ -128,7 +128,7 @@ class RealFiles:
     def __init__(self, lake):
         self.lake = lake
 
-    def run(self, sql):
+    def run(self, sql, missing_ok=False):
         table = sql.split('"')[-2].removesuffix("$files")
         found = self.lake.catalog().load_table(f"alice.{table}").inspect.files().to_pylist()
         return [
@@ -170,7 +170,7 @@ class TestInTheCheck:
         monkeypatch.setattr(fill, "PARTITIONS", 0)
         monkeypatch.setattr(fill, "NEWEST_IDS", 0)
 
-        def run(sql):
+        def run(sql, **told):
             if "readable_metrics" in sql:
                 if "trace_usage" in sql:
                     raise RuntimeError("something odd")

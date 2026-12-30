@@ -245,7 +245,9 @@ class TrinoClient:
     user: str = "alice-ingest"
     timeout: float = 30.0
 
-    def run(self, sql: str, poll_interval: float = 1.0) -> list[list[Any]]:
+    def run(self, sql: str, poll_interval: float = 1.0, missing_ok: bool = False) -> list[list[Any]]:
+        """`missing_ok`: the table may be missing, and then the question has not failed, for its span. The caller
+        hears of it all the same."""
         headers = {"X-Trino-User": self.user, "Content-Type": "text/plain"}
         # For Trino's list of queries: which step asks, of which run (https://trino.io/docs/current/develop/
         # client-protocol.html#client-request-headers). The names are from the chart and the CLI.
@@ -256,23 +258,32 @@ class TrinoClient:
         # admin/opentelemetry.html; its own tracing is switched on separately): the service graph's edge to Trino.
         with tracing.span(_operation(sql), peer=tracing.TRINO):
             headers |= tracing.headers()
-            resp = requests.post(
-                f"{self.base_uri}/v1/statement", data=sql, headers=headers, timeout=self.timeout
-            )
+            try:
+                return self._ask(sql, headers, poll_interval)
+            except TrinoQueryError as exc:
+                if not (missing_ok and _is_missing_table(exc)):
+                    raise
+                missing = exc
+        raise missing  # outside the span, which has not failed
+
+    def _ask(self, sql: str, headers: dict, poll_interval: float) -> list[list[Any]]:
+        resp = requests.post(
+            f"{self.base_uri}/v1/statement", data=sql, headers=headers, timeout=self.timeout
+        )
+        resp.raise_for_status()
+        result = resp.json()
+        rows: list[list[Any]] = []
+        while True:
+            if "error" in result:
+                raise TrinoQueryError(str(result["error"]))
+            rows.extend(result.get("data") or [])
+            next_uri = result.get("nextUri")
+            if not next_uri:
+                return rows
+            time.sleep(poll_interval)
+            resp = requests.get(next_uri, timeout=self.timeout)
             resp.raise_for_status()
             result = resp.json()
-            rows: list[list[Any]] = []
-            while True:
-                if "error" in result:
-                    raise TrinoQueryError(str(result["error"]))
-                rows.extend(result.get("data") or [])
-                next_uri = result.get("nextUri")
-                if not next_uri:
-                    return rows
-                time.sleep(poll_interval)
-                resp = requests.get(next_uri, timeout=self.timeout)
-                resp.raise_for_status()
-                result = resp.json()
 
 
 # --------------------------------------------------------------------------
@@ -644,7 +655,7 @@ def check_table_drift(client: Any, table: str, spec: _TableSpec) -> DriftResult:
     (a `jdl__*` name is actionable drift, anything else informational),
     and every `spec`-referenced column the live table lacks (actionable:
     the view DDL would select a nonexistent column)."""
-    rows = client.run(f"SHOW COLUMNS FROM {CATALOG}.{SOURCE_SCHEMA}.{table}")
+    rows = client.run(f"SHOW COLUMNS FROM {CATALOG}.{SOURCE_SCHEMA}.{table}", missing_ok=spec.optional)
     known = _known_live_columns(spec)
     live_names = {row[0] for row in rows}
     unmapped_jdl: list[tuple[str, str]] = []

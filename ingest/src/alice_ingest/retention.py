@@ -590,8 +590,10 @@ def retain_batch(
     done_kept = dict.fromkeys(tables, 0)
     for table in tables:
         present = list(landing[table])
-        with tracing.timed("read lake", LAKE_TABLES[table].rsplit(".", 1)[-1]):
-            served = lake.rows(table, present) if present else {}
+        served = {}
+        if present:
+            with tracing.timed("read lake", LAKE_TABLES[table].rsplit(".", 1)[-1]):
+                served = lake.rows(table, present)
         with tracing.timed("compare", table):
             unverified[table] = find_unverified(table, landing[table], served)
         if table == "job_info":

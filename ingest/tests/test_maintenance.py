@@ -364,7 +364,7 @@ class ScriptedTrinoClient:
         self._responses = {sql: list(values) for sql, values in responses.items()}
         self.statements: list[str] = []
 
-    def run(self, sql: str, poll_interval: float = 1.0):
+    def run(self, sql: str, poll_interval: float = 1.0, missing_ok=False):
         self.statements.append(sql)
         queue = self._responses.get(sql)
         if not queue:

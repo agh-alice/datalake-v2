@@ -841,7 +841,7 @@ What is in it:
         slice                            alice.load.rows/replaced/bytes, alice.load.first_job_id/last_job_id
           build                          dlt looks the landing table up
           prepare                        what dlt's `run` does before it extracts
-          extract                        alice.load.find_seconds, .parse_seconds, .rest_seconds
+          extract                        alice.load.find_seconds, .read_seconds, .parse_seconds, .lake_seconds, .rest_seconds
             find, SELECT job_info, read lake    (read lake: job_info only, what the lake has of the jobs read)
           normalize
           load                           alice.load.rest_seconds (dlt's own work beside what follows)
@@ -889,7 +889,7 @@ where it is (`server.address`, `server.port`, from the settings):
 |---|---|
 | `landing` | `find`, `build`, `find old jobs`, `delete`, `SELECT <table>`; with `db.system.name`, `db.namespace` (`mon_data\|public`), `db.operation.name` |
 | `lakekeeper` | `commit` (the manifests go to S3 first), `expire snapshots` |
-| `cyfronet-s3` | `read old files`, `write files`, `read lake`, `compare days`, `restore`, `remove old load records`; with `aws.s3.bucket` |
+| `cyfronet-s3` | `read old files`, `write files`, `read lake`, `compare days`, `restore`, `remove old load records`; with `aws.s3.bucket` (the bucket's name, without the prefix in it) |
 | `trino` | one a question: `SELECT`, `SHOW`, `ALTER`, `CREATE`..., which Trino's own spans go under |
 
 Most of them add up many calls, so **an edge's count and time are of phases, not of requests**. A question to Trino
@@ -897,8 +897,13 @@ is as long as we wait for it, and we look once a second (`TrinoClient.run`); onl
 `traceparent`.
 
 `extract` reads and parses. Where the rows come in one piece (the tables connectorx reads, and the texts), their
-reading is a span of its own, `SELECT <table>`, with `db.response.returned_rows`. The descriptions come in pieces
-between being parsed, so they have none: what their reading takes is in `alice.load.rest_seconds` of the `extract`.
+reading is a span of its own, `SELECT <table>`, with `db.response.returned_rows`, and `alice.load.read_seconds` of
+the `extract`. The descriptions come in pieces between being parsed, so they have neither: what their reading takes is
+in `alice.load.rest_seconds`. The texts' span is round the reading itself; a failed read of a table that connectorx
+reads leaves no such span, only the `extract` that failed (`_OTHER`). What `job_info` asks the lake is
+`alice.load.lake_seconds`, and is there only where the lake has something to be asked.
+
+A question to Trino about a table that may not be there (yet), and is not, is no failed span.
 
 A collector that is away, slow or refusing costs a step 5 s at the most at its end and one line in its log
 (`TRACE ... spans not sent`); `spans` and `spans_not_sent` are numbers of the step. A switch: `ingest.tracesUrl: ""`.

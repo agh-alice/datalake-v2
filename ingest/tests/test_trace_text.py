@@ -554,7 +554,7 @@ class TestCheckFreshness:
         night(landing, lake)
         answers = trino.run
 
-        def fails_on_usage(sql):
+        def fails_on_usage(sql, **told):
             if "LEFT JOIN" in sql and "trace_usage" in sql:
                 raise TrinoQueryError("GENERIC_INTERNAL_ERROR: no")
             return answers(sql)

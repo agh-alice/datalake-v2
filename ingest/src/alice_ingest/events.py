@@ -445,7 +445,8 @@ def ask(client, events: Events, before: datetime) -> Checked | None:
             theirs = client.run(
                 f"SELECT {day_of}, count(*), sum({_summed(events, _trino_seconds)}) FROM {lake_table} "
                 f"WHERE {events.written} < {_trino_time(before)} "
-                f"AND {over(_trino_time)} AND {column} >= {since} GROUP BY 1"
+                f"AND {over(_trino_time)} AND {column} >= {since} GROUP BY 1",
+                missing_ok=True,
             )
         except TrinoQueryError as exc:
             if not _is_missing_table(exc):  # landing's is there, so it is the lake's

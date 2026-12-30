@@ -169,10 +169,10 @@ def _portions(client, table: str, before: datetime) -> list[int]:
 
 
 def _add_up(
-    client, table: str, counts: int, before: datetime, portions: list[int], **lake
+    client, table: str, counts: int, before: datetime, portions: list[int], missing_ok: bool = False, **lake
 ) -> tuple[list[int], list[int | None]]:
     """The statements of one table over its portions: (the counts, the smallest job_ids)."""
-    rows = [client.run(questions(before, portion, **lake)[table])[0] for portion in portions]
+    rows = [client.run(questions(before, portion, **lake)[table], missing_ok=missing_ok)[0] for portion in portions]
     columns = list(zip(*rows)) or [()] * (2 * counts - 1)  # no portion: nothing asked, nothing found
     return (
         [sum(column) for column in columns[:counts]],
@@ -208,7 +208,7 @@ def ask_further(client, table: str, before: datetime) -> Further | None:
         return None
     portions = _portions(client, table, before)
     try:
-        (rows, missing), (first,) = _add_up(client, table, 2, before, portions)
+        (rows, missing), (first,) = _add_up(client, table, 2, before, portions, missing_ok=True)
     except TrinoQueryError as exc:
         if not _is_missing_table(exc):  # landing's is there, so it is the lake's
             raise
@@ -258,7 +258,7 @@ def ask_done(client, day: date) -> Done | None:
     end = start + timedelta(days=1)
     of_day = f"status = 'DONE' AND status_time >= {_utc(start)} AND status_time < {_utc(end)}"
     try:
-        portions = client.run(f"SELECT job_id / {PORTION} FROM {HISTORY} WHERE {of_day} GROUP BY 1")
+        portions = client.run(f"SELECT job_id / {PORTION} FROM {HISTORY} WHERE {of_day} GROUP BY 1", missing_ok=True)
     except TrinoQueryError as exc:
         if not _is_missing_table(exc):
             raise
