@@ -77,7 +77,7 @@ lakekeeperDb:
   maxSlotWalKeepSize: "1GB"
   # Room for about three days of WAL when S3 refuses it, longer than landing has. Not
   # more: the volume quota is nearly used up (1,914 of 2,000 GB, 2026-12-23).
-  storageSize: 10Gi
+  storageSize: 12Gi # 10 until 2026-12-30: grown as the rehearsal for landing
   # Plan 5 Task 3 Step 1: durable Cinder class, confirmed live (2026-08-06,
   # `kubectl get storageclass`) -- cinder-perf (n.performance, 5014 IOPS /
   # 3.009 ms fsync) is the cluster default AND the fastest class, but
