@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -15,9 +16,11 @@ import time
 import weakref
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 import requests
+import sqlalchemy as sa
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from test_completeness import Trino, check, job
 from test_events import SITES_DDL, change, day, history  # noqa: F401  (history: a fixture)
@@ -107,6 +110,7 @@ def attributes_are_of_the_list(spans) -> None:
         # a span that talks to another is a CLIENT and names it; only `landing` is called a database
         peer = span.attributes.get("peer.service")
         assert (span.kind.name == "CLIENT") == (peer is not None), (span.name, span.kind)
+        assert span.attributes.get("server.service.name") == peer, span.name  # its successor, beside it
         assert peer in {None, *PEERS}, (span.name, peer)
         assert ("db.system.name" in span.attributes) == (peer == "landing"), span.name
         assert not span.events, span.name  # where OpenTelemetry would put an exception's text and stack
@@ -162,10 +166,12 @@ class TestWhoSendsThem:
 
     def test_the_service_the_pod_the_image_and_the_environment(self, exported):
         found = self.resource(
-            exported, IMAGE=self.IMAGE, HOSTNAME="ingest-nightly-1-run-events-2", DEPLOYMENT_ENVIRONMENT="development"
-        )
+            exported, IMAGE=self.IMAGE, HOSTNAME="ingest-nightly-1-run-events-2", POD_NAMESPACE="datalake-orchestration",
+            DEPLOYMENT_ENVIRONMENT="development",
+        )  # fmt: skip
         assert found == {
-            **self.OURS, "service.version": "0123456789ab", "service.instance.id": "ingest-nightly-1-run-events-2",
+            **self.OURS, "service.version": "0123456789ab",
+            "service.instance.id": "datalake-orchestration.ingest-nightly-1-run-events-2.main",
             "deployment.environment.name": "development",
         }  # fmt: skip
 
@@ -174,19 +180,23 @@ class TestWhoSendsThem:
         assert found["service.version"] == "0123456789ab+abc1234"
 
     def test_what_is_not_known_is_not_said(self, exported):
-        assert self.resource(exported, IMAGE="alice-ingest:dev") == self.OURS
+        assert self.resource(exported, IMAGE="alice-ingest:dev", HOSTNAME="a-laptop") == self.OURS
 
 
-# Every name a span may carry: OpenTelemetry's where a convention has one, else ours under `alice.`, in the words of
-# the fetcher's spans (cern-jobs-collector, Spans.Key) where they mean the same.
+# Every name a span may carry: OpenTelemetry's where a convention has one, else ours under `alice.load.`
+# (alice-k8s-agent, research/linked-signals-2026-12-30/jaeger-and-names.md: one list for all of ours).
 THEIRS = {
-    "db.collection.name", "db.namespace", "db.operation.name", "db.response.returned_rows", "db.system.name",
-    "error.type", "peer.service", "process.exit.code",
+    "aws.s3.bucket", "cicd.pipeline.name", "cicd.pipeline.run.id", "cicd.pipeline.task.name",
+    "cicd.pipeline.task.run.result", "db.collection.name", "db.namespace", "db.operation.name",
+    "db.response.returned_rows", "db.response.status_code", "db.system.name", "error.type", "peer.service",
+    "process.exit.code", "server.address", "server.port", "server.service.name",
 }  # fmt: skip
 OURS = {
-    "alice.step", "alice.run", "alice.day", "alice.added_up",
-    "alice.write.rows", "alice.write.replaced", "alice.write.bytes", "alice.job.first_id", "alice.job.last_id",
-    "alice.find_seconds", "alice.parse_seconds", "alice.read_seconds", "alice.unpack_seconds", "alice.rest_seconds",
+    f"alice.load.{name}"
+    for name in (
+        "day", "added_up", "rows", "replaced", "bytes", "first_job_id", "last_job_id",
+        "find_seconds", "parse_seconds", "read_seconds", "unpack_seconds", "rest_seconds",
+    )
 }  # fmt: skip
 
 
@@ -204,8 +214,26 @@ class TestTheRoot:
         root = one(spans, "run-events")
         assert format(root.context.trace_id, "032x") == "0af7651916cd43dd8448eb211c80319c"
         assert format(root.parent.span_id, "016x") == "b7ad6b7169203331"
-        assert dict(root.attributes) == {"alice.step": "run-events", "alice.run": "night-1", "process.exit.code": 0}
+        assert dict(root.attributes) == {
+            "cicd.pipeline.task.name": "run-events", "cicd.pipeline.run.id": "night-1",
+            "cicd.pipeline.task.run.result": "success", "process.exit.code": 0,
+        }  # fmt: skip
         assert root.resource.attributes["service.name"] == "alice-ingest"
+
+    @pytest.mark.parametrize(
+        ("run", "cronworkflow"),
+        [
+            ("ingest-nightly-1798601400", "ingest-nightly"), ("ingest-maintenance-x7k2q", "ingest-maintenance"),
+            ("ingest-sitesonar-1798601400", "ingest-sitesonar"), ("ingest-manual-x7k2q", None), ("try-ingest-101500", None),
+        ],
+    )  # fmt: skip
+    def test_the_cronworkflow_of_the_run(self, exported, run, cronworkflow):
+        _, spans = traced(exported, "run-events", lambda: None, {**ON, "RUN_NAME": run})
+        assert one(spans, "run-events").attributes.get("cicd.pipeline.name") == cronworkflow
+
+    def test_the_cronworkflows_are_the_chart_s(self):
+        chart = Path(__file__).parents[2] / "envs/prod/orchestration/templates/ingest-cronworkflows.yaml"
+        assert set(re.findall(r"^  name: (ingest-[a-z]+)$", chart.read_text(), re.M)) == set(tracing.CRONWORKFLOWS)
 
     def test_a_root_of_its_own_without_one(self, exported):
         tracing.begin("run-events", {**ON, "OTEL_SERVICE_NAME": "alice-ingest"})
@@ -237,7 +265,7 @@ class TestTheRoot:
         start = datetime(2026, 12, 29, 2, 0, tzinfo=timezone.utc)
         _, spans = traced(exported, "s", lambda: tracing.past("then", start, start + timedelta(seconds=3), rows=2))
         then = one(spans, "then")
-        assert (seconds(then), then.start_time, dict(then.attributes)) == (3.0, int(start.timestamp() * 1e9), {"alice.write.rows": 2})
+        assert (seconds(then), then.start_time, dict(then.attributes)) == (3.0, int(start.timestamp() * 1e9), {"alice.load.rows": 2})
         assert path_of(spans, then) == ("s", "then")
 
     def test_the_logbook_has_the_trace_of_its_row(self, landing, exported, monkeypatch):
@@ -271,21 +299,22 @@ class TestALoad:
             (slice_,) = [s for s in named(spans, "slice") if s.attributes["db.collection.name"] == table]
             assert path_of(spans, slice_) == ("run-nightly", table, "slice")
             found = dict(slice_.attributes)
-            names = ("alice.write.rows", "alice.write.replaced", "alice.job.first_id", "alice.job.last_id")
+            names = ("alice.load.rows", "alice.load.replaced", "alice.load.first_job_id", "alice.load.last_job_id")
             assert [found[name] for name in names] == [3, 0, 3, 9]
-            assert found["alice.write.bytes"] > 0
+            assert {type(found[name]) for name in names} == {int}
+            assert found["alice.load.bytes"] > 0
             parts = {s.name: s for s in spans if s.parent and s.parent.span_id == slice_.context.span_id}
             assert set(parts) == {"build", "prepare", "extract", "normalize", "load"}, table
             # The parts of a slice add up to its duration.
             whole, together = seconds(slice_), sum(seconds(part) for part in parts.values())
             assert whole * 0.95 - 0.1 <= together <= whole * 1.001, (table, whole, together)
             extract = parts["extract"].attributes
-            assert extract["alice.find_seconds"] > 0 and extract["alice.rest_seconds"] > 0
-            parsed = extract.get("alice.parse_seconds", 0)
-            assert extract["alice.find_seconds"] + parsed + extract["alice.rest_seconds"] == pytest.approx(
+            assert extract["alice.load.find_seconds"] > 0 and extract["alice.load.rest_seconds"] > 0
+            parsed = extract.get("alice.load.parse_seconds", 0)
+            assert extract["alice.load.find_seconds"] + parsed + extract["alice.load.rest_seconds"] == pytest.approx(
                 seconds(parts["extract"]), rel=0.05
             )
-            assert ("alice.parse_seconds" in extract) == (table == "mon_jdls_parsed")
+            assert ("alice.load.parse_seconds" in extract) == (table == "mon_jdls_parsed")
             # dlt loads in a thread of its own: what happens there hangs under the load all the same.
             in_load = [s for s in spans if s.parent and s.parent.span_id == parts["load"].context.span_id]
             assert sorted(s.name for s in in_load) == ["commit", "read old files", "write files"], table
@@ -297,7 +326,7 @@ class TestALoad:
         for job_id in (1, 2, 3):
             add_job(landing, job_id)
         spans = self.load(landing, lake, exported)
-        reads = [s for s in spans if s.name == "read landing"]
+        reads = [s for s in spans if s.name in ("SELECT job_info", "SELECT trace", "SELECT mon_jdls")]
         found = [(s.attributes["db.collection.name"], s.attributes["db.response.returned_rows"]) for s in reads]
         assert found == [("job_info", 2), ("job_info", 1), ("trace", 2), ("trace", 1)]
         for read in reads:
@@ -319,7 +348,7 @@ class TestALoad:
             add_job(landing, job_id)
         spans = self.load(landing, lake, exported)
         slices = [s for s in named(spans, "slice") if s.attributes["db.collection.name"] == "job_info"]
-        names = ("alice.write.rows", "alice.job.first_id", "alice.job.last_id")
+        names = ("alice.load.rows", "alice.load.first_job_id", "alice.load.last_job_id")
         found = [tuple(s.attributes[name] for name in names) for s in slices]
         assert found == [(2, 1, 2), (2, 3, 4), (1, 5, 5)]
 
@@ -381,12 +410,12 @@ class TestTheOtherSteps:
         assert sorted(phases, key=str) == sorted(
             [
                 ("select", None), ("delete", None),  # one question, and one transaction, over all tables
-                *(("read landing", table) for table in in_landing), *(("compare", table) for table in in_landing),
+                *((f"SELECT {table}", table) for table in in_landing), *(("compare", table) for table in in_landing),
                 *(("read lake", table) for table in in_the_lake),
             ],
             key=str,
         )  # fmt: skip
-        assert all(span.attributes["alice.added_up"] for span in spans if span is not root)
+        assert all(span.attributes["alice.load.added_up"] for span in spans if span is not root)
 
     def test_the_history_by_table_and_day(self, history, landing, lake, exported):
         change(landing, 1, day(1))
@@ -394,13 +423,13 @@ class TestTheOtherSteps:
         _, spans = traced(exported, "run-events", lambda: pipeline.run_events(landing.env))
         attributes_are_of_the_list(spans)
         days = named(spans, "day")
-        assert [(d.attributes["alice.day"], d.attributes["alice.write.rows"]) for d in days] == [
+        assert [(d.attributes["alice.load.day"], d.attributes["alice.load.rows"]) for d in days] == [
             (str(day(1).date()), 1), (str(day(0).date()), 1),
         ]  # fmt: skip
         for found in days:
             assert path_of(spans, found) == ("run-events", "job_status_changes", "day")
             inside = {s.name for s in spans if s.parent and s.parent.span_id == found.context.span_id}
-            assert inside == {"read landing", "write files", "commit"}
+            assert inside == {"SELECT job_status_changes", "write files", "commit"}
 
     def test_the_texts(self, text_table, landing, lake, exported):
         add_job(landing, 1)
@@ -413,10 +442,10 @@ class TestTheOtherSteps:
         assert path_of(spans, extract) == ("run-texts", "trace_text", "slice", "extract")
         build = one(spans, "build")  # the texts' resource asks `landing` nothing when it is made
         assert (build.kind.name, "peer.service" in build.attributes) == ("INTERNAL", False)
-        read = one(spans, "read landing")
+        read = one(spans, "SELECT trace_text")
         assert read.parent.span_id == extract.context.span_id
         assert (read.attributes["db.collection.name"], read.attributes["db.response.returned_rows"]) == ("trace_text", 1)
-        assert extract.attributes["alice.unpack_seconds"] > 0 and extract.attributes["alice.read_seconds"] > 0
+        assert extract.attributes["alice.load.unpack_seconds"] > 0 and extract.attributes["alice.load.read_seconds"] > 0
 
     def test_the_check_by_what_it_asks(self, landing, lake, exported, monkeypatch):
         job(landing, 1)
@@ -457,8 +486,9 @@ class TestWhomASpanTalksTo:
             ("read lake", "cyfronet-s3", "job_info"),  # what the lake knows of the jobs that were read
         } <= whom  # fmt: skip
         assert {(system, namespace, operation) for _, system, namespace, operation in self.database(spans)} == {
-            ("postgresql", landing.name, "SELECT")
+            ("postgresql", f"{landing.name}|public", "SELECT")
         }
+        assert {("SELECT job_info", "landing", "job_info"), ("SELECT trace", "landing", "trace")} <= whom
         others = {s.name for s in spans if s.kind.name != "CLIENT"}
         assert others == {
             "run-nightly", "job_info", "trace", "mon_jdls_parsed", "slice", "prepare", "extract", "normalize", "load",
@@ -473,10 +503,10 @@ class TestWhomASpanTalksTo:
         attributes_are_of_the_list(spans)
         history_of = "job_status_changes"
         assert {
-            ("find", "landing", history_of), ("read landing", "landing", history_of),
+            ("SELECT job_status_changes", "landing", history_of),
             ("compare days", "cyfronet-s3", history_of), ("write files", "cyfronet-s3", history_of),
             ("commit", "lakekeeper", history_of),
-            ("read landing", "landing", "site_names"), ("write files", "cyfronet-s3", "site_names"),
+            ("SELECT site_names", "landing", "site_names"), ("write files", "cyfronet-s3", "site_names"),
         } <= self.whom(spans)  # fmt: skip
         _, spans = traced(exported, "run-events", lambda: pipeline.run_events(landing.env), env)
         assert ("read lake", "cyfronet-s3", "site_names") in self.whom(spans)  # to see whether it says the same
@@ -486,7 +516,9 @@ class TestWhomASpanTalksTo:
         nightly(landing, lake)
         env = {**ON, "PG_URL": landing.url}
         _, spans = traced(exported, "run-retention", lambda: pipeline.run_retention(landing.env), env)
-        assert ("delete", "postgresql", landing.name, "DELETE") in self.database(spans)
+        found = self.database(spans)
+        assert ("delete", "postgresql", f"{landing.name}|public", "DELETE") in found
+        assert ("SELECT mon_jdls", "postgresql", f"{landing.name}|public", "SELECT") in found
 
     def test_the_weekly_maintenance_commits_to_the_catalogue(self, landing, lake, exported, monkeypatch):
         add_job(landing, 1)
@@ -506,7 +538,53 @@ class TestWhomASpanTalksTo:
 
         _, spans = traced(exported, "run-nightly", ask, {**ON, "PG_URL": url})
         assert SECRET not in everything_in(spans)
-        assert one(spans, "build").attributes.get("db.namespace") == ("mon_data" if url.startswith("postgresql") else None)
+        read = url.startswith("postgresql")
+        found = one(spans, "build").attributes
+        assert [found.get(name) for name in ("db.namespace", "server.address", "server.port")] == (
+            ["mon_data|public", "landing", 5432] if read else [None, None, None]
+        )
+
+    def test_each_at_the_address_of_the_settings(self, exported):
+        env = {
+            **ON, "PG_URL": f"postgresql://u:{SECRET}@landing-rw:5432/mon_data", "S3_BUCKET": "the-lake",
+            "LAKEKEEPER_URI": "http://lakekeeper.datalake-storage.svc:8181", "TRINO_URI": "http://trino:8080",
+            "S3_ENDPOINT": "https://s3p.cloud.cyfronet.pl",
+        }  # fmt: skip
+
+        def ask():
+            for name in ("build", "commit", "write files"):
+                with tracing.span(name, table="job_info"):
+                    pass
+            with tracing.span("SELECT", peer=tracing.TRINO):
+                pass
+
+        _, spans = traced(exported, "run-nightly", ask, env)
+        names = ("server.address", "server.port", "aws.s3.bucket")
+        found = {span.attributes["peer.service"]: [span.attributes.get(n) for n in names] for span in spans if span.kind.name == "CLIENT"}
+        assert found == {
+            "landing": ["landing-rw", 5432, None], "lakekeeper": ["lakekeeper.datalake-storage.svc", 8181, None],
+            "trino": ["trino", 8080, None], "cyfronet-s3": ["s3p.cloud.cyfronet.pl", None, "the-lake"],
+        }  # fmt: skip
+        assert SECRET not in everything_in(spans)
+
+    @pytest.mark.parametrize("through", ["psycopg2", "SQLAlchemy"])
+    def test_what_postgresql_refused_by_its_code(self, landing, exported, through):
+        def ask():
+            with tracing.span("read landing", table="job_info"):
+                if through == "psycopg2":
+                    landing.execute("SELECT * FROM no_such_table")
+                else:
+                    engine = sa.create_engine(sa.make_url(landing.url).set(drivername="postgresql+psycopg2"))
+                    try:
+                        with engine.connect() as conn:
+                            conn.execute(sa.text("SELECT * FROM no_such_table"))
+                    finally:
+                        engine.dispose()
+
+        with pytest.raises(Exception):
+            traced(exported, "run-events", ask)
+        found = one(exported.get_finished_spans(), "SELECT job_info").attributes
+        assert found["db.response.status_code"] == "42P01" and found["error.type"] in ("UndefinedTable", "ProgrammingError")
 
 
 class TestTrinoJoinsTheTrace:
@@ -541,7 +619,7 @@ class TestTrinoJoinsTheTrace:
         assert sent[0]["traceparent"].rsplit("-", 1)[0] == wanted  # so Trino's spans go under it: an edge
         assert path_of(spans, asked) == ("check-freshness", "completeness", "SELECT")
         # no db.*: Tempo would take it for a database's span, and not wait for Trino's own
-        assert (asked.kind.name, dict(asked.attributes)) == ("CLIENT", {"peer.service": "trino"})
+        assert (asked.kind.name, dict(asked.attributes)) == ("CLIENT", {"peer.service": "trino", "server.service.name": "trino"})
 
     @pytest.mark.parametrize(
         ("sql", "name"),
@@ -893,12 +971,14 @@ class TestWhatFailedSaysSo:
         root = one(exported.get_finished_spans(), "run-events")
         assert (root.attributes.get("process.exit.code"), root.attributes.get("error.type")) == (code, error)
         assert root.status.status_code.name == ("UNSET" if code == 0 else "ERROR")
+        assert root.attributes["cicd.pipeline.task.run.result"] == ("success" if code == 0 else "failure")
 
     def test_a_red_step_without_an_exception(self, exported):
         tracing.begin("check-freshness", ON)
         tracing.end(3, None)
         root = one(exported.get_finished_spans(), "check-freshness")
         assert root.status.status_code.name == "ERROR" and root.attributes["error.type"] == "exit 3"
+        assert root.attributes["cicd.pipeline.task.run.result"] == "failure"
 
 
 class TestTheParts:
@@ -910,7 +990,7 @@ class TestTheParts:
             assert set(parts) == {"build", "prepare", "extract", "normalize", "load"}
             load = parts["load"]
             inside = sum(seconds(s) for s in spans if s.parent and s.parent.span_id == load.context.span_id)
-            assert inside + load.attributes["alice.rest_seconds"] == pytest.approx(seconds(load), rel=0.05)
+            assert inside + load.attributes["alice.load.rest_seconds"] == pytest.approx(seconds(load), rel=0.05)
 
     def test_the_rows_of_a_day_that_the_lake_keeps(self, history, landing, lake, exported):
         change(landing, 1, day(1))
@@ -920,7 +1000,7 @@ class TestTheParts:
         change(landing, 3, day(1) + timedelta(hours=2))
         _, spans = traced(exported, "run-events", lambda: pipeline.run_events(landing.env))
         (of_the_history,) = [s for s in named(spans, "day") if s.attributes["db.collection.name"] == "job_status_changes"]
-        assert of_the_history.attributes["alice.write.rows"] == 3  # two of landing's and one that only the lake has
+        assert of_the_history.attributes["alice.load.rows"] == 3  # two of landing's and one that only the lake has
         inside = [s.name for s in spans if s.parent and s.parent.span_id == of_the_history.context.span_id]
         assert {"read old files", "write files"} <= set(inside)
 

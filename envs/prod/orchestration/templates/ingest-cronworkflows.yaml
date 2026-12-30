@@ -29,6 +29,7 @@ reject. hack/lake-warehouse.sh checks the warehouse with the same two settings. 
 - {name: TRACES_URL, value: {{ . | quote }}}
 - {name: OTEL_SERVICE_NAME, value: alice-ingest}
 - {name: DEPLOYMENT_ENVIRONMENT, value: {{ $.Values.ingest.environment | quote }}}
+- {name: POD_NAMESPACE, value: datalake-orchestration}
 {{- end }}
 {{- range $name, $value := .Values.ingest.settings }}
 - {name: {{ $name }}, value: {{ $value | quote }}}

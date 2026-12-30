@@ -50,8 +50,16 @@ REQUEST_SECONDS = 2.0
 
 # Whom a span talks to: `peer.service`, with these names and no others, and the span is then of kind CLIENT, so that
 # the service graph has an edge for it. The key is deprecated in OpenTelemetry's registry, and is what Tempo's graph
-# reads (its default peer attributes: peer.service, db.name, db.system, db.system.name).
+# reads (its default peer attributes: peer.service, db.name, db.system, db.system.name); `server.service.name`, its
+# successor, says the same beside it.
 LANDING, LAKEKEEPER, TRINO, S3 = "landing", "lakekeeper", "trino", "cyfronet-s3"
+# Which setting has the address of each.
+ADDRESSES = {LANDING: "PG_URL", LAKEKEEPER: "LAKEKEEPER_URI", TRINO: "TRINO_URI", S3: "S3_ENDPOINT"}
+# The CronWorkflows of the chart. A run of one has its name and a suffix (`cicd.pipeline.name`).
+CRONWORKFLOWS = ("ingest-nightly", "ingest-sitesonar", "ingest-maintenance")
+_OF_A_CRONWORKFLOW = re.compile(f"({'|'.join(CRONWORKFLOWS)})-[a-z0-9]+")
+# What Argo calls the container of a step, and hack/try-ingest.sh.
+_CONTAINER = "main"
 # The spans that talk to one of them, by their names; a question to Trino says it itself (views.TrinoClient). One a
 # span: where two are used, the one the work is for. Most of them add up many calls (`phases`), so an edge's count
 # and time are of phases, not of requests.
@@ -68,26 +76,32 @@ PEERS = {
 OPERATIONS = {"find": "SELECT", "build": "SELECT", "select": "SELECT", "read landing": "SELECT", "delete": "DELETE"}
 
 # What a span may say, {what the code says: the name on the span}. OpenTelemetry's name where a convention has one
-# (https://opentelemetry.io/docs/specs/semconv/registry/attributes/), else ours under `alice.`, in the words of the
-# fetcher's spans (cern-jobs-collector, Spans.Key) where they mean the same.
+# (https://opentelemetry.io/docs/specs/semconv/registry/attributes/), else ours under `alice.load.`: one list for all
+# of ours (alice-k8s-agent, research/linked-signals-2026-12-30/jaeger-and-names.md).
 NAMES = {
-    # of the step
-    "step": "alice.step", "run": "alice.run", "exit_code": "process.exit.code", "error": "error.type",
+    # the step, as a task of a pipeline: the only convention that fits a workflow
+    # (https://opentelemetry.io/docs/specs/semconv/cicd/cicd-spans/), and how it ended
+    "pipeline": "cicd.pipeline.name", "run": "cicd.pipeline.run.id", "step": "cicd.pipeline.task.name",
+    "result": "cicd.pipeline.task.run.result", "exit_code": "process.exit.code", "error": "error.type",
     # of a table, a slice or a day of the history
-    "table": "db.collection.name", "day": "alice.day",
+    "table": "db.collection.name", "day": "alice.load.day",
     # written to the lake: rows, of them those that took the place of one of the same job, and bytes
-    "rows": "alice.write.rows", "there_already": "alice.write.replaced", "bytes": "alice.write.bytes",
-    "first_job": "alice.job.first_id", "last_job": "alice.job.last_id",
+    "rows": "alice.load.rows", "there_already": "alice.load.replaced", "bytes": "alice.load.bytes",
+    # whole numbers: a search over traces finds by them the slices that may have carried a job
+    "first_job": "alice.load.first_job_id", "last_job": "alice.load.last_job_id",
     # read from `landing`
     "returned_rows": "db.response.returned_rows",
     # of the reading (`extract`): what its time was spent on
-    "find_seconds": "alice.find_seconds", "parse_seconds": "alice.parse_seconds", "read_seconds": "alice.read_seconds",
-    "unpack_seconds": "alice.unpack_seconds", "rest_seconds": "alice.rest_seconds",
+    "find_seconds": "alice.load.find_seconds", "parse_seconds": "alice.load.parse_seconds",
+    "read_seconds": "alice.load.read_seconds", "unpack_seconds": "alice.load.unpack_seconds",
+    "rest_seconds": "alice.load.rest_seconds",
     # a span that adds up several stretches of time: its length is right, where it lies is not
-    "added_up": "alice.added_up",
-    # whom it talks to
-    "peer": "peer.service", "db_system": "db.system.name", "db_namespace": "db.namespace",
-    "db_operation": "db.operation.name",
+    "added_up": "alice.load.added_up",
+    # whom it talks to, and where that is
+    "peer": "peer.service", "server_service": "server.service.name", "server_address": "server.address",
+    "server_port": "server.port", "bucket": "aws.s3.bucket",
+    "db_system": "db.system.name", "db_namespace": "db.namespace", "db_operation": "db.operation.name",
+    "status_code": "db.response.status_code",
 }  # fmt: skip
 ATTRIBUTES = frozenset(NAMES.values())
 
@@ -148,22 +162,33 @@ def _who(env: Mapping[str, str]) -> dict[str, str]:
     who = {"service.name": env.get("OTEL_SERVICE_NAME") or "alice-ingest", "service.namespace": NAMESPACE}
     if image := _IMAGE.search(env.get("IMAGE") or ""):
         who["service.version"] = "+".join(filter(None, image.groups()))
-    if pod := env.get("HOSTNAME"):
-        who["service.instance.id"] = pod
+    pod, namespace = env.get("HOSTNAME"), env.get("POD_NAMESPACE")
+    if pod and namespace:  # as the conventions have it for Kubernetes: namespace, pod and container
+        who["service.instance.id"] = f"{namespace}.{pod}.{_CONTAINER}"
     if where := env.get("DEPLOYMENT_ENVIRONMENT"):
         who["deployment.environment.name"] = where
     return who
 
 
-def _database(url: str | None) -> str | None:
-    """The database's name, from the address and nothing else of it: the address holds the password."""
+def _read_address(url: str | None) -> tuple[tuple[str, int | None] | None, str | None]:
+    """((host, port), database) of an address of the settings, and nothing else of it: some hold a password."""
     import sqlalchemy as sa
 
     try:
-        name = sa.make_url(url).database
+        address = sa.make_url(url)  # of any scheme; a password with a "/" in it stays a password
+        host, port, database = address.host, address.port, address.database
     except Exception:
-        return None
-    return name if name and re.fullmatch(r"[\w-]{1,63}", name) else None
+        return None, None
+    return (
+        (host, port) if host and re.fullmatch(r"[\w.-]{1,253}", host) else None,
+        database if database and re.fullmatch(r"[\w-]{1,63}", database) else None,
+    )
+
+
+def _status_code(exc: BaseException) -> str | None:
+    """What PostgreSQL calls what it refused (SQLSTATE), of psycopg2 and of SQLAlchemy around it: a code, no text."""
+    code = getattr(getattr(exc, "orig", exc), "pgcode", None)
+    return code if isinstance(code, str) and re.fullmatch(r"[0-9A-Z]{5}", code) else None
 
 
 class _Trace:
@@ -204,7 +229,9 @@ class _Trace:
         # ALWAYS_ON, and everything said here: no OTEL_* variable of another's thins the trace or adds to it
         # (OTEL_SDK_DISABLED, which does switch it off, is read in `begin`).
         self.provider = TracerProvider(
-            resource=Resource(_who(env)),  # not .create(), which reads OTEL_RESOURCE_ATTRIBUTES
+            # Not Resource.create(), which takes OTEL_RESOURCE_ATTRIBUTES too: on purpose, so that no variable of
+            # another's puts anything on these spans. The labels that all of ours share come from `_who`: the chart.
+            resource=Resource(_who(env)),
             sampler=sampling.ALWAYS_ON,
             shutdown_on_exit=False,  # it would wait 30 s at the exit for a collector that is away
         )
@@ -226,12 +253,18 @@ class _Trace:
         self.run_began: int | None = None
         self.steps: dict = {}  # of dlt, open: {name: (opened, began)}
         self.inside: dict[int, float] = {}  # {span_id: seconds of the spans under it that have ended}
-        self.database = _database(env.get("PG_URL"))  # `db.namespace` of the spans that talk to `landing`
+        # where each of those it talks to is, as the settings have it
+        read = {peer: _read_address(env.get(name)) for peer, name in ADDRESSES.items()}
+        self.addresses = {peer: address for peer, (address, _) in read.items()}
+        # `db.namespace` of the spans that talk to `landing`: database and schema, and the tables are all in `public`
+        self.database = f"{read[LANDING][1]}|public" if read[LANDING][1] else None
+        self.bucket = env.get("S3_BUCKET")
 
         carrier = {name: env[name.upper()] for name in ("traceparent", "tracestate") if env.get(name.upper())}
-        attributes = {"step": step}
-        if run := env.get("RUN_NAME") or env.get("HOSTNAME"):
-            attributes["run"] = run
+        run = env.get("RUN_NAME") or env.get("HOSTNAME")
+        attributes = {"step": step, "run": run}
+        if of_a := _OF_A_CRONWORKFLOW.fullmatch(run or ""):
+            attributes["pipeline"] = of_a[1]
         self.root = self.open(step, attributes, parent=TraceContextTextMapPropagator().extract(carrier))
 
     def under(self, parent=None):
@@ -250,10 +283,16 @@ class _Trace:
 
         # (`peer=None`: this time the span of that name asks nobody)
         if peer := attributes["peer"] if "peer" in attributes else PEERS.get(name):
-            attributes = {**attributes, "peer": peer}
+            attributes = {**attributes, "peer": peer, "server_service": peer}
+            if where := self.addresses.get(peer):
+                attributes["server_address"], attributes["server_port"] = where
+            if peer == S3:
+                attributes["bucket"] = self.bucket
             if peer == LANDING:
                 database = {"db_system": "postgresql", "db_namespace": self.database, "db_operation": OPERATIONS.get(name)}
                 attributes |= database
+                if name == "read landing" and (table := attributes.get("table")):
+                    name = f"SELECT {table}"  # one kind of statement on one table: the conventions' name for it
         span = self.tracer.start_span(
             name, context=parent, kind=SpanKind.CLIENT if peer else SpanKind.INTERNAL, attributes=_checked(attributes),
             start_time=start_time,
@@ -304,6 +343,7 @@ class _Trace:
             self.close(opened, "_OTHER")  # the conventions' word for a failure without a class
         if code is not None:
             self.root[0].set_attributes(_checked({"exit_code": code}))
+        self.root[0].set_attributes(_checked({"result": "failure" if code or error else "success"}))
         self.close(self.root, error or (f"exit {code}" if code else None))  # red without raising: the exit says so
 
         def send() -> None:
@@ -500,6 +540,8 @@ def span(name: str, **attributes) -> Iterator:
     except BaseException as exc:
         if opened:
             with _quietly(name):
+                if (code := _status_code(exc)) and "db.system.name" in opened[0].attributes:
+                    opened[0].set_attributes(_checked({"status_code": code}))
                 trace.close(opened, type(exc).__name__)
         raise
     else:

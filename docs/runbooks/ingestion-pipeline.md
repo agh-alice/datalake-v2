@@ -141,7 +141,7 @@ Optional, with defaults:
 | `SITESONAR_LIMIT` | unset (no limit) | `sitesonar.py`'s `_resolve_limit()`: the newest files one `run-sitesonar` fetches, like its `--limit` option, which wins if both are given. The CronWorkflow always sets it, from `ingest.sitesonarLimit` (7 in production, 5 on kind). Unlimited, a first run fetches five years: 1,903 files, about 300 GB unpacked (2026-12-22). Files older than the newest one fetched are never fetched later. |
 | `MAINTENANCE_OLDER_THAN_DAYS` | `7` | `maintenance.py` (snapshot-expiry cutoff, distinct from `RETENTION_DAYS`) |
 | `RUN_NAME`, `IMAGE` | the pod's name; none | the step's row in the logbook (section 9) and Trino's `X-Trino-Client-Tags`. The chart gives every step `{{workflow.name}}` and its image; `hack/try-ingest.sh` its own name, and the image with the commit whose source it lays over it. |
-| `TRACES_URL` | none: no trace | where the step's spans go (section 10); the chart's `ingest.tracesUrl`. `DEPLOYMENT_ENVIRONMENT` (`ingest.environment`) names where on each span. `OTEL_SDK_DISABLED=true`, the SDK's own switch, turns the trace off too, with one line. Our own variable: Argo's controller puts `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` into every step, for gRPC, and the pipeline sends over HTTP. `OTEL_SERVICE_NAME` names the service, `TRACEPARENT` (Argo's) the span to go under. |
+| `TRACES_URL` | none: no trace | where the step's spans go (section 10); the chart's `ingest.tracesUrl`. `DEPLOYMENT_ENVIRONMENT` (`ingest.environment`) and `POD_NAMESPACE` name where on each span. `OTEL_SDK_DISABLED=true`, the SDK's own switch, turns the trace off too, with one line. Our own variable: Argo's controller puts `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` into every step, for gRPC, and the pipeline sends over HTTP. `OTEL_SERVICE_NAME` names the service, `TRACEPARENT` (Argo's) the span to go under. |
 | `TRINO_MAINTENANCE_RETENTION_THRESHOLD` | `7d` | `maintenance.py`'s `run_trino()` (Trino `expire_snapshots`/`remove_orphan_files` retention arg -- `7d` sits exactly at Trino's connector-enforced minimum, see `maintenance.py`'s module docstring, "Retention floor") |
 | `MAINTENANCE_FORCE` | unset | `maintenance.py`'s `run_trino()` -- set to `1` to skip the P3T3 review Important 1 nightly-vs-maintenance overlap guard (`check_nightly_overlap_guard()`) and proceed with Trino maintenance regardless of whether `ingest-nightly` is currently Running. An operator's explicit "I know what I'm doing" override for a manual trigger (e.g. after confirming nightly is idle, or accepting the Iceberg-OCC-mediated conflict risk for a one-off run); the guard itself already fails open (proceeds with a warning) if the Kubernetes API is unreachable, so this var is for a KNOWN-running nightly, not a broken guard. |
 | `FRESHNESS_MAX_AGE_HOURS` | `26` | `maintenance.py`'s `run_freshness_check()` (`check-freshness`): how old the latest commit of each table, and the newest row of `job_info` and `trace`, may be. Default `26` = the 24h nightly cadence plus a 2h buffer, matching `IcebergIngestStale`'s window in `envs/prod/orchestration/templates/datalake-alerts.yaml`. |
@@ -835,52 +835,60 @@ Without a trace the lines and the requests are as before.
 
 What is in it:
 
-    run-nightly                          alice.step, alice.run, process.exit.code, error.type
+    run-nightly                          the step: cicd.pipeline.name/run.id/task.name/task.run.result, process.exit.code
       restore                            the state and schema of the last load, taken back from the lake
       job_info                           one span a table
-        slice                            alice.write.rows/replaced/bytes, alice.job.first_id/last_id
+        slice                            alice.load.rows/replaced/bytes, alice.load.first_job_id/last_job_id
           build                          dlt looks the landing table up
           prepare                        what dlt's `run` does before it extracts
-          extract                        alice.find_seconds, alice.parse_seconds, alice.rest_seconds
-            find, read landing, read lake    (read lake: job_info only, what the lake has of the jobs that were read)
+          extract                        alice.load.find_seconds, .parse_seconds, .rest_seconds
+            find, SELECT job_info, read lake    (read lake: job_info only, what the lake has of the jobs read)
           normalize
-          load                           alice.rest_seconds (dlt's own work beside what follows)
+          load                           alice.load.rest_seconds (dlt's own work beside what follows)
             read old files, write files, commit
       trace, mon_jdls_parsed, trace_usage > slice > the same
       remove old load records
     run-events
       job_status_changes, job_counts, pipeline_runs
-        find, compare days
-        day                              alice.day, alice.write.rows
-          read landing, read old files, write files, commit
-      site_names                         read landing, read lake, write files
+        SELECT <table>, compare days     what `landing` has of each day, and the lake's beside it
+        day                              alice.load.day, alice.load.rows
+          SELECT <table>, read old files, write files, commit
+      site_names                         SELECT site_names, read lake, write files
     run-texts
-      trace_text > slice > the same; `extract` has alice.read_seconds and alice.unpack_seconds
+      trace_text > slice > the same; `extract` has alice.load.read_seconds and .unpack_seconds
     run-retention
-      select, read landing, read lake, compare, delete      one span a phase of the pass, added up over the batches;
-                                                            reading and comparing, one a table
+      select, SELECT <table>, read lake, compare, delete     one span a phase of the pass, added up over the batches;
+                                                             reading and comparing, one a table
     check-freshness
       freshness, completeness, descriptions, texts, history, cern, companions, columns, sizes      one span a section,
                                                                                                 and one a question
                                                                                                 to Trino under it
 
 The weekly maintenance has a span a table (`expire snapshots`; in Trino `optimize`, `expire_snapshots`,
-`remove_orphan_files`). A span with `alice.added_up` stands for several stretches of time: its length is right, where
-it lies is not. **A span that failed is marked so**, also where the step goes on: status error and `error.type`, which
-is the class of the exception, `_OTHER` for a step of dlt's, `exit N` on a step that ended red without one; never a text.
+`remove_orphan_files`). A span with `alice.load.added_up` stands for several stretches of time: its length is right,
+where it lies is not. **A span that failed is marked so**, also where the step goes on: status error and `error.type`,
+which is the class of the exception, `_OTHER` for a step of dlt's, `exit N` on a step that ended red without one; never
+a text. Where PostgreSQL refused, its code is `db.response.status_code`.
 
-**The names** are OpenTelemetry's where a convention has one (`db.collection.name`, `error.type`,
-`process.exit.code`), else ours under `alice.`, in the words of the fetcher's spans; the table's column in a span is
-`db.collection.name` also where it is the lake's. All of them: `tracing.NAMES`.
+**The names** are OpenTelemetry's where a convention has one, else ours under `alice.load.`; `db.collection.name` is
+the table, also where it is the lake's. All of them: `tracing.NAMES`. On each span's resource: `service.namespace`,
+`service.version` (the image's digest; `+<commit>` for a trial), `service.instance.id` (namespace, pod, container) and
+`deployment.environment.name`.
+
+**The slices that may have carried a job**, in Tempo's search (a slice's numbers are its lowest and highest: it
+carried rows of jobs in that range, not surely of this one):
+
+    { span.alice.load.first_job_id <= 3000000000 && span.alice.load.last_job_id >= 3000000000 }
 
 **Whom a span talks to**, for the edges of the [service graph](https://grafana.com/docs/tempo/latest/metrics-from-traces/service_graphs/):
-such a span is of kind CLIENT and names the other in `peer.service`, one of four:
+such a span is of kind CLIENT, names the other in `peer.service` and `server.service.name`, one of four, and says
+where it is (`server.address`, `server.port`, from the settings):
 
 | `peer.service` | spans |
 |---|---|
-| `landing` | `find`, `build`, `select`, `read landing`, `delete`; with `db.system.name`, `db.namespace`, `db.operation.name` |
+| `landing` | `find`, `build`, `select`, `delete`, `SELECT <table>`; with `db.system.name`, `db.namespace` (`mon_data\|public`), `db.operation.name` |
 | `lakekeeper` | `commit` (the manifests go to S3 first), `expire snapshots` |
-| `cyfronet-s3` | `read old files`, `write files`, `read lake`, `compare days`, `restore`, `remove old load records` |
+| `cyfronet-s3` | `read old files`, `write files`, `read lake`, `compare days`, `restore`, `remove old load records`; with `aws.s3.bucket` |
 | `trino` | one a question: `SELECT`, `SHOW`, `ALTER`, `CREATE`..., which Trino's own spans go under |
 
 Most of them add up many calls, so **an edge's count and time are of phases, not of requests**. A question to Trino
@@ -888,9 +896,8 @@ is as long as we wait for it, and we look once a second (`TrinoClient.run`); onl
 `traceparent`.
 
 `extract` reads and parses. Where the rows come in one piece (the tables connectorx reads, and the texts), their
-reading is a span of its own, `read landing`, with `db.response.returned_rows`. The descriptions come in pieces
-between being parsed, so they have none: what their reading takes is in `alice.rest_seconds` of the `extract`.
-The questions to Trino carry the `traceparent`, so Trino's spans join the trace once its own tracing is on.
+reading is a span of its own, `SELECT <table>`, with `db.response.returned_rows`. The descriptions come in pieces
+between being parsed, so they have none: what their reading takes is in `alice.load.rest_seconds` of the `extract`.
 
 A collector that is away, slow or refusing costs a step 5 s at the most at its end and one line in its log
 (`TRACE ... spans not sent`); `spans` and `spans_not_sent` are numbers of the step. A switch: `ingest.tracesUrl: ""`.

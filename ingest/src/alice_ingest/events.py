@@ -273,7 +273,7 @@ def _load(env: Mapping[str, str], events: Events) -> None:
         today = pipeline._now().date()
         if events.back is not None and table is not None and (newest := newest_day(table, today)) is not None:
             since = newest - timedelta(days=events.back)
-        with tracing.span("find", table=events.name):
+        with tracing.span("read landing", table=events.name):  # the days it has, and what each holds
             found = landing_days(conn, events, since)
     replaced = 0
     runs.put(events.name, "days_in_landing", len(found))

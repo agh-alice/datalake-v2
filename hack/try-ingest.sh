@@ -158,6 +158,7 @@ $settings        - {name: PYTHONPATH, value: /checkout}
         - {name: IMAGE, value: "$image with the source of $code"}
         - {name: TRACES_URL, value: "$traces"}
         - {name: DEPLOYMENT_ENVIRONMENT, value: "$where"}
+        - {name: POD_NAMESPACE, value: "$NS"}
 $extra
       resources: {requests: {cpu: "1", memory: 2Gi, ephemeral-storage: 1Gi}, limits: {memory: $memory, ephemeral-storage: $disk}}
       volumeMounts: [{name: source, mountPath: /checkout/alice_ingest}]

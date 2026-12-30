@@ -57,11 +57,13 @@ class Logbook(unittest.TestCase):
         pipeline sends over HTTP (tracing.py). Kind has no collector."""
         collector = "http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces"
         for env in r.ENVIRONMENTS:
-            expected = (None, None, None) if env.startswith("kind") else (collector, "alice-ingest", "development")
+            kind = (None, None, None, None)
+            expected = kind if env.startswith("kind") else (collector, "alice-ingest", "development", "datalake-orchestration")
             for step, container in steps_of_the_ingest(env).items():
                 with self.subTest(env=env, step=step):
                     given = {e["name"]: e.get("value") for e in container["env"]}
-                    found = tuple(given.get(name) for name in ("TRACES_URL", "OTEL_SERVICE_NAME", "DEPLOYMENT_ENVIRONMENT"))
+                    names = ("TRACES_URL", "OTEL_SERVICE_NAME", "DEPLOYMENT_ENVIRONMENT", "POD_NAMESPACE")
+                    found = tuple(given.get(name) for name in names)
                     self.assertEqual(found, expected)
                     self.assertEqual([name for name in given if name.startswith("OTEL_EXPORTER")], [])
 
