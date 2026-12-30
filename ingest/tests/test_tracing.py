@@ -236,11 +236,12 @@ class TestTheRoot:
         assert set(re.findall(r"^  name: (ingest-[a-z]+)$", chart.read_text(), re.M)) == set(tracing.CRONWORKFLOWS)
 
     def test_a_root_of_its_own_without_one(self, exported):
-        tracing.begin("run-events", {**ON, "OTEL_SERVICE_NAME": "alice-ingest"})
+        tracing.begin("run-events", {**ON, "OTEL_SERVICE_NAME": "another"})
         trace_id = tracing.trace_id()
         tracing.end(0, None)
         root = one(exported.get_finished_spans(), "run-events")
         assert root.parent is None and format(root.context.trace_id, "032x") == trace_id
+        assert root.resource.attributes["service.name"] == "alice-ingest"  # said by the program, by no variable
 
     def test_a_step_that_fails_says_so_by_its_class(self, exported):
         def fails():

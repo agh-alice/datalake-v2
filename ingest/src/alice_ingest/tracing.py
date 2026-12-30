@@ -162,7 +162,8 @@ def _who(env: Mapping[str, str]) -> dict[str, str]:
     """The resource, by the conventions (https://opentelemetry.io/docs/specs/semconv/resource/service/): which
     service, which pod, which image, where. What is not known is left out."""
     # `service.namespace` for spans only, never on metrics: Prometheus builds `job` from it.
-    who = {"service.name": env.get("OTEL_SERVICE_NAME") or "alice-ingest", "service.namespace": NAMESPACE}
+    # The name is no variable: `argoexec` runs in the same container and would take OTEL_SERVICE_NAME for its own span.
+    who = {"service.name": "alice-ingest", "service.namespace": NAMESPACE}
     if image := _IMAGE.search(env.get("IMAGE") or ""):
         who["service.version"] = "+".join(filter(None, image.groups()))
     pod, namespace = env.get("HOSTNAME"), env.get("POD_NAMESPACE")

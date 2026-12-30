@@ -27,7 +27,6 @@ reject. hack/lake-warehouse.sh checks the warehouse with the same two settings. 
 - {name: IMAGE, value: {{ .Values.images.ingest | quote }}}
 {{- with .Values.ingest.tracesUrl }}
 - {name: TRACES_URL, value: {{ . | quote }}}
-- {name: OTEL_SERVICE_NAME, value: alice-ingest}
 - {name: DEPLOYMENT_ENVIRONMENT, value: {{ $.Values.ingest.environment | quote }}}
 - {name: POD_NAMESPACE, value: datalake-orchestration}
 {{- end }}
@@ -76,6 +75,7 @@ spec:
   failedJobsHistoryLimit: 7
   workflowSpec:
     serviceAccountName: pipeline-runner
+    podMetadata: {labels: {app.kubernetes.io/name: alice-ingest}}  # by it the map of the network knows the pods
     entrypoint: main
     ttlStrategy: {secondsAfterSuccess: 604800, secondsAfterFailure: 604800}
     # Final-review N5: a stuck run-nightly/run-retention pod previously had
@@ -214,6 +214,7 @@ spec:
   concurrencyPolicy: Forbid
   workflowSpec:
     serviceAccountName: pipeline-runner
+    podMetadata: {labels: {app.kubernetes.io/name: alice-ingest}}  # by it the map of the network knows the pods
     {{- with .Values.ingest.nodeSelector }}
     nodeSelector: {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -260,6 +261,7 @@ spec:
   concurrencyPolicy: Forbid
   workflowSpec:
     serviceAccountName: pipeline-runner
+    podMetadata: {labels: {app.kubernetes.io/name: alice-ingest}}  # by it the map of the network knows the pods
     {{- with .Values.ingest.nodeSelector }}
     nodeSelector: {{- toYaml . | nindent 6 }}
     {{- end }}
