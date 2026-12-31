@@ -233,6 +233,10 @@ ingest:
     LAKEKEEPER_URI: http://lakekeeper.datalake-storage.svc:8181
     LAKEKEEPER_WAREHOUSE: default
     TRINO_URI: http://trino.datalake-compute.svc:8080
+    # dlt reports every extract, normalize and load to its maker (telemetry.scalevector.ai) unless told not to: kind of
+    # destination, digests of names, how long it took, the machine (https://dlthub.com/docs/reference/telemetry). Seen on
+    # the map of the network on 2026-12-31. For try-ingest.sh, too, which takes these settings.
+    RUNTIME__DLTHUB_TELEMETRY: "false"
   # Where each step sends the trace of where its time goes (ingest/src/alice_ingest/tracing.py): the collector's
   # OTLP/HTTP port, with the signal's path. Empty: no trace. A variable of our own, TRACES_URL: Argo's controller
   # puts its own address into every step, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, for gRPC.
