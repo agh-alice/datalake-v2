@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "8d2820c7084123fb537934ef8c14a358ebea7f15",
+  "drySha": "f298dbddce64b4bf1480249ffdcee967dcc78db3",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-31T03:05:17Z",
-  "subject": "Merge: the ingest image with logs that know their trace (PR #158)",
-  "body": "chore: the ingest image with logs that know their trace\n"
+  "date": "2026-12-31T11:13:26Z",
+  "subject": "Merge: the collectors' memory creeps no more (chart 0.12.1) (PR #159)",
+  "body": "The collectors' memory creeps no more (chart 0.12.1)\n"
 }
