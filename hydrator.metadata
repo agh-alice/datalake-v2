@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "b44d90c9520f266ce424902fae20a0bd83cbcf81",
+  "drySha": "9dd9dd812d2233d3e7a84eb83bd5bc9a30ef607e",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-30T15:20:15Z",
-  "subject": "Merge: the collection on the map of services, with the labels of all programs (0.12.0) (PR #156)",
-  "body": "The collection on the map of services (cern-jobs-collector 0.12.0)\n"
+  "date": "2026-12-31T03:03:01Z",
+  "subject": "Merge: dlt no longer reports each load to its maker (PR #157)",
+  "body": "fix: dlt no longer reports each load to its maker\n"
 }

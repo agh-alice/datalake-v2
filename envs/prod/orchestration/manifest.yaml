@@ -1322,6 +1322,8 @@ spec:
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
               value: default
+            - name: RUNTIME__DLTHUB_TELEMETRY
+              value: "false"
             - name: S3_BUCKET
               value: alice-datalake-v2-lake/warehouse
             - name: S3_ENDPOINT
@@ -1391,6 +1393,8 @@ spec:
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
               value: default
+            - name: RUNTIME__DLTHUB_TELEMETRY
+              value: "false"
             - name: S3_BUCKET
               value: alice-datalake-v2-lake/warehouse
             - name: S3_ENDPOINT
@@ -1458,6 +1462,8 @@ spec:
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
               value: default
+            - name: RUNTIME__DLTHUB_TELEMETRY
+              value: "false"
             - name: S3_BUCKET
               value: alice-datalake-v2-lake/warehouse
             - name: S3_ENDPOINT
@@ -1526,6 +1532,8 @@ spec:
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
               value: default
+            - name: RUNTIME__DLTHUB_TELEMETRY
+              value: "false"
             - name: S3_BUCKET
               value: alice-datalake-v2-lake/warehouse
             - name: S3_ENDPOINT
@@ -1565,6 +1573,8 @@ spec:
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
               value: default
+            - name: RUNTIME__DLTHUB_TELEMETRY
+              value: "false"
             - name: S3_BUCKET
               value: alice-datalake-v2-lake/warehouse
             - name: S3_ENDPOINT
@@ -1606,6 +1616,8 @@ spec:
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
               value: default
+            - name: RUNTIME__DLTHUB_TELEMETRY
+              value: "false"
             - name: S3_BUCKET
               value: alice-datalake-v2-lake/warehouse
             - name: S3_ENDPOINT
@@ -1672,6 +1684,8 @@ spec:
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
               value: default
+            - name: RUNTIME__DLTHUB_TELEMETRY
+              value: "false"
             - name: S3_BUCKET
               value: alice-datalake-v2-lake/warehouse
             - name: S3_ENDPOINT
@@ -1744,6 +1758,8 @@ spec:
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
               value: default
+            - name: RUNTIME__DLTHUB_TELEMETRY
+              value: "false"
             - name: S3_BUCKET
               value: alice-datalake-v2-lake/warehouse
             - name: S3_ENDPOINT
@@ -1781,6 +1797,8 @@ spec:
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
               value: default
+            - name: RUNTIME__DLTHUB_TELEMETRY
+              value: "false"
             - name: S3_BUCKET
               value: alice-datalake-v2-lake/warehouse
             - name: S3_ENDPOINT
