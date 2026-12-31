@@ -152,7 +152,11 @@ def build_source(pg_url: str, env: Mapping[str, str], through):
     resource = trace_text()
     resource.apply_hints(
         **pipeline._upsert_hints(pipeline.TEXT_TABLE),
-        columns={"job_id": {"data_type": "bigint", "nullable": False}, "text": {"data_type": "text", "nullable": True}},
+        columns={
+            "job_id": {"data_type": "bigint", "nullable": False},
+            "text": {"data_type": "text", "nullable": True},
+            **pipeline.LOAD_ID_HINT,
+        },
     )
     return resource
 

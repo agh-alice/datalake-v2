@@ -183,7 +183,8 @@ class TestBothTablesEmpty:
         # apply-views: either no table yet, which it takes for an optional one, or the view's columns.
         catalog = lake.catalog()
         if catalog.table_exists("alice.trace_text"):
-            assert [f.name for f in catalog.load_table("alice.trace_text").schema().fields] == ["job_id", "text"]
+            names = [f.name for f in catalog.load_table("alice.trace_text").schema().fields]
+            assert names == ["job_id", "text", "_dlt_load_id"]
 
 
 class TestLoad:
@@ -212,6 +213,7 @@ class TestLoad:
         assert {field.name: str(field.field_type) for field in table.schema().fields} == {
             "job_id": "long",
             "text": "string",
+            "_dlt_load_id": "string",
         }
         assert [field.name for field in table.schema().fields if field.required] == ["job_id"]
         assert [str(part.transform) for part in table.spec().fields] == ["truncate[200000]"]

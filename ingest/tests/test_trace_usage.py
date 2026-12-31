@@ -139,6 +139,7 @@ class TestLoad:
             "rss_mb": "list<float>",
             "virtual_mb": "list<float>",
             "disk_mb": "list<int>",
+            "_dlt_load_id": "string",
         }
         assert [field.name for field in table.schema().fields if field.required] == ["job_id"]
         assert [str(part.transform) for part in table.spec().fields] == ["truncate[500000]"]

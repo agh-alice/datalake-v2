@@ -74,6 +74,7 @@ def test_tables_and_columns_the_consumer_relies_on(landing, lake):
         return {f.name: str(f.field_type) for f in fields}
 
     assert columns("job_info") == {
+        "_dlt_load_id": "string",
         "job_id": "long",
         "jdl_set": "boolean",
         "trace_set": "boolean",
@@ -85,7 +86,8 @@ def test_tables_and_columns_the_consumer_relies_on(landing, lake):
     numbers = {"aliencpuefficiency": "decimal(38, 10)", "cputime": "decimal(38, 10)"}
     numbers |= {"requestedcpus": "int", "walltime": "int"}
     texts = dict.fromkeys(("host", "cpuefficiency", "site"), "string")
-    assert columns("trace") == {name: "long" for name in TRACE_COLUMNS.values()} | numbers | texts
+    loaded = {"_dlt_load_id": "string"}
+    assert columns("trace") == {name: "long" for name in TRACE_COLUMNS.values()} | numbers | texts | loaded
     assert columns("mon_jdls_parsed") == {
         "job_id": "long",
         "lpmjobtypeid": "string",
@@ -96,7 +98,8 @@ def test_tables_and_columns_the_consumer_relies_on(landing, lake):
         "_dlt_load_id": "string",
         "_dlt_id": "string",
     }
-    assert set(columns("job_info")) == set(JOB_INFO_COLUMNS.values()) - set(JOB_INFO_LATER)  # not the fetcher's columns here
+    served = set(columns("job_info")) - {"_dlt_load_id"}  # dlt's, which no view of job_info or trace serves
+    assert served == set(JOB_INFO_COLUMNS.values()) - set(JOB_INFO_LATER)  # not the fetcher's columns here
 
 
 def test_layout_of_the_tables(landing, lake):
@@ -189,6 +192,7 @@ def test_a_bare_row_does_not_erase_what_was_fetched_before(landing, lake, monkey
     nightly(landing, lake)
 
     rows = {row.pop("job_id"): row for row in lake.rows("job_info")}
+    assert all(row.pop("_dlt_load_id") for row in rows.values())  # each written by a load
     unchanged = {"jdl_set": True, "trace_set": True, "last_update": NOW, "site": "CERN"}
     assert rows[1] == {"status": "DONE", "job_submit_timestamp": 1790000000, **unchanged}
     assert rows[2] == {"status": "DONE", "job_submit_timestamp": 7, **unchanged}

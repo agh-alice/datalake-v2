@@ -199,6 +199,13 @@ NO_SEQ = (
 )
 
 
+# `_dlt_load_id` of the tables that get it since 31 December 2026 (`_stamp_rows_with_their_load`). dlt declares it
+# NOT NULL, and pyiceberg adds no such column to a table that has rows ("Incompatible change: cannot add required
+# column"): without this hint every load of a lake from before would fail. Not for mon_jdls_parsed, which has had
+# the column from the start as dlt declares it: `data_type: freeze` would take the hint for a change of type.
+LOAD_ID_HINT = {"_dlt_load_id": {"data_type": "text", "nullable": True}}
+
+
 def lake_status_stands(status, lake_status) -> bool:
     """Whether the lake's status of a job is worth more than PostgreSQL's, which
     is not always the last word: after a crash or a failover it can have an
@@ -773,7 +780,7 @@ def build_job_info_source(pg_url: str, env: Mapping[str, str] | None = None, thr
         **_upsert_hints("job_info"),
         # Unknown until the trace is read (the new collector). NOT NULL in the landing table until that
         # writes there, and dlt copies it: the first job without a site would then stop the nightly.
-        columns={"site": {"nullable": True}},
+        columns={"site": {"nullable": True}, **LOAD_ID_HINT},
     )
     return source
 
@@ -784,7 +791,7 @@ def build_trace_source(pg_url: str, env: Mapping[str, str] | None = None, throug
     ground truth")."""
     env, through = env if env is not None else os.environ, through or _Pass()
     source = _build_arrow_source(pg_url, "trace", env, through, _storable_numbers)
-    source.trace.apply_hints(**_upsert_hints("trace"))
+    source.trace.apply_hints(**_upsert_hints("trace"), columns=LOAD_ID_HINT)
     return source
 
 
@@ -804,7 +811,7 @@ def build_trace_usage_source(pg_url: str, env: Mapping[str, str] | None = None, 
     source = _build_arrow_source(
         pg_url, USAGE_TABLE, env, through, lambda query, table: query, _only_the_job_is_never_unknown
     )
-    source.trace_usage.apply_hints(**_upsert_hints(USAGE_TABLE))
+    source.trace_usage.apply_hints(**_upsert_hints(USAGE_TABLE), columns=LOAD_ID_HINT)
     return source
 
 
@@ -903,6 +910,14 @@ def _load_job_tables_in_one_commit() -> None:
     dlt_pyiceberg.merge_iceberg_table = merge_iceberg_table
 
 
+def _stamp_rows_with_their_load() -> None:
+    """`_dlt_load_id` on the rows of the tables that come as Arrow (job_info, trace, trace_usage, trace_text), as
+    dlt gives it to mon_jdls_parsed's by itself (https://dlthub.com/docs/dlt-ecosystem/verified-sources/arrow-pandas,
+    "add_dlt_load_id"). It is the id of the load that wrote the row as it stands, not the first one: the time that
+    load began, in seconds since 1970, so also when the row reached the lake. NULL in rows of before."""
+    dlt.config["normalize.parquet_normalizer.add_dlt_load_id"] = True
+
+
 # Any number, as long as nothing else on the landing database uses it.
 _LOCK_KEY = 0x616C696365  # "alice"
 # The history's own and the texts' own: they write other tables, so a load of them by hand need not wait
@@ -939,6 +954,7 @@ def run_nightly(env: Mapping[str, str] | None = None) -> int:
     _check_required_env(env)
     configure_dlt(env)
     _load_job_tables_in_one_commit()
+    _stamp_rows_with_their_load()
     with exclusive_run(env["PG_URL"]):
         _done_kept.clear()
         code = _load_all_tables(env)
@@ -969,6 +985,7 @@ def run_texts(env: Mapping[str, str] | None = None) -> int:
     # 5 Gi. What the check of the merge reads of them, dlt has gathered before it removes them.
     dlt.config["load.delete_completed_jobs"] = True
     _load_job_tables_in_one_commit()
+    _stamp_rows_with_their_load()
     from alice_ingest import texts  # it imports from here
 
     with exclusive_run(env["PG_URL"], TEXTS_LOCK_KEY, "another load of the texts is going on"):
