@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "9dd9dd812d2233d3e7a84eb83bd5bc9a30ef607e",
+  "drySha": "8d2820c7084123fb537934ef8c14a358ebea7f15",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-31T03:03:01Z",
-  "subject": "Merge: dlt no longer reports each load to its maker (PR #157)",
-  "body": "fix: dlt no longer reports each load to its maker\n"
+  "date": "2026-12-31T03:05:17Z",
+  "subject": "Merge: the ingest image with logs that know their trace (PR #158)",
+  "body": "chore: the ingest image with logs that know their trace\n"
 }
