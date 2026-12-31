@@ -52,6 +52,14 @@ class Logbook(unittest.TestCase):
                     self.assertEqual(given.get("RUN_NAME"), "{{workflow.name}}")  # Argo fills it in
                     self.assertEqual(given.get("IMAGE"), container["image"])
 
+    def test_dlt_reports_to_nobody(self):
+        """On by default, and it goes out of the cluster to dlt's maker."""
+        for env in r.ENVIRONMENTS:
+            for step, container in steps_of_the_ingest(env).items():
+                with self.subTest(env=env, step=step):
+                    given = {e["name"]: e.get("value") for e in container["env"]}
+                    self.assertEqual(given.get("RUNTIME__DLTHUB_TELEMETRY"), "false")
+
     def test_where_the_spans_go(self):
         """A variable of our own: Argo puts OTEL_EXPORTER_OTLP_TRACES_ENDPOINT into every step, for gRPC, and the
         pipeline sends over HTTP (tracing.py). Kind has no collector."""
