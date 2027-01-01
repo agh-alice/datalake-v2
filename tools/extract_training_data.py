@@ -187,7 +187,7 @@ TABLES: dict[str, Table] = {
     "job_status_changes": Table("every change of status of every job, many rows a job", optional=True),
     "job_counts": Table("CERN's counts of jobs by site and minute", by_job=False, day="at", optional=True),
     "site_names": Table("which site a name in a trace stands for", by_job=False, optional=True),
-    "site_sonar": Table("Site Sonar's tests of worker nodes; not collected at present", by_job=False, optional=True),
+    "site_sonar": Table("Site Sonar's measurements of worker nodes, a row a host and time", by_job=False, optional=True),
 }
 DEFAULT_TABLES = tuple(name for name, table in TABLES.items() if table.default)
 # The names the AWS tools give an S3 key. For the catalogue's token there is no usual one.

@@ -54,8 +54,12 @@ REQUEST_SECONDS = 2.0
 # reads (its default peer attributes: peer.service, db.name, db.system, db.system.name); `server.service.name`, its
 # successor, says the same beside it.
 LANDING, LAKEKEEPER, TRINO, S3 = "landing", "lakekeeper", "trino", "cyfronet-s3"
+# Outside the cluster: where Site Sonar's files are.
+CERN = "cern-alimonitor"
 # Which setting has the address of each.
-ADDRESSES = {LANDING: "PG_URL", LAKEKEEPER: "LAKEKEEPER_URI", TRINO: "TRINO_URI", S3: "S3_ENDPOINT"}
+ADDRESSES = {
+    LANDING: "PG_URL", LAKEKEEPER: "LAKEKEEPER_URI", TRINO: "TRINO_URI", S3: "S3_ENDPOINT", CERN: "SITESONAR_URL",
+}  # fmt: skip
 # The CronWorkflows of the chart. A run of one has its name and a suffix (`cicd.pipeline.name`).
 CRONWORKFLOWS = ("ingest-nightly", "ingest-sitesonar", "ingest-maintenance")
 _OF_A_CRONWORKFLOW = re.compile(f"({'|'.join(CRONWORKFLOWS)})-[a-z0-9]+")
@@ -70,6 +74,7 @@ PEERS = {
     "remove old load records": S3,
     "commit": LAKEKEEPER,  # the manifests go to S3 first
     "expire snapshots": LAKEKEEPER,
+    "list files": CERN, "fetch file": CERN,
 }
 # Of those of `landing`, with the database's own attributes
 # (https://opentelemetry.io/docs/specs/semconv/db/database-spans/). The questions to Trino get none of them: Tempo

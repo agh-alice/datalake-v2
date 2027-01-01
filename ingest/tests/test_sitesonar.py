@@ -1,450 +1,652 @@
-"""Unit tests for alice_ingest.sitesonar's pure/fake-able logic (Plan 2
-Task 4, Step 3): listing-HTML parsing and per-file LZMA/JSON-lines decode.
-
-No real network access is used here -- the live-URL e2e probe
-(`alice-ingest run-sitesonar --limit 1` against the real
-alimonitor.cern.ch endpoint) is a separate, explicit one-shot check
-recorded in task-4-report.md, not part of this suite (this VM's outbound
-reachability to a third-party CERN host is not something a unit test
-should depend on).
-"""
+"""`run-sitesonar` (alice_ingest.sitesonar), against a lake on disk and a CERN of our own. Every host, site and value
+here is made up."""
 
 from __future__ import annotations
 
 import json
+import logging
 import lzma
+import re
+from datetime import datetime, timezone
 
+import pyarrow as pa
 import pytest
+import requests
+from pyiceberg.exceptions import CommitFailedException
+from test_tracing import ON, attributes_are_of_the_list, exported, traced  # noqa: F401  (exported: a fixture)
 
-from alice_ingest.sitesonar import (
-    _iter_rows,
-    fetch_and_parse,
-    list_source_files,
-    select_files_to_fetch,
-)
+from alice_ingest import lake as lake_writes
+from alice_ingest import maintenance, runs, sitesonar
+from alice_ingest.sitesonar_fields import DECIMAL, FIELDS, TEXT, WHOLE, YES_NO, ListOf
 
-# A trimmed real excerpt of the directory listing's HTML shape, verified
-# live against http://alimonitor.cern.ch/download/kalana/ (2026-07-12,
-# Plan 2 Task 4) -- same <a href="/download/kalana/site-sonar-<epoch>.out.xz">
-# structure, alternating row background color, non-.out.xz "Up To" link
-# that must NOT be matched.
-SAMPLE_LISTING_HTML = """
-<!doctype html>
-<html lang="en">
-<body>
-<h1>Directory Listing For [/download/kalana/] – <a href="/download/"><b>Up To [/download]</b></a></h1>
-<table>
-<tbody>
-<tr>
-<td align="left">&nbsp;&nbsp;
-<a href="/download/kalana/site-sonar-1702260001.out.xz"><tt>site-sonar-1702260001.out.xz</tt></a></td>
-<td align="right"><tt>6296.8 KiB</tt></td>
-<td align="right"><tt>Mon, 11 Dec 2023 02:00:10 GMT</tt></td>
-</tr>
-<tr bgcolor="#eeeeee">
-<td align="left">&nbsp;&nbsp;
-<a href="/download/kalana/site-sonar-1783803541.out.xz"><tt>site-sonar-1783803541.out.xz</tt></a></td>
-<td align="right"><tt>5568.3 KiB</tt></td>
-<td align="right"><tt>Wed, 08 Jul 2026 20:59:03 GMT</tt></td>
-</tr>
-<tr>
-<td align="left">&nbsp;&nbsp;
-<a href="/download/kalana/site-sonar-1743199141.out.xz"><tt>site-sonar-1743199141.out.xz</tt></a></td>
-<td align="right"><tt>8630.1 KiB</tt></td>
-<td align="right"><tt>Fri, 28 Mar 2025 21:59:04 GMT</tt></td>
-</tr>
-</tbody>
-</table>
-</body>
-</html>
-"""
+BASE_URL = "http://sitesonar.invalid/download/"
+ENV = {"SITESONAR_URL": BASE_URL}
+MEASURED = int(datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc).timestamp())
+#: planted where nothing may be read
+SECRET = "PLANTED-VALUE-must-not-show"
 
 
-class TestListSourceFiles:
-    def test_extracts_all_out_xz_entries(self):
-        files = list_source_files(SAMPLE_LISTING_HTML, "http://alimonitor.cern.ch/download/kalana/")
-        assert len(files) == 3
-
-    def test_sorted_most_recent_epoch_first(self):
-        files = list_source_files(SAMPLE_LISTING_HTML, "http://alimonitor.cern.ch/download/kalana/")
-        epochs = [epoch for epoch, _url in files]
-        assert epochs == sorted(epochs, reverse=True)
-        assert epochs[0] == 1783803541
-
-    def test_resolves_relative_href_against_base_url(self):
-        files = list_source_files(SAMPLE_LISTING_HTML, "http://alimonitor.cern.ch/download/kalana/")
-        urls = {url for _epoch, url in files}
-        assert "http://alimonitor.cern.ch/download/kalana/site-sonar-1783803541.out.xz" in urls
-
-    def test_does_not_match_the_up_to_navigation_link(self):
-        files = list_source_files(SAMPLE_LISTING_HTML, "http://alimonitor.cern.ch/download/kalana/")
-        urls = {url for _epoch, url in files}
-        assert not any(url.endswith("/download/") for url in urls)
-
-    def test_empty_listing_yields_no_files(self):
-        assert list_source_files("<html><body>nothing here</body></html>", "http://x/") == []
+def epoch(day: int) -> int:
+    """The name of the file that is made on this day of December 2026."""
+    return int(datetime(2026, 12, day, 21, 59, tzinfo=timezone.utc).timestamp())
 
 
-class FakeResponse:
-    def __init__(self, content: bytes, status: int = 200):
-        self.content = content
-        self._status = status
+def host(host_id: int = 1, last_updated: int = MEASURED, tests: dict | None = None, **top) -> dict:
+    if tests is None:
+        tests = {"max_namespaces": {"EXITCODE": 0, "EXECUTION_TIME": 1, "MAX_NAMESPACES": 100 + host_id}}
+    line = {"host_id": host_id, "hostname": f"node-{host_id}", "ce_name": "ALICE::Nowhere::CE", "addr": "somewhere",
+            "last_updated": last_updated, "test_results_json": tests}  # fmt: skip
+    return {**line, **top}
+
+
+def packed(*lines) -> bytes:
+    """A file: a line a host; a line that is text is taken as it is."""
+    text = "".join((line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines)
+    return lzma.compress(text.encode())
+
+
+class Response:
+    def __init__(self, url: str, body):
+        self.url, self.status_code = url, 200 if body is not None else 404
+        self.content = body if isinstance(body, bytes) else (body or "").encode()
+        self.text = self.content.decode(errors="replace")
 
     def raise_for_status(self):
-        if self._status >= 400:
-            raise RuntimeError(f"HTTP {self._status}")
+        if self.status_code != 200:
+            raise requests.HTTPError(f"{self.status_code} for {self.url}", response=self)
 
 
-class FakeSession:
-    def __init__(self, response: FakeResponse):
-        self._response = response
-        self.requested_urls = []
+class Cern:
+    """The directory and its files. `files`: {epoch: bytes}; `failing`: {url or epoch: [exceptions, one a request]}."""
+
+    def __init__(self):
+        self.files: dict[int, bytes] = {}
+        self.failing: dict = {}
+        self.asked: list = []
+        self.listing: str | None = None
+
+    def page(self) -> str:
+        if self.listing is not None:
+            return self.listing
+        links = (f'<a href="/download/site-sonar-{e}.out.xz">x</a>' for e in sorted(self.files, reverse=True))
+        return "<html>" + "".join(links) + "</html>"
 
     def get(self, url, timeout=None):
-        self.requested_urls.append(url)
-        return self._response
+        assert timeout, "a request without a timeout can hang for ever"
+        found = re.search(r"site-sonar-(\d+)\.out\.xz$", url)
+        what = int(found[1]) if found else url
+        self.asked.append(what)
+        if self.failing.get(what):
+            raise self.failing[what].pop(0)
+        return Response(url, self.files.get(what) if found else self.page())
+
+    def fetched(self) -> list[int]:
+        return [what for what in self.asked if isinstance(what, int)]
 
 
-def _lzma_jsonlines(records: list[dict | None], raw_lines: list[str] | None = None) -> bytes:
-    lines = [json.dumps(r) for r in records] if records else []
-    if raw_lines:
-        lines.extend(raw_lines)
-    return lzma.compress("\n".join(lines).encode("utf-8"))
+def today(monkeypatch, day: int, hour: int = 23) -> None:
+    monkeypatch.setattr(sitesonar, "_now", lambda: datetime(2026, 12, day, hour, 30, tzinfo=timezone.utc))
 
 
-class TestFetchAndParse:
-    def test_yields_one_dict_per_json_line(self):
-        rows = [
-            {"host_id": 1, "hostname": "a.cern.ch", "last_updated": 1783773268},
-            {"host_id": 2, "hostname": "b.cern.ch", "last_updated": 1783779448},
-        ]
-        session = FakeSession(FakeResponse(_lzma_jsonlines(rows)))
+@pytest.fixture
+def cern(monkeypatch):
+    server = Cern()
+    monkeypatch.setattr(sitesonar, "_session", lambda: server)
+    monkeypatch.setattr(sitesonar, "RETRY_PAUSE_SECONDS", 0)
+    today(monkeypatch, 24)
+    return server
 
-        result = list(fetch_and_parse("http://x/site-sonar-1.out.xz", session))
 
-        assert result == rows
-        assert session.requested_urls == ["http://x/site-sonar-1.out.xz"]
+def step(env=ENV, limit=None) -> tuple[int, dict]:
+    """(exit code, the step's numbers of the table)."""
+    with runs.book("run-sitesonar", {}) as book:
+        code = sitesonar.run(env, limit=limit)
+    return code, book.numbers.get("site_sonar", {})
 
-    def test_skips_malformed_lines_without_raising(self):
-        good = {"host_id": 1, "hostname": "a.cern.ch", "last_updated": 1}
-        content = _lzma_jsonlines(
-            [good], raw_lines=["not json at all {{{", '{"unterminated": '],
+
+def rows(lake) -> list[dict]:
+    return sorted(lake.rows("site_sonar"), key=lambda row: (row["host_id"], row["last_updated"]))
+
+
+def keys(lake) -> list[tuple[int, int]]:
+    return [(row["host_id"], row["last_updated"]) for row in rows(lake)]
+
+
+# --------------------------------------------------------------------------
+# The list
+# --------------------------------------------------------------------------
+
+#: what the first users of the table asked for (1 January 2027), in small letters as CERN names them
+ASKED_FOR = {
+    "cpuset_checking": ["cpuset_prefix", "execution_time"],
+    "cpu_info": [
+        "cpu_cache_size", "cpu_cpu_mhz", "cpu_core_id", "cpu_siblings", "cpu_cpu_cores", "cpu_stepping",
+        "cpu_processor_count", "cpu_apicid", "cpu_bogomips", "cpu_cpu_family", "execution_time",
+    ],  # fmt: skip
+    "lhcbmarks": ["lhcbmarks", "execution_time"],
+    "ulimit": [
+        "ulimit_hard_pending_signals", "ulimit_current_stack_size", "ulimit_filemax", "ulimit_current_open_files",
+        "ulimit_current_max_user_processes", "ulimit_hard_open_files", "execution_time",
+    ],  # fmt: skip
+    "ram_info": ["execution_time"] + [
+        f"ram_kb_{name}"
+        for name in (
+            "directmap1g", "slab", "sunreclaim", "vmallocchunk", "memtotal", "swaptotal", "commitlimit",
+            "directmap2m", "swapcached", "buffers", "inactive(anon)", "dirty", "shmem", "inactive", "memfree",
+            "percpu", "directmap4k", "mlocked", "anonhugepages", "kernelstack", "active(file)", "swapfree",
         )
-        session = FakeSession(FakeResponse(content))
+    ],  # fmt: skip
+    "cvmfs_cache_size": ["cvmfs_cache_size"],
+    "max_namespaces": ["max_namespaces"],
+    "connectivity": ["ipv6_icmp_status", "execution_time"],
+    "processes_visibility": ["users_count"],
+    "taskset_own_process": ["percentage_pinned"],
+    **{
+        test: ["execution_time"]
+        for test in (
+            "cpulimit_checking", "vulnerabilities", "taskset_other_processes", "singularity_debug", "uname",
+            "running_container", "gcc_version", "os", "container_enabled", "cgroups2_checking",
+        )
+    },  # fmt: skip
+}
 
-        result = list(fetch_and_parse("http://x/site-sonar-2.out.xz", session))
 
-        assert result == [good]  # both malformed lines skipped, not raised
+class TestTheList:
+    def test_has_what_the_first_users_asked_for(self):
+        asked = {f"{test}__{sitesonar.column_name(name)}" for test, names in ASKED_FOR.items() for name in names}
+        assert asked <= set(sitesonar.COLUMNS), sorted(asked - set(sitesonar.COLUMNS))
+        assert {"host_id", "ce_name", "last_updated", "hostname"} <= set(sitesonar.COLUMNS)
+        assert "ram_info__ram_kb_inactive_anon_" in sitesonar.COLUMNS
 
-    def test_skips_blank_lines(self):
-        content = lzma.compress(b'{"a": 1}\n\n\n{"a": 2}\n')
-        session = FakeSession(FakeResponse(content))
+    def test_names_are_columns_and_types_are_known(self):
+        for test, fields in FIELDS.items():
+            assert test == sitesonar.column_name(test)
+            for name, kind in fields.items():
+                assert name == sitesonar.column_name(name), (test, name)
+                assert kind in (WHOLE, DECIMAL, YES_NO, TEXT) or isinstance(kind, ListOf), (test, name, kind)
+        named = sum(len(fields) for fields in FIELDS.values())
+        assert len(sitesonar.COLUMNS) == named + 6  # no two fall on one: 4 of the host, and the two we add
 
-        result = list(fetch_and_parse("http://x/site-sonar-3.out.xz", session))
+    def test_what_the_plan_leaves_out_is_not_on_it(self):
+        for test in ("env", "ipv6counters", "longlived_procs", "home", "tmp", "dmi"):
+            assert test not in FIELDS
+        for column in (
+            "memorylimit_checking__condor_job_classad_contents", "memorylimit_checking__condor_machine_classad_contents",
+            "memorylimit_checking__cgroup", "memorylimit_checking__accounting", "cpulimit_checking__cgroup",
+            "cpulimit_checking__accounting", "cpuset_checking__cpuset_cgroup", "disk_size__all_filesystems",
+            "disk_size__our_filesystem", "taskset_other_processes__entries", "generic__security_deleted_executable",
+            "uname__uname", "jalien_version__compilinghostname", "addr", "vulnerabilities__kernel_flags",
+        ):  # fmt: skip
+            assert column not in sitesonar.COLUMNS, column
+        assert not [column for column in sitesonar.COLUMNS if column.startswith("container_enabled__singularity")]
 
-        assert result == [{"a": 1}, {"a": 2}]
 
-    def test_empty_file_yields_nothing(self):
-        session = FakeSession(FakeResponse(lzma.compress(b"")))
+# --------------------------------------------------------------------------
+# A row
+# --------------------------------------------------------------------------
 
-        result = list(fetch_and_parse("http://x/site-sonar-4.out.xz", session))
 
-        assert result == []
+class TestARow:
+    def test_plain_typed_columns(self, lake, cern):
+        tests = {
+            "CPU_Info": {"CPU_cpu_MHz": 2000, "CPU_core_id": "3", "CPU_fpu": True, "CPU_model_name": "A Processor",
+                         "CPU_flags": ["fpu", "vme"]},
+            "gpu": {"GPUs": [{"Count": 2, "Model": "An Accelerator", "Vendor": "A Maker", "Architecture": "x"}]},
+            "ram_info": {"RAM_KB_Inactive(anon)": 5},
+        }  # fmt: skip
+        cern.files[epoch(24)] = packed(host(tests=tests))
+        assert step()[0] == 0
+        (row,) = rows(lake)
+        assert row["cpu_info__cpu_cpu_mhz"] == 2000.0 and row["cpu_info__cpu_core_id"] == 3
+        assert row["cpu_info__cpu_fpu"] is True and row["cpu_info__cpu_model_name"] == "A Processor"
+        assert json.loads(row["cpu_info__cpu_flags"]) == ["fpu", "vme"]
+        gpu = {"count": 2, "model": "An Accelerator", "vendor": "A Maker", "architecture": "x"}
+        assert json.loads(row["gpu__gpus"]) == [gpu]
+        assert row["ram_info__ram_kb_inactive_anon_"] == 5
+        assert row["os__os_id"] is None  # a test this host did not run
+        assert (row["host_id"], row["hostname"], row["ce_name"]) == (1, "node-1", "ALICE::Nowhere::CE")
+        assert (row["last_updated"], row["last_updated_ms"]) == (MEASURED, MEASURED * 1000)
+        assert row["source_file"] == epoch(24)
+        schema = lake.catalog().load_table("alice.site_sonar").schema().as_arrow()
+        assert schema.names == list(sitesonar.COLUMNS)
+        kinds = [schema.field(name).type for name in ("host_id", "cpu_info__cpu_cpu_mhz", "cpu_info__cpu_fpu")]
+        assert kinds == [pa.int64(), pa.float64(), pa.bool_()]
 
-    def test_preserves_nested_test_results_json_shape(self):
-        # test_results_json's sub-keys genuinely vary run to run (module
-        # docstring) -- fetch_and_parse must not flatten or drop it; that's
-        # dlt's job downstream, under schema_contract columns=evolve.
-        row = {
-            "host_id": 42,
-            "hostname": "wn01.site.alice",
-            "last_updated": 1783773268,
-            "test_results_json": {"os": {"OS_NAME": "Red Hat", "EXITCODE": 0}},
+    def test_the_result_of_the_tests_can_be_a_text(self, lake, cern):
+        tests = {"max_namespaces": {"MAX_NAMESPACES": 7}}
+        cern.files[epoch(24)] = packed(host(1, tests=tests), host(2, tests=json.dumps(tests)))
+        assert step()[0] == 0
+        assert [row["max_namespaces__max_namespaces"] for row in rows(lake)] == [7, 7]
+
+    def test_fields_of_mixed_kind(self, lake, cern):
+        """What stopped the import before: whole numbers without ".0", numbers beside empty texts, and one name in two
+        spellings of which one sends text."""
+        first = {
+            "taskset_other_processes": {"PERCENTAGE_PINNED_CPUS": 50},
+            "lhcbmarks": {"LHCbMarks": 12},
+            "cpuset_checking": {"CPU_AMOUNT": ""},
+            "loop_devices": {"max_loop_devices": ""},
+            "cpu_info": {"CPU_BogoMIPS": "50.00"},
+            "cvmfs_version": {"CVMFS_CACHE_REFCOUNT": "yes"},
         }
-        session = FakeSession(FakeResponse(_lzma_jsonlines([row])))
+        second = {
+            "taskset_other_processes": {"PERCENTAGE_PINNED_CPUS": 12.5},
+            "lhcbmarks": {"LHCbMarks": 12.5},
+            "cpuset_checking": {"CPU_AMOUNT": 4},
+            "loop_devices": {"max_loop_devices": 256},
+            "cpu_info": {"CPU_bogomips": 4000.5},
+            "cvmfs_version": {"CVMFS_CACHE_REFCOUNT": 3},
+        }
+        cern.files[epoch(24)] = packed(host(1, tests=first), host(2, tests=second))
+        code, numbers = step()
+        assert code == 0 and numbers["values_not_fitting"] == 0
+        columns = (
+            "taskset_other_processes__percentage_pinned_cpus", "lhcbmarks__lhcbmarks", "cpuset_checking__cpu_amount",
+            "loop_devices__max_loop_devices", "cpu_info__cpu_bogomips", "cvmfs_version__cvmfs_cache_refcount",
+        )  # fmt: skip
+        found = [[row[column] for column in columns] for row in rows(lake)]
+        assert found == [[50.0, 12.0, None, None, 50.0, "yes"], [12.5, 12.5, 4, 256, 4000.5, "3"]]
 
-        result = list(fetch_and_parse("http://x/site-sonar-5.out.xz", session))
+    @pytest.mark.parametrize("order", [("CPU_BogoMIPS", "CPU_bogomips"), ("CPU_bogomips", "CPU_BogoMIPS")])
+    def test_two_fields_of_one_name_take_the_number(self, lake, cern, order):
+        values = {"CPU_bogomips": 4000.0, "CPU_BogoMIPS": "50.00"}
+        cern.files[epoch(24)] = packed(host(tests={"cpu_info": {name: values[name] for name in order}}))
+        code, numbers = step()
+        assert code == 0 and numbers["values_not_fitting"] == 0
+        assert rows(lake)[0]["cpu_info__cpu_bogomips"] == 4000.0
 
-        assert result == [row]
-        assert result[0]["test_results_json"]["os"]["OS_NAME"] == "Red Hat"
+    def test_two_fields_of_one_name_take_a_text_that_reads_as_one(self, lake, cern):
+        cern.files[epoch(24)] = packed(
+            host(1, tests={"cpu_info": {"CPU_bogomips": "", "CPU_BogoMIPS": "50.00"}}),
+            host(2, tests={"cpu_info": {"CPU_bogomips": "unknown", "CPU_BogoMIPS": "50.00"}}),
+        )
+        code, numbers = step()
+        assert code == 0 and numbers["values_not_fitting"] == 0
+        assert [row["cpu_info__cpu_bogomips"] for row in rows(lake)] == [50.0, 50.0]
 
-
-# ---------------------------------------------------------------------------
-# High-water-mark file skip (Plan 2 Task 5 -- scoped in from the P2T4 review:
-# already-processed .out.xz files must be SKIPPED, not re-downloaded, on
-# subsequent runs). TDD: list-in -> fetch-list-out given a high-water mark.
-# ---------------------------------------------------------------------------
-
-
-class TestSelectFilesToFetch:
-    """Pure filter: files whose filename-embedded epoch is already <= the
-    high-water mark have already been fetched by a prior run and must be
-    excluded. Strictly-greater-than: a file AT the high-water mark was the
-    last one fetched, not a new one."""
-
-    def test_initial_high_water_mark_of_zero_selects_every_file(self):
-        files = [(300, "u3"), (200, "u2"), (100, "u1")]
-
-        assert select_files_to_fetch(files, high_water_mark=0) == files
-
-    def test_only_files_strictly_newer_than_the_high_water_mark_are_selected(self):
-        files = [(300, "u3"), (200, "u2"), (100, "u1")]
-
-        result = select_files_to_fetch(files, high_water_mark=200)
-
-        assert result == [(300, "u3")]
-
-    def test_file_exactly_at_the_high_water_mark_is_excluded_not_reselected(self):
-        files = [(200, "u2"), (100, "u1")]
-
-        assert select_files_to_fetch(files, high_water_mark=200) == []
-
-    def test_high_water_mark_at_or_above_every_epoch_selects_nothing(self):
-        files = [(300, "u3"), (200, "u2")]
-
-        assert select_files_to_fetch(files, high_water_mark=999) == []
-
-    def test_preserves_the_most_recent_first_ordering(self):
-        files = [(300, "u3"), (250, "u25"), (200, "u2")]
-
-        result = select_files_to_fetch(files, high_water_mark=150)
-
-        assert result == files  # order untouched, all three qualify
-
-    def test_empty_file_list_selects_nothing(self):
-        assert select_files_to_fetch([], high_water_mark=0) == []
-
-
-class FakeMultiUrlSession:
-    """Unlike FakeSession (one canned response for any URL), this fake
-    routes .get() by URL -- needed to simulate the listing page (base_url)
-    and N distinct per-file .out.xz responses in the same test."""
-
-    def __init__(self, responses: dict[str, "FakeResponse"]):
-        self._responses = responses
-        self.requested_urls: list[str] = []
-
-    def get(self, url, timeout=None):
-        self.requested_urls.append(url)
-        return self._responses[url]
-
-
-BASE_URL = "http://alimonitor.cern.ch/download/kalana/"
-
-
-def _listing_html(epochs: list[int]) -> str:
-    rows = "\n".join(
-        f'<a href="/download/kalana/site-sonar-{epoch}.out.xz">'
-        f"<tt>site-sonar-{epoch}.out.xz</tt></a>"
-        for epoch in epochs
+    @pytest.mark.parametrize(
+        "test, field, value",
+        [
+            ("max_namespaces", "MAX_NAMESPACES", "many"),
+            ("max_namespaces", "MAX_NAMESPACES", True),
+            ("max_namespaces", "MAX_NAMESPACES", 1.5),
+            ("max_namespaces", "MAX_NAMESPACES", 2**70),
+            ("max_namespaces", "MAX_NAMESPACES", "1_000"),
+            ("max_namespaces", "MAX_NAMESPACES", [1]),
+            ("cpu_info", "CPU_cpu_MHz", "nan"),
+            ("cpu_info", "CPU_cpu_MHz", float("inf")),
+            ("cpu_info", "CPU_cpu_MHz", "1e999"),
+            ("cpu_info", "CPU_fpu", 1),
+            ("cpu_info", "CPU_fpu", "perhaps"),
+            ("cpu_info", "CPU_model_name", {"a": "b"}),
+            ("cpu_info", "CPU_model_name", ["a"]),
+            ("cpu_info", "CPU_flags", "fpu"),
+            ("cpu_info", "CPU_flags", [{"a": "b"}]),
+            ("gpu", "GPUs", ["a"]),
+            ("gpu", "GPUs", [{"Model": {"a": "b"}}]),
+        ],
     )
-    return f"<html><body><table><tbody>{rows}</tbody></table></body></html>"
+    def test_a_value_that_does_not_fit_is_null_and_counted(self, lake, cern, capsys, test, field, value):
+        cern.files[epoch(24)] = packed(host(tests={test: {field: value, "EXITCODE": 0}}))
+        code, numbers = step()
+        column = f"{test}__{field.lower()}"
+        assert code == 0 and (numbers["values_not_fitting"], numbers["rows"]) == (1, 1)
+        (row,) = rows(lake)
+        assert row[column] is None and row[f"{test}__exitcode"] == 0
+        assert f"values_not_fitting_in={column}:1\n" in capsys.readouterr().out
+
+    def test_no_value_is_not_counted(self, lake, cern):
+        tests = {"max_namespaces": {"MAX_NAMESPACES": ""}, "cpu_info": {"CPU_fpu": None, "CPU_model_name": ""}}
+        cern.files[epoch(24)] = packed(host(tests=tests))
+        code, numbers = step()
+        assert code == 0 and numbers["values_not_fitting"] == 0
+        (row,) = rows(lake)
+        assert row["max_namespaces__max_namespaces"] is None and row["cpu_info__cpu_fpu"] is None
+        assert row["cpu_info__cpu_model_name"] == ""  # a text is what the host said
+
+    def test_a_text_that_cannot_be_written_as_it_is(self, lake, cern):
+        """Half of a pair of surrogates: JSON takes it, a file of the lake does not."""
+        tests = {"cpu_info": {"CPU_model_name": "a\ud800b", "CPU_flags": ["\udc00"]}}
+        cern.files[epoch(24)] = packed(host(tests=tests))
+        assert step()[0] == 0
+        assert rows(lake)[0]["cpu_info__cpu_model_name"] == "a?b"
+
+    def test_hosts_of_the_same_name(self, lake, cern):
+        cern.files[epoch(24)] = packed(host(1, hostname="node-a"), host(2, hostname="node-a"))
+        assert step()[0] == 0
+        assert keys(lake) == [(1, MEASURED), (2, MEASURED)]
 
 
-def _file_response(epoch: int, host_suffix: str = "") -> "FakeResponse":
-    row = {"host_id": epoch, "hostname": f"h{epoch}{host_suffix}.cern.ch", "last_updated": epoch}
-    return FakeResponse(_lzma_jsonlines([row]))
+# --------------------------------------------------------------------------
+# What is not on the list
+# --------------------------------------------------------------------------
 
 
-class TestIterRowsHighWaterMark:
-    """`_iter_rows` wires `select_files_to_fetch` against a caller-supplied
-    `state` dict (production: `dlt.current.resource_state()`, per
-    sitesonar.py's module docstring; a plain dict here -- same fake-able
-    seam convention as retention.py's Protocol-based catalog fakes) and
-    advances `state["high_water_mark"]` after a successful pass over
-    whichever files were selected."""
+class TestWhatIsNotRead:
+    def planted(self) -> dict:
+        tests = {
+            "env": {"SOME_CREDENTIAL": SECRET, f"A_NAME_{SECRET}": 1},
+            "ipv6counters": {f"COUNTER_{SECRET}": SECRET},
+            "a_new_test": {"SOME_CREDENTIAL": SECRET},
+            "max_namespaces": {"MAX_NAMESPACES": 5, "SOMETHING_NEW": SECRET},
+            "memorylimit_checking": {"CONDOR_JOB_CLASSAD_CONTENTS": SECRET, "CONDOR_MACHINE_CLASSAD_CONTENTS": SECRET},
+            "container_enabled": {"SINGULARITY_SOMETHING": SECRET},
+            "gpu": {"GPUs": [{"Model": "An Accelerator", "Serial": SECRET}]},
+            # on the list, with a value that does not fit
+            "cvmfs_cache_size": {"CVMFS_CACHE_SIZE": SECRET},
+            "cpu_info": {"CPU_fpu": SECRET, "CPU_model_name": {"k": SECRET}},
+        }
+        return host(tests=tests, addr=SECRET, something_new=SECRET)
 
-    def test_first_run_with_empty_state_fetches_every_listed_file(self):
-        listing_url = BASE_URL
-        file_100 = f"{BASE_URL}site-sonar-100.out.xz"
-        file_200 = f"{BASE_URL}site-sonar-200.out.xz"
-        session = FakeMultiUrlSession(
-            {
-                listing_url: FakeResponse(_listing_html([100, 200]).encode()),
-                file_100: _file_response(100),
-                file_200: _file_response(200),
-            }
-        )
-        # listing response must be .text-capable (requests.Response API);
-        # FakeResponse only has .content -- patch a .text attr for this test.
-        session._responses[listing_url].text = _listing_html([100, 200])
+    def everything(self, lake, capsys, caplog, spans) -> str:
+        said = capsys.readouterr()
+        of_spans = [
+            (s.name, dict(s.attributes), s.status.description, [(e.name, dict(e.attributes)) for e in s.events])
+            for s in spans
+        ]
+        return "\n".join([said.out, said.err, caplog.text, repr(of_spans), repr(rows(lake))])
 
-        state: dict = {}
-        rows = list(_iter_rows(BASE_URL, None, session, state))
+    def test_appears_nowhere(self, lake, cern, capsys, caplog, exported):
+        caplog.set_level(logging.DEBUG)
+        cern.files[epoch(24)] = packed(self.planted(), f'{{"host_id": 2, "env": "{SECRET}', SECRET)
+        (code, numbers), spans = traced(exported, "run-sitesonar", step, {**ON, **ENV})
+        assert code == 0 and len(rows(lake)) == 1 and numbers["lines_broken"] == 2
+        assert SECRET not in self.everything(lake, capsys, caplog, spans)
+        assert rows(lake)[0]["max_namespaces__max_namespaces"] == 5
 
-        assert {r["host_id"] for r in rows} == {100, 200}
-        assert state["high_water_mark"] == 200
-
-    def test_second_run_with_state_at_max_epoch_downloads_nothing(self):
-        listing_url = BASE_URL
-        session = FakeMultiUrlSession(
-            {listing_url: FakeResponse(b"", status=200)},
-        )
-        session._responses[listing_url].text = _listing_html([100, 200])
-
-        state = {"high_water_mark": 200}
-        rows = list(_iter_rows(BASE_URL, None, session, state))
-
-        assert rows == []
-        # Only the listing page itself was requested -- no per-file .out.xz
-        # download happened (the skip -- proves files are not re-fetched).
-        assert session.requested_urls == [listing_url]
-        assert state["high_water_mark"] == 200  # unchanged, nothing new fetched
-
-    def test_partial_run_only_fetches_files_newer_than_the_high_water_mark(self):
-        listing_url = BASE_URL
-        file_300 = f"{BASE_URL}site-sonar-300.out.xz"
-        session = FakeMultiUrlSession(
-            {
-                listing_url: FakeResponse(b""),
-                file_300: _file_response(300),
-            }
-        )
-        session._responses[listing_url].text = _listing_html([300, 200, 100])
-
-        state = {"high_water_mark": 200}
-        rows = list(_iter_rows(BASE_URL, None, session, state))
-
-        assert {r["host_id"] for r in rows} == {300}
-        assert session.requested_urls == [listing_url, file_300]
-        assert state["high_water_mark"] == 300
-
-    def test_limit_caps_the_new_files_not_the_full_listing(self):
-        # Two files are new (300, 250); --limit 1 must fetch only the more
-        # recent of the NEW ones, not just "the first file in the listing".
-        listing_url = BASE_URL
-        file_300 = f"{BASE_URL}site-sonar-300.out.xz"
-        session = FakeMultiUrlSession(
-            {
-                listing_url: FakeResponse(b""),
-                file_300: _file_response(300),
-            }
-        )
-        session._responses[listing_url].text = _listing_html([300, 250, 200])
-
-        state = {"high_water_mark": 200}
-        rows = list(_iter_rows(BASE_URL, limit=1, session=session, state=state))
-
-        assert {r["host_id"] for r in rows} == {300}
-        assert file_300 in session.requested_urls
-        assert state["high_water_mark"] == 300
-
-    def test_a_run_that_fetches_nothing_new_leaves_state_absent_key_untouched(self):
-        # No prior state key at all (very first run of a brand new
-        # pipeline) combined with an empty listing -- must not crash on
-        # state.get() and must not fabricate a high_water_mark of 0.
-        listing_url = BASE_URL
-        session = FakeMultiUrlSession({listing_url: FakeResponse(b"")})
-        session._responses[listing_url].text = "<html><body>empty</body></html>"
-
-        state: dict = {}
-        rows = list(_iter_rows(BASE_URL, None, session, state))
-
-        assert rows == []
-        assert "high_water_mark" not in state
-
-    def test_logs_skip_evidence(self, capsys):
-        listing_url = BASE_URL
-        session = FakeMultiUrlSession({listing_url: FakeResponse(b"")})
-        session._responses[listing_url].text = _listing_html([100, 200])
-
-        state = {"high_water_mark": 200}
-        list(_iter_rows(BASE_URL, None, session, state))
-
+    def test_names_of_what_is_new_are_said_but_none_of_the_environment(self, lake, cern, capsys):
+        cern.files[epoch(24)] = packed(self.planted())
+        code, numbers = step()
         out = capsys.readouterr().out
-        assert "SITESONAR" in out
-        assert "high_water_mark=200" in out
-        assert "files_already_processed_skipped=2" in out
-        assert "files_to_fetch=0" in out
+        assert code == 0
+        assert "unknown_tests=a_new_test\n" in out
+        assert "unknown_fields=gpu__gpus.serial,max_namespaces__something_new,something_new\n" in out
+        assert numbers["fields_unknown"] == 4  # the three above and the new test's one field
+        for name in ("some_credential", "a_name_", "counter_", "classad", "singularity_something", "addr"):
+            assert name not in out.lower(), name
 
+    def test_what_is_known_and_left_out_is_not_called_unknown(self, lake, cern):
+        tests = {
+            "env": {"A": 1}, "ipv6counters": {"B": 2}, "dmi": {"DMI": []}, "home": {"HOME": "x"},
+            "uname": {"UNAME": "x", "EXITCODE": 0}, "container_enabled": {"SINGULARITY_BIND": "x"},
+            "generic": {"SECURITY_ANYTHING": "x"},
+        }  # fmt: skip
+        cern.files[epoch(24)] = packed(host(tests=tests))
+        assert step()[1]["fields_unknown"] == 0
 
-class TestIterRowsPerFileProgressLogging:
-    """N5-part (final-review, minor): a long site-sonar backlog run (the
-    real cyfronet case -- 1740+ files, unbounded, module docstring) prints
-    nothing between the initial `SITESONAR ... files_to_fetch=N` summary
-    line and completion, giving an operator watching pod logs no signal of
-    progress for a run that can take a long time. One `n/total` progress
-    line per file fetched, interleaved with the actual fetch/yield loop."""
+    def test_a_test_with_nothing_in_it_is_not_called_new(self, lake, cern, capsys):
+        cern.files[epoch(24)] = packed(host(tests={"a_new_test": {}}))
+        assert step()[1]["fields_unknown"] == 0
+        assert "unknown" not in capsys.readouterr().out
 
-    def test_logs_one_progress_line_per_file_with_running_count(self, capsys):
-        listing_url = BASE_URL
-        file_100 = f"{BASE_URL}site-sonar-100.out.xz"
-        file_200 = f"{BASE_URL}site-sonar-200.out.xz"
-        session = FakeMultiUrlSession(
-            {
-                listing_url: FakeResponse(_listing_html([100, 200]).encode()),
-                file_100: _file_response(100),
-                file_200: _file_response(200),
-            }
-        )
-        session._responses[listing_url].text = _listing_html([100, 200])
-
-        state: dict = {}
-        list(_iter_rows(BASE_URL, None, session, state))
-
+    def test_many_unknown_names_are_counted_and_not_all_said(self, lake, cern, capsys):
+        tests = {"os": {f"OS_NEW_{n:03}": 1 for n in range(100)}, "x" * 500: {"A": 1}}
+        cern.files[epoch(24)] = packed(host(tests=tests))
+        assert step()[1]["fields_unknown"] == 101
         out = capsys.readouterr().out
-        assert "SITESONAR file 1/2" in out
-        assert "SITESONAR file 2/2" in out
+        assert "os__os_new_000," in out and " and 80 more" in out and "x" * 100 not in out
 
-    def test_progress_lines_respect_the_limit_not_the_full_listing(self, capsys):
-        listing_url = BASE_URL
-        file_300 = f"{BASE_URL}site-sonar-300.out.xz"
-        session = FakeMultiUrlSession(
-            {listing_url: FakeResponse(b""), file_300: _file_response(300)}
-        )
-        session._responses[listing_url].text = _listing_html([300, 250, 200])
+    def test_an_error_in_reading_says_its_class_and_nothing_of_the_file(
+        self, lake, cern, capsys, caplog, monkeypatch, exported
+    ):
+        """An exception's message can quote what it was about: int() does, Arrow does."""
 
-        state = {"high_water_mark": 200}
-        list(_iter_rows(BASE_URL, limit=1, session=session, state=state))
+        def quoting(value, kind):
+            raise ValueError(f"cannot take {SECRET}")
 
-        out = capsys.readouterr().out
-        assert "SITESONAR file 1/1" in out
-        assert "2/2" not in out  # only the one limited file, not both new ones
-
-    def test_no_progress_lines_when_nothing_new_to_fetch(self, capsys):
-        listing_url = BASE_URL
-        session = FakeMultiUrlSession({listing_url: FakeResponse(b"")})
-        session._responses[listing_url].text = _listing_html([100, 200])
-
-        state = {"high_water_mark": 200}
-        list(_iter_rows(BASE_URL, None, session, state))
-
-        out = capsys.readouterr().out
-        assert "SITESONAR file" not in out
+        monkeypatch.setattr(sitesonar, "_taken", quoting)
+        cern.files[epoch(24)] = packed(self.planted())
+        (code, _), spans = traced(exported, "run-sitesonar", step, {**ON, **ENV})
+        assert code == 1 and rows(lake) == []
+        said = self.everything(lake, capsys, caplog, spans)
+        assert SECRET not in said and "ValueError" in said
 
 
-# ---------------------------------------------------------------------------
-# SITESONAR_LIMIT env var (final-review N5-part): unifies with the
-# pre-existing --limit CLI flag -- --limit always wins when given
-# explicitly; SITESONAR_LIMIT is the fallback (kind sets it via the
-# ingest-env Secret to bound nightly site-sonar runs on the small kind
-# cluster; cyfronet leaves it unset for the real, unbounded backlog).
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# Which files, and which rows
+# --------------------------------------------------------------------------
 
 
-class TestResolveLimit:
-    def test_explicit_cli_limit_wins_over_env(self):
-        from alice_ingest.sitesonar import _resolve_limit
+class TestFiles:
+    def test_from_the_first_day_on_oldest_first(self, lake, cern, monkeypatch, capsys):
+        today(monkeypatch, 26)
+        for day in (22, 23, 24, 25, 26):
+            cern.files[epoch(day)] = packed(host(1, MEASURED + day))
+        assert step()[0] == 0
+        assert cern.fetched() == [epoch(24), epoch(25), epoch(26)]
+        assert "files_listed=5 since=2026-12-24 files_in_lake=0 files_to_fetch=3" in capsys.readouterr().out
 
-        assert _resolve_limit(5, {"SITESONAR_LIMIT": "1"}) == 5
+    def test_the_first_day_is_a_setting(self, lake, cern, monkeypatch):
+        today(monkeypatch, 25)
+        for day in (24, 25):
+            cern.files[epoch(day)] = packed(host(1, MEASURED + day))
+        assert step({**ENV, "SITESONAR_SINCE": "2026-12-25"})[0] == 0
+        assert cern.fetched() == [epoch(25)]
 
-    def test_falls_back_to_env_var_when_cli_limit_is_none(self):
-        from alice_ingest.sitesonar import _resolve_limit
+    def test_a_first_day_that_is_no_date(self, lake, cern):
+        with pytest.raises(SystemExit, match="SITESONAR_SINCE"):
+            sitesonar.run({**ENV, "SITESONAR_SINCE": "yesterday"})
 
-        assert _resolve_limit(None, {"SITESONAR_LIMIT": "5"}) == 5
+    @pytest.mark.parametrize("how", ["option", "setting"])
+    def test_at_most_so_many_files(self, lake, cern, monkeypatch, how):
+        today(monkeypatch, 26)
+        for day in (24, 25, 26):
+            cern.files[epoch(day)] = packed(host(1, MEASURED + day))
+        if how == "option":
+            assert step({**ENV, "SITESONAR_LIMIT": "9"}, limit=2)[0] == 0
+        else:
+            assert step({**ENV, "SITESONAR_LIMIT": "2"})[0] == 0
+        assert cern.fetched() == [epoch(24), epoch(25)]
+        assert step(limit=2)[0] == 0
+        assert cern.fetched() == [epoch(24), epoch(25), epoch(26)]
 
-    def test_none_when_neither_cli_nor_env_set(self):
-        from alice_ingest.sitesonar import _resolve_limit
-
-        assert _resolve_limit(None, {}) is None
-
-    def test_none_when_env_var_is_empty_string(self):
-        from alice_ingest.sitesonar import _resolve_limit
-
-        assert _resolve_limit(None, {"SITESONAR_LIMIT": ""}) is None
-
-    def test_rejects_non_integer_env_value(self):
-        from alice_ingest.sitesonar import _resolve_limit
-
+    def test_a_limit_that_is_no_number(self, lake, cern):
         with pytest.raises(SystemExit, match="SITESONAR_LIMIT"):
-            _resolve_limit(None, {"SITESONAR_LIMIT": "not-an-int"})
+            sitesonar.run({**ENV, "SITESONAR_LIMIT": "all"})
+
+    def test_the_same_file_twice_adds_nothing(self, lake, cern):
+        cern.files[epoch(24)] = packed(host(1), host(2))
+        assert step()[1]["rows"] == 2
+        code, numbers = step()
+        assert code == 0 and (numbers["files"], numbers["rows"]) == (0, 0)
+        assert cern.fetched() == [epoch(24)] and len(rows(lake)) == 2
+
+    def test_only_what_the_lake_lacks_is_written(self, lake, cern, monkeypatch):
+        """A file has each host's newest result of the last seven days: much of it was in the one before."""
+        today(monkeypatch, 25)
+        cern.files[epoch(24)] = packed(host(1, MEASURED), host(2, MEASURED))
+        cern.files[epoch(25)] = packed(host(1, MEASURED), host(2, MEASURED + 60), host(3, MEASURED - 60))
+        code, numbers = step()
+        assert code == 0 and (numbers["rows"], numbers["there_already"]) == (4, 1)
+        assert keys(lake) == [(1, MEASURED), (2, MEASURED), (2, MEASURED + 60), (3, MEASURED - 60)]
+        assert [row["source_file"] for row in rows(lake)] == [epoch(24), epoch(24), epoch(25), epoch(25)]
+
+    def test_one_commit_a_file(self, lake, cern, monkeypatch):
+        today(monkeypatch, 25)
+        for day in (24, 25):
+            cern.files[epoch(day)] = packed(host(1, MEASURED + day))
+        assert step()[0] == 0
+        assert len(lake.catalog().load_table("alice.site_sonar").snapshots()) == 2
+
+    def test_a_file_that_adds_nothing_does_not_count_against_the_limit(self, lake, cern, monkeypatch, capsys):
+        """It leaves no trace in the lake and is read again: were it counted, enough of them would fill the limit."""
+        today(monkeypatch, 26)
+        cern.files[epoch(24)] = packed(host(1, MEASURED))
+        cern.files[epoch(25)] = packed(host(1, MEASURED))
+        cern.files[epoch(26)] = packed(host(2, MEASURED))
+        assert step(limit=1)[1]["rows"] == 1
+        code, numbers = step(limit=1)
+        assert code == 0 and (numbers["rows"], numbers["days_missing"]) == (1, 0)
+        assert keys(lake) == [(1, MEASURED), (2, MEASURED)]
+        assert cern.fetched() == [epoch(24), epoch(25), epoch(26)]
+        assert f"file={epoch(25)} adds no row" in capsys.readouterr().out
+
+    def test_a_day_left_out_is_named_and_made_up_for(self, lake, cern, monkeypatch, capsys):
+        today(monkeypatch, 26)
+        cern.files[epoch(24)] = packed(host(1, MEASURED))
+        cern.files[epoch(26)] = packed(host(1, MEASURED + 2))
+        code, numbers = step()
+        assert code == 0 and numbers["days_missing"] == 1
+        assert "SITESONAR days_missing=1 days=2026-12-25\n" in capsys.readouterr().out
+        cern.files[epoch(25)] = packed(host(1, MEASURED + 1))
+        code, numbers = step()
+        assert code == 0 and numbers["days_missing"] == 0 and cern.fetched()[-1] == epoch(25)
+        assert [row["last_updated"] for row in rows(lake)] == [MEASURED, MEASURED + 1, MEASURED + 2]
+
+    @pytest.mark.parametrize("hour, missing", [(21, 0), (23, 1)], ids=["before tonight's file is due", "after"])
+    def test_tonights_file_is_missing_only_once_it_is_due(self, lake, cern, monkeypatch, hour, missing):
+        cern.files[epoch(24)] = packed(host(1))
+        today(monkeypatch, 25, hour)
+        assert step()[1]["days_missing"] == missing
+
+    def test_no_new_file_for_days_is_no_failure(self, lake, cern, monkeypatch):
+        cern.files[epoch(24)] = packed(host(1))
+        assert step()[0] == 0
+        today(monkeypatch, 27)
+        code, numbers = step()
+        assert code == 0 and numbers["days_missing"] == 3
+
+    def test_a_list_without_any_file_is_a_failure(self, lake, cern):
+        cern.listing = "<html>down for maintenance</html>"
+        assert step()[0] == 1
+
+    def test_a_list_that_cannot_be_had(self, lake, cern, capsys):
+        cern.failing[BASE_URL] = [requests.ConnectionError("no route")] * 2
+        assert step()[0] == 1
+        assert "SITESONAR the list of files NOT READ: ConnectionError" in capsys.readouterr().out
+
+
+class TestBreaks:
+    def three_days(self, cern, monkeypatch):
+        today(monkeypatch, 26)
+        for day in (24, 25, 26):
+            cern.files[epoch(day)] = packed(host(1, MEASURED + day))
+
+    def test_a_fetch_that_fails_once_is_tried_again(self, lake, cern):
+        cern.files[epoch(24)] = packed(host(1))
+        cern.failing[epoch(24)] = [requests.Timeout("slow")]
+        assert step()[0] == 0
+        assert cern.fetched() == [epoch(24)] * 2 and len(rows(lake)) == 1
+
+    def test_a_file_that_cannot_be_fetched_ends_the_step_after_those_before_it(self, lake, cern, monkeypatch, capsys):
+        self.three_days(cern, monkeypatch)
+        cern.failing[epoch(25)] = [requests.ConnectionError("x")] * 2
+        code, numbers = step()
+        assert code == 1 and (numbers["files"], numbers["rows"], numbers["days_missing"]) == (1, 1, 2)
+        assert cern.fetched() == [epoch(24), epoch(25), epoch(25)]
+        assert f"file={epoch(25)} NOT LOADED: ConnectionError" in capsys.readouterr().out
+        assert step()[0] == 0 and len(rows(lake)) == 3
+
+    def test_a_file_that_is_not_there(self, lake, cern, capsys):
+        cern.listing = f'<a href="/download/site-sonar-{epoch(24)}.out.xz">x</a>'
+        assert step()[0] == 1
+        assert "NOT LOADED: HTTPError 404" in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        "spoil",
+        [lambda whole: whole[: len(whole) // 2], lambda whole: whole[:-4], lambda whole: b"<html>no</html>", lambda _: b""],
+        ids=["cut off", "cut off at the very end", "no xz", "empty"],
+    )
+    def test_a_file_that_cannot_be_unpacked_leaves_nothing_of_itself(self, lake, cern, monkeypatch, spoil):
+        self.three_days(cern, monkeypatch)
+        cern.files[epoch(25)] = spoil(packed(*(host(n, MEASURED + 25) for n in range(1, 400))))
+        code, numbers = step()
+        assert code == 1 and numbers["rows"] == 1
+        assert [row["source_file"] for row in rows(lake)] == [epoch(24)]
+        cern.files[epoch(25)] = packed(host(1, MEASURED + 25))
+        assert step()[0] == 0 and len(rows(lake)) == 3
+
+    def test_a_broken_line_is_counted_and_skipped(self, lake, cern):
+        cern.files[epoch(24)] = packed(
+            host(1), '{"host_id": 2, ', "[1, 2]", "", {"hostname": "no-key"}, host(3, last_updated="soon"),
+            host(4, tests="{not json"), {**host(5), "test_results_json": None}, "[" * 100_000, host(6),
+        )  # fmt: skip
+        code, numbers = step()
+        assert code == 0 and numbers["lines_broken"] == 7
+        assert [host_id for host_id, _ in keys(lake)] == [1, 6]
+
+    def test_a_file_of_which_no_line_can_be_read_is_a_failure(self, lake, cern):
+        cern.files[epoch(24)] = packed({"hostId": 1}, {"hostId": 2})
+        code, numbers = step()
+        assert code == 1 and numbers["lines_broken"] == 2
+
+    def test_a_run_that_breaks_off_between_two_files_goes_on(self, lake, cern, monkeypatch):
+        self.three_days(cern, monkeypatch)
+        swap, commits = lake_writes.swap_files, []
+
+        def die_at_the_second(table, old, new):
+            commits.append(1)
+            if len(commits) == 2:
+                raise ConnectionResetError("the catalogue is gone")
+            swap(table, old, new)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(lake_writes, "swap_files", die_at_the_second)
+            with pytest.raises(ConnectionResetError):
+                step()
+        assert keys(lake) == [(1, MEASURED + 24)]
+        assert step()[0] == 0
+        assert keys(lake) == [(1, MEASURED + 24), (1, MEASURED + 25), (1, MEASURED + 26)]
+        assert cern.fetched() == [epoch(24), epoch(25), epoch(25), epoch(26)]
+
+    def test_two_runs_do_not_both_write(self, lake, cern, monkeypatch):
+        """What the lake lacks was read before the write: a commit on top of somebody else's fails."""
+        self.three_days(cern, monkeypatch)
+        assert step(limit=1)[0] == 0
+        write = lake_writes._write_files
+
+        def meanwhile(table, part, data, commit, numbers):
+            other = lake.catalog().load_table("alice.site_sonar")
+            other.append(other.scan().to_arrow())
+            return write(table, part, data, commit, numbers)
+
+        monkeypatch.setattr(lake_writes, "_write_files", meanwhile)
+        with pytest.raises(CommitFailedException):
+            step()
+
+    def test_the_list_can_grow(self, lake, cern, monkeypatch):
+        today(monkeypatch, 25)
+        with monkeypatch.context() as patched:
+            patched.setattr(sitesonar, "COLUMNS", {n: k for n, k in sitesonar.COLUMNS.items() if n != "uname__exitcode"})
+            cern.files[epoch(24)] = packed(host(1))
+            assert step()[0] == 0
+        cern.files[epoch(25)] = packed(host(2, tests={"uname": {"EXITCODE": 3}}))
+        assert step()[0] == 0
+        assert [row["uname__exitcode"] for row in rows(lake)] == [None, 3]
+
+
+# --------------------------------------------------------------------------
+# Beside the rest of the pipeline
+# --------------------------------------------------------------------------
+
+
+def test_the_span_that_talks_to_cern(lake, cern, exported):
+    cern.files[epoch(24)] = packed(host(1))
+    (code, _), spans = traced(exported, "run-sitesonar", step, {**ON, **ENV})
+    assert code == 0
+    attributes_are_of_the_list(spans)
+    of_cern = [s for s in spans if s.attributes.get("peer.service") == "cern-alimonitor"]
+    assert [(s.name, s.kind.name) for s in of_cern] == [("list files", "CLIENT"), ("fetch file", "CLIENT")]
+    assert {s.attributes["server.address"] for s in of_cern} == {"sitesonar.invalid"}
+    assert {"file", "parse file", "read lake", "write files", "commit"} <= {s.name for s in spans}
+
+
+def test_the_weekly_maintenance_takes_the_table(lake, cern, capsys, monkeypatch):
+    cern.files[epoch(24)] = packed(host(1))
+    assert step()[0] == 0
+    monkeypatch.setattr(maintenance, "load_iceberg_catalog", lambda env: lake.catalog())
+    assert maintenance.run({}) == 0
+    assert "MAINTENANCE table=alice.site_sonar" in capsys.readouterr().out
+
+
+def test_the_directory_page():
+    page = (
+        '<a href="/download/site-sonar-100.out.xz">x</a> <a href="site-sonar-300.out.xz">x</a>'
+        f'<a href="{BASE_URL}site-sonar-200.out.xz">x</a> <a href="other.txt">x</a>'
+        '<a href="/download/site-sonar-100.out.xz">again</a>'
+    )
+    assert sitesonar.list_source_files(page, BASE_URL) == [
+        (100, "http://sitesonar.invalid/download/site-sonar-100.out.xz"),
+        (200, "http://sitesonar.invalid/download/site-sonar-200.out.xz"),
+        (300, "http://sitesonar.invalid/download/site-sonar-300.out.xz"),
+    ]

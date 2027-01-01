@@ -1271,9 +1271,8 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=None,
         help=(
-            "run-sitesonar only: cap fetching to the N most-recent "
-            "site-sonar .out.xz files (Plan 2 Task 4's bounded e2e probe: "
-            "`alice-ingest run-sitesonar --limit 1`). Ignored by other commands."
+            "run-sitesonar only: stop after N files that add rows, the oldest of those the "
+            "lake lacks first. Ignored by other commands."
         ),
     )
     parser.add_argument(
