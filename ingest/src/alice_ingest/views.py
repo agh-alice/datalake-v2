@@ -235,6 +235,15 @@ def _operation(sql: str) -> str:
     word = {"WITH": "SELECT"}.get(word, word)
     return word if word in ("SELECT", "SHOW", "ALTER", "CREATE", "DROP", "DESCRIBE") else "QUERY"
 
+
+
+def _query_id(result: dict) -> str | None:
+    """Trino's number of a query, out of its first answer
+    (https://trino.io/docs/current/develop/client-protocol.html); None for what does not look like one."""
+    found = result.get("id")
+    return found if isinstance(found, str) and re.fullmatch(r"[0-9a-z_]{1,64}", found) else None
+
+
 @dataclass(frozen=True)
 class TrinoClient:
     """`base_uri` e.g. `http://trino.trino.svc:8080` (no trailing
@@ -254,24 +263,25 @@ class TrinoClient:
         if asking := runs.who():
             step, run = asking
             headers |= {"X-Trino-Source": f"{self.user}/{step}", "X-Trino-Client-Tags": f"run={run}"}
-        # A span of the question, and with tracing on Trino's spans of it go under it (https://trino.io/docs/484/
-        # admin/opentelemetry.html; its own tracing is switched on separately): the service graph's edge to Trino.
-        with tracing.span(_operation(sql), peer=tracing.TRINO):
-            headers |= tracing.headers()
+        # A span of the question, the service graph's edge to Trino. Trino's own spans of it are a trace of their own,
+        # found by `trino.query_id`, which both have: no `traceparent` goes along. Under ours they made the trace of a
+        # night 8,637 spans long, 7,830 of them Trino's: nobody could open it, and Tempo died of trying (1 January 2027).
+        with tracing.span(_operation(sql), peer=tracing.TRINO) as question:
             try:
-                return self._ask(sql, headers, poll_interval)
+                return self._ask(sql, headers, poll_interval, question)
             except TrinoQueryError as exc:
                 if not (missing_ok and _is_missing_table(exc)):
                     raise
                 missing = exc
         raise missing  # outside the span, which has not failed
 
-    def _ask(self, sql: str, headers: dict, poll_interval: float) -> list[list[Any]]:
+    def _ask(self, sql: str, headers: dict, poll_interval: float, question) -> list[list[Any]]:
         resp = requests.post(
             f"{self.base_uri}/v1/statement", data=sql, headers=headers, timeout=self.timeout
         )
         resp.raise_for_status()
         result = resp.json()
+        tracing.note(question, query_id=_query_id(result))
         rows: list[list[Any]] = []
         while True:
             if "error" in result:

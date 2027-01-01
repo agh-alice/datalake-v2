@@ -870,7 +870,7 @@ What is in it:
     check-freshness
       freshness, completeness, descriptions, texts, history, cern, companions, columns, sizes      one span a section,
                                                                                                 and one a question
-                                                                                                to Trino under it
+                                                                                                to Trino
 
 The weekly maintenance has a span a table (`expire snapshots`; in Trino `optimize`, `expire_snapshots`,
 `remove_orphan_files`). A span with `alice.load.added_up` stands for several stretches of time: its length is right,
@@ -898,11 +898,14 @@ where it is (`server.address`, `server.port`, from the settings):
 | `landing` | `find`, `build`, `find old jobs`, `delete`, `SELECT <table>`; with `db.system.name`, `db.namespace` (`mon_data\|public`), `db.operation.name` |
 | `lakekeeper` | `commit` (the manifests go to S3 first), `expire snapshots` |
 | `cyfronet-s3` | `read old files`, `write files`, `read lake`, `compare days`, `restore`, `remove old load records`; with `aws.s3.bucket` (the bucket's name, without the prefix in it) |
-| `trino` | one a question: `SELECT`, `SHOW`, `ALTER`, `CREATE`..., which Trino's own spans go under |
+| `trino` | one a question: `SELECT`, `SHOW`, `ALTER`, `CREATE`..., with `trino.query_id` |
 
 Most of them add up many calls, so **an edge's count and time are of phases, not of requests**. A question to Trino
-is as long as we wait for it, and we look once a second (`TrinoClient.run`); only its first request carries the
-`traceparent`.
+is as long as we wait for it, and we look once a second (`TrinoClient.run`).
+
+**What Trino did for a question is a trace of its own,** found by the number that both have: `trino.query_id` on our
+span, then in Tempo `{ .trino.query_id = "<number>" }`. Until 1 January 2027 Trino's spans stood under ours. The trace of
+a load was 8,637 spans long then, 7,830 of them Trino's, no browser drew it, and Tempo ran out of memory over it.
 
 `extract` reads and parses. Where the rows come in one piece (the tables connectorx reads, and the texts), their
 reading is a span of its own, `SELECT <table>`, with `db.response.returned_rows`, and `alice.load.read_seconds` of
