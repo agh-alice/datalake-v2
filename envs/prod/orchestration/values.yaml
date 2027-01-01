@@ -203,7 +203,7 @@ echoReceiver:
 images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
   ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:eb5f03d8dc13f366f716c82eba6d6a36e3bceabf3e8567688ff6c78b743c0567"
-  ingestSitesonar: ""
+  ingestSitesonar: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:036f7712253b84648b0be6c46f71d7959e26b9df823731056a26f52a10ab49b2"
 # The day until which images.ingest is held back on purpose; from that day on a lag is warned about again.
 ingestHeldUntil: "2027-01-10"
 
@@ -262,7 +262,7 @@ ingest:
   sitesonarSkip: ""
   # Switched on once its image is pinned (images.ingestSitesonar) and a run by hand has been looked at
   # (docs/runbooks/ingestion-pipeline.md, 5e). Switched on without an image, the chart does not render.
-  sitesonarSuspended: true
+  sitesonarSuspended: false
   schedules:
     nightly: "0 2 * * *"
     # CERN makes the day's file at 21:59 UTC. Over before the nightly starts (activeDeadlineSeconds.sitesonar).
