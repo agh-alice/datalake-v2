@@ -164,9 +164,10 @@ trino:
       limits: {memory: 10Gi}
 
   # Where the time of a query goes: a trace of each, to the collector on this node, kept in Tempo
-  # (https://trino.io/docs/484/admin/opentelemetry.html). A caller's trace is continued: the nightly's check
-  # and views are then part of the night's. `sampling-ratio` is only for queries that come without one; 1 is
-  # all of them, to be lowered when a query over thousands of files makes too many spans.
+  # (https://trino.io/docs/484/admin/opentelemetry.html). A caller's trace would be continued. The ingest sends
+  # none: with Trino's spans in it the trace of a night was too large to open (1 January 2027), so its spans have
+  # `trino.query_id` instead. `sampling-ratio` is for queries that come without one; 1 is all of them, to be lowered
+  # when a query over thousands of files makes too many spans.
   additionalConfigProperties:
     - tracing.enabled=true
     - otel.exporter.endpoint=http://otel-node-collector-collector.monitoring.svc.cluster.local:4317

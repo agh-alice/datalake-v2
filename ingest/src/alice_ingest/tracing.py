@@ -72,8 +72,8 @@ PEERS = {
     "expire snapshots": LAKEKEEPER,
 }
 # Of those of `landing`, with the database's own attributes
-# (https://opentelemetry.io/docs/specs/semconv/db/database-spans/). Trino's spans get none of them: Tempo would take
-# a span with one for a database's, and not wait for Trino's own span to pair it with.
+# (https://opentelemetry.io/docs/specs/semconv/db/database-spans/). The questions to Trino get none of them: Tempo
+# would make a database of it on the map, beside the `trino` that the others talk to.
 OPERATIONS = {
     "find": "SELECT", "build": "SELECT", "find old jobs": "SELECT", "read landing": "SELECT", "delete": "DELETE",
 }  # fmt: skip
@@ -105,6 +105,8 @@ NAMES = {
     "server_port": "server.port", "bucket": "aws.s3.bucket",
     "db_system": "db.system.name", "db_namespace": "db.namespace", "db_operation": "db.operation.name",
     "status_code": "db.response.status_code",
+    # Trino's number of a question, by the name that Trino's own spans have for it: from ours to its trace
+    "query_id": "trino.query_id",
 }  # fmt: skip
 ATTRIBUTES = frozenset(NAMES.values())
 
@@ -484,7 +486,7 @@ def begin(step: str, env: Mapping[str, str]) -> None:
     if _trace is not None or not (url := env.get(ENV_URL)):  # one trace a process: a second would mark the lines twice
         return
     # The SDK's own switch, read as it reads it. It would record nothing, and the step would still keep an id for the
-    # logbook and send `traceparent` to Trino, for a trace that is nowhere.
+    # logbook, the catalogue and the database, of a trace that is nowhere.
     if os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true":
         logger.warning("TRACE off: OTEL_SDK_DISABLED is set")
         return
@@ -529,17 +531,6 @@ def trace_id() -> str | None:
     with _quietly("trace_id"):
         return format(trace.root[0].get_span_context().trace_id, "032x")
     return None
-
-
-def headers() -> dict[str, str]:
-    """`traceparent` of the current span, for whoever is asked to join the trace (views.TrinoClient)."""
-    carrier: dict[str, str] = {}
-    if _trace:
-        with _quietly("headers"):
-            from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-
-            TraceContextTextMapPropagator().inject(carrier)
-    return carrier
 
 
 def failed(error: str) -> None:

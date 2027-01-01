@@ -119,7 +119,7 @@ def attributes_are_of_the_list(spans) -> None:
 class TestOff:
     def test_without_an_address_nothing_happens(self):
         tracing.begin("run-nightly", {"TRACEPARENT": PARENT, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://x:4317"})
-        assert tracing.trace_id() is None and tracing.headers() == {} and tracing.dlt_hooks() == {}
+        assert tracing.trace_id() is None and tracing.dlt_hooks() == {}
         with tracing.span("anything", rows=1):
             tracing.wrote(rows=1)
         same = len
@@ -129,12 +129,12 @@ class TestOff:
 
     @pytest.mark.parametrize("parent", [None, PARENT], ids=["alone", "under Argo's"])
     def test_the_sdks_own_switch(self, monkeypatch, caplog, exported, parent):
-        """OTEL_SDK_DISABLED=true: the SDK would record nothing, and a step would keep an id and send `traceparent`
-        for a trace that is not there."""
+        """OTEL_SDK_DISABLED=true: the SDK would record nothing, and a step would keep the id of a trace that is
+        not there."""
         monkeypatch.setenv("OTEL_SDK_DISABLED", " True ")  # as the SDK reads it
         with caplog.at_level(logging.WARNING):
             tracing.begin("run-events", {**ON, **({"TRACEPARENT": parent} if parent else {})})
-            assert tracing.trace_id() is None and tracing.headers() == {} and tracing.dlt_hooks() == {}
+            assert tracing.trace_id() is None and tracing.dlt_hooks() == {}
             with tracing.span("job_status_changes", table="job_status_changes"):
                 pass
             tracing.end(0, None)
@@ -201,7 +201,7 @@ OURS = {
 
 
 def test_the_names_are_the_conventions_or_ours():
-    assert tracing.ATTRIBUTES == THEIRS | OURS
+    assert tracing.ATTRIBUTES == THEIRS | OURS | {"trino.query_id"}  # Trino's own, as its spans have it
 
 
 def test_every_span_that_talks_to_landing_says_what_it_does():
@@ -629,7 +629,10 @@ class TestWhomASpanTalksTo:
         assert found["db.response.status_code"] == "42P01" and found["error.type"] in ("UndefinedTable", "ProgrammingError")
 
 
-class TestTrinoJoinsTheTrace:
+QUERY = "20270101_023135_00042_ab3de"
+
+
+class TestAQuestionToTrino:
     @pytest.fixture
     def sent(self, monkeypatch):
         headers: list[dict] = []
@@ -639,7 +642,7 @@ class TestTrinoJoinsTheTrace:
                 pass
 
             def json(self):
-                return {"data": []}
+                return {"id": QUERY, "data": []}
 
         def post(url, data, headers, timeout):
             sent.append(dict(headers))
@@ -649,19 +652,53 @@ class TestTrinoJoinsTheTrace:
         monkeypatch.setattr(views.requests, "post", post)
         return headers
 
-    def test_a_question_is_a_span_of_its_own_and_carries_it(self, sent, exported):
+    def test_it_is_a_span_of_its_own_and_has_trino_s_number_of_it(self, sent, exported):
         def ask():
             with tracing.span("completeness"):
                 views.TrinoClient("http://trino:8080").run("SELECT 1")
 
         _, spans = traced(exported, "check-freshness", ask)
         asked = one(spans, "SELECT")
-        # the last byte is the flags: sampled, and in this SDK also "the trace id is random"
-        wanted = f"00-{asked.context.trace_id:032x}-{asked.context.span_id:016x}"
-        assert sent[0]["traceparent"].rsplit("-", 1)[0] == wanted  # so Trino's spans go under it: an edge
+        # Trino's spans make a trace of their own, found by the number: with them the night's was too large to open
+        assert "traceparent" not in sent[0]
         assert path_of(spans, asked) == ("check-freshness", "completeness", "SELECT")
-        # no db.*: Tempo would take it for a database's span, and not wait for Trino's own
-        assert (asked.kind.name, dict(asked.attributes)) == ("CLIENT", {"peer.service": "trino", "server.service.name": "trino"})
+        # no db.*: on the map Tempo would make a database of it, beside the `trino` that the others talk to
+        assert (asked.kind.name, dict(asked.attributes)) == (
+            "CLIENT", {"peer.service": "trino", "server.service.name": "trino", "trino.query_id": QUERY},
+        )  # fmt: skip
+
+    def test_one_that_trino_refuses_has_its_number_too(self, exported, monkeypatch):
+        class Answer:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"id": QUERY, "error": {"errorName": "SYNTAX_ERROR", "message": SECRET}}
+
+        monkeypatch.setattr(views.requests, "post", lambda *a, **k: Answer())
+
+        def ask():
+            with contextlib.suppress(views.TrinoQueryError):
+                views.TrinoClient("http://trino:8080").run("SELECT 1")
+
+        _, spans = traced(exported, "check-freshness", ask)
+        found = one(spans, "SELECT").attributes
+        assert (found["trino.query_id"], found["error.type"]) == (QUERY, "TrinoQueryError")
+        assert SECRET not in everything_in(spans)
+
+    @pytest.mark.parametrize("odd", [None, 5, "", f"{SECRET} of another form", ["a"]])
+    def test_what_is_no_number_of_trino_s_stays_out(self, exported, monkeypatch, odd):
+        class Answer:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"id": odd, "data": [[1]]}
+
+        monkeypatch.setattr(views.requests, "post", lambda *a, **k: Answer())
+        rows, spans = traced(exported, "check-freshness", lambda: views.TrinoClient("http://trino:8080").run("SELECT 1"))
+        assert rows == [[1]] and "trino.query_id" not in one(spans, "SELECT").attributes
+        assert SECRET not in everything_in(spans)
 
     @pytest.mark.parametrize(
         ("sql", "name"),
@@ -871,12 +908,8 @@ class TestNothingOfItEndsAStep:
     """What stands where a step would end by it: in `main` before the book is opened, in each question to Trino,
     where a pipeline of dlt's is made, and in the middle of a load."""
 
-    def test_headers_and_trace_id(self, exported, production, monkeypatch):
-        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-
+    def test_trace_id(self, exported, production, monkeypatch):
         tracing.begin("run-events", ON)
-        monkeypatch.setattr(TraceContextTextMapPropagator, "inject", broken)
-        assert tracing.headers() == {}
         monkeypatch.setattr(tracing._trace, "root", None)
         assert tracing.trace_id() is None
         monkeypatch.undo()
