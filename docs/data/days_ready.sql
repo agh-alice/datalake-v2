@@ -19,6 +19,10 @@
 -- courses and texts by the night after that, as the check asks about them only for jobs quiet for a day. A check
 -- counts all that `landing` has, not one day of it: so any later night speaks for the day, too. "Ready" says that the
 -- lake has what `landing` had, not that CERN gave us everything.
+--
+-- For the jobs' tables a night may speak for a day however long after it: retention deletes from `landing` only what
+-- the lake holds, so what the lake lacks stays there and is asked about. Rows taken out of `landing` by hand break
+-- this: they get their line in faults.yaml first.
 CREATE OR REPLACE VIEW lake.contract.days_ready AS
 WITH
 logbook AS (

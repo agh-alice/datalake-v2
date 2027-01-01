@@ -381,6 +381,9 @@ that fails night after night keeps every job whose text the lake lacks: `RETENTI
 as unverified, and `landing` grows. Repair the step (its log; its memory and deadline in `values.yaml`). If the
 disk does not wait, empty the table in `landing`:
 
+**First give it a line in `docs/data/faults.yaml`:** the next check finds nothing lacking, and `days_ready` then
+calls these days ready.
+
 ```sql
 SET lock_timeout = '5s';
 TRUNCATE trace_text;  -- the texts the lake does not have yet are lost for good
@@ -486,7 +489,8 @@ comparison of its contents with the lake cannot be made there; retention compare
 and retention keeps the job, until the row in `landing` is written anew with a text that unpacks to its MD5. The
 `TEXT table=trace_text not_loaded=...` lines of `run-texts` name the jobs and say why. To let one job go without
 its text: `DELETE FROM trace_text WHERE job_id = <id>;` in `landing`; the check is green again and retention takes
-the job. Many such rows (only a fault of the fetcher makes them) slow every night, as each is read again.
+the job. Many such rows (only a fault of the fetcher makes them) slow every night, as each is read again. A job let go
+so gets a line in `docs/data/faults.yaml` first: its text is gone, and the check says nothing of it.
 
 The usual cause of either is a lake that has gone back: a restored catalogue, or a
 table rolled back to an earlier snapshot. The ingest reads on from where it was,
