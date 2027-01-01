@@ -99,10 +99,10 @@ FIELDS: dict[str, dict] = {
         "cpu_core_id": WHOLE,
         "cpu_cores_per_socket_count": WHOLE,
         "cpu_cpu_architecture": WHOLE,
-        "cpu_cpu_cores": WHOLE,
+        "cpu_cpu_cores": WHOLE,  # the cores of one socket, not of the host
         "cpu_cpu_family": WHOLE,
         "cpu_cpu_implementer": TEXT,
-        "cpu_cpu_mhz": DECIMAL,
+        "cpu_cpu_mhz": DECIMAL,  # the clock at that moment, not the processor's speed
         "cpu_cpu_part": TEXT,
         "cpu_cpu_revision": WHOLE,
         "cpu_cpu_variant": TEXT,
@@ -120,8 +120,8 @@ FIELDS: dict[str, dict] = {
         "cpu_physical_cpus_count": WHOLE,
         "cpu_physical_id": WHOLE,
         "cpu_power_management": ListOf(),
-        "cpu_processor": WHOLE,
-        "cpu_processor_count": WHOLE,
+        "cpu_processor": WHOLE,  # the index of the last logical processor, not a number of them
+        "cpu_processor_count": WHOLE,  # the physical cores of the host, all sockets together
         "cpu_siblings": WHOLE,
         "cpu_stepping": WHOLE,
         "cpu_thread_per_core_count": WHOLE,
@@ -158,7 +158,7 @@ FIELDS: dict[str, dict] = {
     "linger": {**RAN, "lingering": OneOf(("DISABLED", "ENABLED", "UNKNOWN"))},
     "loop_devices": {**RAN, "max_loop_devices": WHOLE, "shared_loop_devices": YES_NO},
     "lsb_release": {**RAN, "lsb_release": TEXT},
-    "max_namespaces": {**RAN, "max_namespaces": WHOLE},
+    "max_namespaces": {**RAN, "max_namespaces": WHOLE},  # 2147483647 where there is no limit
     "memorylimit_checking": {
         **RAN,
         "condor_mem_binding": TEXT,
@@ -196,7 +196,12 @@ FIELDS: dict[str, dict] = {
         "singularity_local_supported": YES_NO,
     },
     "taskset_other_processes": {**RAN, "entry_count": WHOLE, "percentage_pinned_cpus": DECIMAL},
-    "taskset_own_process": {**RAN, "percentage_pinned": DECIMAL, "taskset": TEXT, "using_pinning": WHOLE},
+    "taskset_own_process": {
+        **RAN,
+        "percentage_pinned": DECIMAL,  # a number of processors, no percentage
+        "taskset": TEXT,
+        "using_pinning": WHOLE,
+    },
     "ulimit": {
         **RAN,
         "ulimit_filemax": WHOLE,

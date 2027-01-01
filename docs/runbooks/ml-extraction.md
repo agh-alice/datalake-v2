@@ -569,24 +569,44 @@ extract --output-dir out --tables trace,site_names,job_counts
 ```
 
 **`site_sonar`: the node a job ran on.** One row is one measurement of a host, some 340 columns `<test>__<field>`
-(`cpu_info__cpu_model_name`, `ram_info__ram_kb_memtotal`, `lhcbmarks__lhcbmarks`, ...; lists as JSON text; the list is
-`ingest/src/alice_ingest/sitesonar_fields.py`). `hostname` is what `trace.host` names; a few hosts share a name,
-`host_id` tells them apart. `last_updated` is in seconds, **`last_updated_ms`** is the same in milliseconds, as the
-trace's times are. A job's host, as last measured before the job started:
+(`cpu_info__cpu_model_name`, `ram_info__ram_kb_memtotal`, `lhcbmarks__lhcbmarks`, ...; lists as JSON text).
+`ingest/src/alice_ingest/sitesonar_fields.py` is the list of them, and says where a name misleads.
+`last_updated_ms` is when the host was measured, in milliseconds as the trace's times are.
+
+**Join by the name.** `trace.host` is the host's name. A few names are two hosts (12 on 1 January 2027, 0.3% of the
+jobs); the two of a name agree in processor and in their number, so the name is enough.
+
+**Take what was known when the job started,** not what was measured before: a measurement reaches the lake hours or
+days later. `source_file` is CERN's time, when the file that brought the row was made (seconds). `loaded_at_ms` is
+ours, when the load wrote the row (NULL where that was before the column came). For days before 1 January 2027 our load
+made the rows up later than it would have every night: there, known by then is `source_file` and some 90 minutes.
+
+One day of jobs, one row a job, the jobs that find no measurement included:
 
 ```sql
-SELECT t.job_id,
-       max(s.last_updated_ms) AS measured_at,
-       max_by(s.cpu_info__cpu_model_name, s.last_updated_ms) AS cpu_model,
-       max_by(s.lhcbmarks__lhcbmarks, s.last_updated_ms) AS benchmark
-FROM lake.alice.trace t
-JOIN lake.alice.site_sonar s ON s.hostname = t.host AND s.last_updated_ms < t.startedtimestamp
-GROUP BY t.job_id LIMIT 10;
+WITH jobs AS (
+  SELECT job_id, host, startedtimestamp
+  FROM lake.alice.trace
+  WHERE startedtimestamp >= 1798416000000 AND startedtimestamp < 1798502400000  -- 28 December 2026, UTC
+),
+known AS (
+  SELECT hostname, host_id, last_updated_ms, (source_file + 5460) * 1000 AS known_ms,
+         cpu_info__cpu_model_name AS cpu, cpu_info__cpu_logical_cores_count AS cpus,
+         ram_info__ram_kb_memtotal AS mem_kb, lhcbmarks__lhcbmarks AS bench
+  FROM lake.alice.site_sonar
+  WHERE source_file >= 1798416000 - 8 * 86400 AND source_file < 1798502400  -- CERN keeps a result for 7 days
+),
+found AS (
+  SELECT j.job_id, j.startedtimestamp, k.last_updated_ms, k.cpu, k.cpus, k.mem_kb, k.bench,
+         row_number() OVER (PARTITION BY j.job_id ORDER BY k.last_updated_ms DESC, k.host_id) AS nth
+  FROM jobs j LEFT JOIN known k ON k.hostname = j.host AND k.known_ms < j.startedtimestamp
+)
+SELECT job_id, (startedtimestamp - last_updated_ms) / 3.6e6 AS age_hours, cpu, cpus, mem_kb, bench
+FROM found WHERE nth = 1;
 ```
 
-`source_file` is the file that brought the row, by the time CERN made it (seconds): only from then on could we know
-the measurement, which can be days after it was taken. Where a model may use only what was known when a job started,
-add `AND s.source_file * 1000 < t.startedtimestamp`.
+For a day of jobs from 2 January 2027 on, `known_ms` is `coalesce(loaded_at_ms, (source_file + 5460) * 1000)`. The
+column is there once a night has run with the image that writes it.
 
 ```bash
 extract --output-dir out --tables trace,site_sonar

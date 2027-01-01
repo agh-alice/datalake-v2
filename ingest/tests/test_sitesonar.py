@@ -176,7 +176,7 @@ class TestTheList:
                 known = kind in (WHOLE, DECIMAL, YES_NO, TEXT, FLAGS) or isinstance(kind, (ListOf, OneOf))
                 assert known, (test, name, kind)
         named = sum(len(fields) for fields in FIELDS.values())
-        assert len(sitesonar.COLUMNS) == named + 6  # no two fall on one: 4 of the host, and the two we add
+        assert len(sitesonar.COLUMNS) == named + 7  # no two fall on one: 4 of the host, and the three we add
 
     def test_what_the_plan_leaves_out_is_not_on_it(self):
         for test in ("env", "ipv6counters", "longlived_procs", "home", "tmp", "dmi"):
@@ -585,6 +585,33 @@ class TestFiles:
         assert code == 0 and (numbers["rows"], numbers["there_already"]) == (4, 1)
         assert keys(lake) == [(1, MEASURED), (2, MEASURED), (2, MEASURED + 60), (3, MEASURED - 60)]
         assert [row["source_file"] for row in rows(lake)] == [epoch(24), epoch(24), epoch(25), epoch(25)]
+
+    def test_when_our_load_wrote_the_row(self, lake, cern, monkeypatch):
+        """`source_file` is CERN's time. A day that is made up later is known to us only from when we write it."""
+        today(monkeypatch, 24)
+        cern.files[epoch(24)] = packed(host(1, MEASURED), host(2, MEASURED))
+        assert step()[0] == 0
+        today(monkeypatch, 26)
+        cern.files[epoch(25)] = packed(host(1, MEASURED), host(3, MEASURED))
+        assert step()[0] == 0
+        written = [int(datetime(2026, 12, day, 23, 30, tzinfo=timezone.utc).timestamp() * 1000) for day in (24, 26)]
+        assert [(row["host_id"], row["loaded_at_ms"]) for row in rows(lake)] == [
+            (1, written[0]), (2, written[0]), (3, written[1])
+        ]
+        schema = lake.catalog().load_table("alice.site_sonar").schema()
+        assert str(schema.find_field("loaded_at_ms").field_type) == "long"
+
+    def test_a_table_from_before_grows_by_it_and_keeps_what_it_has(self, lake, cern, monkeypatch):
+        today(monkeypatch, 25)
+        with monkeypatch.context() as before:  # as the import wrote it
+            before.setattr(sitesonar, "COLUMNS", {n: k for n, k in sitesonar.COLUMNS.items() if n != "loaded_at_ms"})
+            before.setattr(sitesonar, "_stamped", lambda rows: rows)
+            cern.files[epoch(24)] = packed(host(1))
+            assert step()[0] == 0
+        cern.files[epoch(25)] = packed(host(2))
+        assert step()[0] == 0
+        assert [row["loaded_at_ms"] is None for row in rows(lake)] == [True, False]
+        assert [row["source_file"] for row in rows(lake)] == [epoch(24), epoch(25)]
 
     def test_one_commit_a_file(self, lake, cern, monkeypatch):
         today(monkeypatch, 25)

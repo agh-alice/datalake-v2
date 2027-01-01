@@ -536,7 +536,8 @@ rows with an older `last_update` after the load had read, and the next load brin
 CERN makes a file a day at 21:59 UTC (`site-sonar-<epoch>.out.xz`, some 15 MB, 315 MB unpacked, a JSON line a host).
 The step takes the fields named in `ingest/src/alice_ingest/sitesonar_fields.py` and nothing else: the environment
 of a host can hold credentials and names of users. Do not paste lines of a file anywhere, and do not keep the files.
-A column is `<test>__<field>`; a value that does not fit its type is NULL and counted. A text is one line of at most
+A column is `<test>__<field>`; a value that does not fit its type is NULL and counted. Beside CERN's `source_file` a
+row has `loaded_at_ms`, when our load wrote it (`ml-extraction.md`, on what was known when). A text is one line of at most
 256 signs (the long lists of flags: 4,096 in all, 256 a flag); `linger__lingering` is one of three words.
 
 **What is taken from CERN is limited** (`sitesonar.py`): the files are fetched over HTTP, as over HTTPS the server's
