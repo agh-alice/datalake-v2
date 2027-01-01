@@ -338,10 +338,10 @@ for i in $(seq 1 30); do
 done
 if echo "$RULES_JSON" | grep -q LandingDBXidAgeHigh && echo "$RULES_JSON" | grep -q WorkflowFailed \
    && echo "$RULES_JSON" | grep -q ExternalSecretNotReady && echo "$RULES_JSON" | grep -q WorkflowChronicFailure \
-   && echo "$RULES_JSON" | grep -q SiteSonarStale && echo "$RULES_JSON" | grep -q IcebergMaintenanceStale; then
-  echo "alert rules loaded (datalake + datalake-pipeline groups, incl. ExternalSecretNotReady/WorkflowChronicFailure/SiteSonarStale/IcebergMaintenanceStale)"
+   && echo "$RULES_JSON" | grep -q IcebergMaintenanceStale; then
+  echo "alert rules loaded (datalake + datalake-pipeline groups, incl. ExternalSecretNotReady/WorkflowChronicFailure/IcebergMaintenanceStale)"
 else
-  echo "FAIL: datalake alert rules not loaded in Prometheus (one or more of LandingDBXidAgeHigh/WorkflowFailed/ExternalSecretNotReady/WorkflowChronicFailure/SiteSonarStale/IcebergMaintenanceStale missing, or the probe itself failed -- got: '$RULES_JSON')"; exit 1
+  echo "FAIL: datalake alert rules not loaded in Prometheus (one or more of LandingDBXidAgeHigh/WorkflowFailed/ExternalSecretNotReady/WorkflowChronicFailure/IcebergMaintenanceStale missing, or the probe itself failed -- got: '$RULES_JSON')"; exit 1
 fi
 
 # Hard gate (Plan 5 Task 4 -- brief: "Live-verify the CNPG `job` label

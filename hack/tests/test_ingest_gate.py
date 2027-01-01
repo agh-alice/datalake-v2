@@ -26,7 +26,7 @@ def steps(env):
     """[(step, its container, its `env` as a dict)] of the three CronWorkflows."""
     return [
         (template["name"], container, {e["name"]: e["value"] for e in container.get("env", [])})
-        for workflow in r.of_kind(r.render_env(env, "orchestration"), "CronWorkflow")
+        for workflow in r.of_kind(r.render_env(env, "orchestration", (r.SITESONAR_PINNED,)), "CronWorkflow")
         if workflow["metadata"]["name"] in CRON_NAMES
         for template in workflow["spec"]["workflowSpec"]["templates"]
         if (container := template.get("container"))
@@ -35,7 +35,7 @@ def steps(env):
 
 class IngestGate(unittest.TestCase):
     def test_prod_has_all_three_cronworkflows_and_the_secret(self):
-        docs = r.render_env("prod", "orchestration")
+        docs = r.render_env("prod", "orchestration", (r.SITESONAR_PINNED,))
         self.assertEqual(names(docs, "CronWorkflow"), CRON_NAMES, "these three and nothing else")
         self.assertIn("ingest-env", names(docs, "ExternalSecret"))
 
@@ -46,8 +46,46 @@ class IngestGate(unittest.TestCase):
         self.assertEqual(names(docs, "CronWorkflow"), set())
         self.assertNotIn("ingest-env", names(docs, "ExternalSecret"))
 
+    def test_site_sonar_is_there_only_with_an_image_of_its_own(self):
+        """The import of the images from before the allow-list keeps every field of a file: no CronWorkflow, to start by
+        schedule or by hand, until an image of the new one is pinned."""
+        values = r.values_of("orchestration", ["values.yaml"])
+        if not values["images"]["ingestSitesonar"]:
+            docs = r.render_env("prod", "orchestration")
+            self.assertEqual(names(docs, "CronWorkflow"), CRON_NAMES - {"ingest-sitesonar"})
+        workflows = {
+            d["metadata"]["name"]: d["spec"]
+            for d in r.of_kind(r.render_env("prod", "orchestration", (r.SITESONAR_PINNED,)), "CronWorkflow")
+        }
+        image = r.SITESONAR_PINNED.partition("=")[2]
+        (step,) = workflows["ingest-sitesonar"]["workflowSpec"]["templates"]
+        self.assertEqual(step["container"]["image"], image)
+        self.assertIn({"name": "IMAGE", "value": image}, step["container"]["env"])
+        for name in ("ingest-nightly", "ingest-maintenance"):
+            for template in workflows[name]["workflowSpec"]["templates"]:
+                if "container" in template:
+                    self.assertEqual(template["container"]["image"], values["images"]["ingest"], template["name"])
+
+    def test_the_old_import_cannot_be_started(self):
+        with self.assertRaisesRegex(AssertionError, "first pin an image built from a main that has the allow-list"):
+            r.render("orchestration", ("values.yaml",), ("ingest.sitesonarSuspended=false", "images.ingestSitesonar="))
+        # the nightly's image of 1 January 2027, the last from before the list
+        old = "ghcr.io/agh-alice/datalake-v2-ingest@sha256:eb5f03d8dc13f366f716c82eba6d6a36e3bceabf3e8567688ff6c78b743c0567"
+        with self.assertRaisesRegex(AssertionError, "an image from before the allow-list"):
+            r.render("orchestration", ("values.yaml",), (f"images.ingestSitesonar={old}",))
+
+    def test_site_sonar_is_over_before_the_nightly_starts(self):
+        docs = r.render_env("prod", "orchestration", (r.SITESONAR_PINNED,))
+        workflows = {d["metadata"]["name"]: d["spec"] for d in r.of_kind(docs, "CronWorkflow")}
+        (minute, hour), (n_minute, n_hour) = (
+            workflows[name]["schedules"][0].split()[:2] for name in ("ingest-sitesonar", "ingest-nightly")
+        )
+        self.assertGreaterEqual(int(hour) * 60 + int(minute), 22 * 60)  # CERN makes the day's file at 21:59 UTC
+        latest_end = int(hour) * 3600 + int(minute) * 60 + workflows["ingest-sitesonar"]["workflowSpec"]["activeDeadlineSeconds"]
+        self.assertLessEqual(latest_end, 24 * 3600 + int(n_hour) * 3600 + int(n_minute) * 60)
+
     def test_kind_has_all_three_cronworkflows_and_the_secret(self):
-        docs = r.render_env("kind", "orchestration")
+        docs = r.render_env("kind", "orchestration", (r.SITESONAR_PINNED,))
         self.assertEqual(names(docs, "CronWorkflow") & CRON_NAMES, CRON_NAMES)
         self.assertIn("ingest-env", names(docs, "ExternalSecret"))
 
@@ -81,7 +119,7 @@ class IngestGate(unittest.TestCase):
         """A run writes what it loads to the node's disk first, and the collector
         may live on the same node."""
         for env in ("prod", "kind"):
-            for workflow in r.of_kind(r.render_env(env, "orchestration"), "CronWorkflow"):
+            for workflow in r.of_kind(r.render_env(env, "orchestration", (r.SITESONAR_PINNED,)), "CronWorkflow"):
                 if workflow["metadata"]["name"] not in CRON_NAMES:
                     continue
                 for template in workflow["spec"]["workflowSpec"]["templates"]:
@@ -90,7 +128,7 @@ class IngestGate(unittest.TestCase):
                         if step["args"] == ["run-sitesonar"]:
                             limit = {e["name"]: e["value"] for e in step["env"]}["SITESONAR_LIMIT"]
                             self.assertLessEqual(int(limit), 30, env)
-                            self.assertIs(workflow["spec"]["suspend"], env == "prod", "values.yaml says why")
+                            self.assertIs(workflow["spec"]["suspend"], True, "values.yaml says why")
 
     def test_where_the_steps_run(self):
         """The load and retention, one busy processor each, prefer the faster node outside
@@ -99,7 +137,7 @@ class IngestGate(unittest.TestCase):
         taint."""
         faster = [{"key": "cpu", "operator": "In", "values": ["x86-64-v3"]}]
         seen = set()
-        for workflow in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow"):
+        for workflow in r.of_kind(r.render_env("prod", "orchestration", (r.SITESONAR_PINNED,)), "CronWorkflow"):
             name, spec = workflow["metadata"]["name"], workflow["spec"]["workflowSpec"]
             if name not in CRON_NAMES:
                 continue
@@ -120,7 +158,7 @@ class IngestGate(unittest.TestCase):
         self.assertEqual(r.values_of("orchestration", ["values.yaml"])["ingest"]["nodeSelector"], {"pool": "workers"})
 
     def test_kind_has_no_pools_and_asks_for_none(self):
-        for workflow in r.of_kind(r.render_env("kind", "orchestration"), "CronWorkflow"):
+        for workflow in r.of_kind(r.render_env("kind", "orchestration", (r.SITESONAR_PINNED,)), "CronWorkflow"):
             spec = workflow["spec"]["workflowSpec"]
             for part in [spec, *spec["templates"]]:
                 self.assertNotIn("nodeSelector", part, workflow["metadata"]["name"])

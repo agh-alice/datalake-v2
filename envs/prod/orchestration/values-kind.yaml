@@ -25,8 +25,8 @@ echoReceiver:
 # check-freshness only touch the in-cluster landing DB + Iceberg/MinIO,
 # no external network call, no unbounded-fetch risk.
 #
-# sitesonar: production's schedule, and a smaller `sitesonarLimit`: a run here
-# fetches from the real server at CERN.
+# sitesonar: suspended. It fetches from the real server at CERN, and its CronWorkflow is there only with an image of
+# its own (values.yaml, images.ingestSitesonar).
 #
 # `enabled` and `allowUnseenFields` are stated, so that production's values do
 # not decide them here: without MinIO there is nothing to write to
@@ -35,7 +35,7 @@ ingest:
   enabled: false
   allowUnseenFields: false
   sitesonarLimit: "5"
-  sitesonarSuspended: false
+  sitesonarSuspended: true
   tracesUrl: ""  # no collector here
   nodeSelector: null
   loadAffinity: null

@@ -24,7 +24,7 @@ All of them are taken the same way; an example for each is in section 11. `job_i
 | `job_status_changes` | a change of a job's status (section 10) | waiting times, failures and repeated attempts, jobs that never ran | no |
 | `job_counts` | a site in a minute: CERN's count of jobs running and waiting | how busy a site was | no |
 | `site_names` | a name that a trace gives a site, and the site | joining `job_counts` with `trace` | no |
-| `site_sonar` | a test of a worker node (`hostname`, `last_updated`) | what hardware a job ran on. **Not collected at present** | no |
+| `site_sonar` | a measurement of a worker node (`host_id`, `last_updated`), from 24 December 2026 | what hardware and system a job ran on. **Loading is not switched on yet** | no |
 
 ## 1. Quickstart (PhD-student persona)
 
@@ -568,13 +568,25 @@ GROUP BY n.site ORDER BY traces DESC;
 extract --output-dir out --tables trace,site_names,job_counts
 ```
 
-**`site_sonar`: the tests of the node a job ran on.** `last_updated` is in seconds, the trace's times in milliseconds.
+**`site_sonar`: the node a job ran on.** One row is one measurement of a host, some 340 columns `<test>__<field>`
+(`cpu_info__cpu_model_name`, `ram_info__ram_kb_memtotal`, `lhcbmarks__lhcbmarks`, ...; lists as JSON text; the list is
+`ingest/src/alice_ingest/sitesonar_fields.py`). `hostname` is what `trace.host` names; a few hosts share a name,
+`host_id` tells them apart. `last_updated` is in seconds, **`last_updated_ms`** is the same in milliseconds, as the
+trace's times are. A job's host, as last measured before the job started:
 
 ```sql
-SELECT t.job_id, max(s.last_updated) AS tested_at
-FROM lake.alice.trace t JOIN lake.alice.site_sonar s ON s.hostname = t.host AND s.last_updated < t.startedtimestamp / 1000
+SELECT t.job_id,
+       max(s.last_updated_ms) AS measured_at,
+       max_by(s.cpu_info__cpu_model_name, s.last_updated_ms) AS cpu_model,
+       max_by(s.lhcbmarks__lhcbmarks, s.last_updated_ms) AS benchmark
+FROM lake.alice.trace t
+JOIN lake.alice.site_sonar s ON s.hostname = t.host AND s.last_updated_ms < t.startedtimestamp
 GROUP BY t.job_id LIMIT 10;
 ```
+
+`source_file` is the file that brought the row, by the time CERN made it (seconds): only from then on could we know
+the measurement, which can be days after it was taken. Where a model may use only what was known when a job started,
+add `AND s.source_file * 1000 < t.startedtimestamp`.
 
 ```bash
 extract --output-dir out --tables trace,site_sonar

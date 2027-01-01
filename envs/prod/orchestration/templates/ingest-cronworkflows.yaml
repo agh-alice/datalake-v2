@@ -24,7 +24,7 @@ reject. hack/lake-warehouse.sh checks the warehouse with the same two settings. 
 {{- end }}
 {{- define "datalake.ingest.settingsEnv" -}}
 - {name: RUN_NAME, value: '{{ "{{workflow.name}}" }}'}
-- {name: IMAGE, value: {{ .Values.images.ingest | quote }}}
+- {name: IMAGE, value: {{ .image | default .Values.images.ingest | quote }}}
 {{- with .Values.ingest.tracesUrl }}
 - {name: TRACES_URL, value: {{ . | quote }}}
 - {name: DEPLOYMENT_ENVIRONMENT, value: {{ $.Values.ingest.environment | quote }}}
@@ -202,6 +202,20 @@ spec:
           # A handful of statements sent to Trino, like check-freshness.
           resources:
             {{- toYaml .Values.ingest.resources.freshness | nindent 12 }}
+{{- /*
+Site Sonar's step (sitesonar.py) has an image of its own, so that the nightly's can stay as it is. The import of the
+images from before its allow-list keeps every field of a file, whatever a host's environment holds: so there is no
+CronWorkflow, to start by schedule or by hand, until an image is pinned, and never one with the image pinned when the
+list came.
+*/}}
+{{- $sitesonar := .Values.images.ingestSitesonar | default "" }}
+{{- if contains "sha256:eb5f03d8dc13f366f716c82eba6d6a36e3bceabf3e8567688ff6c78b743c0567" $sitesonar }}
+{{- fail "images.ingestSitesonar is an image from before the allow-list, whose import keeps every field: pin one built after it" }}
+{{- end }}
+{{- if and (not .Values.ingest.sitesonarSuspended) (not $sitesonar) }}
+{{- fail "ingest.sitesonarSuspended is false and images.ingestSitesonar is empty: first pin an image built from a main that has the allow-list import" }}
+{{- end }}
+{{- if $sitesonar }}
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: CronWorkflow
@@ -225,17 +239,18 @@ spec:
     templates:
       - name: main
         container:
-          image: {{ .Values.images.ingest }}
+          image: {{ $sitesonar }}
           envFrom:
             - secretRef: {name: ingest-env}
           env:
             {{- include "datalake.ingest.s3Env" . | nindent 12 }}
-            {{- include "datalake.ingest.settingsEnv" . | trim | nindent 12 }}
+            {{- include "datalake.ingest.settingsEnv" (dict "Values" .Values "image" $sitesonar) | trim | nindent 12 }}
             - name: SITESONAR_LIMIT
-              value: {{ required "ingest.sitesonarLimit: without a limit the first run fetches five years" .Values.ingest.sitesonarLimit | quote }}
+              value: {{ required "ingest.sitesonarLimit: how many files one run takes at most" .Values.ingest.sitesonarLimit | quote }}
           args: ["run-sitesonar"]
           resources:
             {{- toYaml .Values.ingest.resources.sitesonar | nindent 12 }}
+{{- end }}
 ---
 # Plan 2 Task 5 / Plan 3 Task 3: weekly Iceberg maintenance -- pyiceberg
 # metadata-only snapshot expiry (design D12, ingest/src/alice_ingest/

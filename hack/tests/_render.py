@@ -120,8 +120,12 @@ def render(chart: str, files: tuple[str, ...], sets: tuple[str, ...] = ()) -> tu
     return tuple(d for d in yaml.safe_load_all(proc.stdout) if d)
 
 
-def render_env(env: str, chart: str) -> tuple[dict, ...]:
-    return render(chart, tuple(ENVIRONMENTS[env][chart]))
+#: Site Sonar's CronWorkflow is there only with an image of its own (values.yaml): a made-up one for the tests
+SITESONAR_PINNED = "images.ingestSitesonar=ghcr.io/agh-alice/datalake-v2-ingest@sha256:" + "1" * 64
+
+
+def render_env(env: str, chart: str, sets: tuple[str, ...] = ()) -> tuple[dict, ...]:
+    return render(chart, tuple(ENVIRONMENTS[env][chart]), sets)
 
 
 def of_kind(docs, kind: str) -> list[dict]:

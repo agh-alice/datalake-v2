@@ -27,8 +27,8 @@ esac
 """
 
 
-def pod_of(context: str) -> dict:
-    """The pod that `try-ingest.sh --detach run-events` asks for, in this kubectl context."""
+def pod_of(context: str, command: str = "run-events") -> dict:
+    """The pod that `try-ingest.sh --detach <command>` asks for, in this kubectl context."""
     with tempfile.TemporaryDirectory() as folder:
         stub = Path(folder) / "kubectl"
         stub.write_text(KUBECTL)
@@ -40,7 +40,7 @@ def pod_of(context: str) -> dict:
             "STUB_CONTEXT": context, "STUB_OUT": str(out),
         }  # fmt: skip
         done = subprocess.run(
-            ["bash", str(r.REPO_ROOT / "hack" / "try-ingest.sh"), "--detach", "run-events"],
+            ["bash", str(r.REPO_ROOT / "hack" / "try-ingest.sh"), "--detach", command],
             env=env, capture_output=True, text=True, timeout=120,
         )  # fmt: skip
         assert done.returncode == 0, done.stdout + done.stderr
@@ -64,6 +64,11 @@ class TryIngest(unittest.TestCase):
         self.assertEqual(env["TRACES_URL"], values["ingest"]["tracesUrl"])
         self.assertEqual(env["DEPLOYMENT_ENVIRONMENT"], "development")
         self.assertEqual(env["POD_NAMESPACE"], pod["metadata"]["namespace"])
+
+    def test_site_sonar_takes_its_own_image_where_one_is_pinned(self):
+        images = r.values_of("orchestration", ["values.yaml"])["images"]
+        expected = images["ingestSitesonar"] or images["ingest"]  # none yet: the libraries of the nightly's
+        self.assertEqual(pod_of("alice", "run-sitesonar")["spec"]["containers"][0]["image"], expected)
 
     def test_kind_has_no_collector(self):
         self.assertEqual(given(pod_of("kind-datalake-v2"))["TRACES_URL"], "")
