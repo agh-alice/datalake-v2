@@ -271,7 +271,7 @@ nothing (checked on kind 2026-12-22). Two things work today.
 
 Container memory against the coordinator's limit is already in section 1
 (`container="trino-coordinator"`); the JVM heap is a fixed `-Xmx`
-(`trino.coordinator.jvm.maxHeapSize`, 8G in prod, memory limit 10Gi), so a
+(`trino.coordinator.jvm.maxHeapSize`, 8G in prod, memory limit 12Gi), so a
 working set near the limit means off-heap pressure, not heap.
 
 Live heap occupancy and GC cost, from inside the coordinator (the image ships

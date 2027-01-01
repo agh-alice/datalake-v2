@@ -124,7 +124,7 @@ database: 2.1 processors, 7.2 MB/s. At that load it keeps 15 minutes in memory, 
 | Files in the backup bucket | none found up to 125,000 | 12,000 | 53,000 | | [M] |
 | Restoring | 1.1 s to fetch a file of change log, 4 at a time | a day's log: 4 minutes, **without** the base backup and without replaying it | 17 minutes | not measured as a whole: try it before V2 counts | [M] per file, [C] |
 | Backups on S3 | 2 TB for everything | 0.35 TB with 10 days | 1.5 TB with 10 days | fewer days; `backups.landing.retention` | [C] |
-| Trino | 10 GiB, heap 8 | 8.9 at most; a load beside it changes nothing: 6 to 7 s for a consumer's question over three views, asked 141 times | | the limit to 12 GiB; the node has 31 | [M, 2026-12-28] |
+| Trino | 12 GiB, heap 8 (10 until 2 January 2027: killed twice on the 1st, by large questions and the clients in its container) | 8.9 at most on 28 December, 9.2 before it was killed; a load beside it changes nothing: 6 to 7 s for a consumer's question over three views, asked 141 times | | the limit further; the node has 31 | [M, 2026-12-28] |
 | Trino, people reading | 8 processors | a question over 3.5 million JDLs: 3 s alone, 5 with 4 people at once, 10 with 8, 18 with 16 | | | [M] |
 | Trino's compaction | 2.4 GB a query, portions of 2 million job ids | 0.83 GB | about 3 minutes for a day | | [M]; [C] |
 

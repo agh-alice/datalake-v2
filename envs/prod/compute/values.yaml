@@ -155,13 +155,17 @@ trino:
     # would not actually unset the trino subchart's own default
     # `jvm.maxHeapSize: "8G"` -- both flags would render and conflict.
     # Simpler and unaffected by that bug: leave the chart's default 8G
-    # heap as-is and size the memory limit around it (8G heap + ~2Gi
+    # heap as-is and size the memory limit around it (8G heap + ~4Gi
     # off-heap/native headroom, the standard JVM-in-container rule of
     # thumb).
     resources:
-      # Memory request must track jvm.maxHeapSize (8G); limit provides 2Gi off-heap headroom.
+      # The request must track jvm.maxHeapSize (8G). THE LIMIT LEAVES 4Gi BESIDE THE HEAP, not 2: Java keeps the heap once it has touched
+      # it, so Trino stands at 8.2 GiB also when nobody asks anything, and what is left has to do for the buffers of S3 and for every
+      # client that somebody starts in this container (`kubectl exec ... trino`, a Java of its own, up to a quarter of the limit unless
+      # told otherwise). Killed twice at 10Gi on 2027-01-01, 20:15 and 21:24 UTC, no load running. A limit for each query would not have
+      # helped: it counts the heap only. The machine (avx2-0) has 31 GiB and hardly anybody else on it.
       requests: {cpu: 2, memory: 8Gi}
-      limits: {memory: 10Gi}
+      limits: {memory: 12Gi}
 
   # Where the time of a query goes: a trace of each, to the collector on this node, kept in Tempo
   # (https://trino.io/docs/484/admin/opentelemetry.html). A caller's trace would be continued. The ingest sends
