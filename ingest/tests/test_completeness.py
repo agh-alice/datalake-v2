@@ -85,7 +85,7 @@ class Trino:
                     (committed, snapshot.summary.operation.value),
                 )
 
-    def run(self, sql):
+    def run(self, sql, missing_ok=False):
         self.copy_the_lake()
         if sql == "SHOW TABLES FROM lake.alice":
             return [[name] for _, name in self.lake.catalog().list_tables("alice")]
@@ -233,7 +233,7 @@ def test_rows_that_retention_takes_away_between_the_questions_are_not_missing(la
     nightly(landing, lake)
 
     class Retention(Trino):
-        def run(self, sql):
+        def run(self, sql, missing_ok=False):
             rows = super().run(sql)
             if self.gone:
                 job_id = self.gone.pop()
@@ -277,7 +277,7 @@ def test_what_cannot_be_asked_is_neither_fresh_nor_missing(landing, lake, trino,
     nightly(landing, lake)
     run = trino.run
 
-    def fails(sql):
+    def fails(sql, **told):
         if away in sql:
             raise error
         return run(sql)
@@ -335,7 +335,7 @@ def test_jobs_far_apart_are_asked_about_in_portions_and_added_up(landing, lake, 
         drop_from_lake(lake, job_id)
     statements, run = [], trino.run
 
-    def recorded(sql):
+    def recorded(sql, **told):
         statements.append(sql)
         return run(sql)
 

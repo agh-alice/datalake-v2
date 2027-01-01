@@ -484,7 +484,7 @@ class FakeTrinoClient:
     def __init__(self):
         self.statements: list[str] = []
 
-    def run(self, sql: str, poll_interval: float = 1.0):
+    def run(self, sql: str, poll_interval: float = 1.0, missing_ok=False):
         self.statements.append(sql)
         return []
 
@@ -546,7 +546,7 @@ class TestRun:
             def __init__(self, base_uri, user="alice-ingest", timeout=30.0):
                 self.base_uri = base_uri
 
-            def run(self, sql, poll_interval=1.0):
+            def run(self, sql, poll_interval=1.0, missing_ok=False):
                 applied.append(sql)
                 for table, rows in columns_by_table.items():
                     if sql == f"SHOW COLUMNS FROM lake.alice.{table}":
@@ -590,7 +590,7 @@ class FakeShowColumnsClient:
         self.statements: list[str] = []
         self._columns_by_table = columns_by_table
 
-    def run(self, sql: str, poll_interval: float = 1.0):
+    def run(self, sql: str, poll_interval: float = 1.0, missing_ok=False):
         self.statements.append(sql)
         for table, rows in self._columns_by_table.items():
             if sql == f"SHOW COLUMNS FROM lake.alice.{table}":
@@ -712,7 +712,7 @@ class TestRunDriftReporting:
             def __init__(self, base_uri, user="alice-ingest", timeout=30.0):
                 self.base_uri = base_uri
 
-            def run(self, sql, poll_interval=1.0):
+            def run(self, sql, poll_interval=1.0, missing_ok=False):
                 for table, rows in columns_by_table.items():
                     if sql == f"SHOW COLUMNS FROM lake.alice.{table}":
                         return rows
@@ -873,7 +873,7 @@ class TestRunSubtractiveDrift:
             def __init__(self, base_uri, user="alice-ingest", timeout=30.0):
                 self.base_uri = base_uri
 
-            def run(self, sql, poll_interval=1.0):
+            def run(self, sql, poll_interval=1.0, missing_ok=False):
                 statements.append(sql)
                 for table, rows in columns_by_table.items():
                     if sql == f"SHOW COLUMNS FROM lake.alice.{table}":
@@ -950,7 +950,7 @@ class TestATableThatTheLakeDoesNotHaveYet:
             def __init__(self, base_uri=None):
                 pass
 
-            def run(self, sql, poll_interval=1.0):
+            def run(self, sql, poll_interval=1.0, missing_ok=False):
                 statements.append(sql)
                 if "information_schema.views" in sql:
                     return [[table, "SELECT 1"] for table in in_place]
@@ -1034,7 +1034,7 @@ class TestColumnsThatAreNotThereYet:
             def __init__(self, base_uri=None):
                 pass
 
-            def run(self, sql, poll_interval=1.0):
+            def run(self, sql, poll_interval=1.0, missing_ok=False):
                 statements.append(sql)
                 for table, rows in columns.items():
                     if sql == f"SHOW COLUMNS FROM lake.alice.{table}":

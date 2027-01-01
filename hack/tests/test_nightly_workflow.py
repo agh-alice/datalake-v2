@@ -65,12 +65,24 @@ class Logbook(unittest.TestCase):
         pipeline sends over HTTP (tracing.py). Kind has no collector."""
         collector = "http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces"
         for env in r.ENVIRONMENTS:
-            expected = (None, None) if env.startswith("kind") else (collector, "alice-ingest")
+            kind = (None, None, None)
+            expected = kind if env.startswith("kind") else (collector, "development", "datalake-orchestration")
             for step, container in steps_of_the_ingest(env).items():
                 with self.subTest(env=env, step=step):
                     given = {e["name"]: e.get("value") for e in container["env"]}
-                    self.assertEqual((given.get("TRACES_URL"), given.get("OTEL_SERVICE_NAME")), expected)
-                    self.assertEqual([name for name in given if name.startswith("OTEL_EXPORTER")], [])
+                    names = ("TRACES_URL", "DEPLOYMENT_ENVIRONMENT", "POD_NAMESPACE")
+                    found = tuple(given.get(name) for name in names)
+                    self.assertEqual(found, expected)
+                    # Nor any other of OpenTelemetry's: `argoexec` runs in the same container and reads them, and
+                    # its own span called itself alice-ingest by OTEL_SERVICE_NAME (30 December 2026).
+                    self.assertEqual([name for name in given if name.startswith("OTEL_")], [])
+
+    def test_the_pods_say_whose_they_are(self):
+        """For the map of the network, which knows a pod by this label."""
+        for workflow in r.of_kind(r.render_env("prod", "orchestration"), "CronWorkflow"):
+            if workflow["metadata"]["name"].startswith("ingest-"):
+                labels = workflow["spec"]["workflowSpec"]["podMetadata"]["labels"]
+                self.assertEqual(labels, {"app.kubernetes.io/name": "alice-ingest"})
 
 
 class Nightly(unittest.TestCase):

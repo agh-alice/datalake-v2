@@ -333,7 +333,7 @@ class TestCheck:
         nightly(landing, lake)
         asked = trino.run
 
-        def run(sql):
+        def run(sql, **told):
             if "$files" in sql or "job_status_changes" in sql and "SPLIT" in sql:
                 raise requests.exceptions.ConnectionError("refused")
             return asked(sql)
@@ -469,7 +469,7 @@ class TestViews:
             def __init__(self, base_uri=None):
                 pass
 
-            def run(self, sql, poll_interval=1.0):
+            def run(self, sql, poll_interval=1.0, missing_ok=False):
                 return next((rows for table, rows in columns.items() if sql == f"SHOW COLUMNS FROM lake.alice.{table}"), [])
 
         monkeypatch.setattr(views, "TrinoClient", Client)
@@ -498,7 +498,7 @@ class TestViews:
             def __init__(self, base_uri=None):
                 pass
 
-            def run(self, sql, poll_interval=1.0):
+            def run(self, sql, poll_interval=1.0, missing_ok=False):
                 if sql.startswith("CREATE OR REPLACE VIEW"):
                     if len(applied) == 2:
                         raise views.TrinoQueryError("no more")

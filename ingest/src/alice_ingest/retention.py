@@ -576,9 +576,11 @@ def retain_batch(
         # All the tables as of one moment: a job that comes back in between
         # would otherwise look old, with a JDL that the lake does not have.
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    with tracing.timed("read landing"):
-        landing = {table: _landing_rows(conn, table, job_ids) for table in tables}
-        conn.commit()  # no transaction stays open while the lake is read
+    landing = {}
+    for table in tables:
+        with tracing.timed("read landing", table):
+            landing[table] = _landing_rows(conn, table, job_ids)
+    conn.commit()  # no transaction stays open while the lake is read
     for job_id in _no_longer_old(landing, cutoffs):
         for rows in landing.values():
             rows.pop(job_id, None)
@@ -588,9 +590,11 @@ def retain_batch(
     done_kept = dict.fromkeys(tables, 0)
     for table in tables:
         present = list(landing[table])
-        with tracing.timed("read lake"):
-            served = lake.rows(table, present) if present else {}
-        with tracing.timed("compare"):
+        served = {}
+        if present:
+            with tracing.timed("read lake", LAKE_TABLES[table].rsplit(".", 1)[-1]):
+                served = lake.rows(table, present)
+        with tracing.timed("compare", table):
             unverified[table] = find_unverified(table, landing[table], served)
         if table == "job_info":
             done_kept[table] = sum(
@@ -677,7 +681,7 @@ def run_retention_pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dic
 
 
 def _pass(conn, lake: Lake, cutoffs: Mapping[str, datetime]) -> dict[str, TableResult]:
-    with tracing.timed("select"):
+    with tracing.timed("find old jobs"):
         _read_real_as_32_bits(conn)
         check_trace_plausibility(conn, cutoffs)
         tables = _tables(conn)

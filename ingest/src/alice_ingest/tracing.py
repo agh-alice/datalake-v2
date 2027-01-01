@@ -17,8 +17,9 @@ FLUSH_SECONDS at the most, nothing here raises in production, and what goes wron
 While a trace is on, each line the program writes ends with `trace_id=... span_id=...` (`_Lines`), and the trace's
 id is what the catalogue gets as `x-request-id` (pipeline.py) and the database in `application_name`.
 
-No contents: attributes are named in ATTRIBUTES and hold numbers, times and table names; of an exception only its
-class is kept, so OpenTelemetry's own recording of exceptions (their text and stack) is never used.
+No contents: attributes are named in ATTRIBUTES and hold numbers, times and names of the settings' and the program's
+(tables, hosts, the bucket, the database); of an exception only its class is kept, and PostgreSQL's code of it, so
+OpenTelemetry's own recording of exceptions (their text and stack) is never used.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import contextlib
 import functools
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -38,21 +40,73 @@ from alice_ingest import runs
 logger = logging.getLogger(__name__)
 
 ENV_URL = "TRACES_URL"
+# `service.namespace` of all that is ours in Tempo: these spans, and with time the fetcher's, the collectors', Trino's.
+NAMESPACE = "alice-datalake"
+# The image's digest, and after it the commit whose source a trial runs in it (hack/try-ingest.sh).
+_IMAGE = re.compile(r"sha256:([0-9a-f]{12})[0-9a-f]*(?: with the source of ([0-9a-f]+))?")
 # What the end of a step waits for the last spans at the most (the plan: a step is held up by 10 s at the most),
 # and what one request to the collector may take, its retries included.
 FLUSH_SECONDS = 5.0
 REQUEST_SECONDS = 2.0
 
-ATTRIBUTES = frozenset({
-    # of the step
-    "step", "run", "exit_code", "error",
+# Whom a span talks to: `peer.service`, with these names and no others, and the span is then of kind CLIENT, so that
+# the service graph has an edge for it. The key is deprecated in OpenTelemetry's registry, and is what Tempo's graph
+# reads (its default peer attributes: peer.service, db.name, db.system, db.system.name); `server.service.name`, its
+# successor, says the same beside it.
+LANDING, LAKEKEEPER, TRINO, S3 = "landing", "lakekeeper", "trino", "cyfronet-s3"
+# Which setting has the address of each.
+ADDRESSES = {LANDING: "PG_URL", LAKEKEEPER: "LAKEKEEPER_URI", TRINO: "TRINO_URI", S3: "S3_ENDPOINT"}
+# The CronWorkflows of the chart. A run of one has its name and a suffix (`cicd.pipeline.name`).
+CRONWORKFLOWS = ("ingest-nightly", "ingest-sitesonar", "ingest-maintenance")
+_OF_A_CRONWORKFLOW = re.compile(f"({'|'.join(CRONWORKFLOWS)})-[a-z0-9]+")
+# What Argo calls the container of a step, and hack/try-ingest.sh.
+_CONTAINER = "main"
+# The spans that talk to one of them, by their names; a question to Trino says it itself (views.TrinoClient). One a
+# span: where two are used, the one the work is for. Most of them add up many calls (`phases`), so an edge's count
+# and time are of phases, not of requests.
+PEERS = {
+    "find": LANDING, "build": LANDING, "find old jobs": LANDING, "read landing": LANDING, "delete": LANDING,
+    "restore": S3, "read lake": S3, "compare days": S3, "read old files": S3, "write files": S3,
+    "remove old load records": S3,
+    "commit": LAKEKEEPER,  # the manifests go to S3 first
+    "expire snapshots": LAKEKEEPER,
+}
+# Of those of `landing`, with the database's own attributes
+# (https://opentelemetry.io/docs/specs/semconv/db/database-spans/). Trino's spans get none of them: Tempo would take
+# a span with one for a database's, and not wait for Trino's own span to pair it with.
+OPERATIONS = {
+    "find": "SELECT", "build": "SELECT", "find old jobs": "SELECT", "read landing": "SELECT", "delete": "DELETE",
+}  # fmt: skip
+
+# What a span may say, {what the code says: the name on the span}. OpenTelemetry's name where a convention has one
+# (https://opentelemetry.io/docs/specs/semconv/registry/attributes/), else ours under `alice.load.`: one list for all
+# of ours (alice-k8s-agent, research/linked-signals-2026-12-30/jaeger-and-names.md).
+NAMES = {
+    # the step, as a task of a pipeline: the only convention that fits a workflow
+    # (https://opentelemetry.io/docs/specs/semconv/cicd/cicd-spans/), and how it ended
+    "pipeline": "cicd.pipeline.name", "run": "cicd.pipeline.run.id", "step": "cicd.pipeline.task.name",
+    "result": "cicd.pipeline.task.run.result", "exit_code": "process.exit.code", "error": "error.type",
     # of a table, a slice or a day of the history
-    "table", "day", "rows", "there_already", "bytes", "first_job", "last_job",
+    "table": "db.collection.name", "day": "alice.load.day",
+    # written to the lake: rows, of them those that took the place of one of the same job, and bytes
+    "rows": "alice.load.rows", "there_already": "alice.load.replaced", "bytes": "alice.load.bytes",
+    # whole numbers: a search over traces finds by them the slices that may have carried a job
+    "first_job": "alice.load.first_job_id", "last_job": "alice.load.last_job_id",
+    # read from `landing`
+    "returned_rows": "db.response.returned_rows",
     # of the reading (`extract`): what its time was spent on
-    "find_seconds", "parse_seconds", "read_seconds", "unpack_seconds", "rest_seconds",
+    "find_seconds": "alice.load.find_seconds", "parse_seconds": "alice.load.parse_seconds",
+    "read_seconds": "alice.load.read_seconds", "unpack_seconds": "alice.load.unpack_seconds",
+    "lake_seconds": "alice.load.lake_seconds", "rest_seconds": "alice.load.rest_seconds",
     # a span that adds up several stretches of time: its length is right, where it lies is not
-    "added_up",
-})  # fmt: skip
+    "added_up": "alice.load.added_up",
+    # whom it talks to, and where that is
+    "peer": "peer.service", "server_service": "server.service.name", "server_address": "server.address",
+    "server_port": "server.port", "bucket": "aws.s3.bucket",
+    "db_system": "db.system.name", "db_namespace": "db.namespace", "db_operation": "db.operation.name",
+    "status_code": "db.response.status_code",
+}  # fmt: skip
+ATTRIBUTES = frozenset(NAMES.values())
 
 _trace: _Trace | None = None
 _local = threading.local()  # .phases: what `timed` adds up inside `phases()`, one a thread
@@ -104,6 +158,52 @@ class _Kept(logging.Handler):
             self.met = type(found).__name__
 
 
+def _who(env: Mapping[str, str]) -> dict[str, str]:
+    """The resource, by the conventions (https://opentelemetry.io/docs/specs/semconv/resource/service/): which
+    service, which pod, which image, where. What is not known is left out."""
+    # `service.namespace` for spans only, never on metrics: Prometheus builds `job` from it.
+    # The name is no variable: `argoexec` runs in the same container and would take OTEL_SERVICE_NAME for its own span.
+    who = {"service.name": "alice-ingest", "service.namespace": NAMESPACE}
+    if image := _IMAGE.search(env.get("IMAGE") or ""):
+        who["service.version"] = "+".join(filter(None, image.groups()))
+    pod, namespace = env.get("HOSTNAME"), env.get("POD_NAMESPACE")
+    if pod and namespace:  # as the conventions have it for Kubernetes: namespace, pod and container
+        who["service.instance.id"] = f"{namespace}.{pod}.{_CONTAINER}"
+    if where := env.get("DEPLOYMENT_ENVIRONMENT"):
+        who["deployment.environment.name"] = where
+    return who
+
+
+def query_at(url: str) -> int:
+    """Where the query of an address begins (its "?"), as libpq finds it; -1 without one."""
+    after = url.find("://") + 3 if "://" in url else 0
+    user = re.compile(r"[@/]").search(url, after)  # a user and password end at an "@" that stands before any "/"
+    return url.find("?", user.end() if user and user[0] == "@" else after)
+
+
+def _read_address(url: str | None) -> tuple[tuple[str, int | None] | None, str | None]:
+    """((host, port), database) of an address of the settings, and nothing else of it: some hold a password."""
+    import sqlalchemy as sa
+
+    try:
+        # Without the query: an "@" in an option would make another host of an address without a user.
+        at = query_at(url)
+        address = sa.make_url(url if at < 0 else url[:at])  # of any scheme; a "/" in a password stays in it
+        host, port, database = address.host, address.port, address.database
+    except Exception:
+        return None, None
+    return (
+        (host, port) if host and re.fullmatch(r"[\w.-]{1,253}", host) else None,
+        database if database and re.fullmatch(r"[\w-]{1,63}", database) else None,
+    )
+
+
+def _status_code(exc: BaseException) -> str | None:
+    """What PostgreSQL calls what it refused (SQLSTATE), of psycopg2 and of SQLAlchemy around it: a code, no text."""
+    code = getattr(getattr(exc, "orig", exc), "pgcode", None)
+    return code if isinstance(code, str) and re.fullmatch(r"[0-9A-Z]{5}", code) else None
+
+
 class _Trace:
     """The trace of the step under way."""
 
@@ -120,6 +220,7 @@ class _Trace:
             raise
 
     def _start(self, step: str, url: str, env: Mapping[str, str]) -> None:
+        from opentelemetry import trace
         from opentelemetry.sdk.resources import Resource
         from opentelemetry.sdk.trace import TracerProvider, sampling
         from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
@@ -142,7 +243,9 @@ class _Trace:
         # ALWAYS_ON, and everything said here: no OTEL_* variable of another's thins the trace or adds to it
         # (OTEL_SDK_DISABLED, which does switch it off, is read in `begin`).
         self.provider = TracerProvider(
-            resource=Resource({"service.name": env.get("OTEL_SERVICE_NAME") or "alice-ingest"}),  # not .create()
+            # Not Resource.create(), which takes OTEL_RESOURCE_ATTRIBUTES too: on purpose, so that no variable of
+            # another's puts anything on these spans. The labels that all of ours share come from `_who`: the chart.
+            resource=Resource(_who(env)),
             sampler=sampling.ALWAYS_ON,
             shutdown_on_exit=False,  # it would wait 30 s at the exit for a collector that is away
         )
@@ -153,6 +256,7 @@ class _Trace:
             )
         )
         self.tracer = self.provider.get_tracer("alice_ingest")
+        self.api = trace  # for `under` and `_ids`, which every written line asks
         self.thread = threading.current_thread()
         self.streams: tuple | None = None  # what stood where `_Lines` stand now
         #: the spans the step's own thread has open, the innermost last: a thread of dlt's hangs under that one. Put
@@ -167,24 +271,46 @@ class _Trace:
         self.run_began: int | None = None
         self.steps: dict = {}  # of dlt, open: {name: (opened, began)}
         self.inside: dict[int, float] = {}  # {span_id: seconds of the spans under it that have ended}
+        # where each of those it talks to is, as the settings have it
+        read = {peer: _read_address(env.get(name)) for peer, name in ADDRESSES.items()}
+        self.addresses = {peer: address for peer, (address, _) in read.items()}
+        # `db.namespace` of the spans that talk to `landing`: database and schema, and the tables are all in `public`
+        self.database = f"{read[LANDING][1]}|public" if read[LANDING][1] else None
+        self.bucket = (env.get("S3_BUCKET") or "").split("/", 1)[0] or None  # a prefix in it is no part of the name
 
         carrier = {name: env[name.upper()] for name in ("traceparent", "tracestate") if env.get(name.upper())}
-        attributes = {"step": step}
-        if run := env.get("RUN_NAME") or env.get("HOSTNAME"):
-            attributes["run"] = run
+        run = env.get("RUN_NAME") or env.get("HOSTNAME")
+        attributes = {"step": step, "run": run}
+        if of_a := _OF_A_CRONWORKFLOW.fullmatch(run or ""):
+            attributes["pipeline"] = of_a[1]
         self.root = self.open(step, attributes, parent=TraceContextTextMapPropagator().extract(carrier))
 
     def under(self, parent=None):
         """The context a new span goes into: the current span's, or in a thread without one the innermost span the
         step's own thread has open."""
-        from opentelemetry import trace
-
-        if parent is None and not trace.get_current_span().get_span_context().is_valid and (spans := self.open_spans):
-            parent = trace.set_span_in_context(spans[-1])
+        if parent is None and not self.api.get_current_span().get_span_context().is_valid and (spans := self.open_spans):
+            parent = self.api.set_span_in_context(spans[-1])
         return parent
 
     def start(self, name: str, attributes: Mapping, parent, start_time: int | None = None):
-        span = self.tracer.start_span(name, context=parent, attributes=_checked(attributes), start_time=start_time)
+        from opentelemetry.trace import SpanKind
+
+        # (`peer=None`: this time the span of that name asks nobody)
+        if peer := attributes["peer"] if "peer" in attributes else PEERS.get(name):
+            attributes = {**attributes, "peer": peer, "server_service": peer}
+            if where := self.addresses.get(peer):
+                attributes["server_address"], attributes["server_port"] = where
+            if peer == S3:
+                attributes["bucket"] = self.bucket
+            if peer == LANDING:
+                database = {"db_system": "postgresql", "db_namespace": self.database, "db_operation": OPERATIONS.get(name)}
+                attributes |= database
+                if name == "read landing" and (table := attributes.get("table")):
+                    name = f"SELECT {table}"  # one kind of statement on one table: the conventions' name for it
+        span = self.tracer.start_span(
+            name, context=parent, kind=SpanKind.CLIENT if peer else SpanKind.INTERNAL, attributes=_checked(attributes),
+            start_time=start_time,
+        )  # fmt: skip
         with self.lock:
             self.made += 1
         return span
@@ -227,9 +353,10 @@ class _Trace:
     def finish(self, code: int | None, error: str | None) -> bool:
         """Closes what is open, sends what is left; returns whether that is still going on."""
         for opened, _ in reversed(list(self.steps.values())):  # a step of dlt's that never said it ended
-            self.close(opened, "failed")
+            self.close(opened, "_OTHER")  # the conventions' word for a failure without a class
         if code is not None:
-            self.root[0].set_attribute("exit_code", code)
+            self.root[0].set_attributes(_checked({"exit_code": code}))
+        self.root[0].set_attributes(_checked({"result": "failure" if code or error else "success"}))
         self.close(self.root, error or (f"exit {code}" if code else None))  # red without raising: the exit says so
 
         def send() -> None:
@@ -313,9 +440,7 @@ def _ids() -> str:
     """Of the span that what is written now belongs to, as `span` finds it; "" without a trace."""
     if (trace := _trace) is None:
         return ""
-    from opentelemetry import trace as api
-
-    context = api.get_current_span(trace.under()).get_span_context()
+    context = trace.api.get_current_span(trace.under()).get_span_context()
     if not context.is_valid:  # the root is closed, and what is said about sending it is still the step's
         context = trace.root[0].get_span_context()
     return f" trace_id={context.trace_id:032x} span_id={context.span_id:016x}"
@@ -326,17 +451,19 @@ def _length(span) -> float:
 
 
 def _mark(span, error: str) -> None:
+    """Failed, as the conventions have it: `error.type`, and a status that does not say it again
+    (https://opentelemetry.io/docs/specs/semconv/general/recording-errors/)."""
     from opentelemetry.trace import Status, StatusCode
 
-    span.set_attribute("error", error)
-    span.set_status(Status(StatusCode.ERROR, error))
+    span.set_attributes(_checked({"error": error}))
+    span.set_status(Status(StatusCode.ERROR))
 
 
 def _checked(attributes: Mapping) -> dict:
-    """Those of ATTRIBUTES that have a value. Another name is an error in the tests (runs.STRICT)."""
-    if runs.STRICT and (unknown := set(attributes) - ATTRIBUTES):
-        raise ValueError(f"{sorted(unknown)} is no attribute of the trace (tracing.ATTRIBUTES)")
-    return {name: value for name, value in attributes.items() if name in ATTRIBUTES and value is not None}
+    """Those of NAMES that have a value, under their names on a span. Another is an error in the tests (runs.STRICT)."""
+    if runs.STRICT and (unknown := set(attributes) - NAMES.keys()):
+        raise ValueError(f"{sorted(unknown)} is no attribute of the trace (tracing.NAMES)")
+    return {NAMES[name]: value for name, value in attributes.items() if name in NAMES and value is not None}
 
 
 @contextlib.contextmanager
@@ -438,6 +565,8 @@ def span(name: str, **attributes) -> Iterator:
     except BaseException as exc:
         if opened:
             with _quietly(name):
+                if (code := _status_code(exc)) and "db.system.name" in opened[0].attributes:
+                    opened[0].set_attributes(_checked({"status_code": code}))
                 trace.close(opened, type(exc).__name__)
         raise
     else:
@@ -480,7 +609,7 @@ def wrote(**numbers: int | None) -> None:
             if trace.numbers is None:
                 return
             for name, value in found.items():
-                joined = {"first_job": min, "last_job": max}.get(name, lambda a, b: a + b)
+                joined = {NAMES["first_job"]: min, NAMES["last_job"]: max}.get(name, lambda a, b: a + b)
                 trace.numbers[name] = joined(trace.numbers[name], value) if name in trace.numbers else value
 
 
@@ -496,23 +625,26 @@ def _ns(moment: datetime) -> int:
     return int(moment.timestamp() * 1e9)
 
 
-def _adding(trace: _Trace) -> dict[str, float]:
-    found = getattr(_local, "phases", None)
-    return trace.times if found is None else found
+def _adding(trace: _Trace, what: str, table: str | None) -> tuple[dict, object]:
+    """Where the time of `what` is added up: a phase of `phases()`, which becomes a span, one a table where it is told;
+    else an attribute of the `extract` under way."""
+    phases = getattr(_local, "phases", None)
+    return (trace.times, what) if phases is None else (phases, (what, table))
 
 
-def _add(trace: _Trace, what: str, began: float) -> None:
+def _add(trace: _Trace, what: str, began: float, table: str | None = None) -> None:
     try:  # by itself and not with _quietly: once a description
-        times = _adding(trace)
-        times[what] = times.get(what, 0.0) + time.perf_counter() - began
+        times, key = _adding(trace, what, table)
+        times[key] = times.get(key, 0.0) + time.perf_counter() - began
     except Exception:
         if runs.STRICT:
             raise
 
 
 @contextlib.contextmanager
-def timed(what: str) -> Iterator[None]:
-    """Adds the time spent inside to `what`: a span of `phases()`, or an attribute of the `extract` under way."""
+def timed(what: str, table: str | None = None) -> Iterator[None]:
+    """Adds the time spent inside to `what`: a span of `phases()`, or an attribute of the `extract` under way. With a
+    `table`, a span of its own for it."""
     if (trace := _trace) is None:
         yield
         return
@@ -520,7 +652,23 @@ def timed(what: str) -> Iterator[None]:
     try:
         yield
     finally:
-        _add(trace, what, began)
+        _add(trace, what, began, table)
+
+
+def took(what: str, seconds: float) -> None:
+    """Adds a stretch of time that was measured here to `what`, as `timed` does."""
+    if (trace := _trace) is None:
+        return
+    with _quietly(what):
+        times, key = _adding(trace, what, None)
+        times[key] = times.get(key, 0.0) + seconds
+
+
+def note(span, **attributes) -> None:
+    """Of a span that is open (what `span` gave), what is known once it has done its work; nothing without a trace."""
+    if span is not None:
+        with _quietly("note"):
+            span.set_attributes(_checked(attributes))
 
 
 def timing(what: str, function: Callable) -> Callable:
@@ -558,9 +706,10 @@ def _timed_each(trace: _Trace, what: str, items: Iterator) -> Iterator:
 
 
 @contextlib.contextmanager
-def phases() -> Iterator[None]:
+def phases(**of_each) -> Iterator[None]:
     """What `timed` adds up in here, in this thread, becomes one span each at the end, however often the same was
-    done: one a phase of a pass, not one a batch. Laid one after the other from the start (`added_up`)."""
+    done: one a phase of a pass, not one a batch. Laid one after the other from the start (`added_up`). `of_each`:
+    attributes of every one of them."""
     if _trace is None:
         yield
         return
@@ -572,9 +721,9 @@ def phases() -> Iterator[None]:
     finally:
         _local.phases = outer
         with _quietly("phases"):
-            for name, seconds in found.items():
+            for (name, table), seconds in found.items():
                 until = at + timedelta(seconds=seconds)
-                past(name, at, until, added_up=True)
+                past(name, at, until, **{**of_each, "added_up": True, **({"table": table} if table else {})})
                 at = until
 
 
@@ -628,4 +777,4 @@ def _step_ended(name: str, failed: bool) -> None:
         if name == "load":  # beside what has a span of its own under it
             rest = (time.time_ns() - step.start_time) / 1e9 - trace.inside.get(step.get_span_context().span_id, 0.0)
             step.set_attributes(_checked({"rest_seconds": round(rest, 6)}))
-        trace.close(opened, "failed" if failed else None)
+        trace.close(opened, "_OTHER" if failed else None)

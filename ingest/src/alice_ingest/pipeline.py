@@ -116,7 +116,6 @@ import copy
 import functools
 import logging
 import os
-import re
 import sys
 from datetime import datetime, timedelta, timezone
 from typing import Mapping, MutableMapping
@@ -538,12 +537,25 @@ class _Pass:
         self.most: int | None = None
         #: the landing table, from the first slice on
         self.table: str | None = None
+        #: when the slice's rows were asked for, until they are there (`has_read`)
+        self.reading_since: datetime | None = None
 
     def begin(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
         """SQL condition for the rows of the next slice. Puts into `state` what
         will be true once they are loaded."""
-        with tracing.timed("find"):
-            return self._find(table, conn, state, env)
+        with tracing.span("find", table=table), tracing.timed("find"):
+            wanted = self._find(table, conn, state, env)
+        self.reading_since = datetime.now(timezone.utc)
+        return wanted
+
+    def has_read(self, rows: int) -> None:
+        """The slice's rows are here, in one piece: a span of their reading alone, from the question for them, and the
+        same time among the extract's numbers."""
+        if self.reading_since:
+            now = datetime.now(timezone.utc)
+            tracing.took("read", (now - self.reading_since).total_seconds())
+            tracing.past("read landing", self.reading_since, now, table=self.table, returned_rows=rows)
+            self.reading_since = None
 
     def _find(self, table: str, conn, state: dict, env: Mapping[str, str]) -> str:
         at = _now().replace(tzinfo=None)
@@ -646,16 +658,22 @@ def _keep_what_the_lake_knows(env: Mapping[str, str], through: _Pass):
 
         from alice_ingest import retention
 
-        table = lake.open_table(retention.load_iceberg_catalog(env), f"{DATASET_NAME}.job_info")
+        table = lake.open_table(retention.load_iceberg_catalog(env), f"{DATASET_NAME}.job_info")  # the catalogue
         if table is None or not batch.num_rows:
             return batch
+
+        @contextlib.contextmanager
+        def asking_the_lake():  # for what it has of the jobs that were read: a span, and a number of the extract's
+            with tracing.span("read lake", table="job_info"), tracing.timed("lake"):
+                yield
 
         # The lake cannot know more about a job that is DONE, complete, and has
         # had an event later than any in the lake: most jobs of a night. "In the
         # lake" as of the beginning of the pass: a slice brings no job of another
         # one, and with the new rows there every job would look doubtful.
         if through.latest_event is None:
-            through.latest_event = lake.latest(table, "last_update")
+            with asking_the_lake():
+                through.latest_event = lake.latest(table, "last_update")
         blank = [pc.equal(batch[name], empty[name]) for name in empty]  # NULL: unknown, so in doubt
         doubts = [pc.not_equal(batch["status"], "DONE"), *blank]
         if through.latest_event is not None:
@@ -664,7 +682,12 @@ def _keep_what_the_lake_knows(env: Mapping[str, str], through: _Pass):
         else:
             doubtful = batch
         names = ("job_id", "status", "last_update", *empty)
-        known = {row["job_id"]: row for row in retention.read_lake_rows(table, doubtful["job_id"].to_pylist(), names)}
+        known = {}
+        if doubtful.num_rows:
+            with asking_the_lake():
+                found = retention.read_lake_rows(table, doubtful["job_id"].to_pylist(), names)
+                known = {row["job_id"]: row for row in found}
+
         if not known:
             return batch
 
@@ -767,7 +790,12 @@ def _with_work_mem(pg_url: str) -> str:
 
 def _build_arrow_source(pg_url: str, table: str, env: Mapping[str, str], through: _Pass, shape, reflected=None):
     """connectorx backend (fast, columnar): a whole slice as one Arrow table."""
-    return sql_database(
+
+    def read(batch):
+        through.has_read(batch.num_rows)
+        return batch
+
+    source = sql_database(
         credentials=_with_work_mem(pg_url),
         # Without it dlt reflects the whole schema, which has some twenty tables
         # of the collector's own library in it.
@@ -777,6 +805,8 @@ def _build_arrow_source(pg_url: str, table: str, env: Mapping[str, str], through
         table_adapter_callback=reflected,
         query_adapter_callback=_next_slice(env, through, shape),
     )
+    source.resources[table].add_map(read)  # before any other map: what they take is not reading
+    return source
 
 
 def build_job_info_source(pg_url: str, env: Mapping[str, str] | None = None, through: _Pass | None = None):
@@ -1086,7 +1116,9 @@ def _load_table(pipeline, build, pg_url: str, env: Mapping[str, str]) -> None:
             while not through.done:
                 _replaced.clear()
                 with tracing.portion("slice", table=table):
-                    with tracing.span("build"):  # dlt looks the landing table up
+                    # dlt looks the landing table up; the texts' resource (texts.py) asks nothing when it is made
+                    asks = {"peer": None} if table == TEXT_TABLE else {}
+                    with tracing.span("build", table="mon_jdls" if table == "mon_jdls_parsed" else table, **asks):
                         source = build(pg_url, env, through)
                     info = pipeline.run(source)
                     print(info)
@@ -1225,9 +1257,7 @@ def name_connections(env: MutableMapping[str, str], step: str, trace: str | None
     if not trace or not url.startswith(("postgresql://", "postgres://")):
         return
     name = f"{f'alice-ingest/{step}'[:62 - len(trace)]}:{trace}"  # cut at 63 bytes: the step gives way, never the id
-    after = url.index("://") + 3
-    user = re.compile(r"[@/]").search(url, after)  # as libpq: a user and password end at an "@" before any "/"
-    query = url.find("?", user.end() if user and user[0] == "@" else after)
+    query = tracing.query_at(url)
     head, parts = (url, []) if query < 0 else (url[:query], url[query + 1 :].split("&"))
     parts = [part for part in parts if part and not part.startswith("application_name=")]
     env["PG_URL"] = f"{head}?{'&'.join([*parts, 'application_name=' + quote(name, safe='')])}"

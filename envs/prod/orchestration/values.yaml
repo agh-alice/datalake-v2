@@ -241,6 +241,8 @@ ingest:
   # OTLP/HTTP port, with the signal's path. Empty: no trace. A variable of our own, TRACES_URL: Argo's controller
   # puts its own address into every step, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, for gRPC.
   tracesUrl: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
+  # On each span as `deployment.environment.name`, beside those of Trino, Argo and the collectors.
+  environment: development
   # The newest files one Site Sonar run fetches; one appears per day. Without a
   # limit the first run would fetch all 1,903 since 2021 in one go, about 300 GB
   # unpacked, on a node with 40 GB free (measured 2026-12-22). OLDER FILES ARE

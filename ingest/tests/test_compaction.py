@@ -49,7 +49,7 @@ class Trino:
     def __init__(self, files=(), tables=(TABLE,), fails=()):
         self.files, self.tables, self.fails, self.statements = list(files), tables, fails, []
 
-    def run(self, sql):
+    def run(self, sql, missing_ok=False):
         self.statements.append(sql)
         if sql.startswith("SHOW TABLES"):
             return [[table] for table in self.tables]

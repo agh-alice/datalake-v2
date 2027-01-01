@@ -228,6 +228,13 @@ class TrinoQueryError(RuntimeError):
     field, at any point in the POST/GET(nextUri) chain."""
 
 
+def _operation(sql: str) -> str:
+    """What a statement does, the name of its span: its first word, where it is one of those that are sent. Never
+    anything else of it."""
+    word = (sql.split(None, 1) or [""])[0].upper()
+    word = {"WITH": "SELECT"}.get(word, word)
+    return word if word in ("SELECT", "SHOW", "ALTER", "CREATE", "DROP", "DESCRIBE") else "QUERY"
+
 @dataclass(frozen=True)
 class TrinoClient:
     """`base_uri` e.g. `http://trino.trino.svc:8080` (no trailing
@@ -238,16 +245,28 @@ class TrinoClient:
     user: str = "alice-ingest"
     timeout: float = 30.0
 
-    def run(self, sql: str, poll_interval: float = 1.0) -> list[list[Any]]:
+    def run(self, sql: str, poll_interval: float = 1.0, missing_ok: bool = False) -> list[list[Any]]:
+        """`missing_ok`: the table may be missing, and then the question has not failed, for its span. The caller
+        hears of it all the same."""
         headers = {"X-Trino-User": self.user, "Content-Type": "text/plain"}
         # For Trino's list of queries: which step asks, of which run (https://trino.io/docs/current/develop/
         # client-protocol.html#client-request-headers). The names are from the chart and the CLI.
         if asking := runs.who():
             step, run = asking
             headers |= {"X-Trino-Source": f"{self.user}/{step}", "X-Trino-Client-Tags": f"run={run}"}
-        # With tracing on, Trino's spans of the question go under ours (https://trino.io/docs/484/admin/
-        # opentelemetry.html; its own tracing is switched on separately).
-        headers |= tracing.headers()
+        # A span of the question, and with tracing on Trino's spans of it go under it (https://trino.io/docs/484/
+        # admin/opentelemetry.html; its own tracing is switched on separately): the service graph's edge to Trino.
+        with tracing.span(_operation(sql), peer=tracing.TRINO):
+            headers |= tracing.headers()
+            try:
+                return self._ask(sql, headers, poll_interval)
+            except TrinoQueryError as exc:
+                if not (missing_ok and _is_missing_table(exc)):
+                    raise
+                missing = exc
+        raise missing  # outside the span, which has not failed
+
+    def _ask(self, sql: str, headers: dict, poll_interval: float) -> list[list[Any]]:
         resp = requests.post(
             f"{self.base_uri}/v1/statement", data=sql, headers=headers, timeout=self.timeout
         )
@@ -636,7 +655,7 @@ def check_table_drift(client: Any, table: str, spec: _TableSpec) -> DriftResult:
     (a `jdl__*` name is actionable drift, anything else informational),
     and every `spec`-referenced column the live table lacks (actionable:
     the view DDL would select a nonexistent column)."""
-    rows = client.run(f"SHOW COLUMNS FROM {CATALOG}.{SOURCE_SCHEMA}.{table}")
+    rows = client.run(f"SHOW COLUMNS FROM {CATALOG}.{SOURCE_SCHEMA}.{table}", missing_ok=spec.optional)
     known = _known_live_columns(spec)
     live_names = {row[0] for row in rows}
     unmapped_jdl: list[tuple[str, str]] = []

@@ -399,7 +399,7 @@ class TestCheckFreshness:
         for job_id in (1, 2, 3):
             add_usage(landing, job_id)
         asked, run = [], trino.run
-        trino.run = lambda sql: (asked.append(sql), run(sql))[1]
+        trino.run = lambda sql, **told: (asked.append(sql), run(sql))[1]
         assert check(trino, monkeypatch) == 1
         out = capsys.readouterr().out
         assert "COMPLETENESS table=trace_usage rows=2 rows_missing=2 first_missing=1\n" in out
@@ -429,7 +429,7 @@ class TestCheckFreshness:
             lake.catalog().load_table("alice.job_info").delete("job_id = 1")
         run = trino.run
 
-        def denied(sql):
+        def denied(sql, **told):
             if "landing.public.trace_usage" in sql:
                 raise TrinoQueryError("{'errorName': 'PERMISSION_DENIED', 'message': 'permission denied for table trace_usage'}")
             return run(sql)

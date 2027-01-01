@@ -66,7 +66,7 @@ def _partition(text: str):
 def ask(client, table: str) -> Fill | None:
     """None where the lake has no such table, or too few partitions to say."""
     try:
-        files = client.run(query(table))
+        files = client.run(query(table), missing_ok=True)
     except TrinoQueryError as exc:
         if not _is_missing_table(exc):
             raise
