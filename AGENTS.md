@@ -74,9 +74,15 @@ lake: the images of its S3 stand-in are gone upstream).
 ## Look at the data
 
 ```bash
-T=$(kubectl -n datalake-compute get pod -l app.kubernetes.io/name=trino -o name | head -1)
-kubectl -n datalake-compute exec -it $T -- trino
+hack/trino.sh "SELECT count(*) FROM lake.alice.site_names"
+hack/trino.sh --source my-study --output-format tsv --file question.sql
 ```
+
+It asks Trino from your own machine, through `kubectl port-forward` (it needs `uv`; `--help` says the rest). Do not start
+Trino's client in its pod: its memory comes on top of the server's in the same container, and on 1 January 2027 Trino was
+killed for memory twice that way. Ask one large question at a time, and a day or a range of `job_id` at a time. Nothing
+large from 02:00 to 03:30 UTC (the nightly load and its check), nor on Sundays from 12:00 UTC until the maintenance has
+ended.
 
 `landing.public.*` is the live database (read-only), `lake.alice.*` what the ingest wrote,
 `lake.contract.*` the views consumers read. One query can compare them:

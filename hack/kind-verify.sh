@@ -833,13 +833,16 @@ else
   # parsing): hack/seed-fixture.sh must have run so landing.public.job_info
   # has rows.
   echo "skip Iceberg contents + Trino lake probes (--no-s3)"
+  # In the pod, not through hack/trino.sh: kind is checked with what its image ships, and the machine that checks needs
+  # no uv. The client's heap comes on top of the server's in one container, so it is kept small.
   # stdout+stderr merged so a failure shows Trino's own error; the CLI's
-  # harmless jline "dumb terminal" warning (non-TTY exec) is filtered out.
+  # harmless jline "dumb terminal" warning (non-TTY exec) is filtered out, and
+  # Java's line that it took up JAVA_TOOL_OPTIONS, which would be counted as a row.
   # sed always exits 0, so pipefail carries kubectl/trino's own status.
   trino_q() {
     kubectl -n datalake-compute exec deploy/trino-coordinator -- \
-      trino --server localhost:8080 --user kind-verify --output-format CSV_UNQUOTED --execute "$1" 2>&1 \
-      | sed -e '/org\.jline\.utils\.Log/d' -e '/Unable to create a system terminal/d'
+      env JAVA_TOOL_OPTIONS=-Xmx256m trino --server localhost:8080 --user kind-verify --output-format CSV_UNQUOTED --execute "$1" 2>&1 \
+      | sed -e '/^Picked up JAVA_TOOL_OPTIONS:/d' -e '/org\.jline\.utils\.Log/d' -e '/Unable to create a system terminal/d'
   }
   trino_retry() {  # <sql>; the coordinator may still be warming up
     local out="" i
