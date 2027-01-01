@@ -643,8 +643,8 @@ extract --output-dir out --tables trace,site_names,job_counts
 
 **Join by the name.** `trace.host` is the host's name. A few names are two hosts (12 on 1 January 2027, 0.3% of the
 jobs); the two of a name agree in processor and in their number, so the name is enough. **But not at RAL:** there the host in
-a trace has a part of the job's own in front, and what follows its last `-` is the name that Site Sonar has. As it stands
-none of RAL's 32,368 jobs of 25 to 31 December 2026 finds its host, with that rule all do. Only for RAL: other sites have
+a trace has a part in front that changes, and what follows its last `-` is the name that Site Sonar has. As it stands
+none of RAL's 46,526 jobs of 22 to 31 December 2026 finds its host, with that rule all do. Only for RAL: other sites have
 names with a `-` in them.
 
 **Take what was known when the job started,** not what was measured before: a measurement reaches the lake hours or

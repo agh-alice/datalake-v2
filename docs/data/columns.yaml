@@ -240,9 +240,9 @@ tables:
       host: {unit: none, known_from: start, changes: when run again, source: [parser, agent, measured, changes],
         meaning: "The name of the worker node that the last run was on.",
         trap: "Known at the start, but our row comes after the end, and it is the host of the LAST run only. At RAL the
-          name has a part of the job's own in front: what follows its last `-` is the name that Site Sonar has. As it
-          stands none of RAL's 32,368 jobs of 25 to 31 December finds its host there, with that rule all do. 3% of the
-          names come without a domain."}
+          name has a part in front that changes: what follows its last `-` is the name that Site Sonar has. As it stands
+          none of RAL's 46,526 jobs of 22 to 31 December finds its host there, with that rule all do. 3% of the names
+          come without a domain."}
       maxrss: {unit: bytes, known_from: end, changes: when run again,
         source: [agent, apmon, parser, runbook, measured, changes],
         meaning: "The greatest memory in the written lines of the run, as PSS: memory that processes share is divided
