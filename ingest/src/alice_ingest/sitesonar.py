@@ -5,9 +5,10 @@ The directory page lists the files, and which of them the lake has is asked of t
 SITESONAR_SINCE on that it lacks are read, the oldest first. Of each line only what sitesonar_fields.py names is
 taken, and only the rows whose (host_id, last_updated) the lake lacks are written, a commit a file.
 
-A file goes in whole or not at all. One that cannot be fetched or unpacked ends the step with 1 after the files before
-it are in, and the next run starts with it. A file that adds no row leaves no trace in the lake and is read again every
-time, which is why it does not count against the limit.
+A file goes in whole or not at all. One that cannot be fetched or unpacked is said, the later ones are read all the
+same, and the step ends with 1; the next run tries it again. One that stays broken is left out for good by its epoch in
+SITESONAR_SKIP. A file that adds no row leaves no trace in the lake and is read again every time. Neither counts against
+the limit.
 
 Nothing of a file is printed, logged, put on a span or left in an exception: the environment of a host can hold
 credentials and names of users. Only counts, and the names of columns and of new fields. The message of an exception
@@ -78,8 +79,9 @@ TIMEOUT = (10, 60)
 RETRY_PAUSE_SECONDS = 5
 # A file is made at 21:59 UTC: from then on that day's is due.
 DUE = clock(23, 0)
-# So many names are said in a line, and so much of each.
-SAID_NAMES, SAID_LENGTH = 20, 64
+# So many names are said in a line. A new name of CERN's longer than SAID_LENGTH is only counted: it can be a line of a
+# host's text, which a probe has taken for the name of a field.
+SAID_NAMES, SAID_LENGTH = 20, 40
 
 # Apache's page of a directory: a link a file.
 _FILE_LINK_RE = re.compile(r'href="([^"]*?site-sonar-(\d+)\.out\.xz)"')
@@ -190,7 +192,7 @@ class _Read:
     lines_broken: int = 0
     misfits: Counter = field(default_factory=Counter)  # {column: values}
     new_tests: dict[str, set] = field(default_factory=dict)  # {test that is not known: its fields}
-    new_fields: set = field(default_factory=set)  # of a known test or of the host
+    new_fields: set = field(default_factory=set)  # (where, name): of a known test, of an object in a list, of the host
 
 
 def _row(line: bytes, found: _Read) -> dict | None:
@@ -215,7 +217,7 @@ def _row(line: bytes, found: _Read) -> dict | None:
             if column not in KEY:
                 given.setdefault(column, []).append((name, value))
         elif column != "test_results_json" and column not in LEFT_OUT_TOP:
-            found.new_fields.add(column)
+            found.new_fields.add(("", column))
     for name, result in tests.items():
         test = column_name(name)
         if test in LEFT_OUT_TESTS:
@@ -233,7 +235,7 @@ def _row(line: bytes, found: _Read) -> dict | None:
             if of_test in fields:
                 given.setdefault(f"{test}__{of_test}", []).append((name, value))
             elif not (of_test in LEFT_OUT_FIELDS.get(test, ()) or of_test.startswith(LEFT_OUT_PREFIXES.get(test, ()))):
-                found.new_fields.add(f"{test}__{of_test}")
+                found.new_fields.add((f"{test}__", of_test))
 
     row = {"host_id": host_id, "last_updated": measured, "last_updated_ms": measured * 1000}
     for column, pairs in given.items():
@@ -246,7 +248,7 @@ def _row(line: bytes, found: _Read) -> dict | None:
             if isinstance(kind, ListOf) and kind.keys:  # the keys of the objects that are not kept
                 items = (item for _, list_ in pairs if type(list_) is list for item in list_)
                 found.new_fields.update(
-                    f"{column}.{k}" for item in items for k in map(column_name, item) if k not in kind.keys
+                    (f"{column}.", k) for item in items for k in map(column_name, item) if k not in kind.keys
                 )
     return row
 
@@ -430,6 +432,15 @@ def _since(env: Mapping[str, str]) -> date:
         raise SystemExit(f"alice-ingest: invalid SITESONAR_SINCE={raw!r}: must be a date, as 2026-12-24") from exc
 
 
+def _skipped(env: Mapping[str, str]) -> set[int]:
+    """SITESONAR_SKIP: the epochs of files that are left out."""
+    raw = env.get("SITESONAR_SKIP") or ""
+    try:
+        return {int(part) for part in raw.split(",") if part.strip()}
+    except ValueError as exc:
+        raise SystemExit(f"alice-ingest: invalid SITESONAR_SKIP={raw!r}: epochs of files, separated by commas") from exc
+
+
 def _now() -> datetime:
     """Seam for tests to move the clock."""
     return datetime.now(timezone.utc)
@@ -449,13 +460,23 @@ def _days_missing(since: date, now: datetime, files: Iterable[int]) -> list[date
 def _named(names: Iterable[str]) -> str:
     names = sorted(names)
     more = len(names) - SAID_NAMES
-    return ",".join(name[:SAID_LENGTH] for name in names[:SAID_NAMES]) + (f" and {more} more" if more > 0 else "")
+    return ",".join(names[:SAID_NAMES]) + (f" and {more} more" if more > 0 else "")
+
+
+def _named_new(names: Iterable[tuple[str, str]]) -> str:
+    """What is new at CERN's, from (where it was found, its name); a name that is too long is only counted."""
+    names = list(names)
+    short = [where + name for where, name in names if len(name) <= SAID_LENGTH]
+    parts = [_named(short)] if short else []
+    if too_long := len(names) - len(short):
+        parts.append(f"{'and ' if short else ''}{too_long} too long to say")
+    return " ".join(parts)
 
 
 def run(env: Mapping[str, str] | None = None, limit: int | None = None) -> int:
     """Wired from pipeline.py's `run_sitesonar`. `limit`: at most so many files that add rows, the oldest first."""
     env = env if env is not None else os.environ
-    limit, since = _resolve_limit(limit, env), _since(env)
+    limit, since, skip = _resolve_limit(limit, env), _since(env), _skipped(env)
     base_url = env.get("SITESONAR_URL") or DEFAULT_SITESONAR_URL
     catalog = retention.load_iceberg_catalog(env)
     table = lake.open_table(catalog, NAME)
@@ -474,9 +495,14 @@ def run(env: Mapping[str, str] | None = None, limit: int | None = None) -> int:
         listed, failed = [], True
 
     first = datetime.combine(since, clock(), timezone.utc).timestamp()
-    to_fetch = [(epoch, url) for epoch, url in listed if epoch >= first and epoch not in in_lake]
+    lacking = [(epoch, url) for epoch, url in listed if epoch >= first and epoch not in in_lake]
+    to_fetch = [(epoch, url) for epoch, url in lacking if epoch not in skip]
+    skipped = [str(epoch) for epoch, _ in lacking if epoch in skip]
+    runs.put(TABLE, "files_skipped", len(skipped))
     print(
-        f"SITESONAR files_listed={len(listed)} since={since} files_in_lake={len(in_lake)} files_to_fetch={len(to_fetch)}"
+        f"SITESONAR files_listed={len(listed)} since={since} files_in_lake={len(in_lake)} "
+        f"files_to_fetch={len(to_fetch)} files_skipped={len(skipped)}"
+        + (f" skipped={_named(skipped)}" if skipped else "")
     )
     for epoch, url in to_fetch:
         if limit is not None and added >= limit:
@@ -485,10 +511,10 @@ def run(env: Mapping[str, str] | None = None, limit: int | None = None) -> int:
             try:
                 table, found, new, there_already = _load_file(session, catalog, table, epoch, url)
             except _Unread as exc:
-                print(f"SITESONAR file={epoch} NOT LOADED: {exc}. The files after it wait for it.")
+                print(f"SITESONAR file={epoch} NOT LOADED: {exc}. Tried again next time (or see SITESONAR_SKIP)")
                 tracing.failed(exc.kind)
                 failed = True
-                break
+                continue
 
         read.add(epoch)
         added += new > 0
@@ -510,9 +536,9 @@ def run(env: Mapping[str, str] | None = None, limit: int | None = None) -> int:
 
     runs.put(TABLE, "fields_unknown", len(new_fields) + sum(map(len, new_tests.values())))
     if new_tests:
-        print(f"SITESONAR unknown_tests={_named(new_tests)}")
+        print(f"SITESONAR unknown_tests={_named_new(('', test) for test in new_tests)}")
     if new_fields:
-        print(f"SITESONAR unknown_fields={_named(new_fields)}")
+        print(f"SITESONAR unknown_fields={_named_new(new_fields)}")
     missing = _days_missing(since, _now(), in_lake | read)
     runs.put(TABLE, "days_missing", len(missing))
     print(f"SITESONAR days_missing={len(missing)}" + (f" days={_named(map(str, missing))}" if missing else ""))

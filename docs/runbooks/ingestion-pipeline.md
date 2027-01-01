@@ -111,7 +111,7 @@ three from the Secret `ingest-env` (`envFrom`;
 `envs/prod/orchestration/templates/external-secrets.yaml`). Everything else is
 plain `env` from Git, `envs/prod/orchestration/values.yaml`: `ingest.settings`
 (on kind, `values-kind-s3.yaml` over it), `ingest.retentionDays` and
-`ingest.sitesonarLimit`. A change there is a pull request, and the next run goes
+`ingest.sitesonarLimit` and `ingest.sitesonarSkip`. A change there is a pull request, and the next run goes
 by it. A pod started by hand has to be given both: `hack/try-ingest.sh` takes the
 settings from your checkout, while `hack/run-ingest-once.sh`,
 `hack/reset-pipeline.sh` and `hack/kind-verify.sh` copy the deployed nightly's
@@ -139,6 +139,7 @@ Optional, with defaults:
 | `RETENTION_DAYS` | `14` (owner decision 2026-07-12) | `retention.py`, and `run-nightly` for the rows it reads again. The CronWorkflow sets it from `ingest.retentionDays`. |
 | `SITESONAR_URL` | `http://alimonitor.cern.ch/download/kalana/` | `sitesonar.py`: the directory page with the files |
 | `SITESONAR_SINCE` | `2026-12-24` | `sitesonar.py`: files made before this day (UTC) are not read. The first file holds each host's newest measurement before the 25th. |
+| `SITESONAR_SKIP` | none | `sitesonar.py`: epochs of files that are left out, separated by commas (section 5e). The chart's `ingest.sitesonarSkip`, in quotes. |
 | `SITESONAR_LIMIT` | unset (no limit) | `sitesonar.py`: at most so many files that add rows in one `run-sitesonar`, the oldest of those the lake lacks first; `--limit` wins if both are given. The CronWorkflow always sets it, from `ingest.sitesonarLimit` (7). |
 | `MAINTENANCE_OLDER_THAN_DAYS` | `7` | `maintenance.py` (snapshot-expiry cutoff, distinct from `RETENTION_DAYS`) |
 | `RUN_NAME`, `IMAGE` | the pod's name; none | the step's row in the logbook (section 9) and Trino's `X-Trino-Client-Tags`. The chart gives every step `{{workflow.name}}` and its image; `hack/try-ingest.sh` its own name, and the image with the commit whose source it lays over it. |
@@ -534,11 +535,11 @@ What the log says, and nothing of a file's contents:
 
 | Line | Meaning |
 |---|---|
-| `files_listed=... files_in_lake=... files_to_fetch=...` | what there is to do |
+| `files_listed=... files_in_lake=... files_to_fetch=... files_skipped=...` | what there is to do, and what `SITESONAR_SKIP` leaves out |
 | `file=<epoch> rows=... there_already=... lines_broken=... values_not_fitting=...` | one file, committed |
 | `file=<epoch> values_not_fitting_in=<column>:<n>` | CERN sends another kind of value there: look at the type in the list |
 | `file=<epoch> adds no row ...` | everything of it was there; it is read again every night and does not count against the limit |
-| `unknown_tests=...`, `unknown_fields=...` | CERN sends something new: add it to the list, or to what is left out |
+| `unknown_tests=...`, `unknown_fields=...` | CERN sends something new: add it to the list, or to what is left out. A name longer than 40 signs is only counted (`... too long to say`): it can be a line of a host's text |
 | `days_missing=<n> days=...` | days since `SITESONAR_SINCE` of which the lake has no file: CERN made none, or it is still to be read |
 | `file=<epoch> NOT LOADED: <class> ...` | red, below |
 
@@ -546,9 +547,11 @@ What the log says, and nothing of a file's contents:
 about this table's age. A file that appears later is read the next night.
 
 **Red** when the list of files cannot be had or names none, or a file cannot be fetched or unpacked (tried twice), or
-none of its lines can be read. What came before it is committed; the files after it wait, and the next run starts
-with it again. A file that stays broken at CERN holds them back for good: start after it with `SITESONAR_SINCE` (that
-day is then no longer named as missing).
+none of its lines can be read. The other files are read all the same, and the next run tries the one that failed again.
+A measurement that it had gets the `source_file` of the next file that has it: from the broken one nobody could have
+known it. **A file that stays broken at CERN** keeps the step red until it is left out: put its epoch into
+`ingest.sitesonarSkip` (`SITESONAR_SKIP`), in quotes, beside those that are there. It is then said in the line of files
+and counted (`files_skipped`), and its day is still named as missing unless another file is of that day.
 
 **Switching it on** (it has its own image, so that the nightly's can stay as it is): after a change under `ingest/`,
 wait for the workflow "ingest-image" on `main`, put its digest into `images.ingestSitesonar`, and merge. With a value
@@ -785,7 +788,7 @@ The numbers (`runs.NAMES` is the whole list; another name is never written):
 | the check, against CERN | *`done`* (jobs DONE on the last whole day), *`done_masters`*, *`done_without_a_row`* |
 | the check, of the traces read that day | *`traces`*, *`without_usage`*, *`usage_without_lines`*, *`without_text`* |
 | maintenance | *`lake_rows_before`*, *`lake_files_before`*, *`lake_bytes_before`*, *`lake_snapshots_before`*, `snapshots_expired` |
-| Site Sonar | `files`, `rows`, `there_already`, `lines_broken`, `values_not_fitting`, *`fields_unknown`*, *`days_missing`* |
+| Site Sonar | `files`, `rows`, `there_already`, `lines_broken`, `values_not_fitting`, *`fields_unknown`*, *`days_missing`*, *`files_skipped`* |
 | the views | *`views`* (applied), *`unmapped`* (lake columns no view serves), *`unseen`* (contract fields and columns beside them that no job has had) |
 | columns | *`columns`*, *`columns_always_full`*, *`columns_no_longer_full`* |
 

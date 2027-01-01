@@ -380,11 +380,34 @@ class TestWhatIsNotRead:
         assert "unknown" not in capsys.readouterr().out
 
     def test_many_unknown_names_are_counted_and_not_all_said(self, lake, cern, capsys):
-        tests = {"os": {f"OS_NEW_{n:03}": 1 for n in range(100)}, "x" * 500: {"A": 1}}
-        cern.files[epoch(24)] = packed(host(tests=tests))
-        assert step()[1]["fields_unknown"] == 101
+        cern.files[epoch(24)] = packed(host(tests={"os": {f"OS_NEW_{n:03}": 1 for n in range(100)}}))
+        assert step()[1]["fields_unknown"] == 100
         out = capsys.readouterr().out
-        assert "os__os_new_000," in out and " and 80 more" in out and "x" * 100 not in out
+        assert "unknown_fields=os__os_new_000," in out and ",os__os_new_019 and 80 more\n" in out
+
+    def test_a_name_longer_than_forty_signs_is_counted_and_not_said(self, lake, cern, capsys):
+        """A name can be a line of a host's text: a probe that reads a file of settings makes fields of its lines."""
+        forty, longer = "f" * 40, "g" * 41
+        tests = {
+            # with its test in front a name of forty is longer: the test's name is ours, and does not count
+            "memorylimit_checking": {forty: 1, longer: 1},
+            "gpu": {"GPUs": [{"h" * 41: 1}]},
+            "t" * 40: {"A": 1},
+            "u" * 41: {"A": 1},
+        }
+        cern.files[epoch(24)] = packed(host(tests=tests, **{"v" * 41: 1}))
+        code, numbers = step()
+        out = capsys.readouterr().out
+        assert code == 0 and numbers["fields_unknown"] == 6
+        assert f"unknown_tests={'t' * 40} and 1 too long to say\n" in out
+        assert f"unknown_fields=memorylimit_checking__{forty} and 3 too long to say\n" in out
+        assert not [letter for letter in "ghuv" if letter * 20 in out]
+
+    def test_only_names_that_are_too_long(self, lake, cern, capsys):
+        cern.files[epoch(24)] = packed(host(tests={"u" * 500: {"A": 1}}))
+        assert step()[1]["fields_unknown"] == 1
+        out = capsys.readouterr().out
+        assert "unknown_tests=1 too long to say\n" in out and "uu" * 10 not in out
 
     def test_an_error_in_reading_says_its_class_and_nothing_of_the_file(
         self, lake, cern, capsys, caplog, monkeypatch, exported
@@ -528,14 +551,61 @@ class TestBreaks:
         assert step()[0] == 0
         assert cern.fetched() == [epoch(24)] * 2 and len(rows(lake)) == 1
 
-    def test_a_file_that_cannot_be_fetched_ends_the_step_after_those_before_it(self, lake, cern, monkeypatch, capsys):
+    def test_a_file_that_cannot_be_fetched_is_said_and_the_later_ones_go_in(
+        self, lake, cern, monkeypatch, capsys
+    ):
         self.three_days(cern, monkeypatch)
         cern.failing[epoch(25)] = [requests.ConnectionError("x")] * 2
         code, numbers = step()
-        assert code == 1 and (numbers["files"], numbers["rows"], numbers["days_missing"]) == (1, 1, 2)
-        assert cern.fetched() == [epoch(24), epoch(25), epoch(25)]
-        assert f"file={epoch(25)} NOT LOADED: ConnectionError" in capsys.readouterr().out
-        assert step()[0] == 0 and len(rows(lake)) == 3
+        assert code == 1 and (numbers["files"], numbers["rows"], numbers["days_missing"]) == (2, 2, 1)
+        assert cern.fetched() == [epoch(24), epoch(25), epoch(25), epoch(26)]
+        out = capsys.readouterr().out
+        assert f"file={epoch(25)} NOT LOADED: ConnectionError" in out and "days=2026-12-25\n" in out
+        assert step()[0] == 0
+        assert cern.fetched()[-1] == epoch(25)
+        assert [row["source_file"] for row in rows(lake)] == [epoch(24), epoch(25), epoch(26)]
+
+    def test_what_a_broken_file_had_is_known_from_the_next_that_has_it(self, lake, cern, monkeypatch):
+        today(monkeypatch, 25)
+        cern.files[epoch(24)] = b"<html>no</html>"
+        cern.files[epoch(25)] = packed(host(1, MEASURED))
+        assert step()[0] == 1
+        cern.files[epoch(24)] = packed(host(1, MEASURED), host(2, MEASURED))
+        assert step()[0] == 0
+        assert [(row["host_id"], row["source_file"]) for row in rows(lake)] == [(1, epoch(25)), (2, epoch(24))]
+
+    def test_a_file_that_fails_does_not_count_against_the_limit(self, lake, cern, monkeypatch):
+        self.three_days(cern, monkeypatch)
+        cern.files[epoch(24)] = b"<html>no</html>"
+        code, numbers = step(limit=1)
+        assert code == 1 and numbers["rows"] == 1
+        assert [row["source_file"] for row in rows(lake)] == [epoch(25)]
+
+    def test_a_file_can_be_left_out_for_good(self, lake, cern, monkeypatch, capsys):
+        """The way past a file that stays broken: the step is green again, and what was left out is said and counted."""
+        self.three_days(cern, monkeypatch)
+        cern.files[epoch(25)] = b"<html>no</html>"
+        assert step()[0] == 1
+        capsys.readouterr()
+        # one that is left out, one that the lake has already, one that CERN does not list
+        skip = f"{epoch(25)}, {epoch(24)},12345,"
+        code, numbers = step({**ENV, "SITESONAR_SKIP": skip})
+        assert code == 0 and (numbers["files_skipped"], numbers["days_missing"]) == (1, 1)
+        assert cern.fetched() == [epoch(24), epoch(25), epoch(25), epoch(26)]  # nothing since the red run
+        out = capsys.readouterr().out
+        assert f"files_to_fetch=0 files_skipped=1 skipped={epoch(25)}\n" in out and "days=2026-12-25\n" in out
+
+    def test_a_day_of_a_file_left_out_is_not_missing_where_another_file_is_of_that_day(self, lake, cern, monkeypatch):
+        today(monkeypatch, 25)
+        cern.files[epoch(24)] = packed(host(1, MEASURED))
+        cern.files[epoch(25) - 3600] = packed(host(1, MEASURED + 1))
+        cern.files[epoch(25)] = b"<html>no</html>"
+        code, numbers = step({**ENV, "SITESONAR_SKIP": str(epoch(25))})
+        assert code == 0 and (numbers["files_skipped"], numbers["days_missing"]) == (1, 0)
+
+    def test_what_to_leave_out_has_to_be_numbers(self, lake, cern):
+        with pytest.raises(SystemExit, match="SITESONAR_SKIP"):
+            sitesonar.run({**ENV, "SITESONAR_SKIP": "yesterday"})
 
     def test_a_file_that_is_not_there(self, lake, cern, capsys):
         cern.listing = f'<a href="/download/site-sonar-{epoch(24)}.out.xz">x</a>'
@@ -551,8 +621,8 @@ class TestBreaks:
         self.three_days(cern, monkeypatch)
         cern.files[epoch(25)] = spoil(packed(*(host(n, MEASURED + 25) for n in range(1, 400))))
         code, numbers = step()
-        assert code == 1 and numbers["rows"] == 1
-        assert [row["source_file"] for row in rows(lake)] == [epoch(24)]
+        assert code == 1 and numbers["rows"] == 2
+        assert sorted(row["source_file"] for row in rows(lake)) == [epoch(24), epoch(26)]
         cern.files[epoch(25)] = packed(host(1, MEASURED + 25))
         assert step()[0] == 0 and len(rows(lake)) == 3
 
@@ -565,10 +635,12 @@ class TestBreaks:
         assert code == 0 and numbers["lines_broken"] == 7
         assert [host_id for host_id, _ in keys(lake)] == [1, 6]
 
-    def test_a_file_of_which_no_line_can_be_read_is_a_failure(self, lake, cern):
+    def test_a_file_of_which_no_line_can_be_read_is_a_failure(self, lake, cern, monkeypatch):
+        today(monkeypatch, 25)
         cern.files[epoch(24)] = packed({"hostId": 1}, {"hostId": 2})
+        cern.files[epoch(25)] = packed(host(1))
         code, numbers = step()
-        assert code == 1 and numbers["lines_broken"] == 2
+        assert code == 1 and (numbers["lines_broken"], numbers["rows"]) == (2, 1)
 
     def test_a_run_that_breaks_off_between_two_files_goes_on(self, lake, cern, monkeypatch):
         self.three_days(cern, monkeypatch)

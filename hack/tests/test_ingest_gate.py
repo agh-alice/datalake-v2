@@ -74,6 +74,21 @@ class IngestGate(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "an image from before the allow-list"):
             r.render("orchestration", ("values.yaml",), (f"images.ingestSitesonar={old}",))
 
+    def test_a_site_sonar_file_can_be_left_out(self):
+        def given(*sets):
+            docs = r.render_env("prod", "orchestration", (r.SITESONAR_PINNED, *sets))
+            (step,) = next(
+                d for d in r.of_kind(docs, "CronWorkflow") if d["metadata"]["name"] == "ingest-sitesonar"
+            )["spec"]["workflowSpec"]["templates"]
+            return {e["name"]: e["value"] for e in step["container"]["env"]}
+
+        self.assertNotIn("SITESONAR_SKIP", given())  # none is left out
+        # (a comma in a value of `--set` takes a backslash)
+        both = "1798495141,1798581541"
+        self.assertEqual(given("ingest.sitesonarSkip=" + both.replace(",", "\\,"))["SITESONAR_SKIP"], both)
+        with self.assertRaisesRegex(AssertionError, "ingest.sitesonarSkip is a text, in quotes"):
+            given("ingest.sitesonarSkip=1798495141")  # a number, which Helm would write as 1.798495141e+09
+
     def test_site_sonar_is_over_before_the_nightly_starts(self):
         docs = r.render_env("prod", "orchestration", (r.SITESONAR_PINNED,))
         workflows = {d["metadata"]["name"]: d["spec"] for d in r.of_kind(docs, "CronWorkflow")}

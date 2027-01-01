@@ -247,6 +247,12 @@ spec:
             {{- include "datalake.ingest.settingsEnv" (dict "Values" .Values "image" $sitesonar) | trim | nindent 12 }}
             - name: SITESONAR_LIMIT
               value: {{ required "ingest.sitesonarLimit: how many files one run takes at most" .Values.ingest.sitesonarLimit | quote }}
+            {{- with .Values.ingest.sitesonarSkip }}
+            {{- if not (kindIs "string" .) }}
+            {{- fail "ingest.sitesonarSkip is a text, in quotes: a bare number would arrive as 1.798495141e+09" }}
+            {{- end }}
+            - {name: SITESONAR_SKIP, value: {{ . | quote }}}
+            {{- end }}
           args: ["run-sitesonar"]
           resources:
             {{- toYaml .Values.ingest.resources.sitesonar | nindent 12 }}

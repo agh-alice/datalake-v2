@@ -257,6 +257,9 @@ ingest:
   # At most so many files that add rows in one Site Sonar run, the oldest first; one file appears a day. A run takes the
   # files from SITESONAR_SINCE (2026-12-24) on that the lake lacks, so a backlog is made up over a few nights.
   sitesonarLimit: "7"
+  # Files of CERN's that are left out for good: their epochs (the number in the name), separated by commas, IN QUOTES.
+  # For one that stays broken and would keep the step red. Its day is still named missing if no other file is of it.
+  sitesonarSkip: ""
   # Switched on once its image is pinned (images.ingestSitesonar) and a run by hand has been looked at
   # (docs/runbooks/ingestion-pipeline.md, 5e). Switched on without an image, the chart does not render.
   sitesonarSuspended: true
