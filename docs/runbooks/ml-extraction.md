@@ -74,6 +74,28 @@ python tools/extract_training_data.py ... --job-ids 3100000000:3100999999 --tabl
   DuckDB 1.5.6, 27 December 2026: the jobs of 26 December, 488,555 (Trino counts the same), `job_info`, `trace` and
   `trace_usage` in 10 s, the descriptions in another 10. How much of that the bounds save has not been measured.
 
+### Which day to take
+
+**Wait for the sign.** `lake.contract.days_ready` has a row for each UTC day since 25 December 2026 and table:
+`ready` is true, false, or NULL where that is not known, which is not bad. **Take every day that is ready and that you
+have not done yet, never "yesterday".** A day's sign for jobs and history comes with the night of the next day (about
+02:45 UTC), for descriptions, traces, courses and texts a night later. A night that is late or fails brings nothing, and
+a later one all of it. The days are those of `--from-day` and `--to-day` above; of `job_status_changes` those of
+`status_time`, of `site_sonar` those of CERN's files: such a day is ready once its file is in the table, usually from
+the run of 23:30 UTC on, and a day without a file stays NULL and holds up no other.
+
+```sql
+SELECT day FROM lake.contract.days_ready
+WHERE table_name IN ('job_info', 'mon_jdls_parsed', 'trace') AND ready
+GROUP BY day HAVING count(*) = 3 ORDER BY day;
+```
+
+**Ready is not faultless.** It says that the lake has what reached us. What is wrong or lacking in that is listed in
+`docs/data/faults.yaml`: **note the commit of that list with each training run**
+(`git log -1 --format=%h -- docs/data/faults.yaml`). Three things from it for any model: take the outcome of a job from
+`job_info`, its start and end from `trace`, and the history for the times in between; `job_info` does not count
+submissions; the history has holes at CERN's peaks.
+
 ## 2. Where it can run today
 
 **Only inside the cluster, or through `kubectl port-forward` (section 3).** The production
@@ -354,7 +376,8 @@ statuses.
 ## 10. The history of every job's status
 
 `lake.alice.job_status_changes` (the view `lake.contract.job_status_changes` has the same names) has one row for every change
-of status of every job, also of jobs that never ran: `job_id`, `status_id`, `status` (as in `job_info`), `status_time`, `host`,
+of status that reached us, also of jobs that never ran; it lacks some, most at CERN's peaks (`docs/data/faults.yaml`).
+Its columns: `job_id`, `status_id`, `status` (as in `job_info`), `status_time`, `host`,
 `written_at`, `seq`. It begins on 25 December 2026, so a job from before has only its later steps. It is cut by the day of
 `status_time`: bound a query by it. `trace` has only a job's LAST run; this table has every one.
 

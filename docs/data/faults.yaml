@@ -1,0 +1,242 @@
+# What is wrong with the lake's data, or lacking in it. A training notes the commit of this file that it read.
+# No line is ever removed and no id changes (hack/tests/test_faults.py): a fault that is mended gets `mended`, so that
+# a day marked later differs from one that was always good. A new one goes at the end. A reload or a repair by hand
+# gets its line before it is done.
+#
+#   first_day, last_day  the UTC days of the jobs concerned; last_day null: the cause still stands
+#   tables, columns      the lake's names (lake.alice); no column: rows lack, or all of a row is concerned
+#   notice               how a reader sees it
+#   found, mended        days; mended: when the rows concerned were put right, null while they are not
+#
+# This repository is public: no job numbers, no names of people, no contents of a job.
+faults:
+  - id: details-lacking-at-the-start
+    first_day: 2026-12-22
+    last_day: 2026-12-24
+    tables: [mon_jdls_parsed, trace]
+    columns: []
+    what: >-
+      Some jobs of the first days have no description or no trace, among them some 2,700 DONE jobs without a trace.
+      Until 23 December the program that asks CERN for them was hours behind.
+    notice: A job of job_info without a row in mon_jdls_parsed or in trace.
+    found: 2026-12-23
+    mended: null
+
+  - id: status-lacking-on-22-december
+    first_day: 2026-12-22
+    last_day: 2026-12-22
+    tables: [job_info]
+    columns: [status]
+    what: Some 600 jobs reported last before a program of ours asked CERN for their status.
+    notice: status is NULL.
+    found: 2026-12-25
+    mended: null
+
+  - id: trace-of-an-earlier-run
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    tables: [trace]
+    columns: []
+    what: >-
+      A job that was run again could keep the trace of its earlier run: times, CPU, memory, host and site are that
+      run's. Some 1 % of the DONE jobs, and more of those that ended in an error. CERN was asked again on 27 December;
+      the result was checked only for jobs run again since 25 December, 03:45 UTC.
+    notice: The job's last STARTED in job_status_changes is after trace.laststatuschangetimestamp.
+    found: 2026-12-25
+    mended: 2026-12-27
+
+  - id: requested-ttl-and-master-job-not-kept
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    tables: [trace]
+    columns: [requestedttl, masterjobid]
+    what: >-
+      Our program threw both away. Rows written before 27 December, 02:38 UTC, have -1 unless CERN was asked again.
+    notice: >-
+      -1 means not known here. Take jdl__ttl and jdl__master_job_id from the description.
+    found: 2026-12-25
+    mended: null
+
+  - id: short-jobs-nearly-absent
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    tables: [job_info, trace, mon_jdls_parsed]
+    columns: []
+    what: >-
+      The source of the jobs until 27 December missed most short ones: on 26 December the lake had 17 % of the jobs
+      that ran under a minute, and over 99.8 % of those that ran longer than five minutes. Failures, ERROR_V most of
+      all, look rarer than they were.
+    notice: From 25 December on, job_status_changes has jobs that ran and that job_info lacks.
+    found: 2026-12-27
+    mended: null
+
+  - id: site-of-the-first-run
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    tables: [job_info]
+    columns: [site]
+    what: >-
+      site is that of the job's FIRST run where trace_read_at is NULL or before 27 December, 10:07:23 UTC, and of its
+      last run after that. About 5 % of the jobs differ.
+    notice: Compare trace_read_at with that moment. trace.site is always the last run's, in another spelling.
+    found: 2026-12-27
+    mended: null
+
+  - id: courses-begin-27-december
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    tables: [trace_usage]
+    columns: []
+    what: The course of a job is kept only for traces written since 27 December, 15:43 UTC.
+    notice: A job with a row in trace and none in trace_usage.
+    found: 2026-12-27
+    mended: null
+
+  - id: peaks-of-memory-and-disk-from-28-december
+    first_day: 2026-12-22
+    last_day: 2026-12-28
+    tables: [trace_usage]
+    columns: [rss_max_mb, virtual_max_mb, disk_max_mb]
+    what: >-
+      The greatest values so far were dropped until 28 December, 02:33 UTC. Earlier traces have no true peak, and
+      trace.maxrss is more than 10 % below it for one job in four.
+    notice: The lists are NULL.
+    found: 2026-12-27
+    mended: null
+
+  - id: queue-columns-from-28-december
+    first_day: 2026-12-22
+    last_day: 2026-12-28
+    tables: [job_info]
+    columns: [resubmissions, error_code, price]
+    what: CERN's answers had them and we dropped them until 28 December, 03:37 UTC.
+    notice: NULL, unless the job was asked about again later.
+    found: 2026-12-28
+    mended: null
+
+  - id: texts-begin-29-december
+    first_day: 2026-12-22
+    last_day: 2026-12-29
+    tables: [trace_text]
+    columns: []
+    what: Texts of traces are kept since 29 December, 08:52 UTC. Of the traces of that day 36 % have none.
+    notice: A job with a row in trace and none in trace_text.
+    found: 2026-12-29
+    mended: null
+
+  - id: history-begins-25-december
+    first_day: 2026-12-22
+    last_day: 2026-12-25
+    tables: [job_status_changes]
+    columns: []
+    what: The history of states begins on 25 December. A job from before has only its later steps, or none.
+    notice: An ended job without a STARTED, or without any row.
+    found: 2026-12-27
+    mended: null
+
+  - id: killed-is-not-in-the-history
+    first_day: 2026-12-25
+    last_day: null
+    tables: [job_status_changes]
+    columns: [status]
+    what: >-
+      CERN's stream does not send KILLED. The history of a killed job ends with RUNNING, as if it went on, or with
+      another state.
+    notice: job_info.status is KILLED and the history never says so.
+    found: 2026-12-28
+    mended: null
+
+  - id: killed-jobs-without-a-trace
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    tables: [trace]
+    columns: []
+    what: A job that CERN killed while it ran has a row in trace only from 28 December on.
+    notice: job_info.status is KILLED and there is no trace.
+    found: 2026-12-28
+    mended: null
+
+  - id: end-of-killed-jobs-estimated
+    first_day: 2026-12-28
+    last_day: null
+    tables: [trace]
+    columns: [finaltimestamp]
+    what: >-
+      For a job killed while it ran, finaltimestamp is the time of the last line of its trace, up to some ten minutes
+      before the true end.
+    notice: >-
+      savingtimestamp <= 0, or laststatuschangetimestamp < finaltimestamp. Take its run time as "at least so long".
+    found: 2026-12-28
+    mended: null
+
+  - id: done-stays-done
+    first_day: 2026-12-22
+    last_day: null
+    tables: [job_info]
+    columns: [status]
+    what: A job that is DONE and then started again stays DONE here, as nothing asks about it after DONE.
+    notice: job_status_changes has a STARTED after the job's DONE.
+    found: 2026-12-25
+    mended: null
+
+  - id: cpu-time-of-an-earlier-job-at-four-sites
+    first_day: 2026-12-22
+    last_day: null
+    tables: [trace, trace_usage]
+    columns: [cputime, cpuefficiency, aliencpuefficiency, cpu_seconds, cpu_percent]
+    what: >-
+      An error in CERN's job agent: at ALICE::ORNL::ORNL, ALICE::UPB::LCG, ALICE::UiB::SLURM and ALICE::GSI::GSI the
+      CPU time of a job can begin with that of an earlier job on the machine (on 27 December 74, 63, 36 and 10 % of
+      the jobs there).
+    notice: >-
+      With trace_usage: cpu_seconds[1] > 60 + 2 * core_seconds[1]; the job's own time is the last value less the
+      first. With trace alone it cannot be told: leave these columns out for the four sites.
+    found: 2026-12-27
+    mended: null
+
+  - id: texts-not-kept
+    first_day: 2026-12-29
+    last_day: null
+    tables: [trace_text]
+    columns: [text]
+    what: >-
+      Where our fetcher found something that gives access to something, or could not make the text, it wrote its own
+      words instead. Rare.
+    notice: >-
+      The text begins with "text withheld: ", or is "text not kept: could not be made".
+    found: 2026-12-31
+    mended: null
+
+  - id: holes-in-the-history-at-peaks
+    first_day: 2026-12-25
+    last_day: null
+    tables: [job_status_changes]
+    columns: []
+    what: >-
+      The history lacks changes, most when CERN sends very many at once. They cannot be had again; job_info and trace
+      are right. Ended jobs without an ending in the history, by the highest rate of changes in their hour: under 150
+      a second 0.02 to 0.06 % (worst hour 0.15 %), 150 to 200 0.61 % (worst 1.97 %), over 200 1.37 % (worst 3.32 %).
+      Other states are lacking in such hours, too. Lost before our programs, as both collectors heard the same within
+      0.3 %. Where is not proven: only for ERROR_EW CERN's own counts have the same hole, and a limit in the library
+      that both collectors use is not excluded.
+    notice: >-
+      A job that has ended by job_info and has no ending in the history. States are reliable in hours under some 150
+      changes a second; above it were 29 December 08:54 to 10:06, 31 December 23:00, and 1 January 00:00 and 09:00 to
+      12:00 UTC, and it will come again.
+    found: 2027-01-01
+    mended: null
+
+  - id: jobs-that-never-started
+    first_day: 2026-12-26
+    last_day: null
+    tables: [job_info, job_status_changes, mon_jdls_parsed]
+    columns: []
+    what: >-
+      A job that was submitted and never started, or was cancelled before it did, can be lacking altogether, or stand
+      only as its master job: CERN's stream names a job when it starts. CERN gives job numbers one after the other,
+      and since 26 December whole blocks of them are lacking, some 167,000 numbers, against at most 94 single ones of
+      5.27 million: next to no job that ran is lacking. That the blocks never began is an inference, not proven;
+      CERN is to be asked on 2 January 2027.
+    notice: Whoever counts submissions does not get them from job_info.
+    found: 2027-01-01
+    mended: null

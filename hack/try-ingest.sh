@@ -18,8 +18,8 @@
 # It has its row in the logbook (pipeline_runs, under its own name: a run by hand, IMAGE saying whose source ran) and,
 # except on kind, which has no collector, its trace.
 #
-# It really writes: into the lake, and run-retention deletes from landing. That is
-# fine while V2 is in development, because generation 1 collects the same data.
+# It really writes: into the lake, and run-retention deletes from landing. From 6 January
+# 2027 the lake has the only copy of old jobs: its job tables are not wiped any more.
 # Do not run it beside the scheduled nightly (02:00 UTC): both take the same lock,
 # and the second one stops.
 #
