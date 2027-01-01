@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.11,<3.15"  # 3.15: lz4, which trino needs, has no ready-built package for it
 # dependencies = ["trino==0.341.0", "sqlparse==0.6.1"]
 #
 # [tool.uv]
