@@ -34,7 +34,7 @@ LIST = r.REPO_ROOT / "docs" / "data" / "columns.yaml"
 
 #: Columns whose meaning nobody has established. Lower it when one is found out; it is never raised: a new column
 #: comes with its meaning, or with a word from whoever reviews that it may come without.
-UNKNOWN = 37
+UNKNOWN = 38
 
 KNOWN_FROM = {"submission", "start", "running", "end", "always", "unknown"}
 CHANGES = {"never", "until the end", "when run again", "when written again"}
@@ -65,6 +65,46 @@ SEEN = {
     )},
     "site_names": {"trace_site", "site"},
 }  # fmt: skip
+
+
+#: What the first users read of site_sonar, the standard inputs of their training library, as of 1 January 2027: 64 columns.
+#: They need an entry; the rest of that table may be left out. {test: its fields}, "" for the host itself.
+FIRST_USERS_READ = {
+    "": "ce_name host_id last_updated",
+    "cgroups2_checking": "execution_time",
+    "connectivity": "execution_time ipv6_icmp_status",
+    "container_enabled": "execution_time",
+    "cpu_info": (
+        "cpu_apicid cpu_bogomips cpu_cache_size cpu_core_id cpu_cpu_cores cpu_cpu_family cpu_cpu_mhz "
+        "cpu_processor_count cpu_siblings cpu_stepping execution_time"
+    ),
+    "cpulimit_checking": "execution_time",
+    "cpuset_checking": "cpuset_prefix execution_time",
+    "cvmfs_cache_size": "cvmfs_cache_size",
+    "gcc_version": "execution_time",
+    "lhcbmarks": "execution_time lhcbmarks",
+    "max_namespaces": "max_namespaces",
+    "os": "execution_time",
+    "processes_visibility": "users_count",
+    "ram_info": (
+        "execution_time ram_kb_active_file_ ram_kb_anonhugepages ram_kb_buffers ram_kb_commitlimit "
+        "ram_kb_directmap1g ram_kb_directmap2m ram_kb_directmap4k ram_kb_dirty ram_kb_inactive "
+        "ram_kb_inactive_anon_ ram_kb_kernelstack ram_kb_memfree ram_kb_memtotal ram_kb_mlocked ram_kb_percpu "
+        "ram_kb_shmem ram_kb_slab ram_kb_sunreclaim ram_kb_swapcached ram_kb_swapfree ram_kb_swaptotal "
+        "ram_kb_vmallocchunk"
+    ),
+    "running_container": "execution_time",
+    "singularity_debug": "execution_time",
+    "taskset_other_processes": "execution_time",
+    "taskset_own_process": "percentage_pinned",
+    "ulimit": (
+        "execution_time ulimit_current_max_user_processes ulimit_current_open_files ulimit_current_stack_size "
+        "ulimit_filemax ulimit_hard_open_files ulimit_hard_pending_signals"
+    ),
+    "uname": "execution_time",
+    "vulnerabilities": "execution_time",
+}
+FIRST_USERS = {f"{test}__{field}" if test else field for test, fields in FIRST_USERS_READ.items() for field in fields.split()}
 
 
 def module(name: str) -> ast.Module:
@@ -163,6 +203,8 @@ def faults(document: dict) -> list[str]:
             elif column in listed and column in left_out:
                 found.append(f"{table}.{column}: listed and left out")
             spoken_of |= set(entries)
+        if table == "site_sonar":
+            found += [f"{table}.{name}: the first users read it" for name in sorted(FIRST_USERS) if not covers(listed, name)]
         found += [f"{table}.{name}: no such column" for name in {**listed, **left_out} if name not in spoken_of]
         for name, entry in listed.items():
             found += [f"{table}.{name}: {fault}" for fault in faults_of_an_entry(entry, sources)]
@@ -203,6 +245,12 @@ class WhatItWouldFind(unittest.TestCase):
         for table, column in (("trace", "walltime"), ("mon_jdls_parsed", "jdl__ttl"), ("job_info", "priority"), ("site_names", "site")):
             found = self.after(lambda tables, _: tables[table]["columns"].pop(column))
             self.assertIn(f"{table}.{column}: neither listed nor left out", found)
+
+    def test_a_column_of_site_sonar_that_the_first_users_read(self):
+        self.assertEqual(len(FIRST_USERS), 64)
+        for column, says in (("ram_info__ram_kb_memtotal", "ram_info__ram_kb_memtotal"), ("os__execution_time", "*__execution_time")):
+            found = self.after(lambda tables, _: tables["site_sonar"]["columns"].pop(says))
+            self.assertIn(f"site_sonar.{column}: the first users read it", found)
 
     def test_a_column_or_a_pattern_that_is_made_up(self):
         for table, name in (("trace", "wall_time"), ("site_sonar", "*__duration"), ("job_counts", "entered_split")):

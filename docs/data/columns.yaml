@@ -40,7 +40,7 @@ sources:
     link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/site/ComputingElement.java
   queue:
     what: "JAliEn, CERN's queue: submission, statuses, resubmission"
-    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/taskQueue/TaskQueueUtils.java
+    link: https://gitlab.cern.ch/jalien/jalien/-/raw/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/taskQueue/TaskQueueUtils.java
   split:
     what: "JAliEn, how a master job is split into subjobs"
     link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/taskQueue/jobsplit/JobSplitter.java
@@ -89,7 +89,7 @@ sources:
     link: https://github.com/AliceO2Group/O2DPG/blob/9a06feb058b89f9cd5a401d83134ba85d7b14777/DATA/production/configurations/asyncReco/setenv_extra.sh
   aod-writer:
     what: "O2, the options of the AOD writer"
-    link: https://github.com/AliceO2Group/AliceO2/blob/dev/Framework/Core/src/WorkflowCustomizationHelpers.cxx
+    link: https://github.com/AliceO2Group/AliceO2/blob/65fdf40d1c3b225dd4ab52c8c6e93a44ec046902/Framework/Core/src/WorkflowCustomizationHelpers.cxx
   hyperloop:
     what: "Hyperloop's documentation for users"
     link: https://github.com/AliceO2Group/analysis-framework/blob/e0368dfe7e997d3aef9f6f3919b86c9cb18d652d/docs/hyperloop/userdocumentation.md
@@ -511,8 +511,9 @@ tables:
         trap: "No time limit, in spite of the name. 8 in every job that has it."}
       jdl__collision_system: {contract: CollisionSystem, unit: none, known_from: submission, changes: never,
         source: [anchor, measured],
-        meaning: "What collides in the simulated events, as `pp`. The same as LPMInteractionType in all 34,664 jobs
-          compared."}
+        meaning: "What collides in the simulated events: the same as LPMInteractionType in all 34,664 jobs compared, in
+          another spelling.",
+        trap: "`Pb-Pb` and `p-p` here, `PbPb` and `pp` there: two values for one thing where the columns are mixed."}
       jdl__dataframe_size: {contract: DataframeSize, unit: unknown, known_from: submission, changes: never,
         source: [hyperloop, measured],
         meaning: unknown,
@@ -632,17 +633,18 @@ tables:
       jdl__lpm_interaction_type: {contract: LPMInteractionType, unit: none, known_from: submission, changes: never,
         source: [anchor],
         meaning: "What collides in the data or in the simulation, as `pp` or `PbPb`.",
-        trap: "43% of the jobs have it, few of the trains."}
+        trap: "43% of the jobs have it, 8% of the trains."}
       jdl__lpm_job_type_id: {contract: LPMJobTypeID, unit: none, known_from: submission, changes: never,
         source: [agent, broker, measured],
         meaning: "The number of the production that the job belongs to. JAliEn calls it productionId and makes its own
           estimates of run times by it.",
         trap: "99% of the jobs have it. A new production has a number that no model has seen."}
-      jdl__lpm_max_resubmissions: {contract: LPMMaxResubmissions, unit: times, known_from: submission, changes: never,
-        source: [measured],
-        meaning: "How often a failed job may be put back. Read from the data: of 53,500 DONE jobs with a limit of 1 none
-          was put back more often. Who keeps to it is not in JAliEn's source.",
-        trap: "job_info.resubmissions can be above it, as it also counts ERROR_EW and EXPIRED."}
+      jdl__lpm_max_resubmissions: {contract: LPMMaxResubmissions, unit: unknown, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. By its name how often a failed
+          job may be put back: 0, 1 or 5, in 60% of the jobs. What we see fits that only in part: of 53,515 DONE jobs
+          with a 1 none was put back more often, but all 7 with a 0 were."}
       jdl__lpm_meta_data: {contract: LPMMetaData, unit: none, known_from: submission, changes: never,
         source: [fields, measured],
         meaning: unknown,
@@ -660,8 +662,8 @@ tables:
       jdl__lpm_production_type: {contract: LPMProductionType, unit: none, known_from: submission, changes: never,
         source: [anchor, measured],
         meaning: "Whether the data is simulated (`MC`) or real (`RAW`).",
-        trap: "MC does not mean that the job simulates: 61,101 of 95,235 jobs with it only read simulated data. Jobs
-          without InputData are those that make it."}
+        trap: "MC does not mean that the job simulates: 362,230 of 571,320 jobs with it are trains that only read
+          simulated data. Those without InputData make it."}
       jdl__lpm_run_number: {contract: LPMRunNumber, unit: none, known_from: submission, changes: never,
         source: [agent, broker, anchor],
         meaning: "The run of ALICE's data taking that the job works on or imitates. JAliEn makes its own estimates of
@@ -900,7 +902,7 @@ tables:
       jdl__split_max_input_file_number: {unit: files, known_from: submission, changes: never,
         source: [split, split-docs],
         meaning: "The most input files that a subjob gets when its master is split.",
-        trap: "Only the few jobs that were not split themselves have it: 7 in 100,000."}
+        trap: "Hardly any job has it: 23 of 588,253, none of them split from a master."}
       jdl__subjob_count: {unit: jobs, known_from: submission, changes: never, source: [measured],
         meaning: "How many subjobs the master job has: as many as we have in 13 of 14 master jobs looked at."}
       jdl__thinaods: {unit: none, known_from: submission, changes: never, source: [reco-settings],
