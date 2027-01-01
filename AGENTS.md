@@ -12,7 +12,7 @@ CERN (MonALISA, JAliEn) -> collector, fetcher -> landing (PostgreSQL) -> ingest 
 - **V2 is in development. Its data may be wiped at any time**: generation 1 is the
   production system and collects the same jobs. Break, reset and repeat freely here, and
   never touch generation 1.
-- Everything runs, the nightly included (02:00 UTC); Site Sonar is not switched on yet (below). After a nightly all jobs in the
+- Everything runs, the nightly (02:00 UTC) and Site Sonar (23:30 UTC) included. After a nightly all jobs in the
   database are compared with the lake: 1,549,275 on 2026-12-24, none missing, none double.
 - **Short interruptions are normal until the new control plane is in place**: machines are replaced one at a time, for
   minutes each. The nightly goes on where it stopped; after a database failover the next one reads everything again
@@ -115,9 +115,9 @@ solves it: the project's own documentation and decision records, then establishe
 
 ## Known, and left for you
 
-- **Site Sonar is written anew and not switched on yet** (`sitesonar.py`, runbook 5e). It reads only the fields of
-  `sitesonar_fields.py`, has an image of its own (`images.ingestSitesonar`) and no CronWorkflow until one is pinned.
-  The years before 24 December 2026 (30 GB packed) and a view for consumers are not there.
+- **Site Sonar loads every night** (`sitesonar.py`, runbook 5e). It reads only the fields of `sitesonar_fields.py` and
+  has an image of its own (`images.ingestSitesonar`): a change of its code runs once that is pinned anew. The years
+  before 24 December 2026 (30 GB packed) and a view for consumers are not there.
 - `ingest.allowUnseenFields` is on while rare JDL fields have not appeared yet. Off again
   when the nightly's log names none (`bootstrap-cyfronet.md`, 8.7).
 - **Job details no longer lag** (until 2026-12-23 they did, by hours). A program of our own asks CERN for them:

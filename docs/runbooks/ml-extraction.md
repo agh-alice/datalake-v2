@@ -24,7 +24,7 @@ All of them are taken the same way; an example for each is in section 11. `job_i
 | `job_status_changes` | a change of a job's status (section 10) | waiting times, failures and repeated attempts, jobs that never ran | no |
 | `job_counts` | a site in a minute: CERN's count of jobs running and waiting | how busy a site was | no |
 | `site_names` | a name that a trace gives a site, and the site | joining `job_counts` with `trace` | no |
-| `site_sonar` | a measurement of a worker node (`host_id`, `last_updated`), from 24 December 2026 | what hardware and system a job ran on. **Loading is not switched on yet** | no |
+| `site_sonar` | a measurement of a worker node (`host_id`, `last_updated`), from 24 December 2026 | what hardware and system a job ran on; loaded every night | no |
 
 ## 1. Quickstart (PhD-student persona)
 

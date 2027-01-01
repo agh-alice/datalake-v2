@@ -50,9 +50,9 @@ class IngestGate(unittest.TestCase):
         """The import of the images from before the allow-list keeps every field of a file: no CronWorkflow, to start by
         schedule or by hand, until an image of the new one is pinned."""
         values = r.values_of("orchestration", ["values.yaml"])
-        if not values["images"]["ingestSitesonar"]:
-            docs = r.render_env("prod", "orchestration")
-            self.assertEqual(names(docs, "CronWorkflow"), CRON_NAMES - {"ingest-sitesonar"})
+        unpinned = ("images.ingestSitesonar=", "ingest.sitesonarSuspended=true")  # whatever production has
+        docs = r.render_env("prod", "orchestration", unpinned)
+        self.assertEqual(names(docs, "CronWorkflow"), CRON_NAMES - {"ingest-sitesonar"})
         workflows = {
             d["metadata"]["name"]: d["spec"]
             for d in r.of_kind(r.render_env("prod", "orchestration", (r.SITESONAR_PINNED,)), "CronWorkflow")
@@ -154,7 +154,8 @@ class IngestGate(unittest.TestCase):
                         if step["args"] == ["run-sitesonar"]:
                             limit = {e["name"]: e["value"] for e in step["env"]}["SITESONAR_LIMIT"]
                             self.assertLessEqual(int(limit), 30, env)
-                            self.assertIs(workflow["spec"]["suspend"], True, "values.yaml says why")
+                            # production loads every night; kind does not fetch from CERN by a schedule
+                            self.assertIs(workflow["spec"]["suspend"], env == "kind", env)
 
     def test_where_the_steps_run(self):
         """The load and retention, one busy processor each, prefer the faster node outside
