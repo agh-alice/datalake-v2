@@ -605,6 +605,14 @@ weaker and works differently:
   `(hostname, last_updated)` rows across a crash-retry boundary should
   dedupe on read, not assume append-only means duplicate-free.
 
+**When a row reached the lake:** every row of `job_info`, `trace`, `trace_usage`, `trace_text` and `mon_jdls_parsed`
+has `_dlt_load_id`, the id of the load that wrote the row **as it stands now, not the first one**: the time that
+load began, in seconds since 1970 (in Trino `from_unixtime(CAST(_dlt_load_id AS double))`). It is NULL in the rows
+of the first four that were written before the column came (31 December 2026). Their contract views leave it out;
+that of the descriptions serves it, as before. A file from before the column is read whole by pyiceberg, not by
+parts (`lake.batches_of`), until it is rewritten: of `trace_text`, whose files can be large, that costs memory
+once for each (774 MB for 400 MB of long texts, 2026-12-28).
+
 ## 8. Time, size, and how both grow
 
 Measured 2026-12-22 on local disk with synthetic rows of production's size, one

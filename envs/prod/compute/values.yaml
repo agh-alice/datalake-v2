@@ -163,6 +163,32 @@ trino:
       requests: {cpu: 2, memory: 8Gi}
       limits: {memory: 10Gi}
 
+  # Where the time of a query goes: a trace of each, to the collector on this node, kept in Tempo
+  # (https://trino.io/docs/484/admin/opentelemetry.html). A caller's trace is continued: the nightly's check
+  # and views are then part of the night's. `sampling-ratio` is only for queries that come without one; 1 is
+  # all of them, to be lowered when a query over thousands of files makes too many spans.
+  additionalConfigProperties:
+    - tracing.enabled=true
+    - otel.exporter.endpoint=http://otel-node-collector-collector.monitoring.svc.cluster.local:4317
+    - otel.tracing.sampling-ratio=1
+    # `/metrics` has Trino's own numbers without this, but none of the storage, of `landing` or of Java: is S3
+    # slow or are we (time, failures, retries, throttling for each kind of request), how long PostgreSQL
+    # takes, how much time goes into garbage collection. The names are the packages in the source; `:*`, as
+    # the documentation has it, adds nothing, and `*:*` makes the whole endpoint fail (tried 2026-12-29).
+    - openmetrics.jmx-object-names=io.trino.filesystem.s3:*|io.trino.plugin.jdbc*:*|java.lang:type=GarbageCollector,*|java.lang:type=Memory
+
+  # Who has asked what: every finished query, with user, program, tables, rows, bytes, times and error, into
+  # Loki (`service_name="trino-queries"`, 90 days). The receiver (the platform's) replaces what stands in
+  # quotes in the query's text and drops plans, messages and addresses before anything is stored. Trino sends
+  # from a thread of its own: without the receiver queries go on, and an event is lost
+  # (https://trino.io/docs/484/admin/event-listeners-http.html).
+  eventListenerProperties:
+    - event-listener.name=http
+    - http-event-listener.log-completed=true
+    - http-event-listener.connect-ingest-uri=http://platform-events-collector.monitoring.svc.cluster.local:8088/trino
+    - http-event-listener.connect-retry-count=3
+    - http-event-listener.connect-retry-delay=2s
+
   # Injects the `landing` catalog's PostgreSQL credentials as env vars
   # (LANDING_RO_USER/LANDING_RO_PASSWORD) on the coordinator pod, ported
   # unchanged from the retired Application. Secret `landing-ro` (namespace

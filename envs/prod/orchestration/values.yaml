@@ -75,15 +75,28 @@ cern-jobs-collector:
     # Only if CERN wants us to stop altogether: allows MLClient's loops to be off while the limits are 0. Job details are
     # lost after a day of that.
     nobodyAsks: false
+    # The way of each question to CERN and what comes of it, as traces of OpenTelemetry (there called paths, decision 14 of
+    # cern-jobs-collector), to the collector of the pod's own machine. All are sent: what is kept, the platform's gateway
+    # decides when a path is complete (every error, every slow one, a share of the rest). Without the endpoint nothing is
+    # recorded; a receiver that is away costs spans and nothing else.
+    otel:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318
+      OTEL_TRACES_SAMPLER: parentbased_always_on
+      # The same three labels on the spans of every program of ours. service.version is that of the image this one runs from
+      # (hack/tests/test_job_details_fetcher.py holds it). On spans only: Prometheus would make a job's name of the first.
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=alice-datalake,service.version=0.12.0,deployment.environment.name=development
+      # Whom it talks to, by the names that all of our programs use, for one map of services: address=name. Not the database:
+      # the platform's gateway names it by db.namespace, and an address here would not follow a recovery.
+      OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING: alice-jcentral.cern.ch=cern-jalien
   # The new collector, in MLClient's place: two pods side by side (docs/runbooks/mlclient.md). It writes tables of its own,
   # job_status_changes and job_counts, and since 2026-12-27 job_info, from which the fetcher takes its work.
   collector:
     enabled: true  # since 2026-12-25
-    # 0.6.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
+    # 0.12.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
     # what the fetcher (and MLClient, where it runs) run from: named here, a new one does not restart those.
     image:
       repository: ghcr.io/agh-alice/cern-jobs-collector
-      digest: sha256:6f0c651c966674d5ecee59a0c18a64214698c8e3c3666a4c155a135dff31f6ea
+      digest: sha256:f22a3dfc3c852269e0fc2f28898bd816931122a7c605fb0f84f2e74ad46f131e
     # The chart's own (rather not two on one node), and never on the nodes of the databases.
     affinity:
       nodeAffinity:
@@ -103,18 +116,24 @@ cern-jobs-collector:
       # Days that job_status_changes keeps, whole ones. The lake is to keep all of them for good (the owner's word of
       # 2026-12-27), and this clean-up does not ask whether it has them: so many days there are to notice that it has not.
       KEEP_DAYS: 14
+    # As the fetcher's, above: a path for each batch that is written, some ten a minute a pod, and for each rare thing (a
+    # silence, a break, a gap, what is refused or lost). The gateway keeps all of them, by this service's name.
+    otel:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=alice-datalake,service.version=0.12.0,deployment.environment.name=development
+      OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING: monalisa.cern.ch=cern-monalisa
   certificateWatch:
     enabled: true
     fullnameOverride: mlclient-cert-exporter
     renewalNote: >-
       Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in
       namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.
-  # What the fetcher (and MLClient, where it runs) run from: 0.9.0 of cern-jobs-collector, MLClient's image plus our classes.
+  # What the fetcher (and MLClient, where it runs) run from: 0.12.0 of cern-jobs-collector, MLClient's image plus our classes.
   # Until 27 December 2026 it was datalake-v2-collector, built here (collector/, in the history). It belongs to the version of the chart
   # (Chart.yaml): the chart adds the columns that this fetcher writes. A new one restarts the fetcher (and MLClient).
   image:
     repository: ghcr.io/agh-alice/cern-jobs-collector
-    digest: sha256:ffc5dacd28de3265a40f4a9c8ffde97874894ab93e01c0ff28c5c60b2bd846c5
+    digest: sha256:ca103869f736f2cd415a26e539f61458d9bf17befe9175260d02f32ceb88309e
   # The landing cluster's own PostgreSQL image, so that client and server cannot drift. hack/tests/test_mlclient.py asserts
   # that it equals the storage chart's. Tag and digest change together.
   psql:
@@ -175,7 +194,7 @@ echoReceiver:
 # (via `yq -r '.images.ingest' <values file>`).
 images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
-  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:e2021f164e87ad7821f0ebdc6ff87bbe92138daac794c2bb5b40cc8186b3b419"
+  ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e"
 
 # CronWorkflow scheduling (Plan 2 Task 4). Consumed by
 # templates/ingest-cronworkflows.yaml's `.Values.ingest.schedules.*`.
@@ -214,6 +233,10 @@ ingest:
     LAKEKEEPER_URI: http://lakekeeper.datalake-storage.svc:8181
     LAKEKEEPER_WAREHOUSE: default
     TRINO_URI: http://trino.datalake-compute.svc:8080
+    # dlt reports every extract, normalize and load to its maker (telemetry.scalevector.ai) unless told not to: kind of
+    # destination, digests of names, how long it took, the machine (https://dlthub.com/docs/reference/telemetry). Seen on
+    # the map of the network on 2026-12-31. For try-ingest.sh, too, which takes these settings.
+    RUNTIME__DLTHUB_TELEMETRY: "false"
   # Where each step sends the trace of where its time goes (ingest/src/alice_ingest/tracing.py): the collector's
   # OTLP/HTTP port, with the signal's path. Empty: no trace. A variable of our own, TRACES_URL: Argo's controller
   # puts its own address into every step, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, for gRPC.
