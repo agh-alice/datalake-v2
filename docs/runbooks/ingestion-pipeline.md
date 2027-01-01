@@ -606,6 +606,11 @@ hack/reset-pipeline.sh --yes --force-context
 Idempotent and safe to rerun: reports `0 table(s)` / `namespace ... already
 absent` / `0 object(s)` if there's nothing left to wipe.
 
+`hack/lake-protect.sh` shows which tables are protected and, with `--yes`, has the catalog refuse to drop the four that
+are never to be wiped, or to register over one (so before `hack/lake-restore.sh table`: `--off <table> --yes`, and protect
+it again after). Protection stops no `DELETE`, no `CREATE OR REPLACE TABLE`, no rename, and not this reset, which deletes
+with `force`.
+
 ## 7. Idempotency guarantees
 
 **`job_info`, `trace`, `mon_jdls_parsed`, `trace_usage` and `trace_text`** use
