@@ -793,8 +793,7 @@ SELECT run, step, pod, started_at FROM pipeline_runs WHERE ended_at IS NULL ORDE
 ```
 
 The numbers (`runs.NAMES` is the whole list; another name is never written). `lake.contract.days_ready` reads some
-of the check's and of Site Sonar's (`docs/data/days_ready.sql`): a name that changes has to change there too, and the
-view be made again.
+of the check's (`docs/data/days_ready.sql`): a name that changes has to change there too, and the view be made again.
 
 | Of | Names (**added up** over the tries of a run; *states*, of which the last counts, in italics) |
 |---|---|

@@ -1,5 +1,6 @@
 -- lake.contract.days_ready: which day of which table a program may take. A row for each UTC day since 25 December 2026
--- and table. It reads the pipeline's logbook in `landing`, because the lake's copy of it is a night late.
+-- and table. It reads the pipeline's logbook in `landing`, because the lake's copy of it is a night late, and for
+-- site_sonar that table itself, which it needs to be there.
 --
 -- Made once by hand, from the repository's root, and again after a change of this file:
 --   hack/trino.sh --source hand/days-ready --file docs/data/days_ready.sql
@@ -7,12 +8,13 @@
 --
 --   day         of job_info.last_update for jobs, descriptions, traces, courses and texts; of status_time for
 --               job_status_changes; of CERN's file for site_sonar. A day of tomorrow is not there.
---   ready       true: the lake has the day. false: a check found something lacking, and none since found all there.
+--   ready       true: the lake has the day. false: a check found something lacking, and none since found all there
+--               (never for site_sonar).
 --               NULL: unknown, which is not bad. A day that was ready stays ready: what is wrong with it is on the
 --               list of faults (faults.yaml). So take every ready day not done yet, never "yesterday".
 --   run         the workflow that vouches: the first whose check found all there, else the last that did not
---   checked_at  when that check ended (site_sonar: its step)
---   missing     what was lacking, where the day is not ready
+--   checked_at  when that check ended. Both NULL for site_sonar: the table does not say who brought a day.
+--   missing     what was lacking, where the day is not ready; site_sonar: 'no file'
 --   done_without_a_row  job_info: jobs DONE at CERN that day of which the lake has no row
 --
 -- A job's row and its history are spoken for by the night of the next day at the earliest; descriptions, traces,
@@ -103,26 +105,25 @@ done AS (
   FROM checks WHERE json_extract_scalar(numbers, '$.job_info.done_without_a_row') IS NOT NULL
   GROUP BY 1
 ),
--- Site Sonar by its own step. It counts the days of which the lake has no file and does not name them: so only a run
--- that found none missing says which days are there. A run from 23:00 UTC on counts the file of its own day, too
--- (sitesonar.py: DUE).
-sonar AS (
-  SELECT run, ended_at, outcome, CAST(started_at AT TIME ZONE 'UTC' AS timestamp) AS began,
-         CAST(json_extract_scalar(numbers, '$.site_sonar.days_missing') AS bigint) AS days_missing
-  FROM logbook WHERE step = 'run-sitesonar' AND ended_at IS NOT NULL
+-- Site Sonar by its own table: a file of CERN's goes in as one commit, whole or not at all (sitesonar.py), so a row
+-- of a day's file says that the day is there, whatever became of other days.
+sonar_files AS (
+  SELECT DISTINCT CAST(from_unixtime(source_file) AT TIME ZONE 'UTC' AS date) AS day FROM lake.alice.site_sonar
 ),
+sonar_looked AS (
+  SELECT CAST(max(started_at) AT TIME ZONE 'UTC' AS timestamp) AS began
+  FROM logbook WHERE step = 'run-sitesonar' AND outcome = 'ok'
+),
+-- No file: unknown. It is said once the day's file was due, at 23:00 UTC (sitesonar.py: DUE), and a run that started
+-- since has ended ok: CERN may have made none, or it is left out (SITESONAR_SKIP), or still to be read.
 by_sonar AS (
   SELECT d.day,
-         CASE WHEN count_if(s.outcome = 'ok' AND s.days_missing = 0) > 0 THEN true END AS ready,
-         min_by(s.run, s.ended_at) FILTER (WHERE s.outcome = 'ok' AND s.days_missing = 0) AS run,
-         min(s.ended_at) FILTER (WHERE s.outcome = 'ok' AND s.days_missing = 0) AS checked_at,
-         CASE WHEN count_if(s.outcome = 'ok' AND s.days_missing = 0) = 0 THEN 'days_missing=' || CAST(
-           nullif(max_by(s.days_missing, s.ended_at) FILTER (WHERE s.days_missing IS NOT NULL), 0) AS varchar)
-         END AS missing
-  FROM days d LEFT JOIN sonar s ON s.began >= CAST(d.day AS timestamp) + INTERVAL '23' HOUR
-  GROUP BY d.day
+         CASE WHEN f.day IS NOT NULL THEN true END AS ready,
+         CASE WHEN f.day IS NULL AND l.began >= CAST(d.day AS timestamp) + INTERVAL '23' HOUR
+              THEN 'no file' END AS missing
+  FROM days d LEFT JOIN sonar_files f ON f.day = d.day CROSS JOIN sonar_looked l
 )
 SELECT n.day, n.table_name, n.ready, n.run, n.checked_at, n.missing, done.jobs AS done_without_a_row
 FROM by_night n LEFT JOIN done ON done.day = n.day AND n.table_name = 'job_info'
 UNION ALL
-SELECT day, 'site_sonar', ready, run, checked_at, missing, CAST(NULL AS bigint) FROM by_sonar
+SELECT day, 'site_sonar', ready, CAST(NULL AS varchar), NULL, missing, CAST(NULL AS bigint) FROM by_sonar

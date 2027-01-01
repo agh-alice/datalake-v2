@@ -1,6 +1,6 @@
 """`docs/data/days_ready.sql`, the view that says which day is ready, run as it is written over made-up rows of the
-logbook, in DuckDB with the two catalogues attached in memory. What DuckDB lacks of Trino's is given to it as macros:
-the engine is fitted to the SQL, not the SQL to the engine. Trino itself is asked by hand.
+logbook and of `site_sonar`, in DuckDB with the two catalogues attached in memory. What DuckDB lacks of Trino's is
+given to it as macros: the engine is fitted to the SQL, not the SQL to the engine. Trino itself is asked by hand.
 
 Run with: python -m unittest discover -s tools/tests
 CI sets REQUIRE_DUCKDB=1: a test that would be skipped there fails instead.
@@ -13,7 +13,7 @@ import os
 import re
 import sys
 import unittest
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -69,6 +69,8 @@ class View(unittest.TestCase):
         self.con = con = duckdb.connect()
         con.execute("ATTACH ':memory:' AS lake")
         con.execute("CREATE SCHEMA lake.contract")
+        con.execute("CREATE SCHEMA lake.alice")
+        con.execute("CREATE TABLE lake.alice.site_sonar (source_file BIGINT)")
         con.execute("ATTACH ':memory:' AS landing")
         con.execute("CREATE SCHEMA landing.public")
         con.execute(
@@ -76,6 +78,7 @@ class View(unittest.TestCase):
             "started_at TIMESTAMPTZ, ended_at TIMESTAMPTZ, numbers JSON)"
         )
         con.execute("CREATE MACRO json_extract_scalar(j, p) AS json_extract_string(j, p)")
+        con.execute("CREATE MACRO from_unixtime(seconds) AS to_timestamp(seconds)")
         con.execute(
             "CREATE MACRO sequence(a, b) AS "
             "list_transform(generate_series(a, b, INTERVAL 1 DAY), lambda t: CAST(t AS DATE))"
@@ -95,9 +98,13 @@ class View(unittest.TestCase):
         self.step(run, "run-nightly", at(began))
         self.step(run, "check-freshness", at(began) + timedelta(minutes=30), clean() if numbers is None else numbers)
 
-    def sonar(self, run, started, days_missing=0, outcome="ok"):
-        numbers = {"site_sonar": {"files": 1, "days_missing": days_missing}}
-        self.step(run, "run-sitesonar", at(started), numbers, outcome)
+    def sonar(self, run, started, outcome="ok"):
+        self.step(run, "run-sitesonar", at(started), outcome=outcome)
+
+    def sonar_file(self, made, hosts=2):
+        """The rows of a file of CERN's in the lake, a host each; `made`: when CERN made it (UTC)."""
+        seconds = int(at(made).replace(tzinfo=timezone.utc).timestamp())
+        self.con.execute("INSERT INTO lake.alice.site_sonar SELECT ? FROM range(?)", [seconds, hosts])
 
     def rows(self, day) -> dict:
         """{table: its row of the day, by column}"""
@@ -244,44 +251,53 @@ class Nights(View):
 class SiteSonar(View):
     def site(self, day):
         row = self.rows(day)["site_sonar"]
-        return row["ready"], row["run"], row["missing"]
+        return row["ready"], row["missing"]
 
-    def test_a_run_that_lacks_no_day_speaks_for_all_up_to_its_own(self):
-        self.sonar("s27", "2026-12-27 23:30")
-        self.assertEqual(self.site(D), (True, "s27", None))
-        self.assertEqual(self.site(D - timedelta(days=2)), (True, "s27", None))
-        self.assertEqual(self.site(D + timedelta(days=1)), (None, None, None))
+    def test_a_day_is_ready_when_the_table_has_its_file(self):
+        self.sonar_file("2026-12-27 21:59")
+        row = self.rows(D)["site_sonar"]
+        self.assertEqual((row["ready"], row["run"], row["checked_at"], row["missing"]), (True, None, None, None))
+        self.assertEqual(self.site(D - timedelta(days=1)), (None, None))
 
-    def test_a_run_before_the_days_file_is_due_does_not_speak_for_it(self):
-        self.sonar("s27", "2026-12-27 22:59")
-        self.assertEqual(self.site(D), (None, None, None))
-        self.assertEqual(self.site(D - timedelta(days=1)), (True, "s27", None))
+    def test_the_day_of_a_file_is_the_utc_day_it_was_made(self):
+        self.sonar_file("2026-12-27 00:00")
+        self.sonar_file("2026-12-28 23:59:59")
+        self.assertEqual([self.site(date(2026, 12, n))[0] for n in (26, 27, 28, 29)], [None, True, True, None])
 
-    def test_a_day_that_lacks_leaves_it_unknown_because_the_logbook_does_not_name_it(self):
-        self.sonar("s27", "2026-12-27 23:30", days_missing=2)
-        self.assertEqual(self.site(D), (None, None, "days_missing=2"))
+    def test_a_day_without_a_file_stops_none_of_the_days_after_it(self):
+        self.sonar_file("2026-12-26 21:59")
+        self.sonar_file("2026-12-28 21:59")
         self.sonar("s28", "2026-12-28 23:30")
-        self.assertEqual(self.site(D), (True, "s28", None))
+        self.assertEqual(self.site(D - timedelta(days=1)), (True, None))
+        self.assertEqual(self.site(D), (None, "no file"))
+        self.assertEqual(self.site(D + timedelta(days=1)), (True, None))
 
-    def test_a_failed_run_says_nothing(self):
-        self.sonar("s27", "2026-12-27 23:30", outcome="failed")
-        self.assertEqual(self.site(D), (None, None, None))
+    def test_no_file_is_said_once_it_was_due_and_a_run_since_ended_ok(self):
+        self.sonar("early", "2026-12-27 22:59")
+        self.sonar("failed", "2026-12-27 23:30", outcome="failed")
+        self.sonar("killed", "2026-12-28 23:30", outcome=None)
+        self.assertEqual(self.site(D), (None, None))
+        self.sonar("s29", "2026-12-29 23:30")
+        self.assertEqual(self.site(D), (None, "no file"))
+        self.assertEqual(self.site(D + timedelta(days=2)), (None, "no file"))
+        self.assertEqual(self.site(D + timedelta(days=3)), (None, None))
 
 
 class Form(View):
     def test_a_row_for_each_day_since_the_25th_and_each_table(self):
+        self.sonar_file("2026-12-27 21:59", hosts=3)  # a row a host: the day still has one row here
         found = self.con.execute(
             "SELECT count(*), count(DISTINCT (day, table_name)), count(DISTINCT day), min(day), count(ready) "
             "FROM lake.contract.days_ready"
         ).fetchone()
         rows, distinct, days, first, said = found
-        self.assertEqual((rows, distinct, first, said), (7 * days, 7 * days, date(2026, 12, 25), 0))
+        self.assertEqual((rows, distinct, first, said), (7 * days, 7 * days, date(2026, 12, 25), 1))
         self.assertGreaterEqual(days, 7)
         self.assertEqual(sorted(self.rows(D)), sorted((*NIGHTLY, "site_sonar")))
 
     def test_the_numbers_it_reads_are_numbers_of_the_logbook(self):
         read = set(re.findall(r"'\$\.(?:[a-z_]+\.)?([a-z_]+)'", SQL))
-        self.assertIn("days_missing", read)
+        self.assertIn("done_without_a_row", read)
         self.assertEqual(read - runs.NAMES, set())
 
 

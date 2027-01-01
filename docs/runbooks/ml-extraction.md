@@ -81,7 +81,8 @@ python tools/extract_training_data.py ... --job-ids 3100000000:3100999999 --tabl
 have not done yet, never "yesterday".** A day's sign for jobs and history comes with the night of the next day (about
 02:45 UTC), for descriptions, traces, courses and texts a night later. A night that is late or fails brings nothing, and
 a later one all of it. The days are those of `--from-day` and `--to-day` above; of `job_status_changes` those of
-`status_time`, of `site_sonar` those of CERN's files.
+`status_time`, of `site_sonar` those of CERN's files: such a day is ready once its file is in the table, usually from
+the run of 23:30 UTC on, and a day without a file stays NULL and holds up no other.
 
 ```sql
 SELECT day FROM lake.contract.days_ready
