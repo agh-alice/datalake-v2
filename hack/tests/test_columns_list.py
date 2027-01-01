@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import copy
 import functools
+import importlib.machinery
 import importlib.util
 import re
 import sys
@@ -24,9 +25,11 @@ import _render as r
 import yaml
 
 SRC = r.REPO_ROOT / "ingest" / "src"
-# views.py only needs `requests` to talk to Trino, which nothing here does.
-if importlib.util.find_spec("requests") is None:
+# views.py only needs `requests` to talk to Trino, which nothing here does. With a spec: test_contract_views.py looks for the
+# module after this one, and importlib refuses to look for one that is loaded and has none.
+if "requests" not in sys.modules and importlib.util.find_spec("requests") is None:
     sys.modules["requests"] = types.ModuleType("requests")
+    sys.modules["requests"].__spec__ = importlib.machinery.ModuleSpec("requests", None)
 sys.path.insert(0, str(SRC))
 from alice_ingest import sitesonar_fields, views  # noqa: E402
 
