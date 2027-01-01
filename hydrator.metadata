@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "f298dbddce64b4bf1480249ffdcee967dcc78db3",
+  "drySha": "c077186c9e9d1d3001f7f2b990567c6057b48ce6",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2026-12-31T11:13:26Z",
-  "subject": "Merge: the collectors' memory creeps no more (chart 0.12.1) (PR #159)",
-  "body": "The collectors' memory creeps no more (chart 0.12.1)\n"
+  "date": "2027-01-01T03:05:24Z",
+  "subject": "Merge: spans by OpenTelemetry's conventions (PR #154)",
+  "body": "Spans by OpenTelemetry's conventions, with edges to what they ask\n"
 }

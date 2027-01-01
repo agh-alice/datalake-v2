@@ -1263,6 +1263,9 @@ spec:
   workflowSpec:
     activeDeadlineSeconds: 21600
     entrypoint: main
+    podMetadata:
+      labels:
+        app.kubernetes.io/name: alice-ingest
     serviceAccountName: pipeline-runner
     templates:
       - dag:
@@ -1318,8 +1321,10 @@ spec:
               value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
-            - name: OTEL_SERVICE_NAME
-              value: alice-ingest
+            - name: DEPLOYMENT_ENVIRONMENT
+              value: development
+            - name: POD_NAMESPACE
+              value: datalake-orchestration
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1389,8 +1394,10 @@ spec:
               value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
-            - name: OTEL_SERVICE_NAME
-              value: alice-ingest
+            - name: DEPLOYMENT_ENVIRONMENT
+              value: development
+            - name: POD_NAMESPACE
+              value: datalake-orchestration
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1458,8 +1465,10 @@ spec:
               value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
-            - name: OTEL_SERVICE_NAME
-              value: alice-ingest
+            - name: DEPLOYMENT_ENVIRONMENT
+              value: development
+            - name: POD_NAMESPACE
+              value: datalake-orchestration
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1528,8 +1537,10 @@ spec:
               value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
-            - name: OTEL_SERVICE_NAME
-              value: alice-ingest
+            - name: DEPLOYMENT_ENVIRONMENT
+              value: development
+            - name: POD_NAMESPACE
+              value: datalake-orchestration
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1569,8 +1580,10 @@ spec:
               value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
-            - name: OTEL_SERVICE_NAME
-              value: alice-ingest
+            - name: DEPLOYMENT_ENVIRONMENT
+              value: development
+            - name: POD_NAMESPACE
+              value: datalake-orchestration
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1612,8 +1625,10 @@ spec:
               value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
-            - name: OTEL_SERVICE_NAME
-              value: alice-ingest
+            - name: DEPLOYMENT_ENVIRONMENT
+              value: development
+            - name: POD_NAMESPACE
+              value: datalake-orchestration
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1664,6 +1679,9 @@ spec:
     entrypoint: main
     nodeSelector:
       pool: workers
+    podMetadata:
+      labels:
+        app.kubernetes.io/name: alice-ingest
     serviceAccountName: pipeline-runner
     templates:
       - container:
@@ -1680,8 +1698,10 @@ spec:
               value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
-            - name: OTEL_SERVICE_NAME
-              value: alice-ingest
+            - name: DEPLOYMENT_ENVIRONMENT
+              value: development
+            - name: POD_NAMESPACE
+              value: datalake-orchestration
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1729,6 +1749,9 @@ spec:
     entrypoint: main
     nodeSelector:
       pool: workers
+    podMetadata:
+      labels:
+        app.kubernetes.io/name: alice-ingest
     serviceAccountName: pipeline-runner
     templates:
       - dag:
@@ -1754,8 +1777,10 @@ spec:
               value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
-            - name: OTEL_SERVICE_NAME
-              value: alice-ingest
+            - name: DEPLOYMENT_ENVIRONMENT
+              value: development
+            - name: POD_NAMESPACE
+              value: datalake-orchestration
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
@@ -1793,8 +1818,10 @@ spec:
               value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
-            - name: OTEL_SERVICE_NAME
-              value: alice-ingest
+            - name: DEPLOYMENT_ENVIRONMENT
+              value: development
+            - name: POD_NAMESPACE
+              value: datalake-orchestration
             - name: LAKEKEEPER_URI
               value: http://lakekeeper.datalake-storage.svc:8181
             - name: LAKEKEEPER_WAREHOUSE
