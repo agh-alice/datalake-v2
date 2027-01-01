@@ -36,12 +36,13 @@ D = date(2026, 12, 27)
 def limit_of_the_check(judged: int) -> int:
     """descriptions.py, read as text: the module cannot be imported without the ingest's packages."""
     text = (ROOT / "ingest" / "src" / "alice_ingest" / "descriptions.py").read_text()
-    share, at_least = (re.search(rf"^{name} = ([\d_.]+)$", text, re.MULTILINE)[1] for name in ("RED_SHARE", "RED_AT_LEAST"))
+    names = ("RED_SHARE", "RED_AT_LEAST")
+    share, at_least = (re.search(rf"^{name} = ([\d_.]+)$", text, re.MULTILINE)[1] for name in names)
     return int(max(int(at_least), float(share) * judged))
 
 
 def clean(**changes) -> dict:
-    """The numbers of a check that found all there; `changes`: {table: {name: number}}, None: the table was not asked."""
+    """The numbers of a check that found all there; `changes`: {table: {name: number}}, None: not asked."""
     numbers = {
         "job_info": {"asked": 900, "missing": 0, "older_in_lake": 0, "done": 50, "done_without_a_row": 0},
         "trace": {"asked": 800, "missing": 0},
@@ -95,15 +96,14 @@ class View(unittest.TestCase):
         self.step(run, "check-freshness", at(began) + timedelta(minutes=30), clean() if numbers is None else numbers)
 
     def sonar(self, run, started, days_missing=0, outcome="ok"):
-        self.step(run, "run-sitesonar", at(started), {"site_sonar": {"files": 1, "days_missing": days_missing}}, outcome)
+        numbers = {"site_sonar": {"files": 1, "days_missing": days_missing}}
+        self.step(run, "run-sitesonar", at(started), numbers, outcome)
 
     def rows(self, day) -> dict:
         """{table: its row of the day, by column}"""
         # Times with a zone would need pytz in Python; as UTC's wall clock they do not.
-        answer = self.con.execute(
-            "SELECT * REPLACE (checked_at AT TIME ZONE 'UTC' AS checked_at) FROM lake.contract.days_ready WHERE day = ?",
-            [day],
-        )
+        utc = "checked_at AT TIME ZONE 'UTC' AS checked_at"
+        answer = self.con.execute(f"SELECT * REPLACE ({utc}) FROM lake.contract.days_ready WHERE day = ?", [day])
         names = [column[0] for column in answer.description]
         return {row[1]: dict(zip(names, row)) for row in answer.fetchall()}
 
@@ -132,7 +132,8 @@ class Nights(View):
         self.step("n28", "run-nightly", at("2026-12-28 02:00"), outcome="failed")
         self.assertEqual(self.ready(D), self.all_of(None))
         self.night("n29", "2026-12-29 09:00")  # late, too
-        self.assertEqual(self.ready(D, ["job_info", "job_status_changes"]), {"job_info": True, "job_status_changes": True})
+        two = ["job_info", "job_status_changes"]
+        self.assertEqual(self.ready(D, two), dict.fromkeys(two, True))
         self.assertTrue(self.rows(D + timedelta(days=1))["job_info"]["ready"])
 
     def test_a_half_night_stops_the_table_that_failed_and_a_ready_day_stays_ready(self):

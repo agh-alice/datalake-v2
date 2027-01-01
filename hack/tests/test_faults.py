@@ -31,7 +31,7 @@ COLUMNS = {
     "job_status_changes": contract.JOB_STATUS_CHANGES_COLUMNS,
 }
 # Tables without a view: no list of their columns to check against, so an entry names none.
-PLAIN = {"job_counts": "events.py", "site_names": "events.py", "pipeline_runs": "events.py", "site_sonar": "sitesonar.py"}
+PLAIN = dict.fromkeys(("job_counts", "site_names", "pipeline_runs"), "events.py") | {"site_sonar": "sitesonar.py"}
 
 
 def columns_of(table: str) -> set:

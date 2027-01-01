@@ -40,8 +40,9 @@ checks AS (
 ),
 -- `waits`: how long after a day's end the check has asked about all of it (completeness.py: DETAILS is the second day).
 nightly_tables (table_name, waits) AS (
-  VALUES ('job_info', INTERVAL '1' DAY), ('job_status_changes', INTERVAL '1' DAY), ('mon_jdls_parsed', INTERVAL '2' DAY),
-         ('trace', INTERVAL '2' DAY), ('trace_usage', INTERVAL '2' DAY), ('trace_text', INTERVAL '2' DAY)
+  VALUES ('job_info', INTERVAL '1' DAY), ('job_status_changes', INTERVAL '1' DAY),
+         ('mon_jdls_parsed', INTERVAL '2' DAY), ('trace', INTERVAL '2' DAY), ('trace_usage', INTERVAL '2' DAY),
+         ('trace_text', INTERVAL '2' DAY)
 ),
 said AS (
   SELECT k.run, k.checked_at, k.began, t.table_name, t.waits, json_extract(k.numbers, '$.' || t.table_name) AS of_table
@@ -50,7 +51,8 @@ said AS (
 -- A number that is not there was not asked. The history is counted by rows and days, the others by rows.
 counted AS (
   SELECT run, checked_at, began, table_name, waits,
-         CAST(coalesce(json_extract_scalar(of_table, '$.asked'), json_extract_scalar(of_table, '$.rows_landing')) AS bigint) AS asked,
+         CAST(coalesce(json_extract_scalar(of_table, '$.asked'),
+                       json_extract_scalar(of_table, '$.rows_landing')) AS bigint) AS asked,
          CAST(json_extract_scalar(of_table, '$.missing') AS bigint) AS missing,
          CAST(json_extract_scalar(of_table, '$.older_in_lake') AS bigint) AS older_in_lake,
          CAST(json_extract_scalar(of_table, '$.days_lacking') AS bigint) AS days_lacking,
@@ -110,8 +112,8 @@ by_sonar AS (
          CASE WHEN count_if(s.outcome = 'ok' AND s.days_missing = 0) > 0 THEN true END AS ready,
          min_by(s.run, s.ended_at) FILTER (WHERE s.outcome = 'ok' AND s.days_missing = 0) AS run,
          min(s.ended_at) FILTER (WHERE s.outcome = 'ok' AND s.days_missing = 0) AS checked_at,
-         CASE WHEN count_if(s.outcome = 'ok' AND s.days_missing = 0) = 0
-              THEN 'days_missing=' || CAST(nullif(max_by(s.days_missing, s.ended_at) FILTER (WHERE s.days_missing IS NOT NULL), 0) AS varchar)
+         CASE WHEN count_if(s.outcome = 'ok' AND s.days_missing = 0) = 0 THEN 'days_missing=' || CAST(
+           nullif(max_by(s.days_missing, s.ended_at) FILTER (WHERE s.days_missing IS NOT NULL), 0) AS varchar)
          END AS missing
   FROM days d LEFT JOIN sonar s ON s.began >= CAST(d.day AS timestamp) + INTERVAL '23' HOUR
   GROUP BY d.day
