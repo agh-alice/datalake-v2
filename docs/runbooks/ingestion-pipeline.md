@@ -19,11 +19,11 @@ flowchart LR
         PG[(mon_data:\njob_info, trace, mon_jdls, trace_usage, trace_text, job_status_changes, job_counts, site_names)]
     end
     subgraph external [external]
-        SS[alimonitor.cern.ch\nSite Sonar .out.xz dumps]
+        SS[alimonitor.cern.ch\nSite Sonar, a .out.xz file a day]
     end
     subgraph argo-workflows [datalake-orchestration namespace]
         CW1[CronWorkflow\ningest-nightly\n02:00 daily]
-        CW2[CronWorkflow\ningest-sitesonar\n03:00 daily]
+        CW2[CronWorkflow\ningest-sitesonar\n23:30 daily]
         CW3[CronWorkflow\ningest-maintenance\n12:00 Sunday]
         RN["run-nightly\n(job_info, trace, mon_jdls, trace_usage)"]
         RE["run-events\n(job_status_changes, job_counts, site_names)"]
@@ -48,13 +48,13 @@ flowchart LR
     PG -->|connectorx / sqlalchemy\nvia dlt sql_database| RN
     PG -->|connectorx| RT
     PG -->|read-only, landing_ro role| TR
-    SS -->|HTTP, dlt resource| RS
+    SS -->|HTTP| RS
     CW1 --> RN --> RE --> RT --> RR
     RT --> CF
     CW2 --> RS
     CW3 --> RM --> RTM
     RN -->|dlt destination=filesystem\ntable_format=iceberg| LK
-    RS --> LK
+    RS -->|pyiceberg, a commit a file| LK
     RT -->|dlt, as run-nightly| LK
     RM -->|expire_snapshots| LK
     RR -->|pyiceberg REST scan\npresence check| LK
@@ -66,7 +66,7 @@ flowchart LR
     LK -.->|CREATE OR REPLACE VIEW| CV
 ```
 
-Every write path (`run-nightly`, `run-sitesonar`) goes through dlt's
+The job tables (`run-nightly`, `run-texts`) are written through dlt's
 `destination="filesystem"` + `table_format="iceberg"` + `[iceberg_catalog]`
 REST config pointed at Lakekeeper (`pipeline.py`'s `configure_dlt()`) --
 dlt talks to Lakekeeper's REST catalog for table create/commit, and writes
@@ -111,7 +111,7 @@ three from the Secret `ingest-env` (`envFrom`;
 `envs/prod/orchestration/templates/external-secrets.yaml`). Everything else is
 plain `env` from Git, `envs/prod/orchestration/values.yaml`: `ingest.settings`
 (on kind, `values-kind-s3.yaml` over it), `ingest.retentionDays` and
-`ingest.sitesonarLimit`. A change there is a pull request, and the next run goes
+`ingest.sitesonarLimit` and `ingest.sitesonarSkip`. A change there is a pull request, and the next run goes
 by it. A pod started by hand has to be given both: `hack/try-ingest.sh` takes the
 settings from your checkout, while `hack/run-ingest-once.sh`,
 `hack/reset-pipeline.sh` and `hack/kind-verify.sh` copy the deployed nightly's
@@ -137,8 +137,10 @@ Optional, with defaults:
 | `TRINO_URI` | none -- required, but checked per-command rather than at pipeline startup (final review R1; NOT in `pipeline.py`'s `_REQUIRED_ENV_VARS`) | `maintenance.py`'s `run_trino()`/`run_freshness_check()` (`run-trino-maintenance`, `check-freshness`) and `views.py`'s `run()` (`apply-views`) -- each raises its own `SystemExit: required env var TRINO_URI is not set` the first time it needs a `TrinoClient`, since those three commands are the only ones that talk to Trino; `run-nightly`/`run-retention`/`run-maintenance` never touch it. |
 | `S3_REGION` | `local-01` | `pipeline.py`, `retention.py` (any non-empty string satisfies the S3 SDK; MinIO ignores it) |
 | `RETENTION_DAYS` | `14` (owner decision 2026-07-12) | `retention.py`, and `run-nightly` for the rows it reads again. The CronWorkflow sets it from `ingest.retentionDays`. |
-| `SITESONAR_URL` | `http://alimonitor.cern.ch/download/kalana/` | `sitesonar.py` |
-| `SITESONAR_LIMIT` | unset (no limit) | `sitesonar.py`'s `_resolve_limit()`: the newest files one `run-sitesonar` fetches, like its `--limit` option, which wins if both are given. The CronWorkflow always sets it, from `ingest.sitesonarLimit` (7 in production, 5 on kind). Unlimited, a first run fetches five years: 1,903 files, about 300 GB unpacked (2026-12-22). Files older than the newest one fetched are never fetched later. |
+| `SITESONAR_URL` | `http://alimonitor.cern.ch/download/kalana/` | `sitesonar.py`: the directory page with the files |
+| `SITESONAR_SINCE` | `2026-12-24` | `sitesonar.py`: files made before this day (UTC) are not read. The first file holds each host's newest measurement before the 25th. |
+| `SITESONAR_SKIP` | none | `sitesonar.py`: epochs of files that are left out, separated by commas (section 5e). The chart's `ingest.sitesonarSkip`, in quotes. |
+| `SITESONAR_LIMIT` | unset (no limit) | `sitesonar.py`: at most so many files that add rows in one `run-sitesonar`, the oldest of those the lake lacks first; `--limit` wins if both are given. The CronWorkflow always sets it, from `ingest.sitesonarLimit` (7). |
 | `MAINTENANCE_OLDER_THAN_DAYS` | `7` | `maintenance.py` (snapshot-expiry cutoff, distinct from `RETENTION_DAYS`) |
 | `RUN_NAME`, `IMAGE` | the pod's name; none | the step's row in the logbook (section 9) and Trino's `X-Trino-Client-Tags`. The chart gives every step `{{workflow.name}}` and its image; `hack/try-ingest.sh` its own name, and the image with the commit whose source it lays over it. |
 | `TRACES_URL` | none: no trace | where the step's spans go (section 10); the chart's `ingest.tracesUrl`. `DEPLOYMENT_ENVIRONMENT` (`ingest.environment`) and `POD_NAMESPACE` name where on each span. `OTEL_SDK_DISABLED=true`, the SDK's own switch, turns the trace off too, with one line. Our own variable: Argo's controller puts `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` into every step, for gRPC, and the pipeline sends over HTTP. `OTEL_SERVICE_NAME` names the service, `TRACEPARENT` (Argo's) the span to go under. |
@@ -160,8 +162,14 @@ The image's `ENTRYPOINT` is `alice-ingest`; every subcommand below is
 ingest-env}}]` and the settings of section 2 as `env`, under the
 `pipeline-runner` ServiceAccount, in the `datalake-orchestration` namespace --
 same shape as `hack/run-ingest-once.sh` (which does exactly this for
-`run-nightly`) and `hack/kind-verify.sh`'s probes. Ad hoc example, `run-sitesonar` bounded to the single most recent
-file (the pattern used for its own e2e proof in Task 4):
+`run-nightly`) and `hack/kind-verify.sh`'s probes.
+
+> **Never run `run-sitesonar` with `images.ingest`.** That image is the nightly's and is older than the list of fields:
+> its import keeps every field of a file, whatever a host's environment holds. By hand, `run-sitesonar` takes
+> `images.ingestSitesonar` (only once it is pinned), or `hack/try-ingest.sh run-sitesonar`, which runs your checkout's
+> code.
+
+Ad hoc example, `check-freshness`, which writes nothing:
 
 ```bash
 . hack/lib/ingest-env.sh
@@ -180,7 +188,7 @@ spec:
         image: $IMAGE
         envFrom: [{secretRef: {name: ingest-env}}]
         env: $(ingest_env)
-        args: ["run-sitesonar", "--limit", "1"]
+        args: ["check-freshness"]
 EOF
 ```
 
@@ -212,10 +220,9 @@ Commands:
   `TEXT table=trace_text not_loaded=...` names the jobs, and the check shows them
   as missing. Its slices are bounded by bytes as well as rows, and end early
   where the texts are long. It takes a lock of its own.
-- `run-sitesonar [--limit N]` -- Site Sonar HTTP scrape -> `site_sonar`
-  table. `--limit N` caps fetching to the N most-recent `.out.xz` files
-  (bounded probe use; omit for the real nightly run, which uses the
-  file-level high-water mark to skip already-processed archives).
+- `run-sitesonar [--limit N]` -- CERN's measurements of the worker nodes into
+  `site_sonar` (section 5e). It reads the files from `SITESONAR_SINCE` on that the
+  lake lacks, the oldest first; `--limit N` stops after N of them that add rows.
 - `run-retention` -- landing-row retention against `RETENTION_DAYS`, gated on
   the lake holding the same content (section 5b below).
 - `check-freshness` -- is the data young, and is all of it there? Requires
@@ -247,7 +254,7 @@ Commands:
 The scheduled `CronWorkflow`s (`envs/prod/orchestration/templates/ingest-cronworkflows.yaml`)
 run `run-nightly`/`run-sitesonar`/`run-maintenance` on
 `.Values.ingest.schedules.{nightly,sitesonar,maintenance}` (kind/default:
-`02:00`, `03:00`, Sunday `12:00`: maintenance gives way to a running nightly, silently, and
+`02:00`, `23:30`, Sunday `12:00`: maintenance gives way to a running nightly, silently, and
 waits another week). `ingest-nightly` is a 6-step DAG: `run-nightly` first; once it has
 succeeded, `run-events` and `apply-views` beside each other; then `run-texts` once
 `run-events` has ended, however it ended, and `run-retention` once `run-texts` has, however
@@ -302,7 +309,7 @@ s3://warehouse/lakekeeper-warehouse/alice/
   job_status_changes/     } (written by pyiceberg alone, cut by day; no dlt state)
   job_counts/             }
   site_names/             } (one file, written anew every night)
-  site_sonar/             }
+  site_sonar/             } (written by pyiceberg alone, a commit a file; no dlt state)
   ...
 ```
 
@@ -314,8 +321,7 @@ something there changes the row.
 resources (job_info/trace/trace_usage via `sql_database`, mon_jdls via `sql_table`
 carries schema name `sql_database` in the `_dlt_loads`/`_dlt_version`
 filenames -- both land under the same `alice_ingest_nightly` pipeline
-state), `alice_ingest_texts` for `run-texts` and `alice_ingest_sitesonar` for
-`run-sitesonar`.
+state) and `alice_ingest_texts` for `run-texts`.
 
 **This matters operationally**: dropping the Iceberg tables/namespace via
 the catalog API (`purge_table`/`drop_namespace`) does **not** reset the
@@ -525,6 +531,52 @@ no job old enough to compare. It says nothing about the lake.
 **One red night after an outage of a collector, green the next: nothing to do.** It wrote
 rows with an older `last_update` after the load had read, and the next load brings them.
 
+### 5e. Site Sonar (`run-sitesonar`)
+
+CERN makes a file a day at 21:59 UTC (`site-sonar-<epoch>.out.xz`, some 15 MB, 315 MB unpacked, a JSON line a host).
+The step takes the fields named in `ingest/src/alice_ingest/sitesonar_fields.py` and nothing else: the environment
+of a host can hold credentials and names of users. Do not paste lines of a file anywhere, and do not keep the files.
+A column is `<test>__<field>`; a value that does not fit its type is NULL and counted. A text is one line of at most
+256 signs (the long lists of flags: 4,096 in all, 256 a flag); `linger__lingering` is one of three words.
+
+**What is taken from CERN is limited** (`sitesonar.py`): the files are fetched over HTTP, as over HTTPS the server's
+certificate does not verify against the public roots, so a file's address is made from the directory's and the ten
+digits of its name, and no redirect is followed. An answer has 10 minutes and 100 MB; a file 2 GB unpacked, 4 MB a line, 100,000 lines and 10,000 names that
+the list does not know. A line whose `last_updated` is before 2020, or later than an hour after its file was made, is a
+broken one.
+
+What the log says, and nothing of a file's contents:
+
+| Line | Meaning |
+|---|---|
+| `files_listed=... files_in_lake=... files_to_fetch=... files_skipped=...` | what there is to do, and what `SITESONAR_SKIP` leaves out |
+| `file=<epoch> rows=... there_already=... lines_broken=... values_not_fitting=...` | one file, committed |
+| `file=<epoch> values_not_fitting_in=<column>:<n>` | CERN sends another kind of value there: look at the type in the list |
+| `file=<epoch> adds no row ...` | everything of it was there; it is read again every night and does not count against the limit |
+| `unknown_tests=...`, `unknown_fields=...` | CERN sends something new: add it to the list, or to what is left out. A name is said only where 100 hosts of a file have it and it is at most 40 signs long; the others are only counted (`... not said`): such a name can be a line of a host's text |
+| `file=<epoch> tests_not_objects=<test>:<n>` | the result of a test is no object at so many hosts: nothing of it is read there |
+| `days_missing=<n> days=...` | days since `SITESONAR_SINCE` of which the lake has no file: CERN made none, or it is still to be read |
+| `file=<epoch> NOT LOADED: <class> ...` | red, below |
+
+**No new file is no failure.** The step is green and `days_missing` grows; the check of the nightly asks nothing
+about this table's age. A file that appears later is read the next night.
+
+**Red** when the list of files cannot be had or names none, or a file cannot be fetched or unpacked (tried twice), is
+over one of the limits above, or has no row that can be read (an empty one, too). The other files are read all the same,
+and the next run tries the one that failed again.
+A measurement that it had gets the `source_file` of the next file that has it: from the broken one nobody could have
+known it. **A file that stays broken at CERN** keeps the step red until it is left out: put its epoch into
+`ingest.sitesonarSkip` (`SITESONAR_SKIP`), in quotes, beside those that are there. It is then said in the line of files
+and counted (`files_skipped`), and its day is still named as missing unless another file is of that day.
+
+**Switching it on** (it has its own image, so that the nightly's can stay as it is): after a change under `ingest/`,
+wait for the workflow "ingest-image" on `main`, put its digest into `images.ingestSitesonar`, and merge. With a value
+there the CronWorkflow `ingest-sitesonar` exists, suspended. The chart takes only a digest of our image there, and on
+the pull request `lint` fails unless the commit it was built from has the list. Run the step once by hand
+(`hack/try-ingest.sh -e SITESONAR_LIMIT=1 run-sitesonar`), look at its lines and at the table, then set
+`ingest.sitesonarSuspended: false`. **Never pin an image from before `sitesonar_fields.py`:** its import keeps every
+field of a file. The chart does not render with the schedule on and no image.
+
 ## 6. Reset procedure
 
 `hack/reset-pipeline.sh` -- wipes the `alice` Iceberg namespace/tables AND
@@ -575,35 +627,10 @@ Only one nightly or retention runs at a time, also when one is started by hand:
 a second one exits at once with `another nightly or retention is running`. `run-events` and
 `run-texts` each have a lock of their own.
 
-**`site_sonar` is the one exception** (final-review N4 -- this section
-previously and incorrectly claimed "every table" uses merge/upsert;
-`sitesonar.py`'s `build_site_sonar_resource()` sets
-`write_disposition="append"`, not merge). Its idempotency guarantee is
-weaker and works differently:
-
-- Row-level: dlt's incremental cursor on `last_updated` makes a rerun over
-  the SAME already-fetched file idempotent in the ordinary case (the
-  cursor has already advanced past those rows, so a repeat pass over the
-  same file yields nothing new to append).
-- File-level: the real dedup mechanism is `sitesonar.py`'s high-water-mark
-  file skip (`select_files_to_fetch()`/`_iter_rows()`, this doc's section
-  1) -- once a `.out.xz` file's epoch is at or below the persisted
-  `high_water_mark`, the file is never re-downloaded or re-parsed at all
-  on a later run.
-- **Weaker crash-retry semantics than the merge/upsert tables**: because
-  the write disposition is `append`, not `merge`, a crash or restart
-  between an APPEND actually committing to Iceberg and the pipeline
-  successfully persisting its own updated `_dlt_pipeline_state` (section
-  4) can leave the high-water mark stale relative to what was actually
-  written. The NEXT run then re-fetches and re-appends the same file(s) --
-  genuine duplicate rows in `site_sonar`, not merged away, since there is
-  no upsert key deduplicating on rerun (unlike `job_info`/`trace`/
-  `mon_jdls_parsed`, where a duplicate re-ingest of the same `job_id`
-  silently upserts in place). This window is narrow (state persist happens
-  immediately after a successful `pipeline.run()` call) but real; a
-  consumer of `site_sonar` that cannot tolerate occasional duplicate
-  `(hostname, last_updated)` rows across a crash-retry boundary should
-  dedupe on read, not assume append-only means duplicate-free.
+**`site_sonar`** has one row a measurement, (`host_id`, `last_updated`). A file has each host's newest result of the
+last seven days, so most of it differs from the file before and some of it does not: only rows whose key the lake lacks
+are written, each file in one commit. A run that is killed, a second run and a file read again all add nothing twice.
+Which files the lake has it says itself (`source_file`); there is no state beside the data.
 
 **When a row reached the lake:** every row of `job_info`, `trace`, `trace_usage`, `trace_text` and `mon_jdls_parsed`
 has `_dlt_load_id`, the id of the load that wrote the row **as it stands now, not the first one**: the time that
@@ -778,6 +805,7 @@ The numbers (`runs.NAMES` is the whole list; another name is never written):
 | the check, against CERN | *`done`* (jobs DONE on the last whole day), *`done_masters`*, *`done_without_a_row`* |
 | the check, of the traces read that day | *`traces`*, *`without_usage`*, *`usage_without_lines`*, *`without_text`* |
 | maintenance | *`lake_rows_before`*, *`lake_files_before`*, *`lake_bytes_before`*, *`lake_snapshots_before`*, `snapshots_expired` |
+| Site Sonar | `files`, `rows`, `there_already`, `lines_broken`, `values_not_fitting`, *`fields_unknown`*, *`days_missing`*, *`files_skipped`* |
 | the views | *`views`* (applied), *`unmapped`* (lake columns no view serves), *`unseen`* (contract fields and columns beside them that no job has had) |
 | columns | *`columns`*, *`columns_always_full`*, *`columns_no_longer_full`* |
 
@@ -890,7 +918,7 @@ carried rows of jobs in that range, not surely of this one):
     { span.alice.load.first_job_id <= 3000000000 && span.alice.load.last_job_id >= 3000000000 }
 
 **Whom a span talks to**, for the edges of the [service graph](https://grafana.com/docs/tempo/latest/metrics-from-traces/service_graphs/):
-such a span is of kind CLIENT, names the other in `peer.service` and `server.service.name`, one of four, and says
+such a span is of kind CLIENT, names the other in `peer.service` and `server.service.name`, one of five, and says
 where it is (`server.address`, `server.port`, from the settings):
 
 | `peer.service` | spans |
@@ -898,6 +926,7 @@ where it is (`server.address`, `server.port`, from the settings):
 | `landing` | `find`, `build`, `find old jobs`, `delete`, `SELECT <table>`; with `db.system.name`, `db.namespace` (`mon_data\|public`), `db.operation.name` |
 | `lakekeeper` | `commit` (the manifests go to S3 first), `expire snapshots` |
 | `cyfronet-s3` | `read old files`, `write files`, `read lake`, `compare days`, `restore`, `remove old load records`; with `aws.s3.bucket` (the bucket's name, without the prefix in it) |
+| `cern-alimonitor` | `list files`, `fetch file` (Site Sonar); `server.address` only where `SITESONAR_URL` is set |
 | `trino` | one a question: `SELECT`, `SHOW`, `ALTER`, `CREATE`..., with `trino.query_id` |
 
 Most of them add up many calls, so **an edge's count and time are of phases, not of requests**. A question to Trino

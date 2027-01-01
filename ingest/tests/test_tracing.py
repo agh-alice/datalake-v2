@@ -101,7 +101,7 @@ def everything_in(spans) -> str:
     )  # fmt: skip
 
 
-PEERS = {"landing", "lakekeeper", "trino", "cyfronet-s3"}
+PEERS = {"landing", "lakekeeper", "trino", "cyfronet-s3", "cern-alimonitor"}
 
 
 def attributes_are_of_the_list(spans) -> None:
@@ -1126,23 +1126,3 @@ class TestTheParts:
         assert of_the_history.attributes["alice.load.rows"] == 3  # two of landing's and one that only the lake has
         inside = [s.name for s in spans if s.parent and s.parent.span_id == of_the_history.context.span_id]
         assert {"read old files", "write files"} <= set(inside)
-
-    def test_site_sonar_has_the_steps_too(self, exported, monkeypatch):
-        import alice_ingest.sitesonar as sitesonar
-
-        made = []
-
-        class Stop(Exception):
-            pass
-
-        def pipeline_of(**kwargs):
-            made.append(kwargs)
-            raise Stop
-
-        monkeypatch.setattr(sitesonar.dlt, "pipeline", pipeline_of)
-        monkeypatch.setattr(sitesonar, "configure_dlt", lambda env: None)
-        tracing.begin("run-sitesonar", ON)
-        with pytest.raises(Stop):
-            sitesonar.run({})
-        tracing.end(0, None)
-        assert "progress" in made[0]

@@ -85,6 +85,8 @@ SUMS = frozenset({
     "kept_from_lake", "days_replaced", "failed",
     # retention
     "kept", "deleted", "unverified", "superseded", "changed_meanwhile", "aborted",
+    # Site Sonar (sitesonar.py): files read, and what of them could not be
+    "files", "lines_broken", "values_not_fitting",
     # maintenance
     "snapshots_expired",
     # the trace (tracing.py): spans of the step, and those that did not reach the collector
@@ -108,6 +110,9 @@ STATES = frozenset({
     "views", "unmapped", "unseen",
     # columns that were always full (fill.py)
     "columns", "columns_always_full", "columns_no_longer_full",
+    # Site Sonar: fields that CERN sends and the list does not know, days of which there is no file, and files that the
+    # setting leaves out
+    "fields_unknown", "days_missing", "files_skipped",
 })  # fmt: skip
 NAMES = SUMS | STATES
 # Tests set it: there a name that is not in the list is an error, in production it is left out with a line.

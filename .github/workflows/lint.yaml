@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # the commit a pinned Site Sonar image was built from has to be there
       - uses: azure/setup-helm@v5
         with:
           # Pinned, not "latest": the newest release, and this gate has passed with it
@@ -60,6 +62,9 @@ jobs:
       - run: make lint
         env:
           REQUIRE_PROMTOOL: "1"
+      # Before a pin is merged: the import of an image from before the list keeps every field of a file. Nothing to ask
+      # while none is pinned.
+      - run: hack/check-ingest-pin.sh --sitesonar-has-the-list
       # The extraction tool's tests run its SQL, so they need its one dependency; without it they skip.
       # requests: for the ingest's views, whose SQL the tool's tests run in DuckDB.
       - run: python -m pip install --quiet duckdb==2.0.1 requests
@@ -82,7 +87,7 @@ jobs:
       # set, not purely the sourcing script's own directory, when multiple
       # files are checked in one invocation).
       - run: shellcheck -x -P hack -P hack/lib hack/*.sh hack/lib/*.sh
-  # Is the pinned ingest image built from the ingest code in main? Only after the
+  # Are the pinned ingest images built from the ingest code in main? Only after the
   # merge, and only a warning: the digest of a new image cannot be known before.
   ingest-pin:
     if: github.event_name == 'push'  # pushes here are main's only

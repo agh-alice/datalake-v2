@@ -12,9 +12,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 import _render as r
 
 PINNED, PLATFORM, CONFIG = ("sha256:" + c * 64 for c in "abc")
+OWN = "sha256:" + "e" * 64
 IMAGE_INPUTS = ("ingest/src/alice_ingest/pipeline.py", "ingest/Dockerfile", "ingest/pyproject.toml", "ingest/requirements.lock")
 
 CURL = r"""#!/bin/bash
@@ -72,10 +75,10 @@ class Pin(unittest.TestCase):
         labels = {"org.opencontainers.image.revision": revision} if revision else None
         self.answer(CONFIG, {"config": {"Labels": labels}})
 
-    def check(self, **env):
+    def check(self, *args, **env):
         base = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}  # set in CI
         run = subprocess.run(
-            ["bash", "hack/check-ingest-pin.sh"], cwd=self.tree, capture_output=True, text=True,
+            ["bash", "hack/check-ingest-pin.sh", *args], cwd=self.tree, capture_output=True, text=True,
             env={**base, "PATH": f"{self.stub}:{os.environ['PATH']}", "STUB": str(self.stub), **env},
         )
         return run.returncode, run.stdout
@@ -120,6 +123,91 @@ class Pin(unittest.TestCase):
         self.labelled(None)
         self.assertTrue(self.check(GITHUB_ACTIONS="true")[1].startswith("::warning::"))
         self.assertTrue(self.check()[1].startswith("check-ingest-pin:"))
+
+    def pin(self, nightly_held: str | None = None, sitesonar: bool = True):
+        """The values with Site Sonar's image pinned too, built from the same commit."""
+        held = f'ingestHeldUntil: "{nightly_held}"\n' if nightly_held else ""
+        own = f'  ingestSitesonar: "ghcr.io/org/ingest@{OWN}"\n' if sitesonar else '  ingestSitesonar: ""\n'
+        self.write("envs/prod/orchestration/values.yaml", f'images:\n  ingest: "ghcr.io/org/ingest@{PINNED}"\n{own}{held}')
+        self.answer(OWN, {"config": {"digest": CONFIG}})
+
+    def test_site_sonars_image_not_pinned_is_said(self):
+        self.pin(sitesonar=False)
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("images.ingestSitesonar is not pinned", out)
+
+    def test_both_images_are_checked(self):
+        self.pin()
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("images.ingest has the ingest code of HEAD", out)
+        self.assertIn("images.ingestSitesonar has the ingest code of HEAD", out)
+
+    def test_a_change_of_site_sonars_modules_concerns_its_image_only(self):
+        self.pin()
+        for path in ("ingest/src/alice_ingest/sitesonar.py", "ingest/src/alice_ingest/sitesonar_fields.py"):
+            self.write(path, "changed\n")
+        self.commit()
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("images.ingest has the ingest code of HEAD", out)
+        self.assertIn("images.ingestSitesonar is built from", out)
+
+    def test_the_nightlys_image_can_be_held_back_until_a_day(self):
+        self.write("ingest/src/alice_ingest/pipeline.py", "changed\n")
+        self.commit()
+        self.pin(nightly_held="2999-01-01", sitesonar=False)
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("images.ingest is held back until 2999-01-01 on purpose", out)
+        self.assertIn("ingest/src/alice_ingest/pipeline.py", out)
+        self.assertTrue(self.check(GITHUB_ACTIONS="true")[1].startswith("::notice::"))
+        self.pin(nightly_held="2000-01-01", sitesonar=False)  # the day has passed
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("pin the digest", out)
+
+    def has_the_list(self, **env):
+        return self.check("--sitesonar-has-the-list", **env)
+
+    def with_the_list(self) -> str:
+        self.write("ingest/src/alice_ingest/sitesonar_fields.py", "the list\n")
+        return self.commit()
+
+    def test_a_pinned_site_sonar_image_has_to_be_built_with_the_list(self):
+        self.pin(sitesonar=False)
+        self.assertEqual(self.has_the_list()[0], 0)  # nothing is pinned
+        self.pin()  # built from the first commit, which has no list
+        self.with_the_list()  # HEAD having it says nothing about the image
+        code, out = self.has_the_list()
+        self.assertEqual(code, 1, out)
+        self.assertIn("has no sitesonar_fields.py", out)
+        self.labelled(self.git("rev-parse", "HEAD"))
+        code, out = self.has_the_list()
+        self.assertEqual(code, 0, out)
+
+    def test_an_image_that_cannot_be_told_about_is_refused(self):
+        self.with_the_list()
+        self.pin()
+        for labelled, said in ((None, "does not say which commit"), ("0" * 40, "this clone does not have")):
+            self.labelled(labelled)
+            code, out = self.has_the_list()
+            self.assertEqual(code, 1, out)
+            self.assertIn(said, out)
+        (self.stub / "down").touch()
+        code, out = self.has_the_list()
+        self.assertEqual(code, 1, out)
+        self.assertIn("cannot read", out)
+
+    def test_pull_requests_ask_it_and_it_blocks(self):
+        workflow = yaml.safe_load((r.REPO_ROOT / ".github" / "workflows" / "lint.yaml").read_text())
+        job = workflow["jobs"]["lint"]  # a required check of main
+        self.assertNotIn("if", job)
+        runs = [step["run"].strip() for step in job["steps"] if "run" in step]
+        self.assertIn("hack/check-ingest-pin.sh --sitesonar-has-the-list", runs)  # and no `|| true`
+        (checkout,) = [step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(checkout["with"]["fetch-depth"], 0)  # or the image's commit is not there
 
     def test_the_build_sets_the_label_that_is_read(self):
         workflow = (r.REPO_ROOT / ".github" / "workflows" / "ingest-image.yaml").read_text()

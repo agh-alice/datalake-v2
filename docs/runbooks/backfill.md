@@ -74,8 +74,8 @@ twice replaces itself. Two things to know:
 
 - A row read again is rewritten even if nothing changed. So a window of many days
   rewrites most of the lake's files for those days, once.
-- `site_sonar` is not part of this. `run-sitesonar` is a separate command that
-  appends, with its own high-water mark (`ingestion-pipeline.md` section 7).
+- `site_sonar` is not part of this: it comes from CERN's files, not from `landing`. `run-sitesonar` reads the files
+  from `SITESONAR_SINCE` on that the lake lacks (`ingestion-pipeline.md`, 5e).
 
 ## 4. A full reset is NOT a backfill, and is not safe
 
@@ -83,7 +83,7 @@ twice replaces itself. Two things to know:
 files, and the pipeline's state. The next nightly then loads what the landing
 database still has: **about the last 14 days. Everything older is gone for
 good**, because retention has deleted it from PostgreSQL on the strength of the
-lake having it. (`site_sonar` is deleted as well.)
+lake having it. (`site_sonar` is deleted as well; the next `run-sitesonar` runs read CERN's files again.)
 
 This runbook used to call the reset safe. That is only true for a lake that
 retention has never relied on: on kind, or before the first `run-retention` that

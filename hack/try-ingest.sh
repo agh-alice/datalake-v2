@@ -13,7 +13,8 @@
 # has them (values.yaml, `ingest.settings`), its keys (Secret ingest-env), and
 # ingest/src of this checkout laid over the image's copy.
 # The libraries are the image's: after a change of ingest/requirements.lock, build
-# an image instead (CI does on a merge; its digest goes into images.ingest).
+# an image instead (CI does on a merge; its digest goes into images.ingest, and for
+# Site Sonar into images.ingestSitesonar).
 # It has its row in the logbook (pipeline_runs, under its own name: a run by hand, IMAGE saying whose source ran) and,
 # except on kind, which has no collector, its trace.
 #
@@ -81,6 +82,11 @@ done
 [ "$#" -gt 0 ] || usage
 
 image="$(yq -r .images.ingest envs/prod/orchestration/values.yaml)"
+# Site Sonar has an image of its own. While none is pinned, the nightly's gives the libraries: the code is this checkout's.
+if [ "$1" = run-sitesonar ]; then
+  own="$(yq -r '.images.ingestSitesonar // ""' envs/prod/orchestration/values.yaml)"
+  image="${own:-$image}"
+fi
 retention="$(yq -r .ingest.retentionDays envs/prod/orchestration/values.yaml)"
 unseen="$(yq -r .ingest.allowUnseenFields envs/prod/orchestration/values.yaml)"
 [ "$unseen" = true ] || unseen=""

@@ -12,7 +12,7 @@ CERN (MonALISA, JAliEn) -> collector, fetcher -> landing (PostgreSQL) -> ingest 
 - **V2 is in development. Its data may be wiped at any time**: generation 1 is the
   production system and collects the same jobs. Break, reset and repeat freely here, and
   never touch generation 1.
-- Everything runs, the nightly included (02:00 UTC), except Site Sonar (below). After a nightly all jobs in the
+- Everything runs, the nightly included (02:00 UTC); Site Sonar is not switched on yet (below). After a nightly all jobs in the
   database are compared with the lake: 1,549,275 on 2026-12-24, none missing, none double.
 - **Short interruptions are normal until the new control plane is in place**: machines are replaced one at a time, for
   minutes each. The nightly goes on where it stopped; after a database failover the next one reads everything again
@@ -51,10 +51,13 @@ Not beside the scheduled nightly: both take the same lock. For a run of hours ad
 on when your terminal is gone (`status`, `follow`, `remove`).
 
 **To deploy it:** merge the change, wait for the workflow "ingest-image" on `main`, copy the
-digest from its log into `images.ingest`, and merge that. Every change under `ingest/` needs
-this, not only new packages; until then the nightly runs the old code.
-`hack/check-ingest-pin.sh` says whether the pinned image is behind `ingest/`, and `lint` on
-`main` shows that as a warning.
+digest from its log into `images.ingest` (the nightly and the maintenance) or `images.ingestSitesonar`
+(Site Sonar), and merge that. Every change under `ingest/` needs this, not only new packages; until then
+the old code runs. `hack/check-ingest-pin.sh` says whether a pinned image is behind `ingest/`, and `lint`
+on `main` shows that as a warning.
+
+**Until 10 January 2027 `images.ingest` stays on the image built from commit 1a12b33, on purpose:** the
+first deletions go through with the code that has run until then (`ingestHeldUntil` in the values).
 
 **Starting over:** after a reset the next run loads what is still in `landing`, the last 14
 days. From 2027-01-05 on, older jobs would be gone from V2 for good. Tables that were only
@@ -112,12 +115,9 @@ solves it: the project's own documentation and decision records, then establishe
 
 ## Known, and left for you
 
-- **Site Sonar does not load yet, and its schedule is suspended.** The import keeps a column's
-  type for good (`schema_contract` in `sitesonar.py`), and CERN sends
-  `percentage_pinned_cpus` as a whole number in some rows and a decimal in others. Try it with
-  `hack/try-ingest.sh -e SITESONAR_LIMIT=2 run-sitesonar`; then set
-  `ingest.sitesonarSuspended: false`. Only the newest files are fetched; the history since
-  2021 (1,903 files, about 300 GB unpacked) has to be loaded in portions, if it is needed.
+- **Site Sonar is written anew and not switched on yet** (`sitesonar.py`, runbook 5e). It reads only the fields of
+  `sitesonar_fields.py`, has an image of its own (`images.ingestSitesonar`) and no CronWorkflow until one is pinned.
+  The years before 24 December 2026 (30 GB packed) and a view for consumers are not there.
 - `ingest.allowUnseenFields` is on while rare JDL fields have not appeared yet. Off again
   when the nightly's log names none (`bootstrap-cyfronet.md`, 8.7).
 - **Job details no longer lag** (until 2026-12-23 they did, by hours). A program of our own asks CERN for them:

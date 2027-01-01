@@ -192,9 +192,20 @@ echoReceiver:
 # by templates/ingest-cronworkflows.yaml (Task 4 nightly/sitesonar, Task 5
 # maintenance) and hack/run-ingest-once.sh/hack/kind-verify.sh's probes
 # (via `yq -r '.images.ingest' <values file>`).
+#
+# ingest, until 2027-01-10: it stays on the image built from commit 1a12b33 ON PURPOSE. The first deletions of
+# retention go through with the code that has run until then (`ingestHeldUntil`, below, which
+# hack/check-ingest-pin.sh reads). A fix that the nightly needs sooner is a decision of its own.
+#
+# ingestSitesonar: Site Sonar's own image, so that the nightly's can stay. Empty until an image built from a `main`
+# with the allow-list import (ingest/src/alice_ingest/sitesonar_fields.py) is pinned here: until then the chart makes
+# no CronWorkflow `ingest-sitesonar`. Never an older image: its import keeps every field of a file.
 images:
   busybox: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
   ingest: "ghcr.io/agh-alice/datalake-v2-ingest@sha256:eb5f03d8dc13f366f716c82eba6d6a36e3bceabf3e8567688ff6c78b743c0567"
+  ingestSitesonar: ""
+# The day until which images.ingest is held back on purpose; from that day on a lag is warned about again.
+ingestHeldUntil: "2027-01-10"
 
 # CronWorkflow scheduling (Plan 2 Task 4). Consumed by
 # templates/ingest-cronworkflows.yaml's `.Values.ingest.schedules.*`.
@@ -243,21 +254,19 @@ ingest:
   tracesUrl: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
   # On each span as `deployment.environment.name`, beside those of Trino, Argo and the collectors.
   environment: development
-  # The newest files one Site Sonar run fetches; one appears per day. Without a
-  # limit the first run would fetch all 1,903 since 2021 in one go, about 300 GB
-  # unpacked, on a node with 40 GB free (measured 2026-12-22). OLDER FILES ARE
-  # THEN NEVER FETCHED: the pipeline remembers the newest one it has. Loading the
-  # history is a job of its own, in portions, once somebody needs it.
+  # At most so many files that add rows in one Site Sonar run, the oldest first; one file appears a day. A run takes the
+  # files from SITESONAR_SINCE (2026-12-24) on that the lake lacks, so a backlog is made up over a few nights.
   sitesonarLimit: "7"
-  # Site Sonar has never loaded anything in production. Its first run, by hand on
-  # 2026-12-22, was refused by the import's own rule that a column keeps its type:
-  # `taskset_other_processes.percentage_pinned_cpus` is a whole number in some rows
-  # and a decimal in others. What to do with that is for whoever works on the
-  # processing (AGENTS.md); until then the schedule is suspended.
+  # Files of CERN's that are left out for good: their epochs (the number in the name), separated by commas, IN QUOTES.
+  # For one that stays broken and would keep the step red. Its day is still named missing if no other file is of it.
+  sitesonarSkip: ""
+  # Switched on once its image is pinned (images.ingestSitesonar) and a run by hand has been looked at
+  # (docs/runbooks/ingestion-pipeline.md, 5e). Switched on without an image, the chart does not render.
   sitesonarSuspended: true
   schedules:
     nightly: "0 2 * * *"
-    sitesonar: "0 3 * * *"
+    # CERN makes the day's file at 21:59 UTC. Over before the nightly starts (activeDeadlineSeconds.sitesonar).
+    sitesonar: "30 23 * * *"
     # Plan 2 Task 5: weekly Iceberg snapshot expiry and Trino's compaction
     # (ingest/src/alice_ingest/maintenance.py). Sunday 12:00, after the latest
     # moment a nightly can end (02:00 plus activeDeadlineSeconds.nightly):
@@ -271,18 +280,17 @@ ingest:
   # PG/Lakekeeper/S3 call, a hung site-sonar HTTP fetch, etc.) previously
   # had no upper bound at all and would run (and hold `concurrencyPolicy:
   # Forbid`'s slot) indefinitely, silently blocking every subsequent
-  # scheduled tick. Defaults sized to each job's normal shape: nightly and
-  # sitesonar at 6h (21600s -- generous headroom over the ~1-2 min kind
-  # runs in task-*-report.md's acceptance timings, but bounded against a
-  # genuine hang; sitesonar's real cyfronet backlog is the larger of the
-  # two, per sitesonar.py's module docstring), maintenance at 4h: it takes the
+  # scheduled tick. Defaults sized to each job's normal shape: nightly at 6h
+  # (21600s -- generous headroom over the ~1-2 min kind runs in
+  # task-*-report.md's acceptance timings, but bounded against a genuine hang),
+  # sitesonar at 1h (a file takes about a minute), maintenance at 4h: it takes the
   # tables one after the other, `trace_text` before `trace_usage`, and from Sunday
   # 12:00 there is room until the next night.
   # Values-driven (not hardcoded in the template) so an environment can
   # override per its own SLA without a chart change.
   activeDeadlineSeconds:
     nightly: 21600
-    sitesonar: 21600
+    sitesonar: 3600
     maintenance: 14400
     # One try of the history's step (run-events): a day of 3.6 million rows took 32 s (2026-12-27),
     # so two weeks of them are minutes. It bounds what the texts, retention and the check wait for when
@@ -345,9 +353,9 @@ ingest:
     freshness:
       requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 100Mi}
       limits: {memory: 512Mi, ephemeral-storage: 1Gi}
-    sitesonar:  # 1.4 GB for seven files, and that was before its load step
-      requests: {cpu: 500m, memory: 2Gi, ephemeral-storage: 1Gi}
-      limits: {memory: 4Gi, ephemeral-storage: 20Gi}
+    sitesonar:  # a file at a time: 0.4 GiB at the peak for one or for four, some 30 s a file (a VM, 2027-01-01)
+      requests: {cpu: 500m, memory: 512Mi, ephemeral-storage: 100Mi}
+      limits: {memory: 2Gi, ephemeral-storage: 1Gi}
     maintenance:
       requests: {cpu: 250m, memory: 512Mi, ephemeral-storage: 100Mi}
       limits: {memory: 1Gi, ephemeral-storage: 1Gi}

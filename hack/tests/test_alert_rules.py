@@ -22,7 +22,7 @@ from pathlib import Path
 
 import yaml
 
-from _render import ENVIRONMENTS, of_kind, render, values_of
+from _render import ENVIRONMENTS, SITESONAR_PINNED, of_kind, render, values_of
 
 TESTS_DIR = Path(__file__).resolve().parent / "alert-rules"
 
@@ -64,7 +64,8 @@ class AlertRuleUnitTests(unittest.TestCase):
             self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
 
     def test_schedules_that_have_stopped(self) -> None:
-        groups = production_rule_groups("orchestration", sets=("ingest.sitesonarSuspended=false",))
+        resumed = ("ingest.sitesonarSuspended=false", SITESONAR_PINNED)
+        groups = production_rule_groups("orchestration", sets=resumed)
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "rules.yaml").write_text(yaml.safe_dump({"groups": groups}, sort_keys=False))
             shutil.copy(TESTS_DIR / "not-triggered.test.yaml", Path(tmp, "not-triggered.test.yaml"))

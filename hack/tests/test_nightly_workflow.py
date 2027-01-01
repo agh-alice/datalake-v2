@@ -30,7 +30,7 @@ def steps_of_the_ingest(env: str) -> dict[tuple[str, str], dict]:
     """{(CronWorkflow, template): its container}, for every step that runs the ingest."""
     return {
         (workflow["metadata"]["name"], template["name"]): template["container"]
-        for workflow in r.of_kind(r.render_env(env, "orchestration"), "CronWorkflow")
+        for workflow in r.of_kind(r.render_env(env, "orchestration", (r.SITESONAR_PINNED,)), "CronWorkflow")
         if workflow["metadata"]["name"].startswith("ingest-")
         for template in workflow["spec"]["workflowSpec"]["templates"]
         if "container" in template
