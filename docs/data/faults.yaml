@@ -240,3 +240,53 @@ faults:
     notice: Whoever counts submissions does not get them from job_info.
     found: 2027-01-01
     mended: null
+
+  - id: walltime-cut-off-at-seven-days-of-core-time
+    first_day: 2026-12-22
+    last_day: null
+    tables: [trace]
+    columns: [walltime, cputime, cpuefficiency, aliencpuefficiency]
+    what: >-
+      The parser in our fetcher takes no line of a trace with 604,800 core-seconds (seven days) or more and goes on with
+      the one before, so walltime, cputime and both efficiencies stop after 2.6 hours with 64 cores, 10.5 with 16 and 21
+      with 8; cputime once more by itself at 604,800 seconds. Of 786,017 traces of 30 December 890, and cputime alone in
+      53; most of them with 64 cores, of which nearly all are cut. CERN's data is right; maxrss, maxvirt and all times
+      are not concerned. Rows since 27 December, 15:43 UTC, are to be mended from trace_usage about 7 January; older
+      ones stay.
+    notice: >-
+      (finaltimestamp - startedtimestamp) / 1000 * requestedcpus is above 604,800, or the last of
+      trace_usage.core_seconds is above walltime. It looks as if a job had used fewer cores than it asked for.
+    found: 2027-01-01
+    mended: null
+
+  - id: waiting-lacking-for-two-jobs-in-three
+    first_day: 2026-12-25
+    last_day: null
+    tables: [job_status_changes]
+    columns: [status]
+    what: >-
+      Only about one job in three has a WAITING before its first STARTED (35, 33 and 41 % on 28, 29 and 30 December).
+      CERN's stream does not send the others, in quiet hours either: both collectors count the same. Most jobs are
+      named for the first time when they start. Why some have it is not known, and they are no fair sample: on 30
+      December they had waited 32 seconds in the median of their first runs, the others 4 hours.
+    notice: >-
+      A STARTED without a WAITING before it. Take a waiting time as trace.startedtimestamp less
+      job_info.job_submit_timestamp, for first runs.
+    found: 2027-01-01
+    mended: null
+
+  - id: hosts-at-ral-have-a-longer-name
+    first_day: 2026-12-22
+    last_day: null
+    tables: [trace, site_sonar]
+    columns: [host]
+    what: >-
+      At ALICE::RAL::LCG the host in a trace is not the name that Site Sonar has: none of 46,526 jobs of 22 to 31
+      December finds its measurement by it. The name in the trace has a part in front that changes, and what follows its
+      last "-" is Site Sonar's name: cut so, all 46,526 find it. It comes so from CERN. At the other sites the names
+      agree.
+    notice: >-
+      A join on the host gives nothing for the whole site. Cut the name for this site only: other sites have names with a
+      "-" in them.
+    found: 2027-01-01
+    mended: null

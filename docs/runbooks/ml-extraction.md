@@ -313,13 +313,13 @@ default, once the lake has it.
 | `trace_usage` | what one value is |
 |---|---|
 | `run_seconds` | real time since the start of the run, seconds |
-| `core_seconds` | CERN's own number: real time times the job's cores |
+| `core_seconds` | CERN's own number: real time times the job's cores. Not cut off, as `trace.walltime` is |
 | `cpu_seconds` | CPU time since the start, all cores together, seconds |
 | `cpu_percent` | `cpu_seconds` in percent of `core_seconds`: of the job's own cores, 0 to about 100, a mean since the start. For one interval: the difference of `cpu_seconds` by the difference of `core_seconds`, between two lines that differ |
 | `memory_percent` | percent of the machine's memory |
 | `rss_mb` | the PSS (shared pages counted in proportion), MiB |
 | `virtual_mb` | the PSS plus swapped-out memory, MiB: not the size of the address space |
-| `disk_mb` | size of the job's working directory, MB |
+| `disk_mb` | size of the job's working directory, MiB |
 | `rss_max_mb`, `virtual_max_mb`, `disk_max_mb` | the greatest value so far of the three above, from all of CERN's measurements. NULL in rows from before the collector kept them |
 
 **The last lines of a course can repeat the measurement before:** `core_seconds`, `cpu_seconds`, memory and disk stand
@@ -335,6 +335,13 @@ In `trace`: `maxrss` is the PSS and `maxvirt` the PSS plus swapped-out memory, a
 time that belongs to it is `finaltimestamp - startedtimestamp` (milliseconds), with the saving of the results
 (`savingtimestamp - startedtimestamp` ends where the saving begins).
 
+**`walltime` is cut off at seven days of core time.** The parser in our fetcher takes no line of 604,800 core-seconds or
+more, and goes on with the one before: that is 2.6 hours with 64 cores, 10.5 with 16 and 21 with 8. `cputime` and both
+efficiencies stop with it, and `cputime` once more by itself at 604,800 seconds; `maxrss` and `maxvirt` do not. Of the
+traces that ended from 29 to 31 December 2026 this concerns 2,930 of 3,027 with 64 cores, 147 of 1,330 with 16 and 31 of
+785,602 with 8. So a job of 64 cores that seems to have used 39 did have its 64. The two timestamps and
+`trace_usage.core_seconds` are right.
+
 **At four sites the CPU time of many jobs begins with that of an EARLIER job on the same machine,** an error in CERN's job
 agent (a control group that is used again without its counter going back to 0). The raw numbers are kept as they come. Of the
 jobs with more than three lines, 27 December 2026: `ALICE::ORNL::ORNL` 74%, `ALICE::UPB::LCG` 63%, `ALICE::UiB::SLURM` 36%,
@@ -347,7 +354,7 @@ jobs with more than three lines, 27 December 2026: `ALICE::ORNL::ORNL` 74%, `ALI
   impossible is not enough: `cputime > 2 * walltime` finds 2.8% of all DONE jobs, but misses 64% of those concerned at
   ORNL, 43% at UPB and 83% at UiB. Elsewhere that rule is a fair one; below it there is no gap to cut at (13% of the jobs of
   more than 10 minutes are above 1.5).
-- `walltime`, `maxrss`, `maxvirt`, disk and all times are not concerned.
+- `walltime`, `maxrss`, `maxvirt`, disk and all times are not concerned by this.
 
 ## 9. Units of the times and of the memory numbers
 
@@ -358,7 +365,7 @@ jobs with more than three lines, 27 December 2026: `ALICE::ORNL::ORNL` 74%, `ALI
 | `job_info.last_update` | a timestamp without a time zone; it is UTC |
 | `job_info.status_read_at`, `trace_read_at` | timestamps with a time zone |
 | `trace.maxrss`, `maxvirt` | **bytes** |
-| `trace_usage` (section 8) | memory in **MiB** (`rss_mb`, `virtual_mb`): a `maxrss` of 1,048,576 is an `rss_mb` of 1. `disk_mb` in MB |
+| `trace_usage` (section 8) | memory and disk in **MiB**, though the names say `mb`: a `maxrss` of 1,048,576 is an `rss_mb` of 1 |
 
 They stay as they are, seconds beside milliseconds: the training library relies on them.
 
@@ -367,11 +374,25 @@ They stay as they are, seconds beside milliseconds: the training library relies 
 | column | what it says |
 |---|---|
 | `resubmissions` | how often the job was put back; 0 is its first run (agrees with the history of statuses, section 10, for 97.6% of 30,506 ended jobs) |
-| `error_code` | CERN's own code; none for `DONE`, mostly 143 with `ERROR_E` and 21 with `ERROR_V` |
+| `error_code` | how the program ended: mostly 143 with `ERROR_E` (ended by signal 15) and 21 with `ERROR_V` (the validation's exit code). Hardly ever with `DONE` (19 of 750,926 on 30 December 2026). Why CERN's agent ended a job is only in `trace_text` (section 11) |
 | `price` | a whole number, kept as `real`: 1 for 71% of jobs, 2 for 18%, up to 1,000,000 |
 
 `lake.alice.job_info` also has `priority`, which the contract's view leaves out: it was 0 in every one of 48,370 real
 statuses.
+
+### What every column means: `docs/data/columns.yaml`
+
+**[The list](../data/columns.yaml) has every column with its meaning, its unit, from when on in a job's life it is known, whether it
+changes afterwards, how we know, and where its name misleads.** A program can read it.
+
+- **A model that predicts at submission** takes the columns with `known_from: submission` and `changes: never`, and of the
+  tables with a `row_time` the rows from before that moment. Everything else tells it, more or less openly, how the job
+  ended.
+- **`meaning: unknown`** is meant: nobody has established it, and `looked_at` says what was seen. Whoever finds one out
+  writes it there, with the source, and lowers the number in `hack/tests/test_columns_list.py`.
+- **A meaning or a unit never changes in place.** What is to mean something else becomes a new column with a name of its
+  own, listed before it comes, and the old one stays as it is. What was understood wrongly is corrected in the list, in a
+  pull request that says so.
 
 ## 10. The history of every job's status
 
@@ -385,12 +406,21 @@ Its columns: `job_id`, `status_id`, `status` (as in `job_info`), `status_time`, 
 ran ends here with `RUNNING`, as if it went on for ever. `job_info.status` has it: join that before counting what still runs,
 or what an attempt has cost.
 
+**`host` is not the worker node** but the machine of the site's computing element, from which the job's agent was sent out:
+66 names on 30 December 2026, where `trace.host` has thousands. It is no key for `site_sonar`. It stands for the site: 99.9%
+of the jobs of one name have one `trace.site`. So it gives the site of EVERY run, and from its start on.
+
+**`WAITING` is there for about one job in three** (35, 33 and 41% of those that started on 28, 29 and 30 December 2026).
+CERN's stream does not send the others; why some have it is not known. They are no fair sample: on 30 December jobs with it
+had waited 32 seconds in the median of their first runs, jobs without it 4 hours.
+
 The queries below are Trino's. **Bound each by `status_time`, a few days at a time:** with months in the table they
 would not fit into Trino's memory. Change the dates.
 
 **Core time lost in attempts that failed, beside that of the attempts that ended well.** An attempt begins with
 `STARTED`; it is lost if it did not reach `DONE` and an error, or being put back to `WAITING`, comes before the next one. The cores are those the
-job's last run asked for, which is not always what it got. A `ZOMBIE`'s hours are too many: it is noticed late.
+job's last run asked for, which is what it got. A `ZOMBIE`'s hours are too many: it is noticed late. An attempt whose end the
+history lacks is in neither line.
 
 ```sql
 WITH marked AS (
@@ -411,20 +441,18 @@ WHERE a.lost IS NOT NULL OR a.done IS NOT NULL
 GROUP BY 1;
 ```
 
-**How long jobs wait before they start.**
+**How long jobs wait before they start.** Not from `WAITING` (above), but from the submission to the start. Only of first
+runs, as the time of submission stays when a job is put back; for a subjob it is its master's, about a second before its own.
+A job that still waits or runs is not in it.
 
 ```sql
-WITH jobs AS (
-  SELECT job_id, min(status_time) FILTER (WHERE status = 'WAITING') AS queued,
-         min(status_time) FILTER (WHERE status = 'STARTED') AS started
-  FROM lake.alice.job_status_changes
-  WHERE status_time >= TIMESTAMP '2026-12-26 00:00:00 UTC' AND status_time < TIMESTAMP '2026-12-28 00:00:00 UTC'
-  GROUP BY job_id
-)
-SELECT date_trunc('day', started) AS day, count(*) AS jobs,
-       approx_percentile(date_diff('second', queued, started), 0.5) AS median_seconds,
-       approx_percentile(date_diff('second', queued, started), 0.95) AS p95_seconds
-FROM jobs WHERE queued < started GROUP BY 1 ORDER BY 1;
+SELECT date_trunc('day', from_unixtime(t.startedtimestamp / 1000)) AS day, count(*) AS jobs,
+       approx_percentile(t.startedtimestamp / 1000 - j.job_submit_timestamp, 0.5) AS median_seconds,
+       approx_percentile(t.startedtimestamp / 1000 - j.job_submit_timestamp, 0.95) AS p95_seconds
+FROM lake.alice.trace t JOIN lake.alice.job_info j ON j.job_id = t.job_id
+WHERE t.startedtimestamp >= 1798502400000 AND t.startedtimestamp < 1798675200000  -- 29 and 30 December 2026, UTC
+  AND j.resubmissions = 0 AND j.job_submit_timestamp > 0
+GROUP BY 1 ORDER BY 1;
 ```
 
 **The jobs that the history knows and `job_info` does not,** by their last status in the time asked about. These are
@@ -458,8 +486,8 @@ extracted files have the contract's names (section 3); they differ from the lake
 **The target of a run-time model is `finaltimestamp - startedtimestamp`** (milliseconds): from the start to the end,
 with the saving of the results in it, as a TTL must have. Computing alone is `savingtimestamp - startedtimestamp`.
 `walltime / requestedcpus` is the first of the two: within 10% of it for 95.7% of 3.4 million `DONE` jobs, for 99.5% of
-those above an hour and 74.2% of those under ten minutes, and it does not hold for jobs that asked for 64 cores
-(measured on the lake, 27 December 2026).
+those above an hour and 74.2% of those under ten minutes, and it does not hold for jobs with 64 cores, whose `walltime`
+is cut off (section 8; measured on the lake, 27 December 2026).
 
 **The end of a killed job is estimated.** Since 28 December 2026, 17:32 UTC, a job that CERN kills while it runs has its row
 in `trace`, too, and `finaltimestamp` is then the time of the last line of its trace, up to some ten minutes before the true
@@ -537,6 +565,23 @@ LIMIT 20;
 extract --output-dir out --tables job_info,trace_text --from-day 2027-01-03 --to-day 2027-01-03
 ```
 
+**Why CERN's agent ended a job** stands nowhere else. Of jobs that ran once, as a text has all runs of a job:
+
+```sql
+SELECT CASE WHEN regexp_like(x.text, 'running for longer than its TTL|Execution aborted by timeout') THEN 'over its time'
+            WHEN x.text LIKE '%has been below threshold for the last 15 minutes%' THEN 'hardly any CPU used for 15 minutes'
+            WHEN regexp_like(x.text, 'MB memory .right now|due to memory overconsumption|due to OOM') THEN 'too much memory'
+            WHEN x.text LIKE '%MB of diskspace%' THEN 'too much disk space'
+            ELSE 'not said' END AS reason, count(*) AS jobs
+FROM lake.alice.job_info j JOIN lake.alice.trace_text x ON x.job_id = j.job_id
+WHERE j.status = 'ERROR_E' AND j.error_code IN (137, 143) AND j.resubmissions = 0
+  AND j.last_update >= TIMESTAMP '2026-12-30 00:00:00' AND j.last_update < TIMESTAMP '2026-12-31 00:00:00'
+GROUP BY 1 ORDER BY 2 DESC;
+```
+
+On that day 1,843, 1,104, 8 and 8 jobs, and 32 without a reason. Of most `KILLED` jobs (579 of 654) the text does not say why. The words are
+those of JAliEn's agent ([`JobAgent.java`](https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/site/JobAgent.java), read on 1 January 2027); a new version can change them.
+
 **Not every `text` is a job's text.** Where none was kept, it holds the collector's own words: `text withheld: KIND`
 (it found something in the trace that gives access to something) or `text not kept: could not be made`. Leave these
 out before training on texts or counting in them:
@@ -597,7 +642,10 @@ extract --output-dir out --tables trace,site_names,job_counts
 `last_updated_ms` is when the host was measured, in milliseconds as the trace's times are.
 
 **Join by the name.** `trace.host` is the host's name. A few names are two hosts (12 on 1 January 2027, 0.3% of the
-jobs); the two of a name agree in processor and in their number, so the name is enough.
+jobs); the two of a name agree in processor and in their number, so the name is enough. **But not at RAL:** there the host in
+a trace has a part in front that changes, and what follows its last `-` is the name that Site Sonar has. As it stands
+none of RAL's 46,526 jobs of 22 to 31 December 2026 finds its host, with that rule all do. Only for RAL: other sites have
+names with a `-` in them.
 
 **Take what was known when the job started,** not what was measured before: a measurement reaches the lake hours or
 days later. `source_file` is CERN's time, when the file that brought the row was made (seconds). `loaded_at_ms` is
@@ -608,7 +656,7 @@ One day of jobs, one row a job, the jobs that find no measurement included:
 
 ```sql
 WITH jobs AS (
-  SELECT job_id, host, startedtimestamp
+  SELECT job_id, IF(site = 'ALICE::RAL::LCG', regexp_extract(host, '[^-]+$'), host) AS host, startedtimestamp
   FROM lake.alice.trace
   WHERE startedtimestamp >= 1798416000000 AND startedtimestamp < 1798502400000  -- 28 December 2026, UTC
 ),
