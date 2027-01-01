@@ -359,14 +359,14 @@ What to do:
    case: a fixture bug, already fixed at the source).
 3. If it's case 2 (stale frozen type, source is now correct and should
    define the schema going forward): **on kind**, run
-   `hack/reset-pipeline.sh` (section 6; on production it destroys history,
-   see there) to wipe both the catalog tables/namespace AND the bucket-side
-   dlt state, then rerun ingestion so dlt learns the type fresh. **Do not**
-   just drop the Iceberg tables and rerun -- section 4 explains why that
-   alone doesn't work.
+   `hack/reset-pipeline.sh` (section 6) to wipe both the catalog tables/namespace
+   AND the bucket-side dlt state, then rerun ingestion so dlt learns the type
+   fresh. **Do not** just drop the Iceberg tables and rerun -- section 4 explains
+   why that alone doesn't work. **In production nothing is wiped:** `backfill.md`,
+   section 4.
 4. If it's case 1 (real upstream type change), this needs a conscious
-   migration decision (new column? accept the type change deliberately by
-   also resetting?) -- not a routine runbook action, escalate.
+   migration decision (a new column? the table written again with the new
+   type?) -- not a routine runbook action, escalate.
 
 ### 5b. Retention: `unverified > 0`
 
@@ -579,28 +579,21 @@ real lake.
 
 **To stop it**, set `ingest.sitesonarSuspended: true`; what it has not loaded it reads when it runs again.
 
-## 6. Reset procedure
+## 6. Reset procedure (kind only)
 
 `hack/reset-pipeline.sh` -- wipes the `alice` Iceberg namespace/tables AND
-the underlying S3 bucket-side dlt state (section 4) in one step. **Once
-retention has deleted anything from the landing database, this destroys history
-that exists nowhere else**: the next nightly can only reload what PostgreSQL
-still has, about 14 days (`backfill.md` section 4). It is for kind, and for a
-lake that has never been relied on. `job_status_changes` older than 14 days is in the
-lake only, whatever retention has done: `landing` drops its days by itself. Does **not** touch the landing PostgreSQL
+the underlying S3 bucket-side dlt state (section 4) in one step. **It refuses
+every context but `kind-datalake-v2`, and no flag says otherwise:** from 6 January
+2027 retention deletes old jobs from the landing database, and the production
+lake has the only copy of them (`job_status_changes` older than 14 days it has
+already: `landing` drops those days by itself). Does **not** touch the landing PostgreSQL
 tables -- reset those separately (on kind, rerun `hack/seed-fixture.sh`,
 which `TRUNCATE`s and re-seeds deterministically; note its `CREATE TABLE IF
 NOT EXISTS` does not migrate an existing table's columns, so drop the PG
 tables first if the fixture's schema itself changed).
 
-This is a destructive operation: **always check your kubectl context before running.** The script guards against accidental execution on non-kind clusters by requiring the `--yes` flag and refusing non-kind contexts unless `--force-context` is added. The guard prevents catastrophic data loss on production or long-running test clusters.
-
 ```bash
-# On kind: requires explicit --yes
 hack/reset-pipeline.sh --yes
-
-# On a non-kind cluster (only if you are sure): add --force-context
-hack/reset-pipeline.sh --yes --force-context
 ```
 
 Idempotent and safe to rerun: reports `0 table(s)` / `namespace ... already
@@ -795,7 +788,9 @@ Steps that never ended:
 SELECT run, step, pod, started_at FROM pipeline_runs WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 10;
 ```
 
-The numbers (`runs.NAMES` is the whole list; another name is never written):
+The numbers (`runs.NAMES` is the whole list; another name is never written). `lake.contract.days_ready` reads some
+of the check's and of Site Sonar's (`docs/data/days_ready.sql`): a name that changes has to change there too, and the
+view be made again.
 
 | Of | Names (**added up** over the tries of a run; *states*, of which the last counts, in italics) |
 |---|---|
