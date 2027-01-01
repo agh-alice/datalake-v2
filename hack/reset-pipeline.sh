@@ -4,23 +4,25 @@ cd "$(dirname "$0")/.."
 # shellcheck source=lib/ingest-env.sh
 . hack/lib/ingest-env.sh
 
-# Destructive-action guard (P2T6 review): this wipes the ENTIRE alice Iceberg
-# namespace + dlt S3 state for whatever cluster the current kubectl context
-# points at. Refuse non-kind contexts unless explicitly forced.
+# Destructive-action guard: this wipes the ENTIRE alice Iceberg namespace + dlt S3 state of the cluster that the
+# current kubectl context points at. For kind only, and no flag says otherwise: from 6 January 2027 retention deletes
+# old jobs from `landing`, and the production lake has the only copy of them. A context that only calls itself kind's
+# is stopped further down (same_lake): kind's settings name another bucket.
 CTX=$(kubectl config current-context 2>/dev/null || echo "unknown")
+if [ "$CTX" != "kind-datalake-v2" ]; then
+  echo "reset-pipeline: REFUSING '$CTX', for kind only: from 6 January 2027 the lake has the only copy of old jobs."
+  exit 1
+fi
 if [ "${1:-}" != "--yes" ]; then
   echo "reset-pipeline: DESTRUCTIVE. Current context: $CTX"
   echo "Deletes the whole lake. The landing database can only refill its last 14 days (docs/runbooks/backfill.md, section 4)."
-  echo "Re-run as: hack/reset-pipeline.sh --yes   (add --force-context for non-kind contexts)"
+  echo "Re-run as: hack/reset-pipeline.sh --yes"
   exit 1
-fi
-if [ "$CTX" != "kind-datalake-v2" ] && [ "${2:-}" != "--force-context" ]; then
-  echo "reset-pipeline: REFUSING non-kind context '$CTX' without --force-context"; exit 1
 fi
 
 # Full reset of the pipeline's OUTPUT state (Iceberg catalog + the underlying
-# S3 objects), for kind, or whenever the `alice` namespace's schema needs to be
-# forced back to empty (docs/runbooks/ingestion-pipeline.md's "Reset
+# S3 objects), for kind, whenever the `alice` namespace's schema needs to be
+# forced back to empty there (docs/runbooks/ingestion-pipeline.md's "Reset
 # procedure"). NOT a way to backfill: once retention has deleted rows from the
 # landing database, the lake is their only copy (docs/runbooks/backfill.md,
 # section 4). Does NOT touch the landing PostgreSQL tables (job_info/

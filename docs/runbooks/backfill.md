@@ -29,6 +29,9 @@ loaded in slices, and the next run goes on after the last one that was recorded.
 So the very first run may simply take several nights: four weeks of rows need
 about five hours. Its log names the point: `a run has stopped after job ..., going on there`.
 
+**Before a reload or a repair, give it a line in `docs/data/faults.yaml`** (the days, the tables, what changes):
+readers keep checksums, and learn from the list which days will differ.
+
 Do it by hand in these cases:
 
 - **Retention reports `unverified` rows** and you do not want to wait for the
@@ -77,17 +80,15 @@ twice replaces itself. Two things to know:
 - `site_sonar` is not part of this: it comes from CERN's files, not from `landing`. `run-sitesonar` reads the files
   from `SITESONAR_SINCE` on that the lake lacks (`ingestion-pipeline.md`, 5e).
 
-## 4. A full reset is NOT a backfill, and is not safe
+## 4. A full reset is NOT a backfill: kind only
 
 `hack/reset-pipeline.sh` deletes every table of the `alice` namespace, their
 files, and the pipeline's state. The next nightly then loads what the landing
-database still has: **about the last 14 days. Everything older is gone for
-good**, because retention has deleted it from PostgreSQL on the strength of the
-lake having it. (`site_sonar` is deleted as well; the next `run-sitesonar` runs read CERN's files again.)
-
-This runbook used to call the reset safe. That is only true for a lake that
-retention has never relied on: on kind, or before the first `run-retention` that
-deleted anything.
+database still has: **about the last 14 days. Everything older would be gone for
+good**, because retention deletes it from PostgreSQL on the strength of the
+lake having it. So the script refuses every context but kind's, and
+`job_status_changes`, `job_info`, `mon_jdls_parsed` and `trace` are not wiped in
+production any more (the owner, 1 January 2027).
 
 If the tables really have to be rebuilt (a frozen column type that is wrong,
 `ingestion-pipeline.md` section 5a), **copy the existing tables first**, outside

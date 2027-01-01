@@ -9,9 +9,9 @@ CERN (MonALISA, JAliEn) -> collector, fetcher -> landing (PostgreSQL) -> ingest 
 
 ## State, 2026-12-24
 
-- **V2 is in development. Its data may be wiped at any time**: generation 1 is the
-  production system and collects the same jobs. Break, reset and repeat freely here, and
-  never touch generation 1.
+- **V2 is in development, but four tables of the lake are not wiped any more** (the owner, 1 January 2027):
+  `job_status_changes`, `job_info`, `mon_jdls_parsed` and `trace`. From 6 January 2027 the lake has the only copy of
+  old jobs. Break and repeat freely otherwise, and never touch generation 1, the production system.
 - Everything runs, the nightly (02:00 UTC) and Site Sonar (23:30 UTC) included. After a nightly all jobs in the
   database are compared with the lake: 1,549,275 on 2026-12-24, none missing, none double.
 - **Short interruptions are normal until the new control plane is in place**: machines are replaced one at a time, for
@@ -43,8 +43,6 @@ cluster's administrator file for daily work: other people's projects run there t
 ```bash
 hack/try-ingest.sh run-nightly                         # your checkout, real data, real S3
 hack/try-ingest.sh apply-views
-hack/try-ingest.sh -e RETENTION_DAYS=1 run-retention   # deletes from landing what the lake has
-hack/reset-pipeline.sh --yes --force-context           # empty the lake for good, see below
 ```
 
 Not beside the scheduled nightly: both take the same lock. For a run of hours add `--detach`: it goes
@@ -59,10 +57,9 @@ on `main` shows that as a warning.
 **Until 10 January 2027 `images.ingest` stays on the image built from commit 1a12b33, on purpose:** the
 first deletions go through with the code that has run until then (`ingestHeldUntil` in the values).
 
-**Starting over:** after a reset the next run loads what is still in `landing`, the last 14
-days. From 2027-01-05 on, older jobs would be gone from V2 for good. Tables that were only
-dropped can be brought back for 30 days (`docs/runbooks/backfill.md`, section 5); after a
-reset they cannot.
+**There is no starting over:** `landing` holds the last 14 days of jobs, the lake all of them.
+`hack/reset-pipeline.sh` works on kind only. Tables that were dropped can be brought back for 30 days
+(`docs/runbooks/backfill.md`, section 5).
 
 **A file of the lake deleted or written over, or a table that is wrong since yesterday,** can be
 brought back for 14 days: `hack/lake-restore.sh look`, then `docs/runbooks/lake-versioning.md`.
@@ -98,6 +95,9 @@ way are loaded by the next one. A pod of your own reaches the databases, Lakekee
 Trino only with the label `datalake.agh.edu.pl/lake-client: "true"`, in one of our three
 namespaces.
 
+**For readers:** `lake.contract.days_ready` says which day of which table is ready (`docs/data/days_ready.sql`, made
+by hand), and `docs/data/faults.yaml` what is wrong with the data. A reload or a repair gets its line there first.
+
 ## Community practice first
 
 Before you design or build anything of our own (a script, a mechanism, a convention), find out how the community
@@ -112,7 +112,7 @@ solves it: the project's own documentation and decision records, then establishe
 ## Rules that are easy to break
 
 - **Retention deletes only what the lake holds with the same content.** Whatever makes the
-  comparison looser can lose data once V2 is production.
+  comparison looser can lose data for good.
 - Every S3 client needs `AWS_REQUEST_CHECKSUM_CALCULATION=when_required`: Cyfronet's S3
   refuses the checksums newer SDKs add. There are no temporary keys (STS).
 - Small writes to S3 take 60 ms each: few large commits, not many small ones.
@@ -143,9 +143,8 @@ solves it: the project's own documentation and decision records, then establishe
 
 ## When development ends
 
-The owner decides when V2's data counts. Before that:
+The owner decides when the rest of V2's data counts; the four tables above already do. Still to be had:
 
-- remove the two commands above that destroy it (`RETENTION_DAYS=1`, the reset) from this page;
 - have an alert reach a person;
 - have a copy of the lake that the cluster's own S3 key cannot delete;
 - have the databases go on by themselves when S3 refuses their backups;

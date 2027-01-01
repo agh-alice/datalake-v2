@@ -34,8 +34,10 @@ class FakeTrino:
         self.in_place = in_place or {}
         self.created: dict[str, str] = {}
         self.schema = False
+        self.asked: list[str] = []
 
     def run(self, sql, poll_interval=1.0, missing_ok=False):
+        self.asked.append(sql)
         if sql == "CREATE SCHEMA IF NOT EXISTS lake.contract":
             self.schema = True
         if "information_schema.views" in sql:
@@ -191,6 +193,24 @@ class AllowUnseen(unittest.TestCase):
 
     def test_the_universal_columns_are_mapped(self):
         self.assertLessEqual(set(views.UNIVERSAL_JDL_COLUMNS), set(views.TABLE_SPECS[JDLS].columns.values()))
+
+
+class AViewOfSomebodyElse(unittest.TestCase):
+    def test_apply_views_leaves_it_alone_and_stays_green(self):
+        # lake.contract.days_ready is made by hand (docs/data/days_ready.sql), beside the views of the contract.
+        foreign = "CREATE OR REPLACE VIEW lake.contract.days_ready AS\nSELECT 1 AS day"
+        for value in ("true", "false"):
+            trino = FakeTrino(everything(), {"days_ready": foreign})
+            original = views.TrinoClient
+            views.TrinoClient = lambda base_uri: trino
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = views.run({"TRINO_URI": "http://trino", views.ALLOW_UNSEEN_ENV: value}, strict=False)
+            finally:
+                views.TrinoClient = original
+            self.assertEqual(code, 0, value)
+            self.assertEqual(sorted(trino.created), sorted(views.TABLE_SPECS), value)
+            self.assertEqual([sql for sql in trino.asked if "days_ready" in sql], [], value)
 
 
 class Nightly(unittest.TestCase):
