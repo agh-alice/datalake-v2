@@ -1,0 +1,1235 @@
+# What each column of the lake means, in which unit, and from when on its value exists. For people and for programs.
+# hack/tests/test_columns_list.py holds it to the code. How to read it, and how to change it: docs/runbooks/ml-extraction.md, 9.
+#
+# A column has its name in the lake (`lake.alice`). `contract` is its name in the view (`lake.contract`) where that is
+# another one. `meaning: unknown` says that nobody has found out, and `looked_at` what was seen: a name is no proof.
+# `trap`: where the name or the value misleads. `*` in a name stands for anything; a column with a line of its own goes first.
+#
+# A program that predicts at a job's SUBMISSION may take the columns with `known_from: submission` and `changes: never`,
+# and, of tables with a `row_time`, the rows from before that moment. Nothing else: `site` and `host` are known at the
+# start, and whatever says `end` is the answer or gives it away.
+#
+# "Train": a job with jdl__hy_train, an analysis that ALICE's Hyperloop runs. "Anchored simulation": one that imitates a
+# real run of data taking. O2DPG: ALICE's scripts for simulation and reconstruction. TPC, TOF, EMCal: parts of the detector.
+
+words:
+  known_from:
+    submission: "when the job is submitted; for a subjob when its master job is split, seconds later"
+    start: "when the run begins on its node. For a job that ran more than once: its last run"
+    running: "while the run goes on, each value at its own moment"
+    end: "when the run is over. Also what is written over until then, or is about our own work: of such a column the
+      lake has only the last value"
+    always: "not tied to one job: known from the row's own time on, which the table names as `row_time`"
+    unknown: "nobody has found out"
+  changes:
+    never: "once it is there"
+    until the end: "while the job lives, and again when it is run again"
+    when run again: "the job had ended and is started anew, mostly after an error"
+    when written again: "each time our load writes the row, also with the same contents"
+
+# All read on 1 January 2027, in the version that the link names.
+sources:
+  agent:
+    what: "JAliEn, the agent that runs a job on its node"
+    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/site/JobAgent.java
+  wrapper:
+    what: "JAliEn, the program around the user's own"
+    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/site/JobWrapper.java
+  element:
+    what: "JAliEn, the computing element of a site"
+    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/site/ComputingElement.java
+  queue:
+    what: "JAliEn, CERN's queue: submission, statuses, resubmission"
+    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/taskQueue/TaskQueueUtils.java
+  split:
+    what: "JAliEn, how a master job is split into subjobs"
+    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/taskQueue/jobsplit/JobSplitter.java
+  broker:
+    what: "JAliEn, which job a free slot gets"
+    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/taskQueue/JobBroker.java
+  statuses:
+    what: "JAliEn, the statuses and their numbers"
+    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/taskQueue/JobStatus.java
+  overwaiting:
+    what: "JAliEn, what ends a job that waits too long"
+    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/optimizers/sync/OverwaitingJobHandler.java
+  fields:
+    what: "JAliEn, the fields it knows of a description"
+    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/taskQueue/JDL.java
+  container:
+    what: "JAliEn, the container around a job"
+    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/alien/site/containers/Containerizer.java
+  crawler:
+    what: "JAliEn, the crawler of the storage elements"
+    link: https://gitlab.cern.ch/jalien/jalien/-/blob/9451343b8e2fdb9aceb48b8a5a47a4b37c8be4ae/src/main/java/utils/crawler/SEFileCrawler.java
+  split-docs:
+    what: "JAliEn's documentation, splitting"
+    link: https://jalien.docs.cern.ch/jdl_syntax/
+  apmon:
+    what: "ApMon, which measures a job for the agent"
+    link: https://github.com/MonALISA-CIT/apmon_java/blob/43c3985d4af86c5c36af17111a8d67021ab02e82/src/apmon/MonitoredJob.java
+  probes:
+    what: "Site Sonar's probes. CERN runs some that are not in this repository (`lhcbmarks.sh` of CVMFS,
+      `memorylimit_checking`, `podman`)"
+    link: https://gitlab.cern.ch/jalien/site-sonar/-/tree/417a849130ee143108ae8095a6d771b7b5f6bda6/sitesonar.d
+  sonar-export:
+    what: "Site Sonar, how its daily file is made"
+    link: https://gitlab.cern.ch/jalien/site-sonar/-/blob/417a849130ee143108ae8095a6d771b7b5f6bda6/sitesonar-data-import.sh
+  anchor:
+    what: "O2DPG, the script of anchored simulations"
+    link: https://github.com/AliceO2Group/O2DPG/blob/9a06feb058b89f9cd5a401d83134ba85d7b14777/MC/run/ANCHOR/anchorMC.sh
+  anchored:
+    what: "O2DPG, how an anchored simulation is laid out"
+    link: https://github.com/AliceO2Group/O2DPG/blob/9a06feb058b89f9cd5a401d83134ba85d7b14777/MC/bin/o2dpg_sim_workflow_anchored.py
+  reco:
+    what: "O2DPG, the script of the reconstruction"
+    link: https://github.com/AliceO2Group/O2DPG/blob/9a06feb058b89f9cd5a401d83134ba85d7b14777/DATA/production/configurations/asyncReco/async_pass.sh
+  reco-settings:
+    what: "O2DPG, the settings of the reconstruction"
+    link: https://github.com/AliceO2Group/O2DPG/blob/9a06feb058b89f9cd5a401d83134ba85d7b14777/DATA/production/configurations/asyncReco/setenv_extra.sh
+  aod-writer:
+    what: "O2, the options of the AOD writer"
+    link: https://github.com/AliceO2Group/AliceO2/blob/dev/Framework/Core/src/WorkflowCustomizationHelpers.cxx
+  hyperloop:
+    what: "Hyperloop's documentation for users"
+    link: https://github.com/AliceO2Group/analysis-framework/blob/e0368dfe7e997d3aef9f6f3919b86c9cb18d652d/docs/hyperloop/userdocumentation.md
+  meminfo:
+    what: "Linux's documentation, /proc/meminfo"
+    link: https://docs.kernel.org/filesystems/proc.html
+  cpuinfo:
+    what: "Linux, proc_cpuinfo(5)"
+    link: https://man7.org/linux/man-pages/man5/proc_cpuinfo.5.html
+  ulimit:
+    what: "bash(1), `ulimit`"
+    link: https://man7.org/linux/man-pages/man1/bash.1.html
+  parser:
+    what: "`Trace.java` of CERN's MLClient, with which our fetcher still reads a trace (not public)"
+  fetcher:
+    what: "our fetcher, the rows it writes"
+    link: https://github.com/agh-alice/cern-jobs-collector/blob/77e5e9d/src/Rows.java
+  course:
+    what: "our fetcher, the course of a job"
+    link: https://github.com/agh-alice/cern-jobs-collector/blob/77e5e9d/src/Usage.java
+  collector:
+    what: "our collector, who writes job_info, and what its columns mean"
+    link: https://github.com/agh-alice/cern-jobs-collector/blob/77e5e9d/docs/decisions/0010-the-new-collector-writes-job-info.md
+  counts:
+    what: "our collector, CERN's counts of jobs"
+    link: https://github.com/agh-alice/cern-jobs-collector/blob/77e5e9d/docs/decisions/0007-cerns-counts-of-jobs.md
+  tables:
+    what: "our collector, the comments on its tables"
+    link: https://github.com/agh-alice/cern-jobs-collector/blob/77e5e9d/charts/cern-jobs-collector/files/job-tables.sql
+  ingest:
+    what: "this repository, `ingest/src/alice_ingest/`"
+  runbook:
+    what: "this repository, `docs/runbooks/ml-extraction.md`, sections 8 to 11"
+  changes:
+    what: "our measurement of 1 January 2027, 20:06 to 20:18 UTC: the jobs new in the nights of 27, 29 and 30 December
+      2026, as first stored and as of that evening. Ended jobs: 0.2 to 0.4% of the rows of job_info, trace, trace_usage
+      and trace_text changed, nearly all run again; descriptions: none of 172,798, in none of 144 columns"
+  measured:
+    what: "our measurements for this list, 1 January 2027, 22:30 to 22:50 UTC, in the lake: the 786,083 traces that
+      ended on 30 December 2026, six times 100,000 neighbouring job numbers of 26 December to 1 January (588,253
+      descriptions), and Site Sonar's file of 30 December (6,514 hosts)"
+
+tables:
+  job_info:
+    one_row: "a job that has started or was on a machine. Jobs that only waited and master jobs are not in it;
+      job_status_changes has them"
+    in_the_lake: "with the next nightly load after each change. The row is written over: it says what was true at the
+      last look, not what was known before"
+    columns:
+      job_id: {unit: none, known_from: submission, changes: never, source: [queue],
+        meaning: "The job's number in ALICE's queue. It joins all tables that have jobs.",
+        trap: "Numbers go up with time, and the subjobs of a master job lie side by side: a model that reads it learns
+          the day and the campaign."}
+      jdl_set: {unit: none, known_from: running, changes: until the end, source: [fetcher],
+        meaning: "Whether our fetcher has stored the job's description.",
+        trap: "About us, not about the job: true in every row of 30 December 2026."}
+      trace_set: {unit: none, known_from: end, changes: until the end, source: [fetcher],
+        meaning: "Whether our fetcher has stored the job's trace.",
+        trap: "About us. A trace is stored when the job has ended, so this gives the end away."}
+      status: {unit: none, known_from: end, changes: until the end,
+        source: [statuses, queue, overwaiting, collector, changes],
+        meaning: "The job's status in CERN's queue when our fetcher last asked. DONE: ended well. ERROR_E: failed while
+          it ran. ERROR_V: its result was refused by the validation. ERROR_EW: it waited longer than it was allowed to.
+          EXPIRED: it did not report for too long.",
+        trap: "A DONE job that is started again keeps DONE here. KILLED stands only here, never in job_status_changes."}
+      job_submit_timestamp: {unit: seconds since 1970, known_from: submission, changes: never,
+        source: [queue, fetcher, measured, changes],
+        meaning: "When the job's MASTER job was submitted: a subjob takes over its master's time. For a job without a
+          master, its own.",
+        trap: "Seconds, where all times of trace are milliseconds. It stays when a job is put back, so the start less
+          this time is not how long the last run waited. Of 888 master jobs, all 99,099 subjobs had one and the same
+          time, 0.7 s (median) before the master's first change of status. 0 where CERN gave none."}
+      last_update: {unit: "timestamp without time zone, UTC", known_from: end, changes: until the end,
+        source: [collector, measured, changes],
+        meaning: "When our collector last wrote down a change of the job's status.",
+        trap: "Not the end of the job, but some seconds after it (median 6). It moves when the job runs again, so a past
+          day loses jobs: choose days by job_status_changes. Until 27 December 2026, 12:33 UTC, it was the last report
+          of any kind and moved every two minutes."}
+      site: {unit: none, known_from: start, changes: until the end, source: [collector, changes],
+        meaning: "The site of the job's last run, by MonALISA's name for it, as `FZK_HTC`.",
+        trap: "Two meanings. With trace_read_at at or after 2026-12-27 10:07:23 UTC it is the site of the LAST run;
+          earlier, or without trace_read_at, that of the first report. NULL until the trace is read, so running jobs
+          lack it. trace.site spells it otherwise: site_names joins the two."}
+      status_read_at: {unit: timestamp with time zone, known_from: end, changes: until the end,
+        source: [collector, tables],
+        meaning: "When our fetcher asked the question whose answer gave status, job_submit_timestamp, resubmissions,
+          error_code, priority and price.",
+        trap: "About us. For an ended job it is some five minutes after the end, and so gives the end away."}
+      trace_read_at: {unit: timestamp with time zone, known_from: end, changes: until the end,
+        source: [collector, tables],
+        meaning: "When our fetcher asked the last question that CERN answered with a trace.",
+        trap: "About us, and it gives the end away like status_read_at. Earlier than last_update: the row of trace may
+          be of an earlier run."}
+      resubmissions: {unit: times, known_from: end, changes: until the end, source: [queue, tables, measured],
+        meaning: "CERN's counter of how often the job was taken anew: 0 in its first run.",
+        trap: "It is as of the last look, so a 2 tells of failures that nobody knew of at submission. It also counts up
+          when a job becomes ERROR_EW or EXPIRED, without a new run: every such job of 30 December 2026 had at least 1.
+          NULL for jobs last asked about before 28 December 2026, 03:37 UTC."}
+      error_code: {unit: none, known_from: end, changes: until the end,
+        source: [wrapper, agent, queue, tables, measured],
+        meaning: "What CERN's queue keeps as the job's error. With ERROR_E the exit code of the user's program or of
+          CERN's wrapper around it; above 128 it is 128 and the number of a signal (143: ended by signal 15, 137: by 9).
+          With ERROR_V the exit code of the validation. Negative (-100 to -104): the agent's own.",
+        trap: "It says how a program ended, not why: CERN's reason for killing a job (over its time, out of memory) is
+          not in the lake. What the codes of the validation mean (mostly 21, 1 and 23) is not known. NULL is not
+          success: 19 of 750,926 DONE jobs of 30 December have a code."}
+      priority: {unit: none, known_from: submission, changes: never, source: [queue, broker, measured, changes],
+        meaning: "A field of CERN's queue that is set to 0 when a job is submitted.",
+        trap: "0 in every one of 785,662 jobs of 30 December 2026: of no use. The queue's real priority is worked out
+          elsewhere and is not in the lake. The view leaves the column out."}
+      price: {unit: none, known_from: submission, changes: never, source: [queue, broker, measured, changes],
+        meaning: "What the submitter offers, so that the job is taken earlier: of jobs with the same priority the one
+          with the higher price goes first. The Price of the description.",
+        trap: "No money, and it goes with waiting, not with running. 1 to 1,000,000, mostly 1. Equal to jdl__price in
+          all 99,102 jobs compared, which older jobs have, too. NULL for jobs last asked about before 28 December 2026,
+          03:37 UTC."}
+      _dlt_load_id: {unit: none, known_from: end, changes: when written again, source: [ingest],
+        meaning: "The number of our load that last wrote the row: the time of that load, in seconds since 1970, as
+          text.",
+        trap: "It says nothing of the job. It moves whenever the row is read again, also with the same contents, and is
+          not the day on which the job was first seen. NULL where the row was last written before 31 December 2026."}
+  trace:
+    one_row: "a job's LAST run, from the trace that CERN keeps of it"
+    in_the_lake: "with a nightly load AFTER the run has ended, also what was known at its start. When the job runs again
+      the whole row is replaced: what an earlier run did is only in job_status_changes"
+    columns:
+      job_id: {unit: none, known_from: submission, changes: never, source: [queue],
+        meaning: "The job's number, as in job_info.",
+        trap: "As in job_info."}
+      aliencpuefficiency: {unit: "percent of the job's own cores", known_from: end, changes: when run again,
+        source: [agent, apmon, parser, measured, changes],
+        meaning: "CPU time in percent of core time, a mean over the run, as CERN's agent wrote it in the last line that
+          the parser takes.",
+        trap: "Work of the run itself, no input for a run time model. Above 100, up to millions, where the CPU time
+          began with that of an earlier job (ORNL, UPB, UiB and GSI): the 99th percentile of 30 December is 603. It
+          stands still where walltime is cut off. -1: none."}
+      cputime: {unit: seconds, known_from: end, changes: when run again,
+        source: [agent, apmon, parser, runbook, measured, changes],
+        meaning: "CPU time of the run, all cores together.",
+        trap: "At ORNL, UPB, UiB and GSI many jobs begin with the CPU time of an earlier job, and with trace alone that
+          cannot be mended: leave it out there. It stands still where walltime is cut off. -1: none."}
+      host: {unit: none, known_from: start, changes: when run again, source: [parser, agent, measured, changes],
+        meaning: "The name of the worker node that the last run was on.",
+        trap: "Known at the start, but our row comes after the end, and it is the host of the LAST run only. At RAL the
+          name is another one than Site Sonar's: none of 4,683 jobs of 30 December finds its host there, elsewhere all
+          do. 3% of the names come without a domain."}
+      maxrss: {unit: bytes, known_from: end, changes: when run again,
+        source: [agent, apmon, parser, runbook, measured, changes],
+        meaning: "The greatest memory in the written lines of the run, as PSS: memory that processes share is divided
+          among them.",
+        trap: "Not the peak: a line is written every 10 minutes, and the agent measures every 30 seconds. In 37,282 of
+          99,102 jobs of 29 December the peak was more than 10% higher. It is the last value of trace_usage.rss_max_mb.
+          Smaller than the resident size that `ps` shows. -1: none."}
+      cpuefficiency: {unit: "percent, as text with a % sign", known_from: end, changes: when run again,
+        source: [parser, measured, changes],
+        meaning: "cputime in percent of walltime, worked out by the parser.",
+        trap: "Text, not a number. It says the same as aliencpuefficiency (within one percent for 99%) and has the same
+          faults."}
+      finaltimestamp: {unit: milliseconds since 1970, known_from: end, changes: when run again,
+        source: [parser, fetcher, runbook, changes],
+        meaning: "When the run reached its last status: for a DONE job when its results were saved.",
+        trap: "For a job killed while it ran the time of its last line, up to some ten minutes early; such a row has
+          savingtimestamp <= 0. When a job runs again its end moves to another day."}
+      masterjobid: {unit: none, known_from: submission, changes: when run again, source: [fetcher, runbook, measured],
+        meaning: "The number of the master job that this one is a part of.",
+        trap: "-1: not known here (1% of 30 December 2026, every older row). Take jdl__master_job_id, which is the same
+          wherever both are known."}
+      pid: {unit: none, known_from: submission, changes: never, source: [parser, measured],
+        meaning: "The job's number once more.",
+        trap: "Not the number of a process: equal to job_id in all 786,083 rows of 30 December."}
+      requestedcpus: {unit: cores, known_from: submission, changes: when run again, source: [agent, queue, measured],
+        meaning: "The cores that the job asked for, and was given: the CPUCores of its description.",
+        trap: "-1: the trace does not say (7 rows of 30 December). Jobs that asked for 64 do get 64: that walltime looks
+          like 39 comes from its being cut off. At submission take jdl__cpu_cores."}
+      requestedttl: {unit: seconds, known_from: submission, changes: when run again, source: [agent, fetcher, measured],
+        meaning: "The time that the job asked for, by the clock and not by cores: the TTL of its description.",
+        trap: "-1: not known here (every row from before 27 December 2026, few since). At submission take jdl__ttl, the
+          same in all 99,045 jobs compared."}
+      runningtimestamp: {unit: milliseconds since 1970, known_from: running, changes: when run again,
+        source: [wrapper, parser, measured, changes],
+        meaning: "When the user's program was started: the input files and the software were there.",
+        trap: "-1 where it never got so far. In a few rows made up by the parser, 1 ms after startedtimestamp."}
+      savingtimestamp: {unit: milliseconds since 1970, known_from: end, changes: when run again,
+        source: [wrapper, parser, fetcher, measured, changes],
+        meaning: "When the run began to save its results, so when the computing was over.",
+        trap: "Made up where the trace has none: finaltimestamp less 1 ms, in 7,134 rows of 30 December, nearly all of
+          failed jobs (4 of 751,010 DONE). All real times are whole seconds, so a time that 1,000 does not divide is
+          made up. 0 or less: a killed job."}
+      startedtimestamp: {unit: milliseconds since 1970, known_from: start, changes: when run again,
+        source: [wrapper, parser, measured, changes],
+        meaning: "When the job began on its node: before its input files are fetched.",
+        trap: "Of the LAST run. -1 where the job never began. The time by the clock of a whole run is finaltimestamp
+          less this one."}
+      walltime: {unit: core-seconds, known_from: end, changes: when run again,
+        source: [agent, apmon, parser, runbook, measured, changes],
+        meaning: "The run's time multiplied by its cores, as in the last line that the parser takes. By the clock the
+          run took finaltimestamp less startedtimestamp.",
+        trap: "Not seconds of the clock. AND CUT OFF: the parser takes no line of 604,800 core-seconds (seven days) or
+          more, and goes on with the one before. That is 2.6 hours with 64 cores, 10.5 with 16, 21 with 8. Of the traces
+          that ended from 29 to 31 December 2,930 of 3,027 with 64 cores are cut, 147 of 1,330 with 16, 31 of 785,602
+          with 8. trace_usage.core_seconds goes on. Also too small where the last line repeats the one before it. -1:
+          none."}
+      maxvirt: {unit: bytes, known_from: end, changes: when run again, source: [agent, apmon, parser, runbook, changes],
+        meaning: "The greatest sum of PSS and swapped-out memory in the written lines of the run.",
+        trap: "Not the address space, though CERN calls it virtual memory; equal to maxrss where nothing is swapped. Not
+          the peak, as maxrss. -1: none."}
+      site: {unit: none, known_from: start, changes: when run again, source: [parser, runbook, changes],
+        meaning: "The computing element that the last run was on, as `ALICE::FZK::HTC`.",
+        trap: "Known at the start, but our row comes after the end. job_info and job_counts spell the site otherwise:
+          join by site_names."}
+      laststatuschangetimestamp: {unit: milliseconds since 1970, known_from: end, changes: when run again,
+        source: [parser, measured, changes],
+        meaning: "When the job's status last changed, by its trace.",
+        trap: "The same as finaltimestamp in all but 1 of 786,083 rows of 30 December: it adds nothing."}
+      _dlt_load_id: {unit: none, known_from: end, changes: when written again, source: [ingest],
+        meaning: "The number of our load that last wrote the row: the time of that load, in seconds since 1970, as
+          text.",
+        trap: "It says nothing of the job. It moves whenever the row is read again, also with the same contents, and is
+          not the day on which the job was first seen. NULL where the row was last written before 31 December 2026."}
+  trace_usage:
+    one_row: "a job's LAST run as lists: a value for each line that CERN's agent wrote, at the start, every 10 minutes,
+      at changes of status and at the end. All lists of a row have one length"
+    in_the_lake: "with a nightly load after the run has ended. Value n was known run_seconds[n] after the start; the
+      last value, the greatest and the LENGTH of the list only at the end. Rows exist for traces written since 27
+      December 2026, 15:43 UTC"
+    columns:
+      job_id: {unit: none, known_from: submission, changes: never, source: [queue],
+        meaning: "The job's number, as in job_info.",
+        trap: "As in job_info."}
+      run_seconds: {unit: seconds, known_from: running, changes: when run again, source: [course, measured, changes],
+        meaning: "Time by the clock since the last run started. One value for each line that the agent wrote.",
+        trap: "The length of the list gives the run time away: one line every 10 minutes (correlation 0.985 in 99,102
+          jobs)."}
+      core_seconds: {unit: core-seconds, known_from: running, changes: when run again,
+        source: [agent, apmon, course, measured, changes],
+        meaning: "The time since the start multiplied by the job's cores. One value for each line that the agent wrote.",
+        trap: "The last lines can repeat the one before, while run_seconds goes on: cores used are the difference of the
+          two lists between lines that differ. Not cut off, as trace.walltime is."}
+      cpu_percent: {unit: "percent of the job's own cores", known_from: running, changes: when run again,
+        source: [agent, apmon, course, changes],
+        meaning: "cpu_seconds in percent of core_seconds, a mean since the start. One value for each line that the agent
+          wrote.",
+        trap: "Not the use at that moment. Of no use where cpu_seconds does not begin near 0."}
+      cpu_seconds: {unit: seconds, known_from: running, changes: when run again,
+        source: [agent, apmon, course, runbook, changes],
+        meaning: "CPU time since the start, all cores together. One value for each line that the agent wrote.",
+        trap: "At ORNL, UPB, UiB and GSI it can begin with the CPU time of an earlier job. The job's own is the last
+          value less the first."}
+      memory_percent: {unit: "percent of the machine's memory", known_from: running, changes: when run again,
+        source: [apmon, course, measured, changes],
+        meaning: "The job's PSS in percent of all memory of the node. One value for each line that the agent wrote.",
+        trap: "Of the machine, not of what the job asked for."}
+      rss_mb: {unit: MiB, known_from: running, changes: when run again,
+        source: [agent, apmon, course, measured, changes],
+        meaning: "The job's PSS: memory that processes share is divided among them. One value for each line that the
+          agent wrote.",
+        trap: "1,048,576 times this is the unit of trace.maxrss."}
+      virtual_mb: {unit: MiB, known_from: running, changes: when run again, source: [agent, apmon, course, changes],
+        meaning: "PSS and what is swapped out. One value for each line that the agent wrote.",
+        trap: "Not the address space."}
+      disk_mb: {unit: MiB, known_from: running, changes: when run again, source: [agent, apmon, course, changes],
+        meaning: "The size of the job's working directory. One value for each line that the agent wrote.",
+        trap: "MiB, though the name and our older texts say MB."}
+      rss_max_mb: {unit: MiB, known_from: running, changes: when run again, source: [agent, course, runbook, changes],
+        meaning: "The greatest rss_mb so far, from the agent's measurements every 30 seconds. The last value is the
+          job's true peak. One value for each line that the agent wrote.",
+        trap: "The peak is known at the end. NULL in rows from before 28 December 2026, 02:33 UTC."}
+      virtual_max_mb: {unit: MiB, known_from: running, changes: when run again,
+        source: [agent, course, runbook, changes],
+        meaning: "The greatest virtual_mb so far, from the agent's measurements every 30 seconds. One value for each
+          line that the agent wrote.",
+        trap: "As rss_max_mb. This is what CERN compares with the job's memory limit (jdl__memory_size)."}
+      disk_max_mb: {unit: MiB, known_from: running, changes: when run again, source: [agent, course, runbook, changes],
+        meaning: "The greatest disk_mb so far, from the agent's measurements every 30 seconds. One value for each line
+          that the agent wrote.",
+        trap: "As rss_max_mb."}
+      _dlt_load_id: {unit: none, known_from: end, changes: when written again, source: [ingest],
+        meaning: "The number of our load that last wrote the row: the time of that load, in seconds since 1970, as
+          text.",
+        trap: "It says nothing of the job. It moves whenever the row is read again, also with the same contents, and is
+          not the day on which the job was first seen."}
+  job_status_changes:
+    one_row: "a change of status of a job, of every run, also of jobs that never ran and of master jobs"
+    in_the_lake: "with the nightly load of the day; rows are added and never changed. The history begins on 25 December
+      2026. It has holes: no KILLED at all, WAITING is missing for 59% of the jobs that started on 30 December, and at
+      CERN's busiest hours 1 to 4% of all changes"
+    row_time: status_time
+    columns:
+      job_id: {unit: none, known_from: always, changes: never, source: [queue],
+        meaning: "The job's number, as in job_info; also of master jobs (SPLITTING, SPLIT).",
+        trap: "As in job_info."}
+      status_id: {unit: none, known_from: always, changes: never, source: [statuses, measured],
+        meaning: "CERN's number of the new status: 5 WAITING, 7 STARTED, 10 RUNNING, 11 SAVING, 15 DONE, 16 DONE_WARN;
+          errors are negative.",
+        trap: "A name, no order: do not calculate with it."}
+      status: {unit: none, known_from: always, changes: never, source: [statuses, queue, measured],
+        meaning: "The new status by its name, as in job_info.status; `UNKNOWN_n` for a number without a name.",
+        trap: "The last one is not always the end: a killed job stays RUNNING here for ever. Ask job_info.status. The
+          time from WAITING to STARTED is there for some four in ten jobs only, and they are no fair sample."}
+      status_time: {unit: timestamp with time zone, known_from: always, changes: never,
+        source: [collector, queue, measured],
+        meaning: "When the status changed, by MonALISA's clock.",
+        trap: "Up to a second later than the same change in trace, which has whole seconds."}
+      host: {unit: none, known_from: always, changes: never, source: [element, wrapper, agent, queue, measured],
+        meaning: "The name of the machine that runs the site's computing element, from which the job's agent was sent
+          out.",
+        trap: "NOT the worker node, whatever our older texts say: 66 names in a day, where trace.host has thousands;
+          equal to trace.host for 51 of 92,969 jobs. Never join site_sonar on it. It stands for the site: 99.9% of the
+          jobs of one name have one trace.site. So it gives the site at the start of EVERY run, which nothing else here
+          does. NULL for changes that CERN makes itself (WAITING, SPLIT, ZOMBIE, EXPIRED, ERROR_EW)."}
+      written_at: {unit: timestamp with time zone, known_from: always, changes: never, source: [collector, measured],
+        meaning: "When our collector wrote the row: 6 seconds after status_time in the median.",
+        trap: "About us."}
+      seq: {unit: none, known_from: always, changes: never, source: [collector],
+        meaning: "The row's number, in the order of writing.",
+        trap: "About us. It has gaps."}
+  trace_text:
+    one_row: "a job: the text of its trace, all runs, without the lines that trace_usage has"
+    in_the_lake: "with a nightly load after the last run has ended; replaced as a whole when the job runs again"
+    columns:
+      job_id: {unit: none, known_from: submission, changes: never, source: [queue],
+        meaning: "The job's number, as in job_info.",
+        trap: "As in job_info."}
+      text: {unit: none, known_from: end, changes: when run again, source: [tables, runbook, changes],
+        meaning: "What CERN's services, the agent and the job itself wrote into the trace, a line each, with the time in
+          seconds since 1970 in front.",
+        trap: "It tells how the job ended and how long it took. Not always a job's text: `text withheld: ...` and `text
+          not kept: ...` are our fetcher's words. Shortened in its middle above 512 KiB. It names the account, and
+          sometimes a person's paths."}
+      _dlt_load_id: {unit: none, known_from: end, changes: when written again, source: [ingest],
+        meaning: "The number of our load that last wrote the row: the time of that load, in seconds since 1970, as
+          text.",
+        trap: "It says nothing of the job. It moves whenever the row is read again, also with the same contents, and is
+          not the day on which the job was first seen."}
+  job_counts:
+    one_row: "a site at a moment, about every two minutes, and `(all jobs)` for the whole of ALICE: CERN's own counts of
+      jobs"
+    in_the_lake: "with the nightly load of the day; rows are added and never changed. NULL: the number did not come,
+      which is not 0. No row: the set did not come"
+    row_time: at
+    columns:
+      at: {unit: timestamp with time zone, known_from: always, changes: never, source: [counts, tables],
+        meaning: "When CERN made the counts, by MonALISA's clock.",
+        trap: "The sites of one set can differ by a millisecond: do not join sites on equal times."}
+      site: {unit: none, known_from: always, changes: never, source: [counts],
+        meaning: "The site by MonALISA's name, as in job_info.site, or `(all jobs)`.",
+        trap: "`(all jobs)` is more than the sum of the sites: most waiting jobs have no site."}
+      "*_jobs": {unit: jobs, known_from: always, changes: never, source: [counts],
+        meaning: "How many jobs were in this state at that moment (running, waiting, assigned, started, saving).",
+        trap: "Jobs, not cores."}
+      "entered_*": {unit: jobs, known_from: always, changes: never, source: [counts, statuses],
+        meaning: "How many jobs entered this state since the set before.",
+        trap: "A number, not a rate. Too small by the jobs that end before CERN looks at them, and in the first set
+          after CERN's service has started."}
+      entered_any_error: {unit: jobs, known_from: always, changes: never, source: [counts],
+        meaning: "How many jobs entered any error state since the set before, each once, without EXPIRED, KILLED and
+          ZOMBIE.",
+        trap: "Not the sum of the other columns."}
+      entered_failed: {unit: jobs, known_from: always, changes: never, source: [counts, statuses],
+        meaning: unknown,
+        looked_at: "A state that MonALISA counts. JAliEn's list of statuses does not have it, and neither has
+          job_status_changes."}
+      entered_lost: {unit: jobs, known_from: always, changes: never, source: [counts, statuses],
+        meaning: unknown,
+        looked_at: "A state that MonALISA counts. JAliEn's list of statuses does not have it, and neither has
+          job_status_changes."}
+      entered_error_m: {unit: jobs, known_from: always, changes: never, source: [counts, statuses],
+        meaning: unknown,
+        looked_at: "A state that MonALISA counts. JAliEn's list of statuses does not have it, and neither has
+          job_status_changes."}
+      entered_error_r: {unit: jobs, known_from: always, changes: never, source: [counts, statuses],
+        meaning: unknown,
+        looked_at: "A state that MonALISA counts. JAliEn's list of statuses does not have it, and neither has
+          job_status_changes."}
+      entered_error_re: {unit: jobs, known_from: always, changes: never, source: [counts, statuses],
+        meaning: unknown,
+        looked_at: "A state that MonALISA counts. JAliEn's list of statuses does not have it, and neither has
+          job_status_changes."}
+      written_at: {unit: timestamp with time zone, known_from: always, changes: never, source: [counts],
+        meaning: "When our collector wrote the row.",
+        trap: "About us."}
+  site_names:
+    one_row: "a computing element, and the site that MonALISA counts it to"
+    in_the_lake: "taken over as a whole every night"
+    columns:
+      trace_site: {unit: none, known_from: always, changes: never, source: [collector, tables],
+        meaning: "The computing element as trace.site names it."}
+      site: {unit: none, known_from: always, changes: never, source: [collector, tables],
+        meaning: "The site as job_info.site and job_counts.site name it.",
+        trap: "No rule turns the one into the other. A wrong name is corrected by hand, and a new element is missing
+          until somebody adds it."}
+  mon_jdls_parsed:
+    one_row: "a job's description, a column for each of its fields: as CERN put it into its queue, after its defaults
+      and the split"
+    in_the_lake: "with a nightly load some minutes to a day after the job began. What it says was fixed at submission:
+      the description of a subjob when its master was split, seconds later. All fields are text, lists are JSON. None
+      ever changed"
+    columns:
+      job_id: {unit: none, known_from: submission, changes: never, source: [queue],
+        meaning: "The job's number, as in job_info.",
+        trap: "As in job_info."}
+      jdl__activity: {contract: Activity, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. 99% of the jobs have it, nine
+          different words in 100,000 jobs."}
+      jdl__arguments: {contract: Arguments, unit: none, known_from: submission, changes: never,
+        source: [split, wrapper],
+        meaning: "The arguments with which the Executable is started. The split puts a subjob's own counter or file
+          names into it.",
+        trap: "Free text. It can hold a person's paths."}
+      jdl__cpu_cores: {contract: CPUCores, unit: cores, known_from: submission, changes: never,
+        source: [queue, agent, measured],
+        meaning: "The cores that the job asks for; 1 where the submitter says nothing. Equal to trace.requestedcpus in
+          all but 1 of 99,102 jobs."}
+      jdl__cpu_limit: {contract: CPULimit, unit: cores, known_from: submission, changes: never,
+        source: [anchor, measured],
+        meaning: "In an anchored simulation: how many cores the script may keep busy at a time.",
+        trap: "No time limit, in spite of the name. 8 in every job that has it."}
+      jdl__collision_system: {contract: CollisionSystem, unit: none, known_from: submission, changes: never,
+        source: [anchor, measured],
+        meaning: "What collides in the simulated events, as `pp`. The same as LPMInteractionType in all 34,664 jobs
+          compared."}
+      jdl__dataframe_size: {contract: DataframeSize, unit: unknown, known_from: submission, changes: never,
+        source: [hyperloop, measured],
+        meaning: unknown,
+        looked_at: "Only jobs of Hyperloop trains have it (62%), with -1, 0, or 100 to 1,000 million. Hyperloop has a
+          setting `Max DF size` for the merging of derived data, where 0 is allowed. Whether this is that setting, and
+          the unit, is not written anywhere."}
+      jdl__direct_access: {contract: DirectAccess, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "JAliEn has a way of splitting with this name, but does not read the field. 1 in the 3% of jobs that
+          have it."}
+      jdl__executable: {contract: Executable, unit: none, known_from: submission, changes: never,
+        source: [queue, wrapper],
+        meaning: "The program that the job runs, by its path in ALICE's catalogue. CERN completes a short name at
+          submission.",
+        trap: "It can name a person's directory."}
+      jdl__files_to_check: {contract: FilesToCheck, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "JAliEn has the name in its list of fields and does not read it. It holds names of files."}
+      jdl__hy_job_id: {contract: HYJobID, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. Seven digits; not a number of
+          ALICE's queue. Only jobs of trains have it."}
+      jdl__hy_run: {contract: HYRun, unit: none, known_from: submission, changes: never, source: [measured],
+        meaning: "The run of data taking that the job works on: the same as LPMRunNumber in all 61,102 jobs compared.",
+        trap: "Only jobs of trains have it."}
+      jdl__hy_train: {contract: HYTrain, unit: none, known_from: submission, changes: never, source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. By its name a Hyperloop train;
+          some 40 different in 100,000 jobs, in 62% of them."}
+      jdl__hard_bins: {contract: HardBins, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. A list of words, in 17% of the
+          jobs, all simulations."}
+      jdl__input_data: {contract: InputData, unit: none, known_from: submission, changes: never,
+        source: [split, wrapper, measured],
+        meaning: "The files that this subjob is to read, as a JSON list of names in the catalogue, each with its
+          options.",
+        trap: "The number of files is known at submission (1 to 741, median 12) and says much about the run time. Their
+          sizes are not there. NULL for simulations that read nothing (35%)."}
+      jdl__input_data_list: {contract: InputDataList, unit: none, known_from: submission, changes: never,
+        source: [wrapper],
+        meaning: "The name of the file into which the list of InputData is written on the node.",
+        trap: "Not the list itself."}
+      jdl__input_data_list_format: {contract: InputDataListFormat, unit: none, known_from: submission, changes: never,
+        source: [wrapper],
+        meaning: "The form of that file: xml-single, txt-list or json."}
+      jdl__input_data_type: {contract: InputDataType, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. 97% of the jobs have it, nine
+          different words."}
+      jdl__input_file: {contract: InputFile, unit: none, known_from: submission, changes: never,
+        source: [wrapper, queue],
+        meaning: "The files that are copied to the node before the program starts, as a JSON list of names in the
+          catalogue.",
+        trap: "Scripts and settings, not the data: that is InputData."}
+      jdl__iteration_timestamp: {contract: IterationTimestamp, unit: milliseconds since 1970, known_from: submission, changes: never,
+        source: [crawler, measured],
+        meaning: "For a job of CERN's crawler, which checks files in ALICE's storage: when its round began.",
+        trap: "Only those jobs have it (0.2%); one value a round."}
+      jdl__jdl_arguments: {contract: JDLArguments, unit: none, known_from: submission, changes: never, source: [queue],
+        meaning: "The words that were put in for $1, $2, ... of the description when it was submitted."}
+      jdl__jdl_path: {contract: JDLPath, unit: none, known_from: submission, changes: never, source: [queue],
+        meaning: "The file in the catalogue that the description came from.",
+        trap: "It can name a person's directory."}
+      jdl__jdl_processor: {contract: JDLProcessor, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "JAliEn has the name in its list of fields and does not read it. 99% of the jobs have it, nine
+          different values."}
+      jdl__jdl_variables: {contract: JDLVariables, unit: none, known_from: submission, changes: never,
+        source: [wrapper, queue],
+        meaning: "The names of the fields that the program gets as variables `ALIEN_JDL_<NAME>`, as a JSON list."}
+      jdl__job_tag: {contract: JobTag, unit: none, known_from: submission, changes: never, source: [fields, measured],
+        meaning: "The submitter's own label for the job, as text or a JSON list; what follows `comment:` is shown as the
+          job's comment.",
+        trap: "Free text."}
+      jdl__lpm_activity: {contract: LPMActivity, unit: seconds, known_from: submission, changes: never,
+        source: [statuses, measured],
+        meaning: "By a comment in JAliEn's list of statuses, how long the job may wait before it is given up. The same
+          as MaxWaitingTime in all 61,146 jobs compared, and 172,800 (two days) in every job that has it.",
+        trap: "Not a kind of work, in spite of the name. JAliEn's published source does not show where it is read."}
+      jdl__lpm_anchor_pass_name: {contract: LPMAnchorPassName, unit: none, known_from: submission, changes: never,
+        source: [anchor],
+        meaning: "For an anchored simulation: the reconstruction of real data whose settings it takes over, as
+          `apass4`."}
+      jdl__lpm_anchor_production: {contract: LPMAnchorProduction, unit: none, known_from: submission, changes: never,
+        source: [anchor],
+        meaning: "For an anchored simulation: the period of data taking that it imitates."}
+      jdl__lpm_anchor_run: {contract: LPMAnchorRun, unit: none, known_from: submission, changes: never,
+        source: [anchor, measured],
+        meaning: "For an anchored simulation: the run of data taking that it imitates. The same as LPMRunNumber in all
+          36,754 jobs compared."}
+      jdl__lpm_anchor_year: {contract: LPMAnchorYear, unit: year, known_from: submission, changes: never,
+        source: [anchor],
+        meaning: "For an anchored simulation: the year of that data taking.",
+        trap: "Not the year in which the job ran."}
+      jdl__lpm_chain_id: {contract: LPMChainID, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "JAliEn has the name in its list of fields and does not read it. A number in 99.6% of the jobs, some
+          30 different in 100,000."}
+      jdl__lpm_collection_entity: {contract: LPMCollectionEntity, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. In 1% of the jobs, mostly those
+          on real data."}
+      jdl__lpm_high_priority: {contract: LPMHighPriority, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. 1 in the 4% of jobs that have
+          it. CERN's queue does not read it."}
+      jdl__lpm_interaction_type: {contract: LPMInteractionType, unit: none, known_from: submission, changes: never,
+        source: [anchor],
+        meaning: "What collides in the data or in the simulation, as `pp` or `PbPb`.",
+        trap: "43% of the jobs have it, few of the trains."}
+      jdl__lpm_job_type_id: {contract: LPMJobTypeID, unit: none, known_from: submission, changes: never,
+        source: [agent, broker, measured],
+        meaning: "The number of the production that the job belongs to. JAliEn calls it productionId and makes its own
+          estimates of run times by it.",
+        trap: "99% of the jobs have it. A new production has a number that no model has seen."}
+      jdl__lpm_max_resubmissions: {contract: LPMMaxResubmissions, unit: times, known_from: submission, changes: never,
+        source: [measured],
+        meaning: "How often a failed job may be put back. Read from the data: of 53,500 DONE jobs with a limit of 1 none
+          was put back more often. Who keeps to it is not in JAliEn's source.",
+        trap: "job_info.resubmissions can be above it, as it also counts ERROR_EW and EXPIRED."}
+      jdl__lpm_meta_data: {contract: LPMMetaData, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "JAliEn has the name in its list of fields and does not read it. 99% of the jobs have it, with up to
+          2,000 different texts in 100,000."}
+      jdl__lpm_parent_pid: {contract: LPMParentPID, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "JAliEn has the name in its list of fields and does not read it. The number of another master job
+          (462 of 470 looked up in the history are), never of the job's own master. What ties the two is not known. In
+          6% of the jobs."}
+      jdl__lpm_production_tag: {contract: LPMProductionTag, unit: none, known_from: submission, changes: never,
+        source: [reco-settings, anchor],
+        meaning: "The name of the production that the job belongs to. It is written into the results."}
+      jdl__lpm_production_type: {contract: LPMProductionType, unit: none, known_from: submission, changes: never,
+        source: [anchor, measured],
+        meaning: "Whether the data is simulated (`MC`) or real (`RAW`).",
+        trap: "MC does not mean that the job simulates: 61,101 of 95,235 jobs with it only read simulated data. Jobs
+          without InputData are those that make it."}
+      jdl__lpm_run_number: {contract: LPMRunNumber, unit: none, known_from: submission, changes: never,
+        source: [agent, broker, anchor],
+        meaning: "The run of ALICE's data taking that the job works on or imitates. JAliEn makes its own estimates of
+          run times by it.",
+        trap: "Not a number of a job's run on the Grid."}
+      jdl__lego_resubmit_zombies: {contract: LegoResubmitZombies, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "JAliEn has the name in its list of fields and does not read it. 1 in every job that has it (63%)."}
+      jdl__mc_anchor: {contract: MCAnchor, unit: none, known_from: submission, changes: never,
+        source: [anchor, measured],
+        meaning: "For an anchored simulation: the reconstruction that it is anchored to. The same as LPMAnchorPassName
+          in all 34,664 jobs compared."}
+      jdl__master_job_id: {contract: MasterJobID, unit: none, known_from: submission, changes: never,
+        source: [split, measured],
+        meaning: "The number of the master job that this one was split from. NULL for a job that was not split (0.1%).",
+        trap: "No quantity. The subjobs of a master are much alike: keep them together when jobs are divided into
+          training and test."}
+      MasterResubmitThreshold: {unit: none, known_from: submission, changes: never, source: [ingest],
+        meaning: unknown,
+        looked_at: "In the contract, but in none of our descriptions: the view gives NULL. Not in JAliEn."}
+      jdl__max_fail_fraction: {contract: MaxFailFraction, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "JAliEn has the name in its list of fields and does not read it. 0.5 in every job that has it (56%,
+          all of trains)."}
+      jdl__max_output_size: {contract: MaxOutputSize, unit: unknown, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. 1,000, 50,000,000 or
+          524,288,000; the last is 500 MiB in bytes, so by its size a limit in bytes. In 60% of the jobs."}
+      jdl__max_resubmit_fraction: {contract: MaxResubmitFraction, unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "JAliEn has the name in its list of fields and does not read it. 1 in every job that has it (56%, all
+          of trains)."}
+      jdl__max_waiting_time: {contract: MaxWaitingTime, unit: seconds, known_from: submission, changes: never,
+        source: [queue, overwaiting],
+        meaning: "How long the job may wait before CERN ends it with ERROR_EW. Without it, or above 14 days, CERN takes
+          7 days."}
+      jdl__memory_size: {contract: MemorySize, unit: "text with its unit, as 64GB", known_from: submission, changes: never,
+        source: [agent, queue, measured],
+        meaning: "The most memory that the job may use, as PSS and swapped-out memory together. CERN puts in 8 GB for
+          each core where the submitter says nothing.",
+        trap: "A limit, no estimate. The agent ends the job at 1.2 times the limit, takes 8 GB a core instead of a limit
+          above 16 GB a core, and a site can set its own."}
+      jdl__orig_requirements: {contract: OrigRequirements, unit: none, known_from: submission, changes: never,
+        source: [queue],
+        meaning: "The submitter's own Requirements, before CERN added to them."}
+      jdl__output: {contract: Output, unit: none, known_from: submission, changes: never, source: [wrapper],
+        meaning: "The files that are saved when the job ends, with archives and number of copies, as a JSON list."}
+      jdl__output_dir: {contract: OutputDir, unit: none, known_from: submission, changes: never,
+        source: [queue, wrapper],
+        meaning: "The directory in the catalogue for the results.",
+        trap: "Nearly every job has its own, as it holds the subjob's counter."}
+      jdl__output_error_e: {contract: OutputErrorE, unit: none, known_from: submission, changes: never,
+        source: [wrapper],
+        meaning: "The files that are saved when the job ends with ERROR_E."}
+      jdl__output_file_type: {contract: OutputFileType, unit: none, known_from: submission, changes: never,
+        source: [crawler, measured],
+        meaning: "For a job of CERN's crawler, which checks files in ALICE's storage: the form of its report, json or
+          csv.",
+        trap: "Only those jobs have it (0.2%)."}
+      jdl__pwg: {contract: PWG, unit: none, known_from: submission, changes: never,
+        source: [anchor, hyperloop, measured],
+        meaning: unknown,
+        looked_at: "O2DPG and Hyperloop's documentation call ALICE's physics working groups so. What the field says of a
+          job, who asked for it or whose settings it has, is not written. In 38% of the jobs, none of trains."}
+      jdl__packages: {contract: Packages, unit: none, known_from: submission, changes: never, source: [wrapper, queue],
+        meaning: "The software that is loaded before the program starts, with versions, as a JSON list.",
+        trap: "The version is in the name, so new values come with every release."}
+      jdl__price: {contract: Price, unit: none, known_from: submission, changes: never,
+        source: [queue, broker, measured],
+        meaning: "As job_info.price: of jobs with the same priority the one with the higher price goes first. At least
+          1.",
+        trap: "No money."}
+      jdl__requirements: {contract: Requirements, unit: none, known_from: submission, changes: never,
+        source: [queue, split, measured],
+        meaning: "The condition that a slot has to meet. CERN makes it at submission from the submitter's own, the
+          software, the disk space and, after a split by storage, the sites near the input files.",
+        trap: "Long text with many values (1,588 different in 100,000)."}
+      jdl__se_number: {contract: SeNumber, unit: none, known_from: submission, changes: never,
+        source: [crawler, measured],
+        meaning: "For a job of CERN's crawler, which checks files in ALICE's storage: the number of the storage element
+          that it looks at.",
+        trap: "A name, no quantity. Only those jobs have it (0.2%)."}
+      jdl__splitted: {contract: Splitted, unit: none, known_from: submission, changes: never,
+        source: [split, split-docs, measured],
+        meaning: "How the master job was split: `se` by where the input files lie, `production:1-n` into n equal jobs,
+          `parentdirectory`, `directaccess`, ...",
+        trap: "`production:1-n` says how many jobs the production has."}
+      jdl__ttl: {contract: TTL, unit: seconds, known_from: submission, changes: never,
+        source: [queue, split, agent, broker, measured],
+        meaning: "The time by the clock that the job may take. CERN puts in 21,600 (six hours) where the submitter says
+          nothing.",
+        trap: "A limit that somebody chose, no estimate: DONE jobs use 22% of it in the median. For 4% of the jobs CERN
+          has scaled it down at the split (jdl__initial_ttl). The job is ended 300 seconds after it. Not so where
+          jdl__proxy_ttl is set or CERN's broker gave the job to a slot by an estimate (jdl__ttl_optimization_type):
+          there ten minutes before the slot's own end, which no column has, and a scaled job at the latest ten minutes
+          before jdl__initial_ttl is over."}
+      jdl__type: {contract: Type, unit: none, known_from: submission, changes: never, source: [queue, measured],
+        meaning: "CERN writes `Job` here at submission.",
+        trap: "The same in every job: of no use."}
+      jdl__user: {contract: User, unit: none, known_from: submission, changes: never, source: [queue],
+        meaning: "The account that submitted the job.",
+        trap: "It can be the name of a person. The lake gives it as CERN does."}
+      jdl__validation_command: {contract: ValidationCommand, unit: none, known_from: submission, changes: never,
+        source: [wrapper],
+        meaning: "The program that judges the results after the Executable has ended. If it does not end with 0, the job
+          becomes ERROR_V. It may take 15 minutes.",
+        trap: "Its time is part of the run time."}
+      jdl__work_directory_size: {contract: WorkDirectorySize, unit: "text with its unit, as 50GB", known_from: submission, changes: never,
+        source: [queue, agent, measured],
+        meaning: "The most disk space that the job's directory may take. Without it 10 GB for each core.",
+        trap: "Written in three ways: `9GB`, `9MB` and, as a list of one, `[\"9MB\"]`."}
+      jdl__lpm_pass_name: {contract: LPMPassName, unit: none, known_from: submission, changes: never,
+        source: [reco-settings, anchor],
+        meaning: "The name of the reconstruction, as `apass4`. It is written into the results. Two spellings of CERN's
+          are merged into this one."}
+      full_jdl: {unit: none, known_from: submission, changes: never, source: [ingest, measured],
+        meaning: "Nothing: the text of a description goes into the columns.",
+        trap: "NULL in every row."}
+      jdl_parse_ok: {unit: none, known_from: submission, changes: never, source: [ingest, measured],
+        meaning: "Whether our load could read the description.",
+        trap: "About us. False: all columns of the description are NULL, and full_jdl_raw has the text. None in
+          588,253."}
+      full_jdl_raw: {unit: none, known_from: submission, changes: never, source: [ingest, measured],
+        meaning: "The whole description as it came, only where the columns cannot hold all of it.",
+        trap: "NULL in nearly every row (all of 588,253)."}
+      _dlt_load_id: {unit: none, known_from: end, changes: when written again, source: [ingest],
+        meaning: "The number of our load that last wrote the row: the time of that load, in seconds since 1970, as
+          text.",
+        trap: "It says nothing of the job. It moves whenever the row is read again, also with the same contents, and is
+          not the day on which the job was first seen."}
+      _dlt_id: {unit: none, known_from: end, changes: when written again, source: [ingest],
+        meaning: "A number that our loading program makes up for each row.",
+        trap: "It says nothing and is another one after each writing."}
+      jdl__addtimeseriesinmc: {unit: none, known_from: submission, changes: never, source: [anchor],
+        meaning: "For an anchored simulation: whether time series of the TPC are made. 0: no, otherwise yes.",
+        trap: "In none of our descriptions until 1 January 2027."}
+      jdl__anchor_sim_options: {unit: none, known_from: submission, changes: never, source: [anchor],
+        meaning: "For an anchored simulation: further options for the simulation, such as the generator of the events.",
+        trap: "Generators differ much in run time. Only some productions have it."}
+      jdl__aodfilesize: {unit: MB, known_from: submission, changes: never, source: [reco, reco-settings, aod-writer],
+        meaning: "For a reconstruction: the greatest size of a file of analysis data; 8,000 where it is not said."}
+      jdl__doemccalib: {unit: none, known_from: submission, changes: never, source: [reco],
+        meaning: "For a reconstruction: also make the calibration of the EMCal. 1: on.",
+        trap: "In none of our descriptions until 1 January 2027."}
+      jdl__dotpcresidualextraction: {unit: none, known_from: submission, changes: never, source: [reco],
+        meaning: "For a reconstruction: also take out the residuals of the TPC, for its calibration. 1: on.",
+        trap: "In none of the 588,253 descriptions looked at. CERN also has the spelling jdl__dotpcresidualsextraction."}
+      jdl__dplreportprocessing: {unit: none, known_from: submission, changes: never, source: [reco],
+        meaning: "For a reconstruction: report the time that its parts take. 1: on."}
+      jdl__enablemonitoring: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "For a reconstruction: measure its own use of resources. Off only with 0."}
+      jdl__enablepermilfulltrackqc: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "For a reconstruction: for a part of the input files write all tracks into the table for quality
+          control, not a tenth. 1: on.",
+        trap: "Not used where jdl__trackqcfraction is set."}
+      jdl__enableunbinnedtimeseries: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "For a reconstruction that makes time series: also make them without bins. 1: on."}
+      jdl__estimated_throughput: {unit: unknown, known_from: submission, changes: never, source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. 6,000 to 27 million, in 56% of
+          the jobs, all of trains. By its name an estimate that the trains' own test made; bytes a second would fit.
+          Worth asking: it may be a good input."}
+      jdl__extracttimeseries: {unit: none, known_from: submission, changes: never, source: [reco, reco-settings],
+        meaning: "For a reconstruction: also make time series of the TPC, for its calibration. 1: on."}
+      jdl__forced_kill_timeout: {unit: seconds, known_from: submission, changes: never, source: [agent, measured],
+        meaning: "How long the program may take to end by itself once it is told to, before it is ended by force; 30
+          where it is not said, 600 at most.",
+        trap: "600 in every job that has it."}
+      jdl__hy_train_type: {unit: none, known_from: submission, changes: never, source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. Four different values, in 56% of
+          the jobs, all of trains."}
+      jdl__hyx_run_merge_id: {unit: none, known_from: submission, changes: never, source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. A number of six digits, in 0.1%
+          of the jobs."}
+      jdl__initial_ttl: {unit: seconds, known_from: submission, changes: never, source: [split, measured],
+        meaning: "The TTL that was asked for, where CERN has scaled it down at the split because the subjob got fewer
+          input files than others: to a quarter, a half or three quarters.",
+        trap: "NULL where nothing was scaled (96%)."}
+      jdl__keep_logs: {unit: none, known_from: submission, changes: never, source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. 1 in the 0.1% of jobs that have
+          it."}
+      jdl__keeptofmatchoutput: {unit: none, known_from: submission, changes: never, source: [reco],
+        meaning: "For a reconstruction: also keep the output of the matching with the TOF. 1: on.",
+        trap: "In none of our descriptions until 1 January 2027."}
+      jdl__lpm_anchored_pass_number: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "The number of the reconstruction whose settings are used, as 5 for `apass5`."}
+      jdl__lpm_pass: {unit: none, known_from: submission, changes: never, source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. 20 in every job that has it
+          (1.4%)."}
+      jdl__lpm_production_cycle: {unit: none, known_from: submission, changes: never, source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. In 0.1% of the jobs."}
+      jdl__lpm_raw_pass: {unit: none, known_from: submission, changes: never, source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. 2 or 20, in the 2% of jobs that
+          work on real data."}
+      jdl__lpmc_pass_mode: {unit: none, known_from: submission, changes: never, source: [reco, measured],
+        meaning: unknown,
+        looked_at: "The script of the reconstruction keeps more output unless it is -1. What its values stand for is not
+          written. -1 in every job that has it (2%)."}
+      jdl__lpmraw_pass_id: {unit: none, known_from: submission, changes: never, source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. 20 or 22, in the 2% of jobs that
+          work on real data."}
+      jdl__merging_stage: {unit: none, known_from: submission, changes: never, source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. Four different values, in 3% of
+          the jobs."}
+      jdl__nkeep: {unit: jobs in a thousand, known_from: submission, changes: never, source: [reco],
+        meaning: "For a reconstruction: how many jobs in a thousand keep their intermediate files; 2 where it is not
+          said."}
+      jdl__notfdelay: {unit: none, known_from: submission, changes: never, source: [reco],
+        meaning: "For a reconstruction: start the pieces of data without a pause between them. Above 0: on."}
+      jdl__o2_dpg_async_reco_tag: {unit: none, known_from: submission, changes: never, source: [anchor],
+        meaning: "For an anchored simulation: the software from which the settings of the real reconstruction are taken,
+          if it is another than the simulation's own."}
+      jdl__proxy_ttl: {unit: none, known_from: submission, changes: never, source: [split, agent, broker],
+        meaning: "`True`: the job may run until ten minutes before its slot ends, and not only as long as its TTL; where
+          the TTL was scaled, no longer than jdl__initial_ttl less ten minutes.",
+        trap: "Set here when CERN scaled the TTL at the split. CERN's broker can also set it later, when it hands the
+          job out, and that is not in the description."}
+      jdl__run3_chunk: {unit: none, known_from: submission, changes: never, source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. Multiples of ten up to some
+          2,300, in the 2% of jobs that work on real data."}
+      jdl__runanalysisqc: {unit: none, known_from: submission, changes: never, source: [anchor, reco],
+        meaning: "Also run the quality control of the analysis over the result. 1: on."}
+      jdl__split_max_input_file_number: {unit: files, known_from: submission, changes: never,
+        source: [split, split-docs],
+        meaning: "The most input files that a subjob gets when its master is split.",
+        trap: "Only the few jobs that were not split themselves have it: 7 in 100,000."}
+      jdl__subjob_count: {unit: jobs, known_from: submission, changes: never, source: [measured],
+        meaning: "How many subjobs the master job has: as many as we have in 13 of 14 master jobs looked at."}
+      jdl__thinaods: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "For a reconstruction: write thinned tables of tracks into the analysis data. 1: on."}
+      jdl__tpcscalingsource: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "For a reconstruction: what the corrections of the TPC are scaled by.",
+        trap: "In none of our descriptions until 1 January 2027."}
+      jdl__trackqcfraction: {unit: "share, 0 to 1", known_from: submission, changes: never, source: [reco-settings],
+        meaning: "For a reconstruction: the share of tracks in the table for quality control; 0.1 where it is not said."}
+      jdl__ttl_optimization_type: {unit: none, known_from: submission, changes: never,
+        source: [broker, queue, measured],
+        meaning: "Allows CERN to give the job to a slot that has less time left than the TTL asks for, when an estimate
+          from earlier jobs of the same production says that it will do.",
+        trap: "For these jobs (38%) the time limit in force is not in the lake. And the run times that we see have gone
+          through CERN's own predictions: a job that did not fit its slot was ended."}
+      jdl__ttl_scaling: {unit: none, known_from: submission, changes: never, source: [split],
+        meaning: "`Yes`: CERN has scaled the TTL down at the split (jdl__initial_ttl)."}
+      jdl__usethrottling: {unit: none, known_from: submission, changes: never, source: [reco],
+        meaning: "For a reconstruction: limit how many pieces of data are under way at a time.",
+        trap: "It changes the run time. Any value turns it on, 0 as well."}
+      lpmjobtypeid: {unit: none, known_from: submission, changes: never, source: [ingest, measured],
+        meaning: "The same as jdl__lpm_job_type_id, from a column that our fetcher fills.",
+        trap: "The view leaves it out: Trino cannot tell the two names apart there."}
+      jdl__fault_tolerance_success_rate: {unit: none, known_from: submission, changes: never,
+        source: [fields, measured],
+        meaning: unknown,
+        looked_at: "As a field not found in JAliEn, O2DPG or Hyperloop's documentation. 75 in every job that has it
+          (56%, all of trains)."}
+      jdl__mc_orbits_per_tf: {unit: "LHC orbits; also as `from:to:orbits`, by interaction rate", known_from: submission, changes: never,
+        source: [anchor, anchored],
+        meaning: "For an anchored simulation: how long the pieces of time are that it simulates, if not as in the real
+          run.",
+        trap: "Text, seldom a plain number. Longer pieces take longer."}
+      jdl__tpcdedxclmask: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "For a reconstruction, also of simulated events: which clusters the TPC's energy loss leaves out, as a
+          mask of bits."}
+      jdl__tpcchicutopt: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "The same: whether clusters of the TPC are also cut by the quality (chi2) of the track's smoothed fit.
+          1: on, 0: off."}
+      jdl__tpcclusedgeredef: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "The same: from which distance a TPC cluster no longer counts as lying at the edge.",
+        trap: "The unit is not written."}
+      jdl__tpcclusterfilter: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "The same: which filter goes over the TPC's clusters.",
+        trap: "What the numbers stand for is not written."}
+      jdl__secondary_packages: {unit: none, known_from: submission, changes: never, source: [queue],
+        meaning: "Further software beside Packages, for other parts of the job, as a JSON list."}
+      jdl__prod_split: {unit: jobs, known_from: submission, changes: never, source: [anchored, measured],
+        meaning: "For an anchored simulation: into how many jobs the time of the real run is divided. The n of
+          `production:1-n` in all 39,654 jobs compared."}
+      jdl__debug_tag: {unit: none, known_from: submission, changes: never, source: [agent, container, measured],
+        meaning: "In which container the job is run, if not in the usual one: after an `@` the container, before it a
+          command for finding faults.",
+        trap: "Not only for finding faults: 5% of the jobs have it."}
+      jdl__usederivativesforscaling: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "For a reconstruction: scale the corrections of the TPC by a map of their change. 1: on."}
+      jdl__config2_aodmeta: {unit: none, known_from: submission, changes: never, source: [reco-settings],
+        meaning: "For a reconstruction: write its settings into the analysis data. 1: on."}
+      jdl__remappings: {unit: none, known_from: submission, changes: never, source: [anchored],
+        meaning: "Which conditions of the detector are read from another place than usual."}
+    left_out:
+      # Fields that fewer than 1% of the jobs have and that are not in the view
+      jdl__can_span_multiple_runs: rare
+      jdl__ccdb_condition_not_after: rare
+      jdl__cosmicsconfig: rare
+      jdl__dotpcresidualsextraction: rare
+      jdl__dotpctimegaincalib: rare
+      jdl__email: rare
+      jdl__extractcosmics: rare
+      jdl__gp_us: rare
+      jdl__lego_data_set_type: rare
+      jdl__lego_run_path_sub_selection: rare
+      jdl__max_init_failed: rare
+      jdl__mshapecorrection: rare
+      jdl__mvbias: rare
+      jdl__output_archive: rare
+      jdl__qcoff: rare
+      jdl__required_memory: rare
+      jdl__run_list: rare
+      jdl__run_on_ao_ds: rare
+      jdl__run_sublist: rare
+      jdl__samplingfactortimeseries: rare
+      jdl__shmsize: rare
+      jdl__sitearch: rare
+      jdl__tpcresidual_extraconfig: rare
+      jdl__tpctimeseriesmaxtgl: rare
+      jdl__tpctimeseriesmincluster: rare
+      jdl__tpctimeseriesminmomentum: rare
+      jdl__tpctimeseriesmultmax: rare
+      jdl__usegpus: rare
+      jdl__workflowdetectors: rare
+      jdl__writetree: rare
+  site_sonar:
+    one_row: "a measurement of a worker node by CERN's Site Sonar: not of a job"
+    in_the_lake: "a file a day, with the newest result of each test in seven days. Which row belongs to a job is known
+      only when it has its node, so at its start: take the newest with loaded_at_ms (or source_file) before it"
+    columns:
+      host_id: {unit: none, known_from: start, changes: never, source: [sonar-export, measured],
+        meaning: "Site Sonar's own number of the host.",
+        trap: "It tells of the host's place in Site Sonar's list, not of the machine; a model learns single hosts by it
+          and fails on new ones."}
+      hostname: {unit: none, known_from: start, changes: never, source: [agent, measured],
+        meaning: "The host's full name: trace.host is joined on it.",
+        trap: "Not at RAL, where the agent gives Site Sonar the name of the machine below and the trace another one:
+          none of 4,683 jobs of a day is found. Some names are two hosts."}
+      ce_name: {unit: none, known_from: start, changes: never, source: [sonar-export, agent],
+        meaning: "The site as the agent names it."}
+      last_updated: {unit: seconds since 1970, known_from: start, changes: never, source: [sonar-export, measured],
+        meaning: "When the newest of the host's results came in.",
+        trap: "A file has each test's newest result of seven days: other results in the row can be up to a week older
+          than this. About the measurement, not the machine."}
+      last_updated_ms: {unit: milliseconds since 1970, known_from: start, changes: never, source: [ingest],
+        meaning: "last_updated in the unit of the times of trace.",
+        trap: "As last_updated."}
+      source_file: {unit: seconds since 1970, known_from: start, changes: never, source: [ingest, runbook],
+        meaning: "When CERN made the file that brought the row: from then on it could be known.",
+        trap: "About the measurement. It reached us some 90 minutes later."}
+      loaded_at_ms: {unit: milliseconds since 1970, known_from: start, changes: never, source: [ingest, runbook],
+        meaning: "When our load wrote the row: from then on WE knew it.",
+        trap: "Not yet in the lake on 1 January 2027; NULL in rows from before it came."}
+      "*__execution_time": {unit: milliseconds, known_from: start, changes: never, source: [agent, measured],
+        meaning: "How long the probe took, by the clock.",
+        trap: "How busy the node and the network were at that moment. A program that learns from it learns the
+          measurement, not the machine."}
+      "*__exitcode": {unit: none, known_from: start, changes: never, source: [agent, probes, measured],
+        meaning: "The exit code of the probe.",
+        trap: "0 is not `good` nor another number `bad`: many probes answer with it. running_container 2 is a container
+          by Singularity, cpuset_checking 1 none, connectivity 1 no IPv6, isolcpus_checking 1 none."}
+      cpu_info__cpu_model_name: {unit: none, known_from: start, changes: never, source: [probes],
+        meaning: "The processor's name."}
+      cpu_info__cpu_cache_size: {unit: "text with its unit, as 16384 KB", known_from: start, changes: never,
+        source: [probes, measured],
+        meaning: "The size of a cache of the processor as Linux names it.",
+        trap: "Which cache it is differs by the maker: compare it only between processors of one kind. NULL on ARM."}
+      cpu_info__cpu_logical_cores_count: {unit: logical processors, known_from: start, changes: never,
+        source: [probes, measured],
+        meaning: "All logical processors of the host.",
+        trap: "With two threads for each core twice the cores (cpu_info__cpu_thread_per_core_count)."}
+      cpu_info__cpu_processor_count: {unit: cores, known_from: start, changes: never, source: [probes, measured],
+        meaning: "The physical cores of the host, all sockets together.",
+        trap: "Not processors, in spite of the name."}
+      cpu_info__cpu_cpu_cores: {unit: cores, known_from: start, changes: never, source: [probes, measured],
+        meaning: "The physical cores of ONE socket.",
+        trap: "Not of the host: times cpu_info__cpu_physical_cpus_count. NULL on ARM."}
+      cpu_info__cpu_cores_per_socket_count: {unit: cores, known_from: start, changes: never, source: [probes, measured],
+        meaning: "The physical cores of one socket.",
+        trap: "As cpu_info__cpu_cpu_cores, and there on ARM, too."}
+      cpu_info__cpu_physical_cpus_count: {unit: sockets, known_from: start, changes: never, source: [probes],
+        meaning: "The sockets of the host.",
+        trap: "Up to 96 in virtual machines that show each core as a socket."}
+      cpu_info__cpu_siblings: {unit: logical processors, known_from: start, changes: never, source: [probes, measured],
+        meaning: "The logical processors of ONE socket.",
+        trap: "Not of the host. NULL on ARM."}
+      cpu_info__cpu_thread_per_core_count: {unit: threads, known_from: start, changes: never, source: [probes],
+        meaning: "The logical processors of one core: 2 with hyper-threading."}
+      cpu_info__cpu_hyperthreading_enabled: {unit: none, known_from: start, changes: never, source: [probes],
+        meaning: "Whether a core has more than one thread."}
+      cpu_info__cpu_cpu_mhz: {unit: MHz, known_from: start, changes: never, source: [probes, measured],
+        meaning: "The clock of the LAST logical processor at the moment of the probe.",
+        trap: "Not the processor's speed: it moves all the time."}
+      cpu_info__cpu_bogomips: {unit: none, known_from: start, changes: never, source: [probes, cpuinfo],
+        meaning: "Linux's BogoMIPS, a constant that it works out when it starts.",
+        trap: "No measure of speed. Made of two names of CERN's that differ in capitals only."}
+      cpu_info__cpu_core_id: {unit: none, known_from: start, changes: never, source: [probes, measured],
+        meaning: "The number of the core that the LAST logical processor belongs to.",
+        trap: "A name, no number of cores."}
+      cpu_info__cpu_apicid: {unit: none, known_from: start, changes: never, source: [probes, measured],
+        meaning: "The hardware number of the LAST logical processor.",
+        trap: "A name, no quantity; it grows with the number of processors."}
+      cpu_info__cpu_processor: {unit: none, known_from: start, changes: never, source: [probes, measured],
+        meaning: "The index of the last logical processor.",
+        trap: "One less than their number."}
+      cpu_info__cpu_cpu_family: {unit: none, known_from: start, changes: never, source: [probes],
+        meaning: "The maker's number of the processor's family.",
+        trap: "A name, no quantity."}
+      cpu_info__cpu_stepping: {unit: none, known_from: start, changes: never, source: [probes],
+        meaning: "The maker's number of the processor's revision.",
+        trap: "A name, no quantity."}
+      lhcbmarks__lhcbmarks: {unit: none, known_from: start, changes: never, source: [probes, measured],
+        meaning: "The score of LHCb's benchmark on the host. Higher is faster: within 13 groups of like jobs (90,047)
+          the CPU time falls as it rises (correlation of the logarithms -0.63 in the median).",
+        trap: "How it is scaled is not written: the script is in CVMFS only. It moves with the load at that moment: by
+          3% for one host in ten, by 85% for one in a hundred. NULL for 12% of the hosts."}
+      max_namespaces__max_namespaces: {unit: namespaces, known_from: start, changes: never, source: [probes],
+        meaning: "How many user namespaces Linux allows (`max_user_namespaces`).",
+        trap: "2,147,483,647 is no limit."}
+      cvmfs_cache_size__cvmfs_cache_size: {unit: GiB, known_from: start, changes: never, source: [probes],
+        meaning: "The size of the disk cache for ALICE's software.",
+        trap: "Its size, not how much is used."}
+      cvmfs_version__cvmfs_cache_refcount: {unit: none, known_from: start, changes: never, source: [probes, ingest],
+        meaning: "A setting of the software cache.",
+        trap: "A word for yes or no, or a number: text."}
+      disk_size__total_disk_per_core_gb: {unit: GiB for each logical processor, known_from: start, changes: never,
+        source: [probes],
+        meaning: "The size of the file system that the jobs work in, by the host's logical processors.",
+        trap: "All of it, not what is free."}
+      processes_visibility__users_count: {unit: accounts, known_from: start, changes: never, source: [probes, measured],
+        meaning: "How many accounts have processes that the probe could see.",
+        trap: "1 mostly means that it sees only its own."}
+      connectivity__ipv6_icmp_status: {unit: none, known_from: start, changes: never, source: [probes, measured],
+        meaning: "The exit code of `ping` to CERN by IPv6. 0: an answer came.",
+        trap: "1 does not mean no network: many sites answer no ping."}
+      cpuset_checking__cpuset_prefix: {unit: none, known_from: start, changes: never, source: [probes],
+        meaning: "The first part of the name of the control group that binds the probe to processors, as `/slurm`; empty
+          without one.",
+        trap: "It tells of the batch system."}
+      cpuset_checking__cpu_amount: {unit: logical processors, known_from: start, changes: never,
+        source: [probes, measured],
+        meaning: "The logical processors of the host, where the probe is bound to some.",
+        trap: "NULL or empty for 98% of the hosts: take cpu_info__cpu_logical_cores_count."}
+      taskset_own_process__percentage_pinned: {unit: logical processors, known_from: start, changes: never,
+        source: [probes, measured],
+        meaning: "To how many processors the probe was bound; 0: to none, or to all.",
+        trap: "A NUMBER, no percentage, in spite of the name."}
+      taskset_other_processes__percentage_pinned_cpus: {unit: percent, known_from: start, changes: never,
+        source: [probes],
+        meaning: "The share of the host's processors to which others' processes are bound.",
+        trap: "This one is a percentage."}
+      cpulimit_checking__allocated_cpus: {unit: percent of one processor, known_from: start, changes: never,
+        source: [probes, measured],
+        meaning: "How much processor time the control group allows: 200 is two processors.",
+        trap: "Not a number of processors. Only with control groups of version 1: NULL for every host of 30 December."}
+      get_jdl_cores__alien_jdl_cpucores: {unit: cores, known_from: start, changes: never, source: [probes, measured],
+        meaning: "Meant as the cores that the job asked for.",
+        trap: "Always NULL: the probe asks for a variable by its value."}
+      jalien_version__compilationtimestamp: {unit: milliseconds since 1970, known_from: start, changes: never,
+        source: [agent, measured],
+        meaning: "When the agent's program was built.",
+        trap: "This test has no execution_time and no exitcode."}
+      wlcg_metapackage__wclg_metapackage: {unit: none, known_from: start, changes: never, source: [probes],
+        meaning: "The version of the package HEP_OSlibs, or the message that it is missing.",
+        trap: "`wclg`, as CERN spells it."}
+      ulimit__ulimit_filemax: {unit: files, known_from: start, changes: never, source: [probes, measured],
+        meaning: "The most files that the whole system can have open.",
+        trap: "9,223,372,036,854,775,807 is no limit, for most hosts."}
+      ulimit__ulimit_current_open_files: {unit: files, known_from: start, changes: never, source: [ulimit, probes],
+        meaning: "The most files that a process may have open (soft limit).",
+        trap: "999,999,999 stands for no limit."}
+      ulimit__ulimit_hard_open_files: {unit: files, known_from: start, changes: never, source: [ulimit, probes],
+        meaning: "The same, as the hard limit.",
+        trap: "999,999,999 stands for no limit."}
+      ulimit__ulimit_current_max_user_processes: {unit: processes, known_from: start, changes: never,
+        source: [ulimit, probes],
+        meaning: "The most processes that the account may have (soft limit).",
+        trap: "999,999,999 stands for no limit."}
+      ulimit__ulimit_hard_pending_signals: {unit: signals, known_from: start, changes: never,
+        source: [ulimit, probes, measured],
+        meaning: "The most signals that may wait for the account's processes (hard limit).",
+        trap: "Linux sets it by the size of the memory, so it stands for that."}
+      ulimit__ulimit_current_stack_size: {unit: KiB, known_from: start, changes: never,
+        source: [ulimit, probes, measured],
+        meaning: "The greatest stack of a process (soft limit).",
+        trap: "999,999,999 stands for no limit."}
+      ram_info__ram_kb_memtotal: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "The host's memory, less what Linux itself took at the start.",
+        trap: "Of the whole host, not of a job's slot."}
+      ram_info__ram_kb_memavailable: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Linux's estimate of the memory that new programs could have without swapping.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_memfree: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Memory that nobody uses, not even as a cache.",
+        trap: "Of that moment: it tells how busy the host was, not what it is. A small one is normal: take
+          memavailable."}
+      ram_info__ram_kb_buffers: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Memory for raw blocks of disks.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_swapcached: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Memory that had been swapped out, is back, and is still in the swap file, too.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_inactive: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Memory that was not used lately and is given up first.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_inactive_anon_: {unit: KiB, known_from: start, changes: never,
+        source: [meminfo, probes, measured],
+        meaning: "The part of that which belongs to programs and not to files.",
+        trap: "Of that moment: it tells how busy the host was, not what it is. Read by its name and Linux's usage; the
+          kernel's documentation does not explain it."}
+      ram_info__ram_kb_active_file_: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Cache of files that were used lately.",
+        trap: "Of that moment: it tells how busy the host was, not what it is. Read by its name and Linux's usage; the
+          kernel's documentation does not explain it."}
+      ram_info__ram_kb_dirty: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Memory that waits to be written to disk.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_shmem: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Memory that is shared between processes, and files held in memory.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_anonhugepages: {unit: KiB, known_from: start, changes: never,
+        source: [meminfo, probes, measured],
+        meaning: "Memory of programs in huge pages.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_slab: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "The kernel's own memory for its data.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_sunreclaim: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "The part of that which cannot be given up.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_kernelstack: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Memory for the kernel's stacks: it grows with the number of threads.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_percpu: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "The kernel's memory that it has once for each processor.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_mlocked: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Memory that may not be swapped out.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_swaptotal: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "The host's swap space. 0: none."}
+      ram_info__ram_kb_swapfree: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Swap space that is not in use.",
+        trap: "Of that moment: it tells how busy the host was, not what it is."}
+      ram_info__ram_kb_commitlimit: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "How much memory Linux would promise if it kept strictly to a limit.",
+        trap: "By default swap and half of the memory: nothing new beside memtotal and swaptotal."}
+      ram_info__ram_kb_vmallocchunk: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Nothing since Linux 4.4, which always says 0.",
+        trap: "Another value tells only that the kernel is old."}
+      ram_info__ram_kb_directmap4k: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "Memory that the kernel reaches in pages of 4 KiB.",
+        trap: "How the kernel has laid out its memory since it started: not a size of anything. NULL on ARM."}
+      ram_info__ram_kb_directmap2m: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "The same in pages of 2 MiB.",
+        trap: "As directmap4k."}
+      ram_info__ram_kb_directmap1g: {unit: KiB, known_from: start, changes: never, source: [meminfo, probes, measured],
+        meaning: "The same in pages of 1 GiB.",
+        trap: "As directmap4k. It goes with the size of the memory."}
+    left_out:
+      "*": "The rest of the 339. Their names are Linux's and CERN's; `ingest/src/alice_ingest/sitesonar_fields.py` has
+        them with their types. Those here are the 64 that the first users read, and what misleads"
+
+left_out_tables:
+  pipeline_runs: "our own logbook: a row for each step of each load. It has no jobs"

@@ -351,6 +351,22 @@ They stay as they are, seconds beside milliseconds: the training library relies 
 `lake.alice.job_info` also has `priority`, which the contract's view leaves out: it was 0 in every one of 48,370 real
 statuses.
 
+### What every column means: `docs/data/columns.yaml`
+
+**[The list](../data/columns.yaml) has every column with its meaning, its unit, from when on in a job's life it is known, whether it
+changes afterwards, how we know, and where its name misleads.** A program can read it. Where it and these sections differ,
+the list is the newer: since 1 January 2027 it says, for one, that `walltime` is cut off at seven days of core time, and
+that the `host` of `job_status_changes` is the site's computing element and not the worker node.
+
+- **A model that predicts at submission** takes the columns with `known_from: submission` and `changes: never`, and of the
+  tables with a `row_time` the rows from before that moment. Everything else tells it, more or less openly, how the job
+  ended.
+- **`meaning: unknown`** is meant: nobody has established it, and `looked_at` says what was seen. Whoever finds one out
+  writes it there, with the source, and lowers the number in `hack/tests/test_columns_list.py`.
+- **A meaning or a unit never changes in place.** What is to mean something else becomes a new column with a name of its
+  own, listed before it comes, and the old one stays as it is. What was understood wrongly is corrected in the list, in a
+  pull request that says so.
+
 ## 10. The history of every job's status
 
 `lake.alice.job_status_changes` (the view `lake.contract.job_status_changes` has the same names) has one row for every change
