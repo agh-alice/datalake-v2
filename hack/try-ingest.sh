@@ -114,7 +114,9 @@ echo "context $(kubectl config current-context), image ${image##*@}, source $cod
 case "$1" in
   apply-views | check-freshness | run-trino-maintenance)
     # Trino itself is asked, through the address the ingest uses. Its ConfigMap may already name the next lake.
-    served="$(kubectl -n datalake-compute exec deploy/trino-coordinator -- trino --server "$(yq -r .ingest.settings.TRINO_URI envs/prod/orchestration/values.yaml)" \
+    # In the pod, not through hack/trino.sh: that address answers only inside the cluster. The client's heap comes on top
+    # of the server's in one container, so it is kept small; what Java says about that goes to stderr, thrown away here.
+    served="$(kubectl -n datalake-compute exec deploy/trino-coordinator -- env JAVA_TOOL_OPTIONS=-Xmx256m trino --server "$(yq -r .ingest.settings.TRINO_URI envs/prod/orchestration/values.yaml)" \
       --output-format=TSV --execute 'SHOW CREATE TABLE lake.alice.job_info' 2>/dev/null | grep -o "s3://[^']*/alice/job_info" | head -1)" || true
     served="${served%/alice/job_info}"
     [ "$served" = "$lake" ] || {
