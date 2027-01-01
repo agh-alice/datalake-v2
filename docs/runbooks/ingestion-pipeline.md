@@ -569,13 +569,14 @@ known it. **A file that stays broken at CERN** keeps the step red until it is le
 `ingest.sitesonarSkip` (`SITESONAR_SKIP`), in quotes, beside those that are there. It is then said in the line of files
 and counted (`files_skipped`), and its day is still named as missing unless another file is of that day.
 
-**Switching it on** (it has its own image, so that the nightly's can stay as it is): after a change under `ingest/`,
-wait for the workflow "ingest-image" on `main`, put its digest into `images.ingestSitesonar`, and merge. With a value
-there the CronWorkflow `ingest-sitesonar` exists, suspended. The chart takes only a digest of our image there, and on
-the pull request `lint` fails unless the commit it was built from has the list. Run the step once by hand
-(`hack/try-ingest.sh -e SITESONAR_LIMIT=1 run-sitesonar`), look at its lines and at the table, then set
-`ingest.sitesonarSuspended: false`. **Never pin an image from before `sitesonar_fields.py`:** its import keeps every
-field of a file. The chart does not render with the schedule on and no image.
+**Its image** is its own (`images.ingestSitesonar`), so that the nightly's can stay as it is: after a change under
+`ingest/` that Site Sonar needs, wait for the workflow "ingest-image" on `main`, put its digest there, and merge. The
+chart takes only a digest of our image, and on the pull request `lint` fails unless the commit it was built from has the
+list. **Never pin an image from before `sitesonar_fields.py`:** its import keeps every field of a file. To try a change
+before that, `hack/try-ingest.sh -e SITESONAR_LIMIT=1 run-sitesonar` runs your checkout's code, and writes into the
+real lake.
+
+**To stop it**, set `ingest.sitesonarSuspended: true`; what it has not loaded it reads when it runs again.
 
 ## 6. Reset procedure
 

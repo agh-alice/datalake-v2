@@ -1,5 +1,5 @@
 # promtool unit tests for the three "schedule has stopped" alerts (run by
-# hack/tests/test_alert_rules.py against the production render, Site Sonar resumed).
+# hack/tests/test_alert_rules.py against the production render).
 # A sample every 5 minutes, or `offset` finds none; the counter appears with the first trigger and starts at 1.
 rule_files: [rules.yaml]
 evaluation_interval: 15m
