@@ -771,7 +771,7 @@ spec:
       volumes:
         - image:
             pullPolicy: IfNotPresent
-            reference: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+            reference: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
           name: ingest
         - image:
             pullPolicy: IfNotPresent
@@ -1318,7 +1318,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
             - name: DEPLOYMENT_ENVIRONMENT
@@ -1344,7 +1344,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
           resources:
             limits:
               ephemeral-storage: 12Gi
@@ -1391,7 +1391,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
             - name: DEPLOYMENT_ENVIRONMENT
@@ -1415,7 +1415,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
           resources:
             limits:
               ephemeral-storage: 5Gi
@@ -1462,7 +1462,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
             - name: DEPLOYMENT_ENVIRONMENT
@@ -1488,7 +1488,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
           resources:
             limits:
               ephemeral-storage: 5Gi
@@ -1534,7 +1534,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
             - name: DEPLOYMENT_ENVIRONMENT
@@ -1560,7 +1560,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
           resources:
             limits:
               ephemeral-storage: 5Gi
@@ -1577,7 +1577,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
             - name: DEPLOYMENT_ENVIRONMENT
@@ -1603,7 +1603,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
           resources:
             limits:
               ephemeral-storage: 1Gi
@@ -1622,7 +1622,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
             - name: DEPLOYMENT_ENVIRONMENT
@@ -1648,7 +1648,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
           resources:
             limits:
               ephemeral-storage: 1Gi
@@ -1695,7 +1695,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
             - name: DEPLOYMENT_ENVIRONMENT
@@ -1721,7 +1721,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
           resources:
             limits:
               ephemeral-storage: 20Gi
@@ -1774,7 +1774,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
             - name: DEPLOYMENT_ENVIRONMENT
@@ -1798,7 +1798,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
           resources:
             limits:
               ephemeral-storage: 1Gi
@@ -1815,7 +1815,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
             - name: DEPLOYMENT_ENVIRONMENT
@@ -1839,7 +1839,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:4d4b05dab349dbabb0f20d57defb33ab1602098a89b14a0c880b4aa4201d303e
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:c87a9f5e5df038baf052b78cd4b81b397c31605c1fbbccb7c44881fa63513cbe
           resources:
             limits:
               ephemeral-storage: 1Gi
