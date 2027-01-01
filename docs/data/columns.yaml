@@ -127,8 +127,11 @@ sources:
     what: "our measurement of 1 January 2027, 20:06 to 20:18 UTC: the jobs new in the nights of 27, 29 and 30 December
       2026, as first stored and as of that evening. Ended jobs: 0.2 to 0.4% of the rows of job_info, trace, trace_usage
       and trace_text changed, nearly all run again; descriptions: none of 172,798, in none of 144 columns"
+  collector-count:
+    what: "the collector's own count of 1 January 2027: of 786,017 traces of 30 December walltime, cputime and both
+      efficiencies cut off in 890, cputime alone in 53, maxrss and maxvirt in none"
   measured:
-    what: "our measurements for this list, 1 January 2027, 22:30 to 22:50 UTC, in the lake: the 786,083 traces that
+    what: "our measurements for this list, 1 January 2027, 22:30 to 23:30 UTC, in the lake: the 786,083 traces that
       ended on 30 December 2026, six times 100,000 neighbouring job numbers of 26 December to 1 January (588,253
       descriptions), and Site Sonar's file of 30 December (6,514 hosts)"
 
@@ -159,9 +162,10 @@ tables:
         source: [queue, fetcher, measured, changes],
         meaning: "When the job's MASTER job was submitted: a subjob takes over its master's time. For a job without a
           master, its own.",
-        trap: "Seconds, where all times of trace are milliseconds. It stays when a job is put back, so the start less
-          this time is not how long the last run waited. Of 888 master jobs, all 99,099 subjobs had one and the same
-          time, 0.7 s (median) before the master's first change of status. 0 where CERN gave none."}
+        trap: "Seconds, where all times of trace are milliseconds. For a job's first run the start less this time is how
+          long it waited, the split included, which takes about a second. Not so for a later run, as this time stays
+          when a job is put back. Of 888 master jobs, all 99,099 subjobs had one and the same time, 0.7 s (median)
+          before the master's first change of status. 0 where CERN gave none."}
       last_update: {unit: "timestamp without time zone, UTC", known_from: end, changes: until the end,
         source: [collector, measured, changes],
         meaning: "When our collector last wrote down a change of the job's status.",
@@ -193,9 +197,10 @@ tables:
         meaning: "What CERN's queue keeps as the job's error. With ERROR_E the exit code of the user's program or of
           CERN's wrapper around it; above 128 it is 128 and the number of a signal (143: ended by signal 15, 137: by 9).
           With ERROR_V the exit code of the validation. Negative (-100 to -104): the agent's own.",
-        trap: "It says how a program ended, not why: CERN's reason for killing a job (over its time, out of memory) is
-          not in the lake. What the codes of the validation mean (mostly 21, 1 and 23) is not known. NULL is not
-          success: 19 of 750,926 DONE jobs of 30 December have a code."}
+        trap: "It says how a program ended, not why. Why CERN's agent ended a job stands only in trace_text, as a line:
+          of 14,663 jobs of 30 December with ERROR_E and 143, 14,649 have one (ml-extraction.md, 11). Of most KILLED
+          jobs (579 of 654) nothing says why. What the codes of the validation mean (mostly 21, 1 and 23) is not known.
+          NULL is not success: 19 of 750,926 DONE jobs of 30 December have a code."}
       priority: {unit: none, known_from: submission, changes: never, source: [queue, broker, measured, changes],
         meaning: "A field of CERN's queue that is set to 0 when a job is submitted.",
         trap: "0 in every one of 785,662 jobs of 30 December 2026: of no use. The queue's real priority is worked out
@@ -227,22 +232,24 @@ tables:
           began with that of an earlier job (ORNL, UPB, UiB and GSI): the 99th percentile of 30 December is 603. It
           stands still where walltime is cut off. -1: none."}
       cputime: {unit: seconds, known_from: end, changes: when run again,
-        source: [agent, apmon, parser, runbook, measured, changes],
+        source: [agent, apmon, parser, runbook, collector-count, measured, changes],
         meaning: "CPU time of the run, all cores together.",
-        trap: "At ORNL, UPB, UiB and GSI many jobs begin with the CPU time of an earlier job, and with trace alone that
-          cannot be mended: leave it out there. It stands still where walltime is cut off. -1: none."}
+        trap: "Cut off where walltime is, and once more by itself: no CPU time of 604,800 seconds or more is taken. At
+          ORNL, UPB, UiB and GSI many jobs begin with the CPU time of an earlier job, and with trace alone that cannot
+          be mended: leave it out there. -1: none."}
       host: {unit: none, known_from: start, changes: when run again, source: [parser, agent, measured, changes],
         meaning: "The name of the worker node that the last run was on.",
         trap: "Known at the start, but our row comes after the end, and it is the host of the LAST run only. At RAL the
-          name is another one than Site Sonar's: none of 4,683 jobs of 30 December finds its host there, elsewhere all
-          do. 3% of the names come without a domain."}
+          name has a part of the job's own in front: what follows its last `-` is the name that Site Sonar has. As it
+          stands none of RAL's 32,368 jobs of 25 to 31 December finds its host there, with that rule all do. 3% of the
+          names come without a domain."}
       maxrss: {unit: bytes, known_from: end, changes: when run again,
         source: [agent, apmon, parser, runbook, measured, changes],
         meaning: "The greatest memory in the written lines of the run, as PSS: memory that processes share is divided
           among them.",
         trap: "Not the peak: a line is written every 10 minutes, and the agent measures every 30 seconds. In 37,282 of
           99,102 jobs of 29 December the peak was more than 10% higher. It is the last value of trace_usage.rss_max_mb.
-          Smaller than the resident size that `ps` shows. -1: none."}
+          Not cut off where walltime is. Smaller than the resident size that `ps` shows. -1: none."}
       cpuefficiency: {unit: "percent, as text with a % sign", known_from: end, changes: when run again,
         source: [parser, measured, changes],
         meaning: "cputime in percent of walltime, worked out by the parser.",
@@ -262,8 +269,9 @@ tables:
         trap: "Not the number of a process: equal to job_id in all 786,083 rows of 30 December."}
       requestedcpus: {unit: cores, known_from: submission, changes: when run again, source: [agent, queue, measured],
         meaning: "The cores that the job asked for, and was given: the CPUCores of its description.",
-        trap: "-1: the trace does not say (7 rows of 30 December). Jobs that asked for 64 do get 64: that walltime looks
-          like 39 comes from its being cut off. At submission take jdl__cpu_cores."}
+        trap: "-1: the trace does not say (7 rows of 30 December). walltime divided by the time by the clock gives fewer
+          where walltime is cut off, as for nearly all jobs with 64: they did get 64. At submission take
+          jdl__cpu_cores."}
       requestedttl: {unit: seconds, known_from: submission, changes: when run again, source: [agent, fetcher, measured],
         meaning: "The time that the job asked for, by the clock and not by cores: the TTL of its description.",
         trap: "-1: not known here (every row from before 27 December 2026, few since). At submission take jdl__ttl, the
@@ -287,11 +295,11 @@ tables:
         source: [agent, apmon, parser, runbook, measured, changes],
         meaning: "The run's time multiplied by its cores, as in the last line that the parser takes. By the clock the
           run took finaltimestamp less startedtimestamp.",
-        trap: "Not seconds of the clock. AND CUT OFF: the parser takes no line of 604,800 core-seconds (seven days) or
-          more, and goes on with the one before. That is 2.6 hours with 64 cores, 10.5 with 16, 21 with 8. Of the traces
-          that ended from 29 to 31 December 2,930 of 3,027 with 64 cores are cut, 147 of 1,330 with 16, 31 of 785,602
-          with 8. trace_usage.core_seconds goes on. Also too small where the last line repeats the one before it. -1:
-          none."}
+        trap: "Not seconds of the clock. AND CUT OFF, by the parser in our fetcher and not by CERN: it takes no line of
+          604,800 core-seconds (seven days) or more, and goes on with the one before. That is 2.6 hours with 64 cores,
+          10.5 with 16, 21 with 8. Of the traces that ended from 29 to 31 December 2,930 of 3,027 with 64 cores are cut,
+          147 of 1,330 with 16, 31 of 785,602 with 8. trace_usage.core_seconds goes on. Also too small where the last
+          line repeats the one before it. -1: none."}
       maxvirt: {unit: bytes, known_from: end, changes: when run again, source: [agent, apmon, parser, runbook, changes],
         meaning: "The greatest sum of PSS and swapped-out memory in the written lines of the run.",
         trap: "Not the address space, though CERN calls it virtual memory; equal to maxrss where nothing is swapped. Not
@@ -352,7 +360,7 @@ tables:
         trap: "Not the address space."}
       disk_mb: {unit: MiB, known_from: running, changes: when run again, source: [agent, apmon, course, changes],
         meaning: "The size of the job's working directory. One value for each line that the agent wrote.",
-        trap: "MiB, though the name and our older texts say MB."}
+        trap: "MiB, though the name says MB."}
       rss_max_mb: {unit: MiB, known_from: running, changes: when run again, source: [agent, course, runbook, changes],
         meaning: "The greatest rss_mb so far, from the agent's measurements every 30 seconds. The last value is the
           job's true peak. One value for each line that the agent wrote.",
@@ -374,8 +382,8 @@ tables:
   job_status_changes:
     one_row: "a change of status of a job, of every run, also of jobs that never ran and of master jobs"
     in_the_lake: "with the nightly load of the day; rows are added and never changed. The history begins on 25 December
-      2026. It has holes: no KILLED at all, WAITING is missing for 59% of the jobs that started on 30 December, and at
-      CERN's busiest hours 1 to 4% of all changes"
+      2026. It has holes: CERN's stream sends no KILLED at all, and WAITING for about one job in three; and at the busiest
+      hours 1 to 4% of all changes are lacking"
     row_time: status_time
     columns:
       job_id: {unit: none, known_from: always, changes: never, source: [queue],
@@ -387,8 +395,9 @@ tables:
         trap: "A name, no order: do not calculate with it."}
       status: {unit: none, known_from: always, changes: never, source: [statuses, queue, measured],
         meaning: "The new status by its name, as in job_info.status; `UNKNOWN_n` for a number without a name.",
-        trap: "The last one is not always the end: a killed job stays RUNNING here for ever. Ask job_info.status. The
-          time from WAITING to STARTED is there for some four in ten jobs only, and they are no fair sample."}
+        trap: "The last one is not always the end: a killed job stays RUNNING here for ever. Ask job_info.status.
+          WAITING is no way to waiting times: CERN sends it for about one job in three, and those waited 32 s (median of
+          first runs on 30 December), the others 4 hours. Take the start less job_info.job_submit_timestamp."}
       status_time: {unit: timestamp with time zone, known_from: always, changes: never,
         source: [collector, queue, measured],
         meaning: "When the status changed, by MonALISA's clock.",
@@ -396,10 +405,10 @@ tables:
       host: {unit: none, known_from: always, changes: never, source: [element, wrapper, agent, queue, measured],
         meaning: "The name of the machine that runs the site's computing element, from which the job's agent was sent
           out.",
-        trap: "NOT the worker node, whatever our older texts say: 66 names in a day, where trace.host has thousands;
-          equal to trace.host for 51 of 92,969 jobs. Never join site_sonar on it. It stands for the site: 99.9% of the
-          jobs of one name have one trace.site. So it gives the site at the start of EVERY run, which nothing else here
-          does. NULL for changes that CERN makes itself (WAITING, SPLIT, ZOMBIE, EXPIRED, ERROR_EW)."}
+        trap: "NOT the worker node: 66 names in a day, where trace.host has thousands; equal to trace.host for 51 of
+          92,969 jobs. Never join site_sonar on it. It stands for the site: 99.9% of the jobs of one name have one
+          trace.site. So it gives the site at the start of EVERY run, which nothing else here does. NULL for changes
+          that CERN makes itself (WAITING, SPLIT, ZOMBIE, EXPIRED, ERROR_EW)."}
       written_at: {unit: timestamp with time zone, known_from: always, changes: never, source: [collector, measured],
         meaning: "When our collector wrote the row: 6 seconds after status_time in the median.",
         trap: "About us."}
@@ -413,12 +422,13 @@ tables:
       job_id: {unit: none, known_from: submission, changes: never, source: [queue],
         meaning: "The job's number, as in job_info.",
         trap: "As in job_info."}
-      text: {unit: none, known_from: end, changes: when run again, source: [tables, runbook, changes],
+      text: {unit: none, known_from: end, changes: when run again, source: [tables, agent, runbook, measured, changes],
         meaning: "What CERN's services, the agent and the job itself wrote into the trace, a line each, with the time in
-          seconds since 1970 in front.",
-        trap: "It tells how the job ended and how long it took. Not always a job's text: `text withheld: ...` and `text
-          not kept: ...` are our fetcher's words. Shortened in its middle above 512 KiB. It names the account, and
-          sometimes a person's paths."}
+          seconds since 1970 in front. The only place that says why the agent ended a job: over its time, hardly any CPU
+          used for 15 minutes, too much memory or disk space.",
+        trap: "It tells how the job ended and how long it took. It has ALL runs of a job, so a reason in it can be an
+          earlier run's. Not always a job's text: `text withheld: ...` and `text not kept: ...` are our fetcher's words.
+          Shortened in its middle above 512 KiB. It names the account, and sometimes a person's paths."}
       _dlt_load_id: {unit: none, known_from: end, changes: when written again, source: [ingest],
         meaning: "The number of our load that last wrote the row: the time of that load, in seconds since 1970, as
           text.",
@@ -1006,8 +1016,7 @@ tables:
           and fails on new ones."}
       hostname: {unit: none, known_from: start, changes: never, source: [agent, measured],
         meaning: "The host's full name: trace.host is joined on it.",
-        trap: "Not at RAL, where the agent gives Site Sonar the name of the machine below and the trace another one:
-          none of 4,683 jobs of a day is found. Some names are two hosts."}
+        trap: "At RAL trace.host is longer: what follows its last `-` is this name. Some names are two hosts."}
       ce_name: {unit: none, known_from: start, changes: never, source: [sonar-export, agent],
         meaning: "The site as the agent names it."}
       last_updated: {unit: seconds since 1970, known_from: start, changes: never, source: [sonar-export, measured],

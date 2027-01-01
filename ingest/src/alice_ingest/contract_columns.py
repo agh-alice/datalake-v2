@@ -202,7 +202,7 @@ JOB_INFO_COLUMNS: dict[str, str | None] = {
     # How often the job was put back: 0 is its first run. It agrees with the status history for 97.6% of 30,506
     # ended jobs.
     "resubmissions": "resubmissions",
-    # CERN's own code: none for DONE, mostly 143 with ERROR_E and 21 with ERROR_V.
+    # CERN's own code, how the program ended: mostly 143 with ERROR_E and 21 with ERROR_V, hardly ever one with DONE.
     "error_code": "error_code",
     # A whole number, kept as real: 1 for 71% of jobs, 2 for 18%, up to 1,000,000.
     "price": "price",
@@ -244,7 +244,8 @@ TRACE_COLUMNS: dict[str, str | None] = {
     "startedtimestamp": "startedtimestamp",
     # Core-seconds: real time times the job's cores. The real time that belongs to it is
     # finaltimestamp - startedtimestamp (milliseconds), with the saving of the results;
-    # savingtimestamp - startedtimestamp ends where the saving begins.
+    # savingtimestamp - startedtimestamp ends where the saving begins. CUT OFF at 604,800 core-seconds by the
+    # parser in our fetcher, and cputime and both efficiencies with it: 2.6 hours of a job with 64 cores.
     "walltime": "walltime",
     # The PSS plus swapped-out memory, not the size of the address space.
     "maxvirt": "maxvirt",
@@ -281,7 +282,7 @@ TRACE_USAGE_COLUMNS: dict[str, str | None] = {
     "rss_mb": "rss_mb",
     # The PSS plus swapped-out memory, MiB: not the size of the address space.
     "virtual_mb": "virtual_mb",
-    # Size of the job's working directory, MB.
+    # Size of the job's working directory, MiB.
     "disk_mb": "disk_mb",
     # The greatest value so far at each line, of rss_mb, virtual_mb and disk_mb: the job's true peaks, from the
     # measurements the agent takes every 30 seconds. NULL in the rows from before the collector kept them.
@@ -307,7 +308,7 @@ JOB_STATUS_CHANGES_COLUMNS: dict[str, str | None] = {
     "status": "status",
     # When the job changed to it, by MonALISA's clock.
     "status_time": "status_time",
-    # The host as it came, NULL where there was none. Not the site.
+    # The machine of the site's computing element, NULL where none came: NOT the worker node, which is trace.host.
     "host": "host",
     # When the collector wrote the row, and the row's number for whoever loads by it.
     "written_at": "written_at",
