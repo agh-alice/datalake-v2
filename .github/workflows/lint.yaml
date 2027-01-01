@@ -37,11 +37,12 @@ jobs:
           curl -sL https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz | tar xz && sudo mv kubeconform /usr/local/bin/
       # hack/tests' render-level tests (PostgreSQL sizing, cluster names, the
       # ingest gate) parse `helm template` output with PyYAML. Installed
-      # explicitly: the runner's system Python may not carry it.
+      # explicitly: the runner's system Python may not carry it. uv: hack/trino.sh
+      # runs its client with it, and test_trino_client.py runs the script.
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: python -m pip install --quiet 'pyyaml>=6'
+      - run: python -m pip install --quiet 'pyyaml>=6' 'uv==0.11.19'
       # promtool for hack/tests/test_alert_rules.py (unit tests of the alert
       # expressions). The version of the platform's Prometheus once its monitoring
       # stack is 96.9.4, and checked against the release's published SHA-256,
