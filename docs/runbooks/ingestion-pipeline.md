@@ -581,6 +581,9 @@ list. **Never pin an image from before `sitesonar_fields.py`:** its import keeps
 before that, `hack/try-ingest.sh -e SITESONAR_LIMIT=1 run-sitesonar` runs your checkout's code, and writes into the
 real lake.
 
+**`lake.contract.days_ready` reads `source_file`** (`docs/data/days_ready.sql`): a day is ready when a row's file is of
+that day, which holds as long as a file goes in as one commit.
+
 **To stop it**, set `ingest.sitesonarSuspended: true`; what it has not loaded it reads when it runs again.
 
 ## 6. Reset procedure (kind only)

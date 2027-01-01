@@ -115,7 +115,8 @@ sonar_looked AS (
   FROM logbook WHERE step = 'run-sitesonar' AND outcome = 'ok'
 ),
 -- No file: unknown. It is said once the day's file was due, at 23:00 UTC (sitesonar.py: DUE), and a run that started
--- since has ended ok: CERN may have made none, or it is left out (SITESONAR_SKIP), or still to be read.
+-- since has ended ok: CERN may have made none, or it is left out (SITESONAR_SKIP), or still to be read, or it had no
+-- row that the lake lacked and so left none of its day.
 by_sonar AS (
   SELECT d.day,
          CASE WHEN f.day IS NOT NULL THEN true END AS ready,

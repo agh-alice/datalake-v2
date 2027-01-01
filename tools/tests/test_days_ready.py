@@ -67,6 +67,8 @@ def at(text: str) -> datetime:
 class View(unittest.TestCase):
     def setUp(self):
         self.con = con = duckdb.connect()
+        # Not UTC, whatever the machine's is: a day the SQL forgets to take in UTC would shift.
+        con.execute("SET TimeZone = 'Pacific/Auckland'")
         con.execute("ATTACH ':memory:' AS lake")
         con.execute("CREATE SCHEMA lake.contract")
         con.execute("CREATE SCHEMA lake.alice")
