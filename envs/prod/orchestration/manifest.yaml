@@ -1667,6 +1667,77 @@ spec:
 apiVersion: argoproj.io/v1alpha1
 kind: CronWorkflow
 metadata:
+  name: ingest-sitesonar
+  namespace: datalake-orchestration
+spec:
+  concurrencyPolicy: Forbid
+  schedules:
+    - 30 23 * * *
+  suspend: false
+  workflowSpec:
+    activeDeadlineSeconds: 3600
+    entrypoint: main
+    nodeSelector:
+      pool: workers
+    podMetadata:
+      labels:
+        app.kubernetes.io/name: alice-ingest
+    serviceAccountName: pipeline-runner
+    templates:
+      - container:
+          args:
+            - run-sitesonar
+          env:
+            - name: AWS_REQUEST_CHECKSUM_CALCULATION
+              value: when_required
+            - name: AWS_RESPONSE_CHECKSUM_VALIDATION
+              value: when_required
+            - name: RUN_NAME
+              value: '{{workflow.name}}'
+            - name: IMAGE
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:036f7712253b84648b0be6c46f71d7959e26b9df823731056a26f52a10ab49b2
+            - name: TRACES_URL
+              value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
+            - name: DEPLOYMENT_ENVIRONMENT
+              value: development
+            - name: POD_NAMESPACE
+              value: datalake-orchestration
+            - name: LAKEKEEPER_URI
+              value: http://lakekeeper.datalake-storage.svc:8181
+            - name: LAKEKEEPER_WAREHOUSE
+              value: default
+            - name: RUNTIME__DLTHUB_TELEMETRY
+              value: "false"
+            - name: S3_BUCKET
+              value: alice-datalake-v2-lake/warehouse
+            - name: S3_ENDPOINT
+              value: https://s3p.cloud.cyfronet.pl
+            - name: S3_REGION
+              value: us-east-1
+            - name: TRINO_URI
+              value: http://trino.datalake-compute.svc:8080
+            - name: SITESONAR_LIMIT
+              value: "7"
+          envFrom:
+            - secretRef:
+                name: ingest-env
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:036f7712253b84648b0be6c46f71d7959e26b9df823731056a26f52a10ab49b2
+          resources:
+            limits:
+              ephemeral-storage: 1Gi
+              memory: 2Gi
+            requests:
+              cpu: 500m
+              ephemeral-storage: 100Mi
+              memory: 512Mi
+        name: main
+    ttlStrategy:
+      secondsAfterFailure: 604800
+      secondsAfterSuccess: 86400
+---
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
   name: ingest-maintenance
   namespace: datalake-orchestration
 spec:
@@ -2227,6 +2298,15 @@ spec:
           for: 5m
           labels:
             severity: critical
+        - alert: SiteSonarStale
+          annotations:
+            description: 'The schedule has stopped firing: controller down, CronWorkflow suspended, deleted or renamed. A run that starts and fails is WorkflowFailed''s business. On a new installation this fires until the first scheduled run.'
+            incident: E4
+            summary: ingest-sitesonar has not been triggered for 26 hours
+          expr: absent(increase(argo_workflows_cronworkflows_triggered_total{name="ingest-sitesonar", exported_namespace="datalake-orchestration"}[26h]) > 0 or (last_over_time(argo_workflows_cronworkflows_triggered_total{name="ingest-sitesonar", exported_namespace="datalake-orchestration"}[26h]) unless argo_workflows_cronworkflows_triggered_total{name="ingest-sitesonar", exported_namespace="datalake-orchestration"} offset 26h))
+          for: 15m
+          labels:
+            severity: warning
         - alert: IcebergMaintenanceStale
           annotations:
             description: 'The schedule has stopped firing: controller down, CronWorkflow suspended, deleted or renamed. A run that starts and fails is WorkflowFailed''s business. On a new installation this fires until the first scheduled run. Not covered: a run that defers to a running nightly every week (comment above).'

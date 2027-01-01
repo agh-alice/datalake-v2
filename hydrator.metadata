@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "13a9575080ee055b611fbc2e4186dab0bd970902",
+  "drySha": "499330e14b3570fce0c4b4951d2e2e0b34a412b4",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2027-01-01T21:29:49Z",
-  "subject": "Merge: Site Sonar by a list of its fields, with an image of its own (PR #163)",
-  "body": "feat: Site Sonar is read by a list of its fields, in an image of its own\n"
+  "date": "2027-01-01T21:56:19Z",
+  "subject": "Merge: Site Sonar is loaded every night (PR #164)",
+  "body": "feat: Site Sonar is loaded every night\n"
 }
