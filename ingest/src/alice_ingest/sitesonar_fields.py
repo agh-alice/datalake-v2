@@ -15,16 +15,26 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class ListOf:
-    """A list, kept as JSON text. Without keys: of plain values. With keys: of objects, of which these are kept."""
+    """A list, kept as JSON text. Without keys: of plain values. With keys: of objects, of which these are kept. `long`:
+    one of the long lists of flags, which has 4,096 signs in all where a text has 256."""
 
     keys: tuple[str, ...] = ()
+    long: bool = False
 
 
-# The types of the columns. A value that does not fit is NULL and counted.
+@dataclass(frozen=True)
+class OneOf:
+    """A text that is one of these words."""
+
+    words: tuple[str, ...]
+
+
+# The types of the columns. A value that does not fit is NULL and counted. A text is one line of at most 256 signs.
 WHOLE = "whole number"  # 64 bits; also "12" and 12.0
 DECIMAL = "decimal"  # also whole numbers, and "1.5"
 YES_NO = "yes/no"  # also the words true, false, yes, no
 TEXT = "text"  # also a number or yes/no, as JSON writes it
+FLAGS = "flags"  # a long list of flags written as one text: 4,096 signs in all, 256 a word
 
 #: of the host itself, at the top of a line
 TOP = {"host_id": WHOLE, "hostname": TEXT, "ce_name": TEXT, "last_updated": WHOLE}
@@ -82,7 +92,7 @@ FIELDS: dict[str, dict] = {
         "cpu_address_sizes": TEXT,
         "cpu_apicid": WHOLE,
         "cpu_bogomips": DECIMAL,  # two names that differ in capitals, one of them sends text
-        "cpu_bugs": TEXT,
+        "cpu_bugs": FLAGS,
         "cpu_cache_alignment": WHOLE,
         "cpu_cache_size": TEXT,
         "cpu_clflush_size": WHOLE,
@@ -97,8 +107,8 @@ FIELDS: dict[str, dict] = {
         "cpu_cpu_revision": WHOLE,
         "cpu_cpu_variant": TEXT,
         "cpu_cpuid_level": WHOLE,
-        "cpu_features": TEXT,
-        "cpu_flags": ListOf(),
+        "cpu_features": FLAGS,
+        "cpu_flags": ListOf(long=True),
         "cpu_fpu": YES_NO,
         "cpu_fpu_exception": YES_NO,
         "cpu_hyperthreading_enabled": YES_NO,
@@ -117,7 +127,7 @@ FIELDS: dict[str, dict] = {
         "cpu_thread_per_core_count": WHOLE,
         "cpu_tlb_size": TEXT,
         "cpu_vendor_id": TEXT,
-        "cpu_vmx_flags": TEXT,
+        "cpu_vmx_flags": FLAGS,
         "cpu_wp": YES_NO,
     },
     "cpulimit_checking": {**RAN, "access_period": WHOLE, "access_quota": WHOLE, "allocated_cpus": DECIMAL},
@@ -143,9 +153,9 @@ FIELDS: dict[str, dict] = {
     "get_jdl_cores": {**RAN, "alien_jdl_cpucores": WHOLE},
     "gpu": {**RAN, "gpus": ListOf(("count", "model", "vendor", "architecture"))},
     "isolcpus_checking": {**RAN, "isolated_cpus": TEXT},
-    "jalien_version": {"compilationtimestamp": WHOLE, "githash": TEXT, "tag": TEXT, "tagfromenv": TEXT},  # no RAN
+    "jalien_version": {"compilationtimestamp": WHOLE, "githash": TEXT, "tag": TEXT},  # no RAN
     "lhcbmarks": {**RAN, "lhcbmarks": DECIMAL},  # whole numbers come without ".0"
-    "linger": {**RAN, "lingering": TEXT},
+    "linger": {**RAN, "lingering": OneOf(("DISABLED", "ENABLED", "UNKNOWN"))},
     "loop_devices": {**RAN, "max_loop_devices": WHOLE, "shared_loop_devices": YES_NO},
     "lsb_release": {**RAN, "lsb_release": TEXT},
     "max_namespaces": {**RAN, "max_namespaces": WHOLE},
@@ -196,21 +206,23 @@ FIELDS: dict[str, dict] = {
     "uname": {**RAN},
     "underlay": {**RAN, "underlay_enabled": YES_NO},
     "virtualization": {**RAN, "hypervisor_vendor_": TEXT, "virtualization_": TEXT, "virtualization_type_": TEXT},
-    "vulnerabilities": {**RAN, "kernel_vulnerabilities": ListOf(("name", "output"))},
+    "vulnerabilities": {**RAN, "kernel_vulnerabilities": ListOf(("name", "output"), long=True)},
     "wlcg_metapackage": {**RAN, "wclg_metapackage": TEXT},  # "wclg": as CERN spells it
 }
 
-# What is known and left out. It decides nothing about what is read (the list above does that): what is here is only not
-# counted as unknown, so that `fields_unknown` says when CERN sends something new.
+# What is known and left out. What is here is not read, not counted as unknown and never said, so that `fields_unknown`
+# tells when CERN sends something new. A test of LEFT_OUT_TESTS is not looked into at all, whatever FIELDS says: no
+# value and no name of its fields is touched, and taking one off would make its names candidates for the log. The
+# fields and prefixes below matter for tests of FIELDS only, not for the keys of objects in a list.
 LEFT_OUT_TOP = frozenset({"addr"})
-#: whole tests; their fields' names are not looked at
+#: whole tests
 LEFT_OUT_TESTS = frozenset({"env", "ipv6counters", "longlived_procs", "home", "tmp", "dmi"})
 LEFT_OUT_FIELDS = {
     "container_enabled": {"mpich_smp_single_copy_mode"},
     "cpulimit_checking": {"cgroup", "accounting"},
     "cpuset_checking": {"cpuset_cgroup"},
     "disk_size": {"all_filesystems", "our_filesystem"},
-    "jalien_version": {"compilinghostname"},
+    "jalien_version": {"compilinghostname", "tagfromenv"},  # the second comes from the environment
     "lhcbmarks": {"error"},
     "loop_devices": {
         "__allow_to_share_same_images_associated_with_loop_devices_to_minimize_loop",

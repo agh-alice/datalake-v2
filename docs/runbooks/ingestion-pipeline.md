@@ -162,7 +162,14 @@ The image's `ENTRYPOINT` is `alice-ingest`; every subcommand below is
 ingest-env}}]` and the settings of section 2 as `env`, under the
 `pipeline-runner` ServiceAccount, in the `datalake-orchestration` namespace --
 same shape as `hack/run-ingest-once.sh` (which does exactly this for
-`run-nightly`) and `hack/kind-verify.sh`'s probes. Ad hoc example, `check-freshness`, which writes nothing:
+`run-nightly`) and `hack/kind-verify.sh`'s probes.
+
+> **Never run `run-sitesonar` with `images.ingest`.** That image is the nightly's and is older than the list of fields:
+> its import keeps every field of a file, whatever a host's environment holds. By hand, `run-sitesonar` takes
+> `images.ingestSitesonar` (only once it is pinned), or `hack/try-ingest.sh run-sitesonar`, which runs your checkout's
+> code.
+
+Ad hoc example, `check-freshness`, which writes nothing:
 
 ```bash
 . hack/lib/ingest-env.sh
@@ -529,7 +536,14 @@ rows with an older `last_update` after the load had read, and the next load brin
 CERN makes a file a day at 21:59 UTC (`site-sonar-<epoch>.out.xz`, some 15 MB, 315 MB unpacked, a JSON line a host).
 The step takes the fields named in `ingest/src/alice_ingest/sitesonar_fields.py` and nothing else: the environment
 of a host can hold credentials and names of users. Do not paste lines of a file anywhere, and do not keep the files.
-A column is `<test>__<field>`; a value that does not fit its type is NULL and counted.
+A column is `<test>__<field>`; a value that does not fit its type is NULL and counted. A text is one line of at most
+256 signs (the long lists of flags: 4,096 in all, 256 a flag); `linger__lingering` is one of three words.
+
+**What is taken from CERN is limited** (`sitesonar.py`): the files are fetched over HTTP, as over HTTPS the server's
+certificate does not verify against the public roots, so a file's address is made from the directory's and the ten
+digits of its name, and no redirect is followed. An answer has 10 minutes and 100 MB; a file 2 GB unpacked, 4 MB a line, 100,000 lines and 10,000 names that
+the list does not know. A line whose `last_updated` is before 2020, or later than an hour after its file was made, is a
+broken one.
 
 What the log says, and nothing of a file's contents:
 
@@ -539,15 +553,17 @@ What the log says, and nothing of a file's contents:
 | `file=<epoch> rows=... there_already=... lines_broken=... values_not_fitting=...` | one file, committed |
 | `file=<epoch> values_not_fitting_in=<column>:<n>` | CERN sends another kind of value there: look at the type in the list |
 | `file=<epoch> adds no row ...` | everything of it was there; it is read again every night and does not count against the limit |
-| `unknown_tests=...`, `unknown_fields=...` | CERN sends something new: add it to the list, or to what is left out. A name longer than 40 signs is only counted (`... too long to say`): it can be a line of a host's text |
+| `unknown_tests=...`, `unknown_fields=...` | CERN sends something new: add it to the list, or to what is left out. A name is said only where 100 hosts of a file have it and it is at most 40 signs long; the others are only counted (`... not said`): such a name can be a line of a host's text |
+| `file=<epoch> tests_not_objects=<test>:<n>` | the result of a test is no object at so many hosts: nothing of it is read there |
 | `days_missing=<n> days=...` | days since `SITESONAR_SINCE` of which the lake has no file: CERN made none, or it is still to be read |
 | `file=<epoch> NOT LOADED: <class> ...` | red, below |
 
 **No new file is no failure.** The step is green and `days_missing` grows; the check of the nightly asks nothing
 about this table's age. A file that appears later is read the next night.
 
-**Red** when the list of files cannot be had or names none, or a file cannot be fetched or unpacked (tried twice), or
-none of its lines can be read. The other files are read all the same, and the next run tries the one that failed again.
+**Red** when the list of files cannot be had or names none, or a file cannot be fetched or unpacked (tried twice), is
+over one of the limits above, or has no row that can be read (an empty one, too). The other files are read all the same,
+and the next run tries the one that failed again.
 A measurement that it had gets the `source_file` of the next file that has it: from the broken one nobody could have
 known it. **A file that stays broken at CERN** keeps the step red until it is left out: put its epoch into
 `ingest.sitesonarSkip` (`SITESONAR_SKIP`), in quotes, beside those that are there. It is then said in the line of files
@@ -555,7 +571,8 @@ and counted (`files_skipped`), and its day is still named as missing unless anot
 
 **Switching it on** (it has its own image, so that the nightly's can stay as it is): after a change under `ingest/`,
 wait for the workflow "ingest-image" on `main`, put its digest into `images.ingestSitesonar`, and merge. With a value
-there the CronWorkflow `ingest-sitesonar` exists, suspended. Run the step once by hand
+there the CronWorkflow `ingest-sitesonar` exists, suspended. The chart takes only a digest of our image there, and on
+the pull request `lint` fails unless the commit it was built from has the list. Run the step once by hand
 (`hack/try-ingest.sh -e SITESONAR_LIMIT=1 run-sitesonar`), look at its lines and at the table, then set
 `ingest.sitesonarSuspended: false`. **Never pin an image from before `sitesonar_fields.py`:** its import keeps every
 field of a file. The chart does not render with the schedule on and no image.

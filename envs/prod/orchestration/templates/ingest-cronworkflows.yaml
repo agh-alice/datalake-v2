@@ -209,6 +209,9 @@ CronWorkflow, to start by schedule or by hand, until an image is pinned, and nev
 list came.
 */}}
 {{- $sitesonar := .Values.images.ingestSitesonar | default "" }}
+{{- if and $sitesonar (not (regexMatch "^ghcr\\.io/agh-alice/datalake-v2-ingest@sha256:[0-9a-f]{64}$" $sitesonar)) }}
+{{- fail "images.ingestSitesonar is no digest of our image, ghcr.io/agh-alice/datalake-v2-ingest@sha256:<64 hex>" }}
+{{- end }}
 {{- if contains "sha256:eb5f03d8dc13f366f716c82eba6d6a36e3bceabf3e8567688ff6c78b743c0567" $sitesonar }}
 {{- fail "images.ingestSitesonar is an image from before the allow-list, whose import keeps every field: pin one built after it" }}
 {{- end }}

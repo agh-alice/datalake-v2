@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 import _render as r
 
 PINNED, PLATFORM, CONFIG = ("sha256:" + c * 64 for c in "abc")
@@ -73,10 +75,10 @@ class Pin(unittest.TestCase):
         labels = {"org.opencontainers.image.revision": revision} if revision else None
         self.answer(CONFIG, {"config": {"Labels": labels}})
 
-    def check(self, **env):
+    def check(self, *args, **env):
         base = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}  # set in CI
         run = subprocess.run(
-            ["bash", "hack/check-ingest-pin.sh"], cwd=self.tree, capture_output=True, text=True,
+            ["bash", "hack/check-ingest-pin.sh", *args], cwd=self.tree, capture_output=True, text=True,
             env={**base, "PATH": f"{self.stub}:{os.environ['PATH']}", "STUB": str(self.stub), **env},
         )
         return run.returncode, run.stdout
@@ -165,6 +167,47 @@ class Pin(unittest.TestCase):
         code, out = self.check()
         self.assertEqual(code, 1, out)
         self.assertIn("pin the digest", out)
+
+    def has_the_list(self, **env):
+        return self.check("--sitesonar-has-the-list", **env)
+
+    def with_the_list(self) -> str:
+        self.write("ingest/src/alice_ingest/sitesonar_fields.py", "the list\n")
+        return self.commit()
+
+    def test_a_pinned_site_sonar_image_has_to_be_built_with_the_list(self):
+        self.pin(sitesonar=False)
+        self.assertEqual(self.has_the_list()[0], 0)  # nothing is pinned
+        self.pin()  # built from the first commit, which has no list
+        self.with_the_list()  # HEAD having it says nothing about the image
+        code, out = self.has_the_list()
+        self.assertEqual(code, 1, out)
+        self.assertIn("has no sitesonar_fields.py", out)
+        self.labelled(self.git("rev-parse", "HEAD"))
+        code, out = self.has_the_list()
+        self.assertEqual(code, 0, out)
+
+    def test_an_image_that_cannot_be_told_about_is_refused(self):
+        self.with_the_list()
+        self.pin()
+        for labelled, said in ((None, "does not say which commit"), ("0" * 40, "this clone does not have")):
+            self.labelled(labelled)
+            code, out = self.has_the_list()
+            self.assertEqual(code, 1, out)
+            self.assertIn(said, out)
+        (self.stub / "down").touch()
+        code, out = self.has_the_list()
+        self.assertEqual(code, 1, out)
+        self.assertIn("cannot read", out)
+
+    def test_pull_requests_ask_it_and_it_blocks(self):
+        workflow = yaml.safe_load((r.REPO_ROOT / ".github" / "workflows" / "lint.yaml").read_text())
+        job = workflow["jobs"]["lint"]  # a required check of main
+        self.assertNotIn("if", job)
+        runs = [step["run"].strip() for step in job["steps"] if "run" in step]
+        self.assertIn("hack/check-ingest-pin.sh --sitesonar-has-the-list", runs)  # and no `|| true`
+        (checkout,) = [step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(checkout["with"]["fetch-depth"], 0)  # or the image's commit is not there
 
     def test_the_build_sets_the_label_that_is_read(self):
         workflow = (r.REPO_ROOT / ".github" / "workflows" / "ingest-image.yaml").read_text()

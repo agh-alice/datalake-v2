@@ -7,6 +7,9 @@ import json
 import logging
 import lzma
 import re
+import socket
+import threading
+import time
 from datetime import datetime, timezone
 
 import pyarrow as pa
@@ -17,7 +20,7 @@ from test_tracing import ON, attributes_are_of_the_list, exported, traced  # noq
 
 from alice_ingest import lake as lake_writes
 from alice_ingest import maintenance, runs, sitesonar
-from alice_ingest.sitesonar_fields import DECIMAL, FIELDS, TEXT, WHOLE, YES_NO, ListOf
+from alice_ingest.sitesonar_fields import DECIMAL, FIELDS, FLAGS, TEXT, WHOLE, YES_NO, ListOf, OneOf
 
 BASE_URL = "http://sitesonar.invalid/download/"
 ENV = {"SITESONAR_URL": BASE_URL}
@@ -49,11 +52,17 @@ class Response:
     def __init__(self, url: str, body):
         self.url, self.status_code = url, 200 if body is not None else 404
         self.content = body if isinstance(body, bytes) else (body or "").encode()
-        self.text = self.content.decode(errors="replace")
 
     def raise_for_status(self):
-        if self.status_code != 200:
+        if self.status_code >= 400:
             raise requests.HTTPError(f"{self.status_code} for {self.url}", response=self)
+
+    def iter_content(self, size):
+        for start in range(0, len(self.content), size):
+            yield self.content[start : start + size]
+
+    def close(self):
+        pass
 
 
 class Cern:
@@ -71,8 +80,9 @@ class Cern:
         links = (f'<a href="/download/site-sonar-{e}.out.xz">x</a>' for e in sorted(self.files, reverse=True))
         return "<html>" + "".join(links) + "</html>"
 
-    def get(self, url, timeout=None):
+    def get(self, url, timeout=None, allow_redirects=True, stream=False):
         assert timeout, "a request without a timeout can hang for ever"
+        assert stream and not allow_redirects, "the answer is read as it comes, and from nowhere else"
         found = re.search(r"site-sonar-(\d+)\.out\.xz$", url)
         what = int(found[1]) if found else url
         self.asked.append(what)
@@ -163,7 +173,8 @@ class TestTheList:
             assert test == sitesonar.column_name(test)
             for name, kind in fields.items():
                 assert name == sitesonar.column_name(name), (test, name)
-                assert kind in (WHOLE, DECIMAL, YES_NO, TEXT) or isinstance(kind, ListOf), (test, name, kind)
+                known = kind in (WHOLE, DECIMAL, YES_NO, TEXT, FLAGS) or isinstance(kind, (ListOf, OneOf))
+                assert known, (test, name, kind)
         named = sum(len(fields) for fields in FIELDS.values())
         assert len(sitesonar.COLUMNS) == named + 6  # no two fall on one: 4 of the host, and the two we add
 
@@ -176,6 +187,7 @@ class TestTheList:
             "cpulimit_checking__accounting", "cpuset_checking__cpuset_cgroup", "disk_size__all_filesystems",
             "disk_size__our_filesystem", "taskset_other_processes__entries", "generic__security_deleted_executable",
             "uname__uname", "jalien_version__compilinghostname", "addr", "vulnerabilities__kernel_flags",
+            "jalien_version__tagfromenv",
         ):  # fmt: skip
             assert column not in sitesonar.COLUMNS, column
         assert not [column for column in sitesonar.COLUMNS if column.startswith("container_enabled__singularity")]
@@ -311,6 +323,61 @@ class TestARow:
         assert step()[0] == 0
         assert rows(lake)[0]["cpu_info__cpu_model_name"] == "a?b"
 
+    @pytest.mark.parametrize(
+        "test, field, value, taken",
+        [
+            ("cpu_info", "CPU_model_name", "a" * 256, True),
+            ("cpu_info", "CPU_model_name", "a" * 257, False),
+            ("cpu_info", "CPU_model_name", "one\nand two", False),
+            ("cpu_info", "CPU_model_name", "one\rand two", False),
+            ("cpu_info", "CPU_model_name", "one\u2028and two", False),
+            ("cpu_info", "CPU_flags", ["f" * 19] * 180, True),
+            ("cpu_info", "CPU_flags", ["f" * 19] * 200, False),  # more than 4,096 in all
+            ("cpu_info", "CPU_flags", ["f" * 257], False),
+            ("cpu_info", "CPU_flags", ["one\nand two"], False),
+            ("cpu_info", "CPU_features", "feature " * 511, True),
+            ("cpu_info", "CPU_features", "feature " * 513, False),
+            ("cpu_info", "CPU_vmx_flags", "f" * 257, False),  # one word
+            ("cpu_info", "CPU_bugs", "bug " * 1000, True),
+            ("vulnerabilities", "KERNEL_VULNERABILITIES", [{"name": "n", "output": "o " * 100}] * 10, True),
+            ("vulnerabilities", "KERNEL_VULNERABILITIES", [{"name": "n", "output": "o" * 257}], False),
+            ("vulnerabilities", "KERNEL_VULNERABILITIES", [{"name": "n", "output": "o " * 100}] * 30, False),
+            ("cpu_info", "CPU_power_management", ["ts"] * 100, False),  # not one of the long lists
+            ("linger", "LINGERING", "ENABLED", True),
+            ("linger", "LINGERING", "DISABLED", True),
+            ("linger", "LINGERING", "UNKNOWN", True),
+            ("linger", "LINGERING", "somebody", False),
+        ],
+    )
+    def test_a_text_is_one_short_line(self, lake, cern, test, field, value, taken):
+        cern.files[epoch(24)] = packed(host(tests={test: {field: value}}))
+        code, numbers = step()
+        assert code == 0 and (numbers["rows"], numbers["values_not_fitting"]) == (1, 0 if taken else 1)
+        assert (rows(lake)[0][f"{test}__{field.lower()}"] is not None) == taken
+
+    def test_the_names_of_a_host_and_its_site_are_texts_too(self, lake, cern):
+        cern.files[epoch(24)] = packed(host(hostname="a\nb", ce_name="c" * 300))
+        assert step()[1]["values_not_fitting"] == 2
+        assert (rows(lake)[0]["hostname"], rows(lake)[0]["ce_name"]) == (None, None)
+
+    def test_a_test_that_is_no_object_is_said_as_a_test(self, lake, cern, capsys):
+        cern.files[epoch(24)] = packed(host(tests={"uname": "nothing", "max_namespaces": {"MAX_NAMESPACES": "x"}}))
+        assert step()[1]["values_not_fitting"] == 2
+        out = capsys.readouterr().out
+        assert "tests_not_objects=uname:1\n" in out
+        assert "values_not_fitting_in=max_namespaces__max_namespaces:1\n" in out
+
+    @pytest.mark.parametrize(
+        "measured, taken",
+        [(0, False), (1577836799, False), (1577836800, True), (epoch(24) + 3600, True), (epoch(24) + 3601, False)],
+        ids=["1970", "before 2020", "2020", "an hour after the file", "later"],
+    )
+    def test_a_host_whose_clock_is_wrong(self, lake, cern, measured, taken):
+        cern.files[epoch(24)] = packed(host(1), host(2, last_updated=measured))
+        code, numbers = step()
+        assert code == 0 and numbers["lines_broken"] == (0 if taken else 1)
+        assert len(rows(lake)) == (2 if taken else 1)
+
     def test_hosts_of_the_same_name(self, lake, cern):
         cern.files[epoch(24)] = packed(host(1, hostname="node-a"), host(2, hostname="node-a"))
         assert step()[0] == 0
@@ -354,7 +421,8 @@ class TestWhatIsNotRead:
         assert SECRET not in self.everything(lake, capsys, caplog, spans)
         assert rows(lake)[0]["max_namespaces__max_namespaces"] == 5
 
-    def test_names_of_what_is_new_are_said_but_none_of_the_environment(self, lake, cern, capsys):
+    def test_names_of_what_is_new_are_said_but_none_of_the_environment(self, lake, cern, capsys, monkeypatch):
+        monkeypatch.setattr(sitesonar, "SAID_HOSTS", 1)
         cern.files[epoch(24)] = packed(self.planted())
         code, numbers = step()
         out = capsys.readouterr().out
@@ -379,14 +447,35 @@ class TestWhatIsNotRead:
         assert step()[1]["fields_unknown"] == 0
         assert "unknown" not in capsys.readouterr().out
 
-    def test_many_unknown_names_are_counted_and_not_all_said(self, lake, cern, capsys):
-        cern.files[epoch(24)] = packed(host(tests={"os": {f"OS_NEW_{n:03}": 1 for n in range(100)}}))
-        assert step()[1]["fields_unknown"] == 100
+    def hosts(self, tests: dict, count: int, first: int = 1, **top) -> list[dict]:
+        return [host(n, tests=tests, **top) for n in range(first, first + count)]
+
+    @pytest.mark.parametrize("count, said", [(99, False), (100, True)])
+    def test_a_name_is_said_where_a_hundred_hosts_of_a_file_have_it(self, lake, cern, capsys, count, said):
+        """A name can be a value: what a probe takes for a field can be a line of one host's file."""
+        tests = {"a_new_test": {"A": 1}, "os": {"OS_NEW": 1}, "gpu": {"GPUs": [{"serial": 1}]}}
+        others = self.hosts({}, 100, first=1000)
+        cern.files[epoch(24)] = packed(*self.hosts(tests, count, top_new=1), *others)
+        assert step()[1]["fields_unknown"] == 4
         out = capsys.readouterr().out
-        assert "unknown_fields=os__os_new_000," in out and ",os__os_new_019 and 80 more\n" in out
+        if said:
+            assert "unknown_tests=a_new_test\n" in out
+            assert "unknown_fields=gpu__gpus.serial,os__os_new,top_new\n" in out
+        else:
+            assert "unknown_tests=1 not said\n" in out and "unknown_fields=3 not said\n" in out
+            assert not [name for name in ("a_new_test", "os_new", "serial", "top_new") if name in out]
+
+    def test_hosts_are_counted_within_one_file_and_each_once(self, lake, cern, capsys, monkeypatch):
+        today(monkeypatch, 25)
+        tests = {"os": {"OS_NEW": 1}}
+        cern.files[epoch(24)] = packed(*self.hosts(tests, 60))
+        again = [host(1, MEASURED + n, tests) for n in range(100)]  # one host, a hundred lines
+        cern.files[epoch(25)] = packed(*self.hosts(tests, 60, first=100), *again)
+        monkeypatch.setattr(sitesonar, "SAID_HOSTS", 100)
+        assert step()[0] == 0
+        assert "unknown_fields=1 not said\n" in capsys.readouterr().out
 
     def test_a_name_longer_than_forty_signs_is_counted_and_not_said(self, lake, cern, capsys):
-        """A name can be a line of a host's text: a probe that reads a file of settings makes fields of its lines."""
         forty, longer = "f" * 40, "g" * 41
         tests = {
             # with its test in front a name of forty is longer: the test's name is ours, and does not count
@@ -395,19 +484,32 @@ class TestWhatIsNotRead:
             "t" * 40: {"A": 1},
             "u" * 41: {"A": 1},
         }
-        cern.files[epoch(24)] = packed(host(tests=tests, **{"v" * 41: 1}))
+        cern.files[epoch(24)] = packed(*self.hosts(tests, 100, **{"v" * 41: 1}))
         code, numbers = step()
         out = capsys.readouterr().out
         assert code == 0 and numbers["fields_unknown"] == 6
-        assert f"unknown_tests={'t' * 40} and 1 too long to say\n" in out
-        assert f"unknown_fields=memorylimit_checking__{forty} and 3 too long to say\n" in out
+        assert f"unknown_tests={'t' * 40} and 1 not said\n" in out
+        assert f"unknown_fields=memorylimit_checking__{forty} and 3 not said\n" in out
         assert not [letter for letter in "ghuv" if letter * 20 in out]
 
-    def test_only_names_that_are_too_long(self, lake, cern, capsys):
-        cern.files[epoch(24)] = packed(host(tests={"u" * 500: {"A": 1}}))
-        assert step()[1]["fields_unknown"] == 1
+    def test_many_unknown_names_are_counted_and_not_all_said(self, lake, cern, capsys):
+        cern.files[epoch(24)] = packed(*self.hosts({"os": {f"OS_NEW_{n:03}": 1 for n in range(100)}}, 100))
+        assert step()[1]["fields_unknown"] == 100
         out = capsys.readouterr().out
-        assert "unknown_tests=1 too long to say\n" in out and "uu" * 10 not in out
+        assert "unknown_fields=os__os_new_000," in out and ",os__os_new_019 and 80 more\n" in out
+
+    @pytest.mark.parametrize("rejected", [[["PLANTED-VALUE-must-not-show"]], [None], [[123]], ["a word"]])
+    def test_keys_are_looked_at_only_of_the_list_that_was_taken(
+        self, lake, cern, capsys, monkeypatch, rejected
+    ):
+        """Two spellings of one name, one of them no list of objects: what is in it is no key."""
+        monkeypatch.setattr(sitesonar, "SAID_HOSTS", 1)
+        tests = {"gpu": {"GPUs": [{"Model": "A"}], "gpus": rejected}}
+        cern.files[epoch(24)] = packed(host(tests=tests))
+        code, numbers = step()
+        assert code == 0 and (numbers["rows"], numbers["fields_unknown"]) == (1, 0)
+        assert json.loads(rows(lake)[0]["gpu__gpus"]) == [{"model": "A"}]
+        assert "planted" not in capsys.readouterr().out.lower()
 
     def test_an_error_in_reading_says_its_class_and_nothing_of_the_file(
         self, lake, cern, capsys, caplog, monkeypatch, exported
@@ -529,6 +631,46 @@ class TestFiles:
         code, numbers = step()
         assert code == 0 and numbers["days_missing"] == 3
 
+    def test_the_address_of_a_file_is_not_taken_from_the_page(self, lake, cern):
+        cern.files[epoch(24)] = packed(host(1))
+        cern.listing = (
+            f'<a href="http://elsewhere.invalid/x/site-sonar-{epoch(24)}.out.xz">x</a>'
+            f'<a href="site-sonar-{epoch(25)}9.out.xz">eleven digits</a><a href="site-sonar-999999999.out.xz">nine</a>'
+        )
+        assert sitesonar.list_source_files(cern.listing, BASE_URL) == [
+            (epoch(24), f"{BASE_URL}site-sonar-{epoch(24)}.out.xz")
+        ]
+        assert step()[0] == 0 and cern.fetched() == [epoch(24)]
+
+    @pytest.mark.parametrize(
+        "limit, value, line",
+        [
+            ("LINE_BYTES", 1000, host(2, hostname="h" * 2000)),
+            ("FILE_BYTES", 1000, host(2, hostname="h" * 2000)),
+            ("FILE_LINES", 2, host(3)),
+            ("NEW_NAMES", 5, host(3, tests={"os": {f"OS_NEW_{n}": 1 for n in range(6)}})),
+            ("NEW_NAMES", 5, host(3, tests={"a_new_test": {f"A_{n}": 1 for n in range(6)}})),
+        ],
+        ids=["a line", "unpacked", "lines", "new names", "new names of a new test"],
+    )
+    def test_a_file_over_a_limit_is_not_read(self, lake, cern, monkeypatch, capsys, limit, value, line):
+        today(monkeypatch, 25)
+        cern.files[epoch(24)] = packed(host(1), host(2), line)
+        cern.files[epoch(25)] = packed(host(9))
+        monkeypatch.setattr(sitesonar, limit, value)
+        code, numbers = step()
+        assert code == 1 and numbers["rows"] == 1
+        assert [row["host_id"] for row in rows(lake)] == [9]
+        assert f"file={epoch(24)} NOT LOADED: Refused: " in capsys.readouterr().out
+
+    def test_many_rows_are_put_together_a_part_at_a_time(self, lake, cern, monkeypatch):
+        """Held as Python's objects, 100,000 rows would not fit the pod."""
+        monkeypatch.setattr(sitesonar, "BATCH_ROWS", 2)
+        cern.files[epoch(24)] = packed(*(host(n) for n in range(1, 8)))
+        assert step()[1]["rows"] == 7
+        assert [row["max_namespaces__max_namespaces"] for row in rows(lake)] == [101, 102, 103, 104, 105, 106, 107]
+        assert {row["source_file"] for row in rows(lake)} == {epoch(24)}
+
     def test_a_list_without_any_file_is_a_failure(self, lake, cern):
         cern.listing = "<html>down for maintenance</html>"
         assert step()[0] == 1
@@ -635,6 +777,13 @@ class TestBreaks:
         assert code == 0 and numbers["lines_broken"] == 7
         assert [host_id for host_id, _ in keys(lake)] == [1, 6]
 
+    @pytest.mark.parametrize("empty", [packed(), packed("", "  ")], ids=["an empty archive", "empty lines"])
+    def test_a_file_without_a_row_is_not_read(self, lake, cern, monkeypatch, capsys, empty):
+        cern.files[epoch(24)] = empty
+        code, numbers = step()
+        assert code == 1 and (numbers["files"], numbers["days_missing"]) == (0, 1)
+        assert f"file={epoch(24)} NOT LOADED: no row of it can be read" in capsys.readouterr().out
+
     def test_a_file_of_which_no_line_can_be_read_is_a_failure(self, lake, cern, monkeypatch):
         today(monkeypatch, 25)
         cern.files[epoch(24)] = packed({"hostId": 1}, {"hostId": 2})
@@ -688,6 +837,85 @@ class TestBreaks:
 
 
 # --------------------------------------------------------------------------
+# What requests does with a server that answers otherwise
+# --------------------------------------------------------------------------
+
+
+class Server:
+    """A server on this machine that says what `answer(path)` gives, a piece at a time, with a pause before each."""
+
+    def __init__(self, answer, pause: float = 0.0):
+        self.answer, self.pause, self.asked = answer, pause, []
+        self.socket = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.socket.getsockname()[1]}/"
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                connection, _ = self.socket.accept()
+            except OSError:
+                return
+            with connection:
+                path = connection.recv(4096).split()[1].decode()
+                self.asked.append(path)
+                try:
+                    for piece in self.answer(path):
+                        time.sleep(self.pause)
+                        connection.sendall(piece)
+                except OSError:
+                    pass
+
+
+@pytest.fixture
+def server():
+    made = []
+
+    def make(answer, pause=0.0):
+        made.append(Server(answer, pause))
+        return made[-1]
+
+    yield make
+    for one in made:
+        one.socket.close()
+
+
+def real_session() -> requests.Session:
+    session = requests.Session()
+    session.trust_env = False  # no proxy on the way to this machine
+    return session
+
+
+OK = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n"
+
+
+class TestAnswers:
+    def test_a_redirect_is_not_followed(self, server):
+        there = server(lambda path: [OK + b"x" * 1000])
+        moved = f"HTTP/1.1 302 Found\r\nLocation: {there.url}\r\nContent-Length: 0\r\n\r\n".encode()
+        here = server(lambda path: [moved])
+        with pytest.raises(sitesonar.Refused, match="302"):
+            sitesonar._get(real_session(), here.url, "fetch file")
+        assert there.asked == []
+
+    def test_an_answer_that_trickles_has_an_end(self, server, monkeypatch):
+        monkeypatch.setattr(sitesonar, "ANSWER_SECONDS", 0.5)
+        slow = server(lambda path: [OK] + [b"x"] * 1000, pause=0.05)
+        began = time.monotonic()
+        with pytest.raises(sitesonar.Refused, match="no whole answer"):
+            sitesonar._get(real_session(), slow.url, "fetch file")
+        assert time.monotonic() - began < 5
+
+    def test_an_answer_that_is_too_large(self, server, monkeypatch):
+        monkeypatch.setattr(sitesonar, "ANSWER_BYTES", 999)
+        with pytest.raises(sitesonar.Refused, match="more than 999 bytes"):
+            sitesonar._get(real_session(), server(lambda path: [OK + b"x" * 1000]).url, "fetch file")
+
+    def test_an_answer_within_the_limits(self, server):
+        assert sitesonar._get(real_session(), server(lambda path: [OK, b"x" * 1000]).url, "fetch file") == b"x" * 1000
+
+
+# --------------------------------------------------------------------------
 # Beside the rest of the pipeline
 # --------------------------------------------------------------------------
 
@@ -712,13 +940,12 @@ def test_the_weekly_maintenance_takes_the_table(lake, cern, capsys, monkeypatch)
 
 
 def test_the_directory_page():
+    first, second, third = epoch(24), epoch(25), epoch(26)
     page = (
-        '<a href="/download/site-sonar-100.out.xz">x</a> <a href="site-sonar-300.out.xz">x</a>'
-        f'<a href="{BASE_URL}site-sonar-200.out.xz">x</a> <a href="other.txt">x</a>'
-        '<a href="/download/site-sonar-100.out.xz">again</a>'
+        f'<a href="/download/site-sonar-{first}.out.xz">x</a> <a href="site-sonar-{third}.out.xz">x</a>'
+        f'<a href="{BASE_URL}site-sonar-{second}.out.xz">x</a> <a href="other.txt">x</a>'
+        f'<a href="/download/site-sonar-{first}.out.xz">again</a>'
     )
     assert sitesonar.list_source_files(page, BASE_URL) == [
-        (100, "http://sitesonar.invalid/download/site-sonar-100.out.xz"),
-        (200, "http://sitesonar.invalid/download/site-sonar-200.out.xz"),
-        (300, "http://sitesonar.invalid/download/site-sonar-300.out.xz"),
+        (e, f"{BASE_URL}site-sonar-{e}.out.xz") for e in (first, second, third)
     ]

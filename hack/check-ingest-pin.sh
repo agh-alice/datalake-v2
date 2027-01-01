@@ -3,7 +3,10 @@
 # under ingest/ runs only once the image's digest in the values is the new one, and
 # nothing else notices when that is forgotten.
 #
-#   hack/check-ingest-pin.sh
+#   hack/check-ingest-pin.sh                             is each pinned image the code of HEAD? (after a merge; warns)
+#   hack/check-ingest-pin.sh --sitesonar-has-the-list    on a pull request, and it blocks: is a pinned Site Sonar image
+#                                                        built from a commit that has sitesonar_fields.py? The import
+#                                                        of older images keeps every field of a file.
 #
 # Two images (envs/prod/orchestration/values.yaml):
 #   images.ingest           the nightly and the maintenance, which run nothing of sitesonar*.py
@@ -27,9 +30,8 @@ warn() { echo "${GITHUB_ACTIONS:+::warning::}check-ingest-pin: $*"; }
 note() { echo "${GITHUB_ACTIONS:+::notice::}check-ingest-pin: $*"; }
 fail() { warn "$*"; return 1; }
 
-check() { # check <key under images> <held until, or nothing> <what of the repository goes into it>...
-  local key="$1" held="$2" image repo digest unreadable token manifest platform config revision changed
-  shift 2
+read_revision() { # read_revision <key under images>: sets `revision` to the commit the image says, "" without a label
+  local key="$1" image repo digest unreadable token manifest platform config
   image="$(yq -r ".images.$key // \"\"" "$values")" || { fail "cannot read images.$key from the values"; return 1; }
   [[ "$image" =~ ^ghcr\.io/([a-z0-9._/-]+)@(sha256:[0-9a-f]{64})$ ]] ||
     { fail "images.$key is not a ghcr.io image by digest: $image"; return 1; }
@@ -51,7 +53,12 @@ check() { # check <key under images> <held until, or nothing> <what of the repos
   config="$(jq -er .config.digest <<<"$manifest")" || { fail "$unreadable"; return 1; }
   revision="$(get "blobs/$config" | jq -r '.config.Labels["org.opencontainers.image.revision"] // ""')" ||
     { fail "$unreadable"; return 1; }
+}
 
+check() { # check <key under images> <held until, or nothing> <what of the repository goes into it>...
+  local key="$1" held="$2" revision changed
+  shift 2
+  read_revision "$key" || return 1
   if [ -z "$revision" ]; then
     warn "the image images.$key does not say which commit it is built from (it is older than the label): not checked"
     return 0
@@ -67,6 +74,29 @@ check() { # check <key under images> <held until, or nothing> <what of the repos
     fail "images.$key is built from ${revision:0:7}, and since then this changed: ${changed//$'\n'/ } -- pin the digest of the newest ingest-image run"
   fi
 }
+
+has_the_list() { # whether the pinned Site Sonar image reads by the list
+  local revision
+  if [ -z "$(yq -r '.images.ingestSitesonar // ""' "$values")" ]; then
+    echo "check-ingest-pin: images.ingestSitesonar is not pinned: nothing to ask of it"
+    return 0
+  fi
+  read_revision ingestSitesonar || return 1
+  local of="images.ingestSitesonar"
+  [ -n "$revision" ] ||
+    { fail "$of does not say which commit it is built from: it cannot be told whether it reads by the list"; return 1; }
+  git cat-file -e "$revision^{commit}" 2>/dev/null ||
+    { fail "$of is built from $revision, which this clone does not have"; return 1; }
+  git cat-file -e "$revision:ingest/src/alice_ingest/sitesonar_fields.py" 2>/dev/null ||
+    { fail "$of is built from ${revision:0:7}, which has no sitesonar_fields.py: it keeps every field"; return 1; }
+  echo "check-ingest-pin: images.ingestSitesonar reads by the list (built from ${revision:0:7})"
+}
+
+case "${1:-}" in
+  --sitesonar-has-the-list) has_the_list; exit ;;
+  "") ;;
+  *) echo "usage: hack/check-ingest-pin.sh [--sitesonar-has-the-list]" >&2; exit 2 ;;
+esac
 
 inputs=(ingest/src ingest/Dockerfile ingest/pyproject.toml ingest/requirements.lock)
 held="$(yq -r '.ingestHeldUntil // ""' "$values")" || held=""

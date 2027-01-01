@@ -74,6 +74,17 @@ class IngestGate(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "an image from before the allow-list"):
             r.render("orchestration", ("values.yaml",), (f"images.ingestSitesonar={old}",))
 
+    def test_only_a_digest_of_our_image_is_pinned_for_site_sonar(self):
+        for image in (
+            "ghcr.io/agh-alice/datalake-v2-ingest:latest",
+            "ghcr.io/agh-alice/datalake-v2-ingest@sha256:" + "1" * 63,
+            "ghcr.io/somebody/else@sha256:" + "1" * 64,
+            "ghcr.io/agh-alice/datalake-v2-ingest:tag@sha256:" + "1" * 64,
+        ):
+            said = "images.ingestSitesonar is no digest of our image"
+            with self.subTest(image), self.assertRaisesRegex(AssertionError, said):
+                r.render("orchestration", ("values.yaml",), (f"images.ingestSitesonar={image}",))
+
     def test_a_site_sonar_file_can_be_left_out(self):
         def given(*sets):
             docs = r.render_env("prod", "orchestration", (r.SITESONAR_PINNED, *sets))
