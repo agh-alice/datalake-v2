@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "8f91e4f85dfabd2bb993979c2db1d36a1d9150ca",
+  "drySha": "799939ad1f18257d6fb66326ea50c3de303cc0f3",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2027-01-02T10:39:11Z",
-  "subject": "Merge: room for Trino beside its heap, and no read that hangs for 30 seconds (PR #165)",
-  "body": "fix: room for Trino beside its heap, and no read that hangs for 30 seconds\n"
+  "date": "2027-01-02T10:52:18Z",
+  "subject": "Merge: run time, CPU time and efficiency without three faults of the old parser (0.14.0) (PR #177)",
+  "body": "Run and CPU time without three faults of the old parser (0.14.0)\n"
 }
