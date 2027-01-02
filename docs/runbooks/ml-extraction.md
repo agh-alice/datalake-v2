@@ -101,8 +101,9 @@ days (`effect`), with the columns, the condition in Trino's SQL (`rows`) and the
 one; the head of the file says how to read them, and that a program skips an entry which another one `replaces`. Four
 things from it for any model: **do not learn from or count over 22 to 27 December** in `job_info`, `trace` and the
 descriptions, where most short jobs are missing; take the outcome of a job from `job_info`, its start and end from
-`trace`, and the history for the times in between; `job_info` does not count submissions; the history has holes at
-CERN's peaks.
+`trace`, and the history for the times in between, **except where `job_info` says `KILLED` and the history has an ending
+with no start after it: that is how the run ended** (`killed-after-its-end`); `job_info` does not count submissions; the
+history has holes at CERN's peaks.
 
 ## 2. Where it can run today
 

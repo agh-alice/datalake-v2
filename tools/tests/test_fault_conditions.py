@@ -25,7 +25,8 @@ if os.environ.get("REQUIRE_DUCKDB") and duckdb is None:
 LIST = Path(__file__).resolve().parents[2] / "docs" / "data" / "faults.yaml"
 # The columns that conditions use, in the lake's names. A new condition brings its column here.
 TABLES = {
-    "job_info": "job_id BIGINT, status VARCHAR, trace_read_at TIMESTAMPTZ, resubmissions INTEGER",
+    "job_info": "job_id BIGINT, status VARCHAR, last_update TIMESTAMP, trace_read_at TIMESTAMPTZ, "
+    "resubmissions INTEGER, trace_set BOOLEAN",
     "trace": "job_id BIGINT, site VARCHAR, host VARCHAR, walltime DOUBLE, requestedcpus INTEGER, requestedttl INTEGER, "
     "masterjobid BIGINT, startedtimestamp BIGINT, finaltimestamp BIGINT, savingtimestamp BIGINT, "
     "laststatuschangetimestamp BIGINT",
@@ -139,6 +140,40 @@ class Conditions(unittest.TestCase):
             self.add("job_info", job_id=job_id, status=status)
             self.add("job_status_changes", job_id=job_id, status="RUNNING")
         self.assertEqual(self.found("killed-is-not-in-the-history"), [1])
+
+    def test_killed_after_its_end(self):
+        """An ending with no run after it: how that run ended, whatever the queue says since."""
+        cases = {  # job_id: (status in job_info, its history in order, found)
+            1: ("KILLED", ["STARTED", "RUNNING", "ERROR_E"], True),
+            2: ("KILLED", ["STARTED", "SAVING", "DONE"], True),
+            3: ("KILLED", ["RUNNING", "EXPIRED"], True),
+            4: ("KILLED", ["RUNNING", "ERROR_SV", "WAITING"], True),  # put back, and killed before it ran again
+            5: ("KILLED", ["RUNNING", "ERROR_E", "STARTED", "RUNNING"], False),  # killed while it ran again
+            6: ("KILLED", ["STARTED", "RUNNING"], False),
+            7: ("KILLED", ["RUNNING", "ZOMBIE"], False),  # its agent was lost: not an end of its own
+            8: ("KILLED", ["WAITING"], False),
+            9: ("KILLED", [], False),  # from before the history
+            10: ("DONE", ["RUNNING", "DONE"], False),
+        }
+        for job_id, (status, history, _) in cases.items():
+            self.add("job_info", job_id=job_id, status=status)
+            for hour, state in enumerate(history):
+                self.add("job_status_changes", job_id=job_id, status=state, status_time=f"2026-12-29 0{hour}:00:00+00")
+        # The same moment for the run's last state and its end: it has ended.
+        self.add("job_info", job_id=11, status="KILLED")
+        for state in ("SAVING", "DONE"):
+            self.add("job_status_changes", job_id=11, status=state, status_time="2026-12-29 00:00:00+00")
+        # Before the history began: a trace is of a run that ended, as a job killed while it ran got none then.
+        before_the_history = {  # job_id: (status, its day, has a trace, found)
+            12: ("KILLED", "2026-12-23", True, True),
+            13: ("KILLED", "2026-12-23", False, False),
+            14: ("KILLED", "2026-12-29", True, False),  # by then the history says how a run ended
+            15: ("DONE", "2026-12-23", True, False),
+        }
+        for job_id, (status, day, trace, _) in before_the_history.items():
+            self.add("job_info", job_id=job_id, status=status, last_update=f"{day} 12:00:00", trace_set=trace)
+        expected = [job_id for job_id, (_, _, found) in cases.items() if found] + [11, 12]
+        self.assertEqual(self.found("killed-after-its-end"), expected)
 
     def test_the_cure_of_the_hosts_at_ral(self):
         cure = self.faults["hosts-at-ral-have-a-longer-name"]["cure"]["trace"]["host"]
