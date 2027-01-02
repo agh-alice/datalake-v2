@@ -27,7 +27,8 @@ LIST = Path(__file__).resolve().parents[2] / "docs" / "data" / "faults.yaml"
 TABLES = {
     "job_info": "job_id BIGINT, status VARCHAR, last_update TIMESTAMP, trace_read_at TIMESTAMPTZ, "
     "resubmissions INTEGER, trace_set BOOLEAN",
-    "trace": "job_id BIGINT, site VARCHAR, host VARCHAR, walltime DOUBLE, requestedcpus INTEGER, requestedttl INTEGER, "
+    "trace": "job_id BIGINT, site VARCHAR, host VARCHAR, walltime DOUBLE, cputime DOUBLE, "
+    "aliencpuefficiency DOUBLE, requestedcpus INTEGER, requestedttl INTEGER, "
     "masterjobid BIGINT, startedtimestamp BIGINT, finaltimestamp BIGINT, savingtimestamp BIGINT, "
     "laststatuschangetimestamp BIGINT",
     "trace_usage": "job_id BIGINT, cpu_seconds DOUBLE[], core_seconds DOUBLE[], rss_max_mb DOUBLE[]",
@@ -87,6 +88,24 @@ class Conditions(unittest.TestCase):
         # Never started: no run time to multiply.
         self.add("trace", job_id=4, walltime=0, requestedcpus=8, startedtimestamp=-1, finaltimestamp=1_798_000_000_000)
         self.assertEqual(self.found("walltime-cut-off-at-seven-days-of-core-time"), [1])
+
+    def test_cputime_short_of_cerns_own_figure(self):
+        """CERN's efficiency times the core time is its CPU time: a cputime below that by over 1 % is short."""
+        cases = {  # job_id: (cputime, walltime, aliencpuefficiency, found)
+            1: (100, 1_000, 90, True),  # an earlier run's CPU time was taken off
+            2: (890, 1_000, 90, True),
+            3: (892, 1_000, 90, False),  # short by less than 1 %
+            4: (900, 1_000, 90, False),
+            5: (-1, -1, -1, True),  # no line with core time: no CPU time at all
+            6: (543_600, 604_000, 90, False),  # cut at seven days: all three of one line
+            7: (950, 1_000, 90, False),  # mended, CERN's figure of an earlier line beside it
+            8: (0.2, 2, 50, True),  # a run of seconds, short by under a second: short all the same
+            9: (0, 1_000, 90, True),
+        }
+        for job_id, (cputime, walltime, alien, _) in cases.items():
+            self.add("trace", job_id=job_id, cputime=cputime, walltime=walltime, aliencpuefficiency=alien)
+        expected = [job_id for job_id, (*_, found) in cases.items() if found]
+        self.assertEqual(self.found("cputime-short-of-cerns-last-value"), expected)
 
     def test_the_hours_with_holes_in_the_history(self):
         self.con.execute(
