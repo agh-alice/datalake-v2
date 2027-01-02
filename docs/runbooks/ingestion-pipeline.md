@@ -359,14 +359,14 @@ What to do:
    case: a fixture bug, already fixed at the source).
 3. If it's case 2 (stale frozen type, source is now correct and should
    define the schema going forward): **on kind**, run
-   `hack/reset-pipeline.sh` (section 6; on production it destroys history,
-   see there) to wipe both the catalog tables/namespace AND the bucket-side
-   dlt state, then rerun ingestion so dlt learns the type fresh. **Do not**
-   just drop the Iceberg tables and rerun -- section 4 explains why that
-   alone doesn't work.
+   `hack/reset-pipeline.sh` (section 6) to wipe both the catalog tables/namespace
+   AND the bucket-side dlt state, then rerun ingestion so dlt learns the type
+   fresh. **Do not** just drop the Iceberg tables and rerun -- section 4 explains
+   why that alone doesn't work. **In production nothing is wiped:** `backfill.md`,
+   section 4.
 4. If it's case 1 (real upstream type change), this needs a conscious
-   migration decision (new column? accept the type change deliberately by
-   also resetting?) -- not a routine runbook action, escalate.
+   migration decision (a new column? the table written again with the new
+   type?) -- not a routine runbook action, escalate.
 
 ### 5b. Retention: `unverified > 0`
 
@@ -380,6 +380,9 @@ none has changed since they were compared.
 that fails night after night keeps every job whose text the lake lacks: `RETENTION table=trace_text` shows them
 as unverified, and `landing` grows. Repair the step (its log; its memory and deadline in `values.yaml`). If the
 disk does not wait, empty the table in `landing`:
+
+**First give it a line in `docs/data/faults.yaml`:** the next check finds nothing lacking, and `days_ready` then
+calls these days ready.
 
 ```sql
 SET lock_timeout = '5s';
@@ -486,7 +489,8 @@ comparison of its contents with the lake cannot be made there; retention compare
 and retention keeps the job, until the row in `landing` is written anew with a text that unpacks to its MD5. The
 `TEXT table=trace_text not_loaded=...` lines of `run-texts` name the jobs and say why. To let one job go without
 its text: `DELETE FROM trace_text WHERE job_id = <id>;` in `landing`; the check is green again and retention takes
-the job. Many such rows (only a fault of the fetcher makes them) slow every night, as each is read again.
+the job. Many such rows (only a fault of the fetcher makes them) slow every night, as each is read again. A job let go
+so gets a line in `docs/data/faults.yaml` first: its text is gone, and the check says nothing of it.
 
 The usual cause of either is a lake that has gone back: a restored catalogue, or a
 table rolled back to an earlier snapshot. The ingest reads on from where it was,
@@ -536,7 +540,8 @@ rows with an older `last_update` after the load had read, and the next load brin
 CERN makes a file a day at 21:59 UTC (`site-sonar-<epoch>.out.xz`, some 15 MB, 315 MB unpacked, a JSON line a host).
 The step takes the fields named in `ingest/src/alice_ingest/sitesonar_fields.py` and nothing else: the environment
 of a host can hold credentials and names of users. Do not paste lines of a file anywhere, and do not keep the files.
-A column is `<test>__<field>`; a value that does not fit its type is NULL and counted. A text is one line of at most
+A column is `<test>__<field>`; a value that does not fit its type is NULL and counted. Beside CERN's `source_file` a
+row has `loaded_at_ms`, when our load wrote it (`ml-extraction.md`, on what was known when). A text is one line of at most
 256 signs (the long lists of flags: 4,096 in all, 256 a flag); `linger__lingering` is one of three words.
 
 **What is taken from CERN is limited** (`sitesonar.py`): the files are fetched over HTTP, as over HTTPS the server's
@@ -569,40 +574,42 @@ known it. **A file that stays broken at CERN** keeps the step red until it is le
 `ingest.sitesonarSkip` (`SITESONAR_SKIP`), in quotes, beside those that are there. It is then said in the line of files
 and counted (`files_skipped`), and its day is still named as missing unless another file is of that day.
 
-**Switching it on** (it has its own image, so that the nightly's can stay as it is): after a change under `ingest/`,
-wait for the workflow "ingest-image" on `main`, put its digest into `images.ingestSitesonar`, and merge. With a value
-there the CronWorkflow `ingest-sitesonar` exists, suspended. The chart takes only a digest of our image there, and on
-the pull request `lint` fails unless the commit it was built from has the list. Run the step once by hand
-(`hack/try-ingest.sh -e SITESONAR_LIMIT=1 run-sitesonar`), look at its lines and at the table, then set
-`ingest.sitesonarSuspended: false`. **Never pin an image from before `sitesonar_fields.py`:** its import keeps every
-field of a file. The chart does not render with the schedule on and no image.
+**Its image** is its own (`images.ingestSitesonar`), so that the nightly's can stay as it is: after a change under
+`ingest/` that Site Sonar needs, wait for the workflow "ingest-image" on `main`, put its digest there, and merge. The
+chart takes only a digest of our image, and on the pull request `lint` fails unless the commit it was built from has the
+list. **Never pin an image from before `sitesonar_fields.py`:** its import keeps every field of a file. To try a change
+before that, `hack/try-ingest.sh -e SITESONAR_LIMIT=1 run-sitesonar` runs your checkout's code, and writes into the
+real lake.
 
-## 6. Reset procedure
+**`lake.contract.days_ready` reads `source_file`** (`docs/data/days_ready.sql`): a day is ready when a row's file is of
+that day, which holds as long as a file goes in as one commit.
+
+**To stop it**, set `ingest.sitesonarSuspended: true`; what it has not loaded it reads when it runs again.
+
+## 6. Reset procedure (kind only)
 
 `hack/reset-pipeline.sh` -- wipes the `alice` Iceberg namespace/tables AND
-the underlying S3 bucket-side dlt state (section 4) in one step. **Once
-retention has deleted anything from the landing database, this destroys history
-that exists nowhere else**: the next nightly can only reload what PostgreSQL
-still has, about 14 days (`backfill.md` section 4). It is for kind, and for a
-lake that has never been relied on. `job_status_changes` older than 14 days is in the
-lake only, whatever retention has done: `landing` drops its days by itself. Does **not** touch the landing PostgreSQL
+the underlying S3 bucket-side dlt state (section 4) in one step. **It refuses
+every context but `kind-datalake-v2`, and no flag says otherwise:** from 6 January
+2027 retention deletes old jobs from the landing database, and the production
+lake has the only copy of them (`job_status_changes` older than 14 days it has
+already: `landing` drops those days by itself). Does **not** touch the landing PostgreSQL
 tables -- reset those separately (on kind, rerun `hack/seed-fixture.sh`,
 which `TRUNCATE`s and re-seeds deterministically; note its `CREATE TABLE IF
 NOT EXISTS` does not migrate an existing table's columns, so drop the PG
 tables first if the fixture's schema itself changed).
 
-This is a destructive operation: **always check your kubectl context before running.** The script guards against accidental execution on non-kind clusters by requiring the `--yes` flag and refusing non-kind contexts unless `--force-context` is added. The guard prevents catastrophic data loss on production or long-running test clusters.
-
 ```bash
-# On kind: requires explicit --yes
 hack/reset-pipeline.sh --yes
-
-# On a non-kind cluster (only if you are sure): add --force-context
-hack/reset-pipeline.sh --yes --force-context
 ```
 
 Idempotent and safe to rerun: reports `0 table(s)` / `namespace ... already
 absent` / `0 object(s)` if there's nothing left to wipe.
+
+`hack/lake-protect.sh` shows which tables are protected and, with `--yes`, has the catalog refuse to drop the four that
+are never to be wiped, or to register over one (so before `hack/lake-restore.sh table`: `--off <table> --yes`, and protect
+it again after). Protection stops no `DELETE`, no `CREATE OR REPLACE TABLE`, no rename, and not this reset, which deletes
+with `force`.
 
 ## 7. Idempotency guarantees
 
@@ -793,7 +800,8 @@ Steps that never ended:
 SELECT run, step, pod, started_at FROM pipeline_runs WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 10;
 ```
 
-The numbers (`runs.NAMES` is the whole list; another name is never written):
+The numbers (`runs.NAMES` is the whole list; another name is never written). `lake.contract.days_ready` reads some
+of the check's (`docs/data/days_ready.sql`): a name that changes has to change there too, and the view be made again.
 
 | Of | Names (**added up** over the tries of a run; *states*, of which the last counts, in italics) |
 |---|---|

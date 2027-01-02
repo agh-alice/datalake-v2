@@ -792,8 +792,8 @@ If no nightly had succeeded in the day before that moment, count from the last o
 had. A longer window only costs time: a row read twice replaces itself. It brings back
 everything `landing` still holds, **not what is older than its 14 days**.
 
-Whether anything is missing: Q1 to Q3 below, each with
-`kubectl -n datalake-compute exec -i deploy/trino-coordinator -- trino <<'SQL' ... SQL`
+Whether anything is missing: Q1 to Q3 below, one or all three with
+`hack/trino.sh <<'SQL' ... SQL`
 (5 to 20 seconds each; they read `landing`). Ask them **before the run and after it**: they
 go by the clock and not by the lake's last commit, so they see the hole right after the
 recovery. After the run every `missing` has to be 0.

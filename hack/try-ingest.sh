@@ -18,8 +18,8 @@
 # It has its row in the logbook (pipeline_runs, under its own name: a run by hand, IMAGE saying whose source ran) and,
 # except on kind, which has no collector, its trace.
 #
-# It really writes: into the lake, and run-retention deletes from landing. That is
-# fine while V2 is in development, because generation 1 collects the same data.
+# It really writes: into the lake, and run-retention deletes from landing. From 6 January
+# 2027 the lake has the only copy of old jobs: its job tables are not wiped any more.
 # Do not run it beside the scheduled nightly (02:00 UTC): both take the same lock,
 # and the second one stops.
 #
@@ -114,7 +114,9 @@ echo "context $(kubectl config current-context), image ${image##*@}, source $cod
 case "$1" in
   apply-views | check-freshness | run-trino-maintenance)
     # Trino itself is asked, through the address the ingest uses. Its ConfigMap may already name the next lake.
-    served="$(kubectl -n datalake-compute exec deploy/trino-coordinator -- trino --server "$(yq -r .ingest.settings.TRINO_URI envs/prod/orchestration/values.yaml)" \
+    # In the pod, not through hack/trino.sh: that address answers only inside the cluster. The client's heap comes on top
+    # of the server's in one container, so it is kept small; what Java says about that goes to stderr, thrown away here.
+    served="$(kubectl -n datalake-compute exec deploy/trino-coordinator -- env JAVA_TOOL_OPTIONS=-Xmx256m trino --server "$(yq -r .ingest.settings.TRINO_URI envs/prod/orchestration/values.yaml)" \
       --output-format=TSV --execute 'SHOW CREATE TABLE lake.alice.job_info' 2>/dev/null | grep -o "s3://[^']*/alice/job_info" | head -1)" || true
     served="${served%/alice/job_info}"
     [ "$served" = "$lake" ] || {

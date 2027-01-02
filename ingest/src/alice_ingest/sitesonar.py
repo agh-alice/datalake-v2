@@ -79,7 +79,8 @@ KEY = ("host_id", "last_updated")
 COLUMNS: dict = {
     **TOP,
     "last_updated_ms": WHOLE,  # as the times of a trace
-    "source_file": WHOLE,  # the epoch in the name of the file that brought the row: from then on it could be known
+    "source_file": WHOLE,  # CERN's time: the epoch in the name of the file that brought the row
+    "loaded_at_ms": WHOLE,  # ours: when the load wrote the row; NULL where it was written before the column came
     **{f"{test}__{name}": kind for test, fields in FIELDS.items() for name, kind in fields.items()},
 }
 
@@ -503,6 +504,12 @@ def _append(catalog, table, rows: pa.Table):
     return table
 
 
+def _stamped(rows: pa.Table) -> pa.Table:
+    """The rows with the time at which they are written, one for a file."""
+    now = pa.scalar(int(_now().timestamp() * 1000), pa.int64())
+    return rows.set_column(rows.schema.get_field_index("loaded_at_ms"), "loaded_at_ms", pa.repeat(now, rows.num_rows))
+
+
 def _load_file(session, catalog, table, epoch: int, url: str) -> tuple:
     """One file into the lake: (the table, what was read of the file, rows added, rows the lake had). Its rows are let
     go on the way out, before the next file is read. _Unread when it cannot be had or read."""
@@ -513,7 +520,7 @@ def _load_file(session, catalog, table, epoch: int, url: str) -> tuple:
     with tracing.span("read lake", table=TABLE):
         new = _lacking(table, rows)
     if new.num_rows:
-        table = _append(catalog, table, new)
+        table = _append(catalog, table, _stamped(new))
     there_already = rows.num_rows - new.num_rows + found.twice
     tracing.wrote(rows=new.num_rows, there_already=there_already)
     return table, found, new.num_rows, there_already

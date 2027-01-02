@@ -437,7 +437,7 @@ GUARDED = r"""#!/bin/bash
 # Stand-in for kubectl: the cluster's lake is $CLUSTER, Trino serves $TRINO, and $RUNNING is running ("?": no answer).
 echo "$*" >> "$STUB/calls"
 case "$*" in
-  *current-context*) echo default ;;
+  *current-context*) echo "${CONTEXT:-default}" ;;
   *"SHOW CREATE TABLE"*) [ -z "$TRINO" ] || printf 'CREATE TABLE lake.alice.job_info (...) WITH (location = '"'s3://%s/alice/job_info'"')\n' "$TRINO" ;;
   *"get workflows"*) [ "$RUNNING" != "?" ] || exit 1; echo "ingest-nightly-1 Succeeded" ;;
   *"-l app.kubernetes.io/name=try-ingest"*) echo "$RUNNING" ;;
@@ -460,29 +460,52 @@ class WhichLake(unittest.TestCase):
         (self.stub / "kubectl").write_text(GUARDED)
         (self.stub / "kubectl").chmod(0o755)
         self.ours = r.values_of("orchestration", ["values.yaml"])["ingest"]["settings"]["S3_BUCKET"]
+        self.kind = r.values_of("orchestration", ["values-kind-s3.yaml"])["ingest"]["settings"]["S3_BUCKET"]
 
-    def run_it(self, *words, cluster=None, trino="", running=""):
+    def run_it(self, *words, cluster=None, trino="", running="", context="default"):
         (self.stub / "calls").write_text("")
         run = subprocess.run([str(r.REPO_ROOT / "hack" / words[0]), *words[1:]], capture_output=True, text=True, timeout=60,
                              env={**os.environ, "PATH": f"{self.stub}:{os.environ['PATH']}", "STUB": str(self.stub), "RUNNING": running,
-                                  "CLUSTER": cluster or self.ours, "TRINO": trino})
+                                  "CLUSTER": cluster or self.ours, "TRINO": trino, "CONTEXT": context})
         calls = (self.stub / "calls").read_text()
         return run.returncode, run.stdout + run.stderr, any(f" {verb} " in f" {calls} " for verb in ("create", "apply", "delete"))
 
     def test_scripts_that_follow_the_cluster_refuse_another_lake_and_name_both(self):
-        for words in (("reset-pipeline.sh", "--yes", "--force-context"), ("run-ingest-once.sh",)):
-            code, said_, touched = self.run_it(*words, cluster="old-lake/warehouse")
+        for words, context, ours in (
+            (("reset-pipeline.sh", "--yes"), "kind-datalake-v2", self.kind),
+            (("run-ingest-once.sh",), "default", self.ours),
+        ):
+            code, said_, touched = self.run_it(*words, cluster="old-lake/warehouse", context=context)
             self.assertEqual((code, touched), (1, False), said_)
             self.assertIn("s3://old-lake/warehouse", said_)
-            self.assertIn(f"s3://{self.ours}", said_)
+            self.assertIn(f"s3://{ours}", said_)
+
+    def test_the_reset_is_for_kind_only(self):
+        # From 6 January 2027 the production lake has the only copy of old jobs: no flag opens it to the reset.
+        for context in ("default", "kind-other"):
+            for words in (["--yes"], ["--yes", "--force-context"], []):
+                code, said_, touched = self.run_it("reset-pipeline.sh", *words, context=context)
+                self.assertEqual((code, touched), (1, False), said_)
+                self.assertIn("only copy", said_)
+        # Nor does a context that is called as kind's and reaches the production lake: its bucket is not kind's.
+        code, said_, touched = self.run_it("reset-pipeline.sh", "--yes", context="kind-datalake-v2", cluster=self.ours)
+        self.assertEqual((code, touched), (1, False), said_)
+        # On kind it asks for --yes, as before.
+        code, said_, touched = self.run_it("reset-pipeline.sh", context="kind-datalake-v2", cluster=self.kind)
+        self.assertEqual((code, touched), (1, False), said_)
+        self.assertIn("--yes", said_)
 
     def test_the_reset_waits_for_nobody_to_write(self):
+        def reset(running):
+            kind = {"context": "kind-datalake-v2", "cluster": self.kind}
+            return self.run_it("reset-pipeline.sh", "--yes", running=running, **kind)
+
         for running in ("try-ingest-101112 Running", "try-ingest-101112 Pending", "?"):
-            code, said_, touched = self.run_it("reset-pipeline.sh", "--yes", "--force-context", running=running)
+            code, said_, touched = reset(running)
             self.assertEqual((code, touched), (1, False), said_)
-        code, said_, touched = self.run_it("reset-pipeline.sh", "--yes", "--force-context", running="try-ingest-101112 Succeeded")
+        code, said_, touched = reset("try-ingest-101112 Succeeded")
         self.assertEqual((code, touched), (0, True), said_)
-        self.assertIn(f"the lake: s3://{self.ours}", said_)
+        self.assertIn(f"the lake: s3://{self.kind}", said_)
 
     def test_a_restore_waits_for_nobody_to_write(self):
         code, said_, touched = self.run_it("lake-restore.sh", "files", "2027-01-03T11:00", running="try-ingest-101112 Running")

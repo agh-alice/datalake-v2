@@ -1,0 +1,672 @@
+# What is wrong with the lake's data, or lacking in it, and what a program does about it. A training notes the commit of
+# this file that it read. A new entry goes at the end. An entry that is there stays as it is, but for `mended` and
+# `ended`, which get a date, and `notes`, which grow (hack/tests/test_faults.py): so a day marked later differs from one
+# that was always good. A reload or a repair by hand gets its line before it is done.
+#
+#   replaces             the id of an entry above that this one takes over from: a program skips that one; else null
+#   first_day, last_day  the UTC days concerned, as lake.contract.days_ready counts them; last_day null: the cause
+#                        still stood when the entry was written. An entry says nothing of rows of other days.
+#   ended                of an entry with last_day null: the day its cause ended, after which no day is concerned;
+#                        null while the cause stands
+#   tables               the lake's names (lake.alice)
+#   columns              by table, the columns concerned; a table that has none here lacks rows, or all of a row is
+#                        concerned
+#   effect               by table, what a program does with the rows of those days:
+#                          leave_out_days     the days are not to be used for learning, counts or shares in that table
+#                          leave_out_columns  do not use `columns`, in the rows of `rows`; without `rows`, in all
+#                          leave_out_rows     WHERE NOT (the condition of `rows`)
+#                          to_know            take nothing out; `notice` and `notes` say what it skews
+#   rows                 by table, SQL of Trino over that table of lake.alice, true for the rows concerned and never
+#                        NULL. Where it can, it asks for the fault itself: a row that is mended no longer matches.
+#   cure                 by table and column, an expression over that table that gives the right value in every row
+#   notice               how a reader sees it
+#   found, mended        days; mended: when the rows concerned were put right, null while they are not
+#   notes                what was added later, each with its date
+#
+# How to read it:
+#   - The day of a row of job_info, trace, trace_usage, trace_text or mon_jdls_parsed is that of the job's
+#     job_info.last_update; of job_status_changes that of status_time; of site_sonar that of CERN's file.
+#   - A column that is left out in some rows is read as NULL there.
+#   - `cure` applies under to_know, too. Where a column is also left out, NULL beats the cure.
+#   - Conditions are asked on the values as the lake holds them, before another entry blanks any.
+#
+# A condition or an effect that proves wrong stays as it is: a note says so, and a new entry takes over.
+#
+# This repository is public: no job numbers, no names of people, no contents of a job.
+faults:
+  - id: details-lacking-at-the-start
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-24
+    ended: null
+    tables: [mon_jdls_parsed, trace]
+    columns: {}
+    effect: {mon_jdls_parsed: to_know, trace: to_know}
+    rows: {}
+    cure: {}
+    what: >-
+      Some jobs of the first days have no description or no trace, among them some 2,700 DONE jobs without a trace.
+      Until 23 December the program that asks CERN for them was hours behind.
+    notice: A job of job_info without a row in mon_jdls_parsed or in trace.
+    found: 2026-12-23
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Skews: these jobs are missing from whatever needs a description or a trace. They are of the first days
+          only.
+
+  - id: status-lacking-on-22-december
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-22
+    ended: null
+    tables: [job_info]
+    columns: {job_info: [status]}
+    effect: {job_info: leave_out_rows}
+    rows:
+      job_info: >-
+        status IS NULL
+    cure: {}
+    what: Some 600 jobs reported last before a program of ours asked CERN for their status.
+    notice: status is NULL.
+    found: 2026-12-25
+    mended: null
+    notes: []
+
+  - id: trace-of-an-earlier-run
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    ended: null
+    tables: [trace]
+    columns: {}
+    effect: {trace: to_know}
+    rows: {}
+    cure: {}
+    what: >-
+      A job that was run again could keep the trace of its earlier run: times, CPU, memory, host and site are that
+      run's. Some 1 % of the DONE jobs, and more of those that ended in an error. CERN was asked again on 27 December;
+      the result was checked only for jobs run again since 25 December, 03:45 UTC.
+    notice: The job's last STARTED in job_status_changes is after trace.laststatuschangetimestamp.
+    found: 2026-12-25
+    mended: 2026-12-27
+    notes:
+      - date: 2027-01-02
+        text: >-
+          From 25 December, 03:45 UTC, on the rows were put right: of 488,503 traces of 26 December one is of an
+          earlier run than the job's last start, and none of a DONE job. Before that there is no history to find
+          them by, so no condition can be written for those days.
+
+  - id: requested-ttl-and-master-job-not-kept
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    ended: null
+    tables: [trace]
+    columns: {trace: [requestedttl, masterjobid]}
+    effect: {trace: leave_out_columns}
+    rows:
+      trace: >-
+        coalesce(requestedttl = -1 OR masterjobid = -1, false)
+    cure: {}
+    what: >-
+      Our program threw both away. Rows written before 27 December, 02:38 UTC, have -1 unless CERN was asked again.
+    notice: >-
+      -1 means not known here. Take jdl__ttl and jdl__master_job_id from the description.
+    found: 2026-12-25
+    mended: null
+    notes: []
+
+  - id: short-jobs-nearly-absent
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    ended: null
+    tables: [job_info, trace, mon_jdls_parsed]
+    columns: {}
+    effect: {job_info: to_know, trace: to_know, mon_jdls_parsed: to_know}
+    rows: {}
+    cure: {}
+    what: >-
+      The source of the jobs until 27 December missed most short ones: on 26 December the lake had 17 % of the jobs
+      that ran under a minute, and over 99.8 % of those that ran longer than five minutes. Failures, ERROR_V most of
+      all, look rarer than they were.
+    notice: From 25 December on, job_status_changes has jobs that ran and that job_info lacks.
+    found: 2026-12-27
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Skews every count and distribution over the jobs of these days: run times upwards, shares of failures
+          downwards.
+      - date: 2027-01-02
+        text: >-
+          short-jobs-missing-until-27-december takes over: these days are to be left out.
+
+  - id: site-of-the-first-run
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    ended: null
+    tables: [job_info]
+    columns: {job_info: [site]}
+    effect: {job_info: leave_out_columns}
+    rows:
+      job_info: >-
+        trace_read_at IS NULL OR trace_read_at < TIMESTAMP '2026-12-27 10:07:23 UTC'
+    cure: {}
+    what: >-
+      site is that of the job's FIRST run where trace_read_at is NULL or before 27 December, 10:07:23 UTC, and of its
+      last run after that. About 5 % of the jobs differ.
+    notice: Compare trace_read_at with that moment. trace.site is always the last run's, in another spelling.
+    found: 2026-12-27
+    mended: null
+    notes: []
+
+  - id: courses-begin-27-december
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    ended: null
+    tables: [trace_usage]
+    columns: {}
+    effect: {trace_usage: to_know}
+    rows: {}
+    cure: {}
+    what: The course of a job is kept only for traces written since 27 December, 15:43 UTC.
+    notice: A job with a row in trace and none in trace_usage.
+    found: 2026-12-27
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Skews: what is learnt from courses comes from jobs from 27 December on.
+      - date: 2027-01-02
+        text: >-
+          no-courses-until-27-december takes over: these days are to be left out.
+
+  - id: peaks-of-memory-and-disk-from-28-december
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-28
+    ended: null
+    tables: [trace_usage]
+    columns: {trace_usage: [rss_max_mb, virtual_max_mb, disk_max_mb]}
+    effect: {trace_usage: leave_out_columns}
+    rows:
+      trace_usage: >-
+        rss_max_mb IS NULL
+    cure: {}
+    what: >-
+      The greatest values so far were dropped until 28 December, 02:33 UTC. Earlier traces have no true peak, and
+      trace.maxrss is more than 10 % below it for one job in four.
+    notice: The lists are NULL.
+    found: 2026-12-27
+    mended: null
+    notes: []
+
+  - id: queue-columns-from-28-december
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-28
+    ended: null
+    tables: [job_info]
+    columns: {job_info: [resubmissions, error_code, price]}
+    effect: {job_info: leave_out_columns}
+    rows:
+      job_info: >-
+        resubmissions IS NULL
+    cure: {}
+    what: CERN's answers had them and we dropped them until 28 December, 03:37 UTC.
+    notice: NULL, unless the job was asked about again later.
+    found: 2026-12-28
+    mended: null
+    notes: []
+
+  - id: texts-begin-29-december
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-29
+    ended: null
+    tables: [trace_text]
+    columns: {}
+    effect: {trace_text: to_know}
+    rows: {}
+    cure: {}
+    what: Texts of traces are kept since 29 December, 08:52 UTC. Of the traces of that day 36 % have none.
+    notice: A job with a row in trace and none in trace_text.
+    found: 2026-12-29
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Skews: what is learnt from texts comes from jobs from 29 December on.
+      - date: 2027-01-02
+        text: >-
+          no-texts-until-29-december takes over: these days are to be left out.
+
+  - id: history-begins-25-december
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-25
+    ended: null
+    tables: [job_status_changes]
+    columns: {}
+    effect: {job_status_changes: to_know}
+    rows: {}
+    cure: {}
+    what: The history of states begins on 25 December. A job from before has only its later steps, or none.
+    notice: An ended job without a STARTED, or without any row.
+    found: 2026-12-27
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Skews: a job that began before 25 December looks as if it had waited less and tried fewer times.
+
+  - id: killed-is-not-in-the-history
+    replaces: null
+    first_day: 2026-12-25
+    last_day: null
+    ended: null
+    tables: [job_status_changes]
+    columns: {job_status_changes: [status]}
+    effect: {job_status_changes: to_know}
+    rows:
+      job_status_changes: >-
+        job_id IN (SELECT job_id FROM lake.alice.job_info WHERE status = 'KILLED')
+    cure: {}
+    what: >-
+      CERN's stream does not send KILLED. The history of a killed job ends with RUNNING, as if it went on, or with
+      another state.
+    notice: job_info.status is KILLED and the history never says so.
+    found: 2026-12-28
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Skews: a killed job looks as if it still ran, or had ended as its last state says. `rows` finds the
+          history of the killed jobs.
+
+  - id: killed-jobs-without-a-trace
+    replaces: null
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    ended: null
+    tables: [trace]
+    columns: {}
+    effect: {trace: to_know}
+    rows: {}
+    cure: {}
+    what: A job that CERN killed while it ran has a row in trace only from 28 December on.
+    notice: job_info.status is KILLED and there is no trace.
+    found: 2026-12-28
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Skews: run times and memory of killed jobs are lacking before 28 December.
+
+  - id: end-of-killed-jobs-estimated
+    replaces: null
+    first_day: 2026-12-28
+    last_day: null
+    ended: null
+    tables: [trace]
+    columns: {trace: [finaltimestamp]}
+    effect: {trace: leave_out_columns}
+    rows:
+      trace: >-
+        coalesce(savingtimestamp <= 0, false) OR coalesce(laststatuschangetimestamp < finaltimestamp, false)
+    cure: {}
+    what: >-
+      For a job killed while it ran, finaltimestamp is the time of the last line of its trace, up to some ten minutes
+      before the true end.
+    notice: >-
+      savingtimestamp <= 0, or laststatuschangetimestamp < finaltimestamp. Take its run time as "at least so long".
+    found: 2026-12-28
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Few jobs with the status KILLED match, and rightly: an end is estimated only for a job killed while it
+          ran. Of the 654 of 30 December the condition takes 2. Of 3,097 killed jobs of 28 to 31 December that it
+          leaves, all but 4 had ended by their own before, their history ends with the trace (2,147 ERROR_E, 643
+          ERROR_SV, 165 DONE, 77 EXPIRED, 58 ERROR_V, 3 others), and were killed later. In those 4 the history goes
+          on 5 to 30 minutes after the trace's end: the trace is of an earlier run, and holds no estimate either.
+
+  - id: done-stays-done
+    replaces: null
+    first_day: 2026-12-22
+    last_day: null
+    ended: null
+    tables: [job_info]
+    columns: {job_info: [status]}
+    effect: {job_info: to_know}
+    rows: {}
+    cure: {}
+    what: A job that is DONE and then started again stays DONE here, as nothing asks about it after DONE.
+    notice: job_status_changes has a STARTED after the job's DONE.
+    found: 2026-12-25
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          No condition is given: it would join the whole history with itself, which took 305 MB of the 2.4 GB that a
+          query of Trino has on a node, with nine days of history, and grows with it. Rare: 5 of the 929,410 jobs of
+          28 December.
+
+  - id: cpu-time-of-an-earlier-job-at-four-sites
+    replaces: null
+    first_day: 2026-12-22
+    last_day: null
+    ended: null
+    tables: [trace, trace_usage]
+    columns: {trace: [cputime, cpuefficiency, aliencpuefficiency], trace_usage: [cpu_seconds, cpu_percent]}
+    effect: {trace: leave_out_columns, trace_usage: leave_out_columns}
+    rows:
+      trace: >-
+        coalesce(site IN ('ALICE::ORNL::ORNL', 'ALICE::UPB::LCG', 'ALICE::UiB::SLURM', 'ALICE::GSI::GSI'), false)
+      trace_usage: >-
+        coalesce(element_at(cpu_seconds, 1) > 60 + 2 * element_at(core_seconds, 1), false)
+    cure: {}
+    what: >-
+      An error in CERN's job agent: at ALICE::ORNL::ORNL, ALICE::UPB::LCG, ALICE::UiB::SLURM and ALICE::GSI::GSI the
+      CPU time of a job can begin with that of an earlier job on the machine (on 27 December 74, 63, 36 and 10 % of
+      the jobs there).
+    notice: >-
+      With trace_usage: cpu_seconds[1] > 60 + 2 * core_seconds[1]; the job's own time is the last value less the
+      first. With trace alone it cannot be told: leave these columns out for the four sites.
+    found: 2026-12-27
+    mended: null
+    notes: []
+
+  - id: texts-not-kept
+    replaces: null
+    first_day: 2026-12-29
+    last_day: null
+    ended: null
+    tables: [trace_text]
+    columns: {trace_text: [text]}
+    effect: {trace_text: leave_out_rows}
+    rows:
+      trace_text: >-
+        coalesce(starts_with(text, 'text withheld: ') OR text = 'text not kept: could not be made', false)
+    cure: {}
+    what: >-
+      Where our fetcher found something that gives access to something, or could not make the text, it wrote its own
+      words instead. Rare.
+    notice: >-
+      The text begins with "text withheld: ", or is "text not kept: could not be made".
+    found: 2026-12-31
+    mended: null
+    notes: []
+
+  - id: holes-in-the-history-at-peaks
+    replaces: null
+    first_day: 2026-12-25
+    last_day: null
+    ended: null
+    tables: [job_status_changes]
+    columns: {}
+    effect: {job_status_changes: to_know}
+    rows:
+      job_status_changes: >-
+        date_trunc('hour', status_time) IN (SELECT date_trunc('hour', min(status_time)) FROM
+        lake.alice.job_status_changes GROUP BY floor(to_unixtime(status_time) / 300) HAVING count(*) > 45000)
+    cure: {}
+    what: >-
+      The history lacks changes, most when CERN sends very many at once. They cannot be had again; job_info and trace
+      are right. Ended jobs without an ending in the history, by the highest rate of changes in their hour: under 150
+      a second 0.02 to 0.06 % (worst hour 0.15 %), 150 to 200 0.61 % (worst 1.97 %), over 200 1.37 % (worst 3.32 %).
+      Other states are lacking in such hours, too. Lost before our programs, as both collectors heard the same within
+      0.3 %. Where is not proven: only for ERROR_EW CERN's own counts have the same hole, and a limit in the library
+      that both collectors use is not excluded.
+    notice: >-
+      A job that has ended by job_info and has no ending in the history. States are reliable in hours under some 150
+      changes a second; above it were 29 December 08:54 to 10:06, 31 December 23:00, and 1 January 00:00 and 09:00 to
+      12:00 UTC, and it will come again.
+    found: 2027-01-01
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Skews how long a state lasted and how many jobs were in one. `rows` takes every hour with five minutes
+          above 150 changes a second, counted in the history itself: of 29 December also 12:00, 14:00 and 16:00 (150
+          to 170), beside 08:00 to 10:00. It reads the whole history each time, 2 s on 2 January, and longer as that
+          grows.
+
+  - id: jobs-that-never-started
+    replaces: null
+    first_day: 2026-12-26
+    last_day: null
+    ended: null
+    tables: [job_info, job_status_changes, mon_jdls_parsed]
+    columns: {}
+    effect: {job_info: to_know, job_status_changes: to_know, mon_jdls_parsed: to_know}
+    rows: {}
+    cure: {}
+    what: >-
+      A job that was submitted and never started, or was cancelled before it did, can be lacking altogether, or stand
+      only as its master job: CERN's stream names a job when it starts. CERN gives job numbers one after the other,
+      and since 26 December whole blocks of them are lacking, some 167,000 numbers, against at most 94 single ones of
+      5.27 million: next to no job that ran is lacking. That the blocks never began is an inference, not proven;
+      CERN is to be asked on 2 January 2027.
+    notice: Whoever counts submissions does not get them from job_info.
+    found: 2027-01-01
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Skews: submissions, waiting and cancellations cannot be counted from the data.
+      - date: 2027-01-02
+        text: >-
+          Asked at CERN on 2 January 2027, 08:20 UTC, about 99 of the some 170,000 numbers that are lacking (49 one
+          each from blocks, 50 single ones beside masters or jobs that did not run): none had run; 61 were killed
+          before the start, 26 wait, and 12 CERN does not list. So the inference holds as far as a sample can show
+          it. Some of the single numbers between jobs that ran did run: jobs-lost-at-peaks.
+
+  - id: walltime-cut-off-at-seven-days-of-core-time
+    replaces: null
+    first_day: 2026-12-22
+    last_day: null
+    ended: null
+    tables: [trace]
+    columns: {trace: [walltime, cputime, cpuefficiency, aliencpuefficiency]}
+    effect: {trace: leave_out_columns}
+    rows:
+      trace: >-
+        coalesce(walltime < 604800 AND startedtimestamp > 0 AND (finaltimestamp - startedtimestamp) / 1000 *
+        requestedcpus > 604800, false)
+    cure: {}
+    what: >-
+      The parser in our fetcher takes no line of a trace with 604,800 core-seconds (seven days) or more and goes on with
+      the one before, so walltime, cputime and both efficiencies stop after 2.6 hours with 64 cores, 10.5 with 16 and 21
+      with 8; cputime once more by itself at 604,800 seconds. Of 786,017 traces of 30 December 890, and cputime alone in
+      53; most of them with 64 cores, of which nearly all are cut. CERN's data is right; maxrss, maxvirt and all times
+      are not concerned. Rows since 27 December, 15:43 UTC, are to be mended from trace_usage about 7 January; older
+      ones stay.
+    notice: >-
+      (finaltimestamp - startedtimestamp) / 1000 * requestedcpus is above 604,800, or the last of
+      trace_usage.core_seconds is above walltime. It looks as if a job had used fewer cores than it asked for.
+    found: 2027-01-01
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          cputime is also cut alone, 53 of 785,662 traces of 30 December, all at the four sites where CERN's CPU
+          counter can start with an earlier job's time: 46 started over the limit and hold 0, the other 7 passed it
+          on the way and stop short. cpu-time-of-an-earlier-job-at-four-sites leaves cputime out at those sites.
+
+  - id: waiting-lacking-for-two-jobs-in-three
+    replaces: null
+    first_day: 2026-12-25
+    last_day: null
+    ended: null
+    tables: [job_status_changes]
+    columns: {job_status_changes: [status]}
+    effect: {job_status_changes: to_know}
+    rows: {}
+    cure: {}
+    what: >-
+      Only about one job in three has a WAITING before its first STARTED (35, 33 and 41 % on 28, 29 and 30 December).
+      CERN's stream does not send the others, in quiet hours either: both collectors count the same. Most jobs are
+      named for the first time when they start. Why some have it is not known, and they are no fair sample: on 30
+      December they had waited 32 seconds in the median of their first runs, the others 4 hours.
+    notice: >-
+      A STARTED without a WAITING before it. Take a waiting time as trace.startedtimestamp less
+      job_info.job_submit_timestamp, for first runs.
+    found: 2027-01-01
+    mended: null
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Skews: a waiting time taken from WAITING is far too short.
+
+  - id: hosts-at-ral-have-a-longer-name
+    replaces: null
+    first_day: 2026-12-22
+    last_day: null
+    ended: null
+    tables: [trace, site_sonar]
+    columns: {trace: [host]}
+    effect: {trace: to_know, site_sonar: to_know}
+    rows:
+      trace: >-
+        coalesce(site = 'ALICE::RAL::LCG', false)
+    cure:
+      trace:
+        host: >-
+          IF(site = 'ALICE::RAL::LCG', regexp_extract(host, '[^-]+$'), host)
+    what: >-
+      At ALICE::RAL::LCG the host in a trace is not the name that Site Sonar has: none of 46,526 jobs of 22 to 31
+      December finds its measurement by it. The name in the trace has a part in front that changes, and what follows its
+      last "-" is Site Sonar's name: cut so, all 46,526 find it. It comes so from CERN. At the other sites the names
+      agree.
+    notice: >-
+      A join on the host gives nothing for the whole site. Cut the name for this site only: other sites have names with a
+      "-" in them.
+    found: 2027-01-01
+    mended: null
+    notes: []
+
+  - id: no-courses-until-27-december
+    replaces: courses-begin-27-december
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    ended: null
+    tables: [trace_usage]
+    columns: {}
+    effect: {trace_usage: leave_out_days}
+    rows: {}
+    cure: {}
+    what: >-
+      The course of a job is kept only for traces written since 27 December, 15:43 UTC: no trace of a job of 22 to
+      26 December has one, and of the 575,225 traces of the 27th only 209,684 (36 %), counted on 2 January 2027.
+    notice: >-
+      Do not learn from or count over the courses of these days. Whoever looks at single jobs may use those there
+      are.
+    found: 2026-12-27
+    mended: null
+    notes: []
+
+  - id: no-texts-until-29-december
+    replaces: texts-begin-29-december
+    first_day: 2026-12-22
+    last_day: 2026-12-29
+    ended: null
+    tables: [trace_text]
+    columns: {}
+    effect: {trace_text: leave_out_days}
+    rows: {}
+    cure: {}
+    what: >-
+      Texts of traces are kept since 29 December, 08:52 UTC: no trace of a job of 22 to 28 December has one, and of
+      the 1,064,461 traces of the 29th only 684,942 (64 %), counted on 2 January 2027.
+    notice: >-
+      Do not learn from or count over the texts of these days. Whoever looks at single jobs may use those there are.
+    found: 2026-12-29
+    mended: null
+    notes: []
+
+  - id: short-jobs-missing-until-27-december
+    replaces: short-jobs-nearly-absent
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    ended: null
+    tables: [job_info, trace, mon_jdls_parsed]
+    columns: {}
+    effect: {job_info: leave_out_days, trace: leave_out_days, mon_jdls_parsed: leave_out_days}
+    rows: {}
+    cure: {}
+    what: >-
+      The source of the jobs until 27 December missed most short ones: on 26 December the lake had 17 % of the jobs
+      that ran under a minute, and over 99.8 % of those that ran longer than five minutes. So counts and shares are
+      skewed: run times look longer and failures rarer than they were, ERROR_V most of all. Counted on 2 January
+      2027: of the traces with a start, 0.2 to 0.6 % of those of the jobs of 22 to 27 December ran under a minute,
+      and 1.3 to 8.9 % of those of 28 to 31 December.
+    notice: >-
+      Do not learn from or count over these days. Whoever looks at single jobs, or at long ones only, may use them.
+      From 25 December on, job_status_changes has jobs that ran and that job_info lacks.
+    found: 2026-12-27
+    mended: null
+    notes: []
+
+  - id: jobs-lost-at-peaks
+    replaces: null
+    first_day: 2026-12-26
+    last_day: null
+    ended: null
+    tables: [job_info, job_status_changes, mon_jdls_parsed, trace, trace_usage, trace_text]
+    columns: {}
+    effect: {job_info: to_know, job_status_changes: to_know, mon_jdls_parsed: to_know, trace: to_know,
+      trace_usage: to_know, trace_text: to_know}
+    rows: {}
+    cure: {}
+    what: >-
+      Whole jobs that ran and that CERN's stream never named to us, so that no table has anything of them. CERN was
+      asked on 2 January 2027 about all 93 single numbers missing between jobs that ran: 29 had run (26 ERROR_V, 3
+      DONE), the other 64 had not. That is 29 of 5.27 million jobs since 26 December. All 29 started in minutes with
+      202 to 255 changes a second, 29 December 09:25 and 09:38 and 1 January 11:13 to 11:15 among them. They are not
+      filled in.
+    notice: >-
+      A job number between jobs that ran, with no row anywhere. Skews next to nothing: counts over the minutes of a
+      peak are short by these jobs, failures at validation most. It comes again at each peak.
+    found: 2027-01-02
+    mended: null
+    notes: []
+
+  - id: killed-after-its-end
+    replaces: null
+    first_day: 2026-12-22
+    last_day: null
+    ended: null
+    tables: [job_info]
+    columns: {job_info: [status]}
+    effect: {job_info: leave_out_columns}
+    rows:
+      job_info: >-
+        coalesce(status = 'KILLED', false) AND (job_id IN (SELECT job_id FROM lake.alice.job_status_changes WHERE
+        job_id IN (SELECT job_id FROM lake.alice.job_info WHERE status = 'KILLED') GROUP BY job_id HAVING
+        max(status_time) FILTER (WHERE status IN ('DONE', 'DONE_WARN', 'EXPIRED') OR status LIKE 'ERROR%') >=
+        coalesce(max(status_time) FILTER (WHERE status IN ('STARTED', 'RUNNING', 'SAVING')), min(status_time))) OR
+        coalesce(trace_set AND last_update < TIMESTAMP '2026-12-26 00:00:00', false))
+    cure: {}
+    what: >-
+      job_info.status is KILLED for jobs whose run had already ended by itself, with DONE, EXPIRED or an error: they
+      were killed later, and CERN's queue keeps only the last state. The history says it: the condition finds 2,167
+      of the 5,507 killed jobs of 28 December, all 74 of the 29th, 652 of 654 of the 30th and 202 of 1,222 of the
+      31st, 165 of them DONE by the history. On each of these days they and the jobs that
+      end-of-killed-jobs-estimated finds, killed while they ran, add up to all the killed ones, but for 2 of the
+      28th. The 5,446 killed jobs of 22 to 25 December have no history. 5,156 of them have a trace (trace_set), and
+      before 28 December a job killed while it ran got none: a run of theirs had ended, whether their last cannot be
+      told. The condition takes them, too. Counted on 2 January 2027; of 26 and 27 December and 1 and 2 January no
+      job was killed until then.
+    notice: >-
+      Where the history has an ending, and no start after it, that is how the run ended, and not KILLED; of 22 to 25
+      December nothing says how. status is left out for these jobs, as a program would take KILLED for the end of
+      the run. The condition reads the whole history each time, 2 s on 2 January, and longer as that grows.
+    found: 2027-01-02
+    mended: null
+    notes: []

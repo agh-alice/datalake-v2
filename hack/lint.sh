@@ -38,7 +38,8 @@ done
 # functions, plus the HAND_AUTHORED-vs-seed-fixture.sh drift guard,
 # hack/tests/test_jdl_fixture_fields.py -- runs with no cluster, stdlib
 # unittest (no pytest dependency, matching tools/tests' own precedent;
-# the render-level tests add PyYAML), so it belongs ahead of the
+# the render-level tests add PyYAML, and test_trino_client.py needs uv, which
+# hack/trino.sh runs its client with), so it belongs ahead of the
 # cluster-dependent gates below.
 #
 # 2026-12-22: the same discover run now also holds the render-level tests
