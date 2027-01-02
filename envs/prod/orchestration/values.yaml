@@ -92,11 +92,11 @@ cern-jobs-collector:
   # job_status_changes and job_counts, and since 2026-12-27 job_info, from which the fetcher takes its work.
   collector:
     enabled: true  # since 2026-12-25
-    # 0.12.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
+    # 0.13.0-collector: the new collector's small image. Not `image` below, which does not contain the program, and is
     # what the fetcher (and MLClient, where it runs) run from: named here, a new one does not restart those.
     image:
       repository: ghcr.io/agh-alice/cern-jobs-collector
-      digest: sha256:f22a3dfc3c852269e0fc2f28898bd816931122a7c605fb0f84f2e74ad46f131e
+      digest: sha256:8a0cdea311e933d0cc1e925b939c7c96ba1023e4d011b8db536668f82531b738
     # The chart's own (rather not two on one node), and never on the nodes of the databases.
     affinity:
       nodeAffinity:
@@ -120,7 +120,7 @@ cern-jobs-collector:
     # silence, a break, a gap, what is refused or lost). The gateway keeps all of them, by this service's name.
     otel:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318
-      OTEL_RESOURCE_ATTRIBUTES: service.namespace=alice-datalake,service.version=0.12.0,deployment.environment.name=development
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=alice-datalake,service.version=0.13.0,deployment.environment.name=development
       OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING: monalisa.cern.ch=cern-monalisa
   certificateWatch:
     enabled: true
