@@ -20,6 +20,8 @@
 #   found, mended        days; mended: when the rows concerned were put right, null while they are not
 #   notes                what was added later, each with its date
 #
+# A condition or an effect that proves wrong stays as it is: a note says so, and a new entry takes over.
+#
 # This repository is public: no job numbers, no names of people, no contents of a job.
 faults:
   - id: details-lacking-at-the-start
@@ -76,8 +78,9 @@ faults:
     notes:
       - date: 2027-01-02
         text: >-
-          Nothing to take out: of 488,503 traces of 26 December one is of an earlier run than the job's last start,
-          and none of a DONE job.
+          From 25 December, 03:45 UTC, on the rows were put right: of 488,503 traces of 26 December one is of an
+          earlier run than the job's last start, and none of a DONE job. Before that there is no history to find
+          them by, so no condition can be written for those days.
 
   - id: requested-ttl-and-master-job-not-kept
     first_day: 2026-12-22
@@ -284,12 +287,8 @@ faults:
     last_day: null
     tables: [job_info]
     columns: {job_info: [status]}
-    effect: {job_info: leave_out_rows}
-    rows:
-      job_info: >-
-        coalesce(status = 'DONE', false) AND job_id IN (SELECT s.job_id FROM lake.alice.job_status_changes s JOIN
-        lake.alice.job_status_changes d ON d.job_id = s.job_id WHERE d.status = 'DONE' AND s.status = 'STARTED' AND
-        s.status_time > d.status_time)
+    effect: {job_info: to_know}
+    rows: {}
     cure: {}
     what: A job that is DONE and then started again stays DONE here, as nothing asks about it after DONE.
     notice: job_status_changes has a STARTED after the job's DONE.
@@ -298,7 +297,9 @@ faults:
     notes:
       - date: 2027-01-02
         text: >-
-          Rare: 5 of the 929,410 jobs of 28 December.
+          No condition is given: it would join the whole history with itself, which took 305 MB of the 2.4 GB that a
+          query of Trino has on a node, with nine days of history, and grows with it. Rare: 5 of the 929,410 jobs of
+          28 December.
 
   - id: cpu-time-of-an-earlier-job-at-four-sites
     first_day: 2026-12-22
@@ -371,7 +372,8 @@ faults:
         text: >-
           Skews how long a state lasted and how many jobs were in one. `rows` takes every hour with five minutes
           above 150 changes a second, counted in the history itself: of 29 December also 12:00, 14:00 and 16:00 (150
-          to 170), beside 08:00 to 10:00.
+          to 170), beside 08:00 to 10:00. It reads the whole history each time, 2 s on 2 January, and longer as that
+          grows.
 
   - id: jobs-that-never-started
     first_day: 2026-12-26
@@ -421,10 +423,9 @@ faults:
     notes:
       - date: 2027-01-02
         text: >-
-          cputime is also cut alone, 53 of 785,662 traces of 30 December: all at the four sites where CERN's CPU
-          counter starts with an earlier job's, over the limit; 46 hold 0 and 7 stop short of it.
-          cpu-time-of-an-earlier-job-at-four-sites leaves cputime out there. The job's own CPU time is the last
-          trace_usage.cpu_seconds less the first.
+          cputime is also cut alone, 53 of 785,662 traces of 30 December, all at the four sites where CERN's CPU
+          counter can start with an earlier job's time: 46 started over the limit and hold 0, the other 7 passed it
+          on the way and stop short. cpu-time-of-an-earlier-job-at-four-sites leaves cputime out at those sites.
 
   - id: waiting-lacking-for-two-jobs-in-three
     first_day: 2026-12-25

@@ -10,6 +10,7 @@ CI sets REQUIRE_DUCKDB=1: a test that would be skipped there fails instead.
 from __future__ import annotations
 
 import os
+import re
 import unittest
 from pathlib import Path
 
@@ -96,13 +97,48 @@ class Conditions(unittest.TestCase):
         found = set(self.found("holes-in-the-history-at-peaks"))
         self.assertEqual(found, {1, 2})
 
-    def test_done_and_started_again(self):
-        for job_id, status, moments in ((1, "DONE", (1, 2)), (2, "DONE", (3, 2)), (3, "RUNNING", (1, 2))):
+    def test_each_finds_its_rows_and_leaves_the_others(self):
+        """(fault, table): the rows that the condition is true for, and rows that it is not."""
+        text = (LIST.parents[2] / "ingest" / "src" / "alice_ingest" / "texts.py").read_text()
+        names = ("WITHHELD", "NOT_MADE")
+        withheld, not_made = (re.search(rf'^{name} = "(.*)"$', text, re.MULTILINE)[1] for name in names)
+        ttl = "requested-ttl-and-master-job-not-kept"
+        cpu = "cpu-time-of-an-earlier-job-at-four-sites"
+        cases = {
+            ("status-lacking-on-22-december", "job_info"): ([{"status": None}], [{"status": "DONE"}]),
+            (ttl, "trace"): (
+                [{"requestedttl": -1, "masterjobid": 5}, {"requestedttl": 100, "masterjobid": -1}],
+                [{"requestedttl": 100, "masterjobid": 5}]),
+            ("site-of-the-first-run", "job_info"): (
+                [{"trace_read_at": None}, {"trace_read_at": "2026-12-27 10:07:22+00"}],
+                [{"trace_read_at": "2026-12-27 10:07:24+00"}]),
+            ("peaks-of-memory-and-disk-from-28-december", "trace_usage"): (
+                [{"rss_max_mb": None}], [{"rss_max_mb": [1.0]}]),
+            ("queue-columns-from-28-december", "job_info"): ([{"resubmissions": None}], [{"resubmissions": 0}]),
+            ("end-of-killed-jobs-estimated", "trace"): (
+                [{"savingtimestamp": 0}, {"savingtimestamp": 5, "laststatuschangetimestamp": 1, "finaltimestamp": 2}],
+                [{"savingtimestamp": 5, "laststatuschangetimestamp": 3, "finaltimestamp": 2}]),
+            (cpu, "trace"): ([{"site": "ALICE::ORNL::ORNL"}], [{"site": "ALICE::CERN::CERN"}]),
+            (cpu, "trace_usage"): (
+                [{"cpu_seconds": [5_000.0, 6_000.0], "core_seconds": [10.0, 600.0]}],
+                [{"cpu_seconds": [5.0, 600.0], "core_seconds": [10.0, 600.0]},
+                 {"cpu_seconds": [], "core_seconds": []}]),
+            ("texts-not-kept", "trace_text"): (
+                [{"text": withheld + "a pass"}, {"text": not_made}], [{"text": "a job's own text"}, {"text": ""}]),
+            ("hosts-at-ral-have-a-longer-name", "trace"): ([{"site": RAL}], [{"site": "ALICE::CERN::CERN"}]),
+        }  # fmt: skip
+        for (fault, table), (matching, others) in cases.items():
+            with self.subTest(fault, table=table):
+                self.con.execute(f"DELETE FROM lake.alice.{table}")
+                for job_id, row in enumerate([*matching, *others], 1):
+                    self.add(table, job_id=job_id, **row)
+                self.assertEqual(self.found(fault, table), list(range(1, len(matching) + 1)))
+
+    def test_the_history_of_killed_jobs(self):
+        for job_id, status in ((1, "KILLED"), (2, "DONE")):
             self.add("job_info", job_id=job_id, status=status)
-            done, started = moments
-            for state, hour in (("DONE", done), ("STARTED", started)):
-                self.add("job_status_changes", job_id=job_id, status=state, status_time=f"2026-12-29 0{hour}:00:00+00")
-        self.assertEqual(self.found("done-stays-done"), [1])
+            self.add("job_status_changes", job_id=job_id, status="RUNNING")
+        self.assertEqual(self.found("killed-is-not-in-the-history"), [1])
 
     def test_the_cure_of_the_hosts_at_ral(self):
         cure = self.faults["hosts-at-ral-have-a-longer-name"]["cure"]["trace"]["host"]
