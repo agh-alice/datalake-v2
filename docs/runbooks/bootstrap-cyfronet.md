@@ -724,6 +724,21 @@ name. The old Cluster stays (`Prune=false`), cut off by its missing network poli
    `restoreFrom` in `envs/prod/storage/values.yaml` may stay; it only counts when a
    Cluster is created.
 
+**Rehearsed on 2 January 2027, beside the running catalog:** recovered from `catalog-b-19` to the end of its change log in 53
+seconds, a second Lakekeeper on it within 10 more. All ten tables of `alice` stood at the same metadata files as in the
+running one; of the four large ones every file was in the bucket in its right size, and rows, sum, smallest and largest
+`job_id` were those of Trino at the same snapshots (54 million rows), every column read. Three things for whoever does it
+by hand:
+
+- the recovery has to name the directory **in use** (`backups.catalog` in `envs/prod/storage/values.yaml`), not the one that
+  the running Cluster's `externalClusters` names: that is where it once came from. `hack/recover_database.py` takes the right one;
+- **without `lakekeeper-pg-encryption` the catalog opens no table** ("Error fetching secret"): step 4 of 8.2;
+- a trial beside the real one: no archiver (`isWALArchiver: false` and no `plugins`), no `retentionPolicy`, Lakekeeper's three
+  `LAKEKEEPER__TASK_*_WORKERS` at 0 and a network policy that keeps it from S3, or it may clean up in the real lake.
+
+The steps above with `hack/recover_database.py`, the clients' change to the new name included, were rehearsed on 23 December 2026
+(`closed` in `envs/prod/storage/values.yaml`), with a lake that was still small. Not rehearsed: a catalog taken back by days.
+
 **The catalog's indexes and the image.** Seven of them are sorted by the image's ICU
 library. After a change of the image's Debian release, and after a restore of `catalog` to a
 moment before one (the last: 2026-12-23, 05:33 UTC), they have to be rebuilt **before
