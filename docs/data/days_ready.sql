@@ -25,6 +25,10 @@
 -- For the jobs' tables a night may speak for a day however long after it: retention deletes from `landing` only what
 -- the lake holds, so what the lake lacks stays there and is asked about. Rows taken out of `landing` by hand break
 -- this: they get their line in faults.yaml first.
+--
+-- ready = false says that something is lacking up to that day, not that this day is bad, and true does not judge the
+-- contents. A day by job_info.last_update goes on moving after it is ready, as jobs run again (30 December: 800,949
+-- jobs then, 785,662 on 1 January), so whoever takes day after day chooses by the history of states or sees jobs twice.
 CREATE OR REPLACE VIEW lake.contract.days_ready AS
 WITH
 logbook AS (

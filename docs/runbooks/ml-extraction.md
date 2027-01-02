@@ -90,9 +90,15 @@ WHERE table_name IN ('job_info', 'mon_jdls_parsed', 'trace') AND ready
 GROUP BY day HAVING count(*) = 3 ORDER BY day;
 ```
 
+**`ready` = false says that something is lacking up to that day, not that this day is bad, and true does not judge the
+contents.** A day by `job_info.last_update` goes on moving after it is ready, as jobs run again (30 December: 800,949
+jobs then, 785,662 on 1 January), so whoever takes day after day chooses by the history of states or sees jobs twice.
+
 **Ready is not faultless.** It says that the lake has what reached us. What is wrong or lacking in that is listed in
 `docs/data/faults.yaml`: **note the commit of that list with each training run**
-(`git log -1 --format=%h -- docs/data/faults.yaml`). Three things from it for any model: take the outcome of a job from
+(`git log -1 --format=%h -- docs/data/faults.yaml`). An entry says by table what a program does with the rows of its
+days (`effect`), with the columns, the condition in Trino's SQL (`rows`) and the right value (`cure`) where there is
+one; the head of the file says how to read them. Three things from it for any model: take the outcome of a job from
 `job_info`, its start and end from `trace`, and the history for the times in between; `job_info` does not count
 submissions; the history has holes at CERN's peaks.
 
