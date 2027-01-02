@@ -175,7 +175,7 @@ def restore_table(s3, warehouse: lake_warehouse.Warehouse, name: str, at: dt.dat
     step = "run-texts" if table == "trace_text" else "run-nightly"  # the texts have a step of their own
     print(f"""NOT DONE YET. {name} now lacks what was loaded since {at:%Y-%m-%dT%H:%M}, and no nightly will notice. Load it again:
   hack/try-ingest.sh -e INGEST_REREAD_SINCE={at - dt.timedelta(days=1):%Y-%m-%dT%H:%M} {step}
-It brings back what `landing` still has, the last 14 days. Older rows do not come back.""")
+It brings back what `landing` still has (ingest.retentionDays). Older rows do not come back.""")
 
 
 def main(argv: list[str], env) -> int:

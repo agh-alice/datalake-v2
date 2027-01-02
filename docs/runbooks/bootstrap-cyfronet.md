@@ -772,7 +772,7 @@ it fails while the Cluster is broken. If it has to be:
 
 A `catalog` restored to an earlier moment also needs the data files of that time, and the
 weekly maintenance deletes replaced ones after 7 days: further back, single tables may be
-unreadable (for 14 days more they can be brought back: `lake-versioning.md`).
+unreadable (for 30 days more they can be brought back: `lake-versioning.md`).
 
 **After every recovery of `catalog`, to the end of the log too: the ingest.** Its position
 stands in the lake's bucket, the tables stand in the catalogue. A catalogue that went back

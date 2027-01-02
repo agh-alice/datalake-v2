@@ -2,7 +2,7 @@
 # Versioning of the lake's bucket (what each command does: hack/lake_versioning.py; docs/runbooks/lake-versioning.md).
 #
 #   hack/lake-versioning.sh status
-#   hack/lake-versioning.sh on          hidden and replaced versions are then kept 14 days
+#   hack/lake-versioning.sh on          hidden and replaced versions are then kept 30 days
 #   hack/lake-versioning.sh suspend
 #   hack/lake-versioning.sh create      a NEW bucket for the lake; refuses one that exists
 #   add --print to see the manifests instead of applying them
@@ -12,7 +12,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-OLD_VERSION_DAYS=14
+# As long as a catalogue can be taken back (`retention` of the directory in use, envs/prod/storage/values.yaml) and a dropped table
+# be brought back (global.lake.softDeleteDays): a catalogue of 20 days ago names files that were removed since.
+OLD_VERSION_DAYS=30
 usage() { echo "usage: $0 {status|on|suspend|create} [--print]" >&2; exit 2; }
 [ "$#" -ge 1 ] || usage
 command="$1"; shift
