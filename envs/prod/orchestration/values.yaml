@@ -84,7 +84,7 @@ cern-jobs-collector:
       OTEL_TRACES_SAMPLER: parentbased_always_on
       # The same three labels on the spans of every program of ours. service.version is that of the image this one runs from
       # (hack/tests/test_job_details_fetcher.py holds it). On spans only: Prometheus would make a job's name of the first.
-      OTEL_RESOURCE_ATTRIBUTES: service.namespace=alice-datalake,service.version=0.12.0,deployment.environment.name=development
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=alice-datalake,service.version=0.14.0,deployment.environment.name=development
       # Whom it talks to, by the names that all of our programs use, for one map of services: address=name. Not the database:
       # the platform's gateway names it by db.namespace, and an address here would not follow a recovery.
       OTEL_INSTRUMENTATION_COMMON_PEER_SERVICE_MAPPING: alice-jcentral.cern.ch=cern-jalien
@@ -128,12 +128,12 @@ cern-jobs-collector:
     renewalNote: >-
       Here the Secret is filled by External Secrets: replace mlclient-grid (usercert.pem, userkey.pem, pem-passphrase) in
       namespace eso-secret-source-datalake. Generation 1 authenticates with the same identity and needs the same file.
-  # What the fetcher (and MLClient, where it runs) run from: 0.12.0 of cern-jobs-collector, MLClient's image plus our classes.
+  # What the fetcher (and MLClient, where it runs) run from: 0.14.0 of cern-jobs-collector, MLClient's image plus our classes.
   # Until 27 December 2026 it was datalake-v2-collector, built here (collector/, in the history). It belongs to the version of the chart
   # (Chart.yaml): the chart adds the columns that this fetcher writes. A new one restarts the fetcher (and MLClient).
   image:
     repository: ghcr.io/agh-alice/cern-jobs-collector
-    digest: sha256:ca103869f736f2cd415a26e539f61458d9bf17befe9175260d02f32ceb88309e
+    digest: sha256:eb2b8f4b4f27e5e1e213bae2cb1880fe9a920a12cb1e5daefb0c87fe7a9ee28c
   # The landing cluster's own PostgreSQL image, so that client and server cannot drift. hack/tests/test_mlclient.py asserts
   # that it equals the storage chart's. Tag and digest change together.
   psql:
