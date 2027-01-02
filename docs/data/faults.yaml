@@ -460,6 +460,12 @@ faults:
       - date: 2027-01-02
         text: >-
           Skews: submissions, waiting and cancellations cannot be counted from the data.
+      - date: 2027-01-02
+        text: >-
+          Asked at CERN on 2 January 2027, 08:20 UTC, about 99 of the some 170,000 numbers that are lacking (49 one
+          each from blocks, 50 single ones beside masters or jobs that did not run): none had run; 61 were killed
+          before the start, 26 wait, and 12 CERN does not list. So the inference holds as far as a sample can show
+          it. Some of the single numbers between jobs that ran did run: jobs-lost-at-peaks.
 
   - id: walltime-cut-off-at-seven-days-of-core-time
     replaces: null
@@ -604,5 +610,63 @@ faults:
       Do not learn from or count over these days. Whoever looks at single jobs, or at long ones only, may use them.
       From 25 December on, job_status_changes has jobs that ran and that job_info lacks.
     found: 2026-12-27
+    mended: null
+    notes: []
+
+  - id: jobs-lost-at-peaks
+    replaces: null
+    first_day: 2026-12-26
+    last_day: null
+    ended: null
+    tables: [job_info, job_status_changes, mon_jdls_parsed, trace, trace_usage, trace_text]
+    columns: {}
+    effect: {job_info: to_know, job_status_changes: to_know, mon_jdls_parsed: to_know, trace: to_know,
+      trace_usage: to_know, trace_text: to_know}
+    rows: {}
+    cure: {}
+    what: >-
+      Whole jobs that ran and that CERN's stream never named to us, so that no table has anything of them. CERN was
+      asked on 2 January 2027 about all 93 single numbers missing between jobs that ran: 29 had run (26 ERROR_V, 3
+      DONE), the other 64 had not. That is 29 of 5.27 million jobs since 26 December. All 29 started in minutes with
+      202 to 255 changes a second, 29 December 09:25 and 09:38 and 1 January 11:13 to 11:15 among them. They are not
+      filled in.
+    notice: >-
+      A job number between jobs that ran, with no row anywhere. Skews next to nothing: counts over the minutes of a
+      peak are short by these jobs, failures at validation most. It comes again at each peak.
+    found: 2027-01-02
+    mended: null
+    notes: []
+
+  - id: killed-after-its-end
+    replaces: null
+    first_day: 2026-12-22
+    last_day: null
+    ended: null
+    tables: [job_info]
+    columns: {job_info: [status]}
+    effect: {job_info: leave_out_columns}
+    rows:
+      job_info: >-
+        coalesce(status = 'KILLED', false) AND (job_id IN (SELECT job_id FROM lake.alice.job_status_changes WHERE
+        job_id IN (SELECT job_id FROM lake.alice.job_info WHERE status = 'KILLED') GROUP BY job_id HAVING
+        max(status_time) FILTER (WHERE status IN ('DONE', 'DONE_WARN', 'EXPIRED') OR status LIKE 'ERROR%') >=
+        coalesce(max(status_time) FILTER (WHERE status IN ('STARTED', 'RUNNING', 'SAVING')), min(status_time))) OR
+        coalesce(trace_set AND last_update < TIMESTAMP '2026-12-26 00:00:00', false))
+    cure: {}
+    what: >-
+      job_info.status is KILLED for jobs whose run had already ended by itself, with DONE, EXPIRED or an error: they
+      were killed later, and CERN's queue keeps only the last state. The history says it: the condition finds 2,167
+      of the 5,507 killed jobs of 28 December, all 74 of the 29th, 652 of 654 of the 30th and 202 of 1,222 of the
+      31st, 165 of them DONE by the history. On each of these days they and the jobs that
+      end-of-killed-jobs-estimated finds, killed while they ran, add up to all the killed ones, but for 2 of the
+      28th. The 5,446 killed jobs of 22 to 25 December have no history. 5,156 of them have a trace (trace_set), and
+      before 28 December a job killed while it ran got none: a run of theirs had ended, whether their last cannot be
+      told. The condition takes them, too. Counted on 2 January 2027; of 26 and 27 December and 1 and 2 January no
+      job was killed until then.
+    notice: >-
+      Where the history has an ending, and no start after it, that is how the run ended, and not KILLED; of 22 to 25
+      December nothing says how. status is left out for these jobs, as a program would take KILLED for the end of
+      the run. The condition reads the whole history each time, 2 s on 2 January, and longer as that grows.
+    found: 2027-01-02
     mended: null
     notes: []
