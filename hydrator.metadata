@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "499330e14b3570fce0c4b4951d2e2e0b34a412b4",
+  "drySha": "8bb25f15839fec05ebd360be7ff061753c79e2dc",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2027-01-01T21:56:19Z",
-  "subject": "Merge: Site Sonar is loaded every night (PR #164)",
-  "body": "feat: Site Sonar is loaded every night\n"
+  "date": "2027-01-02T03:27:24Z",
+  "subject": "Merge: Site Sonar's image with the time of loading (PR #173)",
+  "body": "chore: Site Sonar's image with the time of loading\n"
 }

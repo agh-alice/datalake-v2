@@ -1695,7 +1695,7 @@ spec:
             - name: RUN_NAME
               value: '{{workflow.name}}'
             - name: IMAGE
-              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:036f7712253b84648b0be6c46f71d7959e26b9df823731056a26f52a10ab49b2
+              value: ghcr.io/agh-alice/datalake-v2-ingest@sha256:97f1d1478d25f61a9e37fe1781596c17a3dca332bbbbf104adcafdddc009fcce
             - name: TRACES_URL
               value: http://otel-node-collector-collector.monitoring.svc.cluster.local:4318/v1/traces
             - name: DEPLOYMENT_ENVIRONMENT
@@ -1721,7 +1721,7 @@ spec:
           envFrom:
             - secretRef:
                 name: ingest-env
-          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:036f7712253b84648b0be6c46f71d7959e26b9df823731056a26f52a10ab49b2
+          image: ghcr.io/agh-alice/datalake-v2-ingest@sha256:97f1d1478d25f61a9e37fe1781596c17a3dca332bbbbf104adcafdddc009fcce
           resources:
             limits:
               ephemeral-storage: 1Gi
