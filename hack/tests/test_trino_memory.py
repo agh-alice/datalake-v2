@@ -38,6 +38,17 @@ class TrinoMemory(unittest.TestCase):
         properties, heap = coordinator("prod")
         self.assertEqual((properties["query.max-memory-per-node"], heap), ("2.4GB", 8))
 
+    def test_in_production_there_is_room_beside_the_heap(self):
+        """Java keeps the heap it has touched. Buffers and the clients in the container have to live on the rest: 2 GiB were too few."""
+        _, heap = coordinator("prod")
+        (limit,) = [
+            c["resources"]["limits"]["memory"]
+            for d in r.of_kind(r.render_env("prod", "compute"), "Deployment")
+            for c in d["spec"]["template"]["spec"]["containers"]
+            if c["name"] == "trino-coordinator"
+        ]
+        self.assertGreaterEqual(int(limit.removesuffix("Gi")), heap + 4)
+
 
 if __name__ == "__main__":
     unittest.main()
