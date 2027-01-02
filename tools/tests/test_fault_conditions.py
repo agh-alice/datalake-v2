@@ -1,0 +1,117 @@
+"""The conditions and cures of `docs/data/faults.yaml`, run as they are written over made-up tables in DuckDB: SQL of
+columns that exist, and a condition true or false but never NULL, so that `WHERE NOT (condition)` loses no row unsaid.
+What DuckDB lacks of Trino's is given to it as macros. How many rows each condition finds was counted once on the real
+lake (the pull request that brought it).
+
+Run with: python -m unittest discover -s tools/tests
+CI sets REQUIRE_DUCKDB=1: a test that would be skipped there fails instead.
+"""
+
+from __future__ import annotations
+
+import os
+import unittest
+from pathlib import Path
+
+try:
+    import duckdb
+    import yaml
+except ImportError:
+    duckdb = None
+if os.environ.get("REQUIRE_DUCKDB") and duckdb is None:
+    raise ImportError("REQUIRE_DUCKDB is set, and duckdb or yaml cannot be imported")
+
+LIST = Path(__file__).resolve().parents[2] / "docs" / "data" / "faults.yaml"
+# The columns that conditions use, in the lake's names. A new condition brings its column here.
+TABLES = {
+    "job_info": "job_id BIGINT, status VARCHAR, trace_read_at TIMESTAMPTZ, resubmissions INTEGER",
+    "trace": "job_id BIGINT, site VARCHAR, host VARCHAR, walltime DOUBLE, requestedcpus INTEGER, requestedttl INTEGER, "
+    "masterjobid BIGINT, startedtimestamp BIGINT, finaltimestamp BIGINT, savingtimestamp BIGINT, "
+    "laststatuschangetimestamp BIGINT",
+    "trace_usage": "job_id BIGINT, cpu_seconds DOUBLE[], core_seconds DOUBLE[], rss_max_mb DOUBLE[]",
+    "trace_text": "job_id BIGINT, text VARCHAR",
+    "job_status_changes": "job_id BIGINT, status VARCHAR, status_time TIMESTAMPTZ",
+}
+RAL = "ALICE::RAL::LCG"
+
+
+@unittest.skipIf(duckdb is None, "duckdb or yaml is not installed")
+class Conditions(unittest.TestCase):
+    def setUp(self):
+        self.faults = {fault["id"]: fault for fault in yaml.safe_load(LIST.read_text())["faults"]}
+        self.con = con = duckdb.connect()
+        con.execute("SET TimeZone = 'UTC'")  # the cluster's
+        con.execute("ATTACH ':memory:' AS lake")
+        con.execute("CREATE SCHEMA lake.alice")
+        for table, columns in TABLES.items():
+            con.execute(f"CREATE TABLE lake.alice.{table} ({columns})")
+        con.execute("CREATE MACRO element_at(list, n) AS list_extract(list, n)")
+        con.execute("CREATE MACRO to_unixtime(moment) AS epoch(moment)")
+
+    def add(self, table, **row):
+        names = ", ".join(row)
+        marks = ", ".join("?" * len(row))
+        self.con.execute(f"INSERT INTO lake.alice.{table} ({names}) VALUES ({marks})", [*row.values()])
+
+    def found(self, fault, table="") -> list:
+        """The job_ids for which the fault's condition is true."""
+        table = table or next(iter(self.faults[fault]["rows"]))
+        condition = self.faults[fault]["rows"][table]
+        answer = self.con.execute(f"SELECT job_id FROM lake.alice.{table} WHERE {condition} ORDER BY job_id")
+        return [job_id for (job_id,) in answer.fetchall()]
+
+    def test_each_runs_and_is_never_null(self):
+        for table in TABLES:
+            self.add(table, job_id=1)  # a row of which nothing else is known
+        ran = 0
+        for fault in self.faults.values():
+            for table, condition in fault["rows"].items():
+                with self.subTest(fault["id"], table=table):
+                    ((value,),) = self.con.execute(f"SELECT ({condition}) FROM lake.alice.{table}").fetchall()
+                    self.assertIn(value, (True, False))
+                    ran += 1
+            for table, cures in fault["cure"].items():
+                for column, cure in cures.items():
+                    with self.subTest(fault["id"], table=table, column=column):
+                        self.con.execute(f"SELECT {cure} AS {column} FROM lake.alice.{table}").fetchall()
+        self.assertGreaterEqual(ran, 10)
+
+    def test_walltime_cut_off_and_no_longer_once_mended(self):
+        ran = {"requestedcpus": 64, "startedtimestamp": 1_000, "finaltimestamp": 1_000 + 20_000 * 1_000}
+        short = ran | {"finaltimestamp": 1_000 + 1_000 * 1_000}
+        self.add("trace", job_id=1, walltime=600_000, **ran)  # cut
+        self.add("trace", job_id=2, walltime=64 * 20_000, **ran)  # mended
+        self.add("trace", job_id=3, walltime=64_000, **short)
+        # Never started: no run time to multiply.
+        self.add("trace", job_id=4, walltime=0, requestedcpus=8, startedtimestamp=-1, finaltimestamp=1_798_000_000_000)
+        self.assertEqual(self.found("walltime-cut-off-at-seven-days-of-core-time"), [1])
+
+    def test_the_hours_with_holes_in_the_history(self):
+        self.con.execute(
+            "INSERT INTO lake.alice.job_status_changes "
+            "SELECT 1, 'RUNNING', TIMESTAMPTZ '2026-12-29 09:00:00+00' FROM range(45001)"
+        )
+        self.add("job_status_changes", job_id=2, status="DONE", status_time="2026-12-29 09:59:59+00")
+        self.add("job_status_changes", job_id=3, status="DONE", status_time="2026-12-29 10:00:00+00")
+        found = set(self.found("holes-in-the-history-at-peaks"))
+        self.assertEqual(found, {1, 2})
+
+    def test_done_and_started_again(self):
+        for job_id, status, moments in ((1, "DONE", (1, 2)), (2, "DONE", (3, 2)), (3, "RUNNING", (1, 2))):
+            self.add("job_info", job_id=job_id, status=status)
+            done, started = moments
+            for state, hour in (("DONE", done), ("STARTED", started)):
+                self.add("job_status_changes", job_id=job_id, status=state, status_time=f"2026-12-29 0{hour}:00:00+00")
+        self.assertEqual(self.found("done-stays-done"), [1])
+
+    def test_the_cure_of_the_hosts_at_ral(self):
+        cure = self.faults["hosts-at-ral-have-a-longer-name"]["cure"]["trace"]["host"]
+        self.add("trace", job_id=1, site=RAL, host="slot1-batch-lcg2000.example")
+        self.add("trace", job_id=2, site="ALICE::CERN::LCG", host="node-7.example")
+        self.add("trace", job_id=3, site=None, host="node-8.example")
+        answer = self.con.execute(f"SELECT {cure} FROM lake.alice.trace ORDER BY job_id").fetchall()
+        self.assertEqual([host for (host,) in answer], ["lcg2000.example", "node-7.example", "node-8.example"])
+
+
+if __name__ == "__main__":
+    unittest.main()

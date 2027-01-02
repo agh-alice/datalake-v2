@@ -1,6 +1,7 @@
-"""`docs/data/faults.yaml`, what is wrong with the lake's data: its form, that nothing is ever taken off it, and that
-this public repository gets no job number with it. A training notes the commit of the list it read, so an id that went
-or changed would take the ground from under it.
+"""`docs/data/faults.yaml`, what is wrong with the lake's data: its form, that nothing is ever taken off it or changed,
+and that this public repository gets no job number with it. A training notes the commit of the list it read, and a
+program acts on it, so an entry that went or changed would take the ground from under both. The conditions it holds are
+run in tools/tests.
 """
 
 from __future__ import annotations
@@ -20,7 +21,9 @@ sys.path.insert(0, str(r.REPO_ROOT / "ingest" / "src"))
 from alice_ingest import contract_columns as contract  # noqa: E402  (data only)
 
 FILE = "docs/data/faults.yaml"
-FIELDS = ["id", "first_day", "last_day", "tables", "columns", "what", "notice", "found", "mended"]
+FIELDS = ["id", "first_day", "last_day", "tables", "columns", "effect", "rows", "cure", "what", "notice", "found",
+          "mended", "notes"]  # fmt: skip
+EFFECTS = ("leave_out_days", "leave_out_columns", "leave_out_rows", "to_know")
 # The lake's names (lake.alice). `_dlt_load_id` is dlt's, on the job tables.
 COLUMNS = {
     "job_info": contract.JOB_INFO_COLUMNS,
@@ -40,6 +43,29 @@ def columns_of(table: str) -> set:
     return {column for column in COLUMNS[table].values() if column} | {"_dlt_load_id"}
 
 
+def changed_in_place(before: list, after: list) -> list[str]:
+    """What an entry of `before` may not have done in `after`: go, or change, but for `mended`, which gets a date once,
+    and `notes`, which grows. An entry without `effect` is of the form before 2 January 2027, which changed as a whole
+    then: of such a one only the id has to stay."""
+    now = {fault["id"]: fault for fault in after}
+    found = []
+    for old in before:
+        new = now.get(old["id"])
+        if new is None:
+            found.append(f"{old['id']}: gone")
+        elif "effect" in old:
+            for name in FIELDS:
+                if name == "notes":
+                    kept = new[name][: len(old[name])] == old[name]
+                elif name == "mended":
+                    kept = old[name] is None or new[name] == old[name]
+                else:
+                    kept = new[name] == old[name]
+                if not kept:
+                    found.append(f"{old['id']}: {name} changed")
+    return found
+
+
 def git(*words) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(r.REPO_ROOT), *words], capture_output=True, text=True, timeout=60)
 
@@ -52,6 +78,10 @@ class Faults(unittest.TestCase):
         self.assertGreater(len(self.faults), 0)
         for fault in self.faults:
             self.assertEqual(list(fault), FIELDS, fault.get("id"))
+            for note in fault["notes"]:
+                self.assertEqual(list(note), ["date", "text"], fault["id"])
+                self.assertIs(type(note["date"]), datetime.date, fault["id"])
+                self.assertTrue(note["text"].strip(), fault["id"])
             for name in ("what", "notice"):
                 self.assertTrue(str(fault[name] or "").strip(), f"{fault['id']}: {name}")
 
@@ -69,6 +99,8 @@ class Faults(unittest.TestCase):
             self.assertLessEqual(first, last or first, fault["id"])
             self.assertLessEqual(first, found, fault["id"])
             self.assertLessEqual(found, mended or found, fault["id"])
+            dates = [found, *(note["date"] for note in fault["notes"])]
+            self.assertEqual(dates, sorted(dates), f"{fault['id']}: notes in the order of their dates, none before it")
 
     def test_the_tables_and_columns_exist(self):
         for table, source in PLAIN.items():
@@ -76,14 +108,27 @@ class Faults(unittest.TestCase):
         for fault in self.faults:
             self.assertTrue(fault["tables"], fault["id"])
             self.assertEqual(set(fault["tables"]) - set(COLUMNS) - set(PLAIN), set(), fault["id"])
-            there = set().union(*(columns_of(table) for table in fault["tables"]))
-            self.assertEqual(set(fault["columns"]) - there, set(), fault["id"])
+            for name in ("columns", "rows", "cure"):
+                self.assertEqual(set(fault[name]) - set(fault["tables"]), set(), f"{fault['id']}: {name}")
+            for table, columns in [*fault["columns"].items(), *fault["cure"].items()]:
+                self.assertTrue(columns, fault["id"])
+                self.assertEqual(set(columns) - columns_of(table), set(), fault["id"])
+
+    def test_each_table_has_an_effect_and_what_it_needs(self):
+        for fault in self.faults:
+            self.assertEqual(list(fault["effect"]), fault["tables"], fault["id"])
+            for table, effect in fault["effect"].items():
+                self.assertIn(effect, EFFECTS, fault["id"])
+                if effect == "leave_out_rows":
+                    self.assertIn(table, fault["rows"], f"{fault['id']}: which rows of {table}")
+                if effect == "leave_out_columns":
+                    self.assertIn(table, fault["columns"], f"{fault['id']}: which columns of {table}")
 
     def test_no_job_number(self):
         text = re.sub(r"(?<=\d),(?=\d{3})", "", (r.REPO_ROOT / FILE).read_text())
         self.assertEqual(re.findall(r"\d{9,}", text), [])
 
-    def test_no_entry_is_taken_away(self):
+    def test_no_entry_is_taken_away_or_changed(self):
         """Against the list as main had it: where this branch left main, and on main itself the commit before."""
         head, base = git("rev-parse", "HEAD").stdout, git("merge-base", "origin/main", "HEAD")
         if base.returncode:
@@ -94,8 +139,36 @@ class Faults(unittest.TestCase):
         before = git("show", f"{base}:{FILE}")
         if before.returncode:
             return  # the list is newer than that commit
-        gone = {f["id"] for f in yaml.safe_load(before.stdout)["faults"]} - {f["id"] for f in self.faults}
-        self.assertEqual(gone, set(), "a line is never removed, and an id never changes")
+        self.assertEqual(changed_in_place(yaml.safe_load(before.stdout)["faults"], self.faults), [],
+                         "an entry stays as it is: only mended gets a date, and notes grow")
+
+
+class Unchanged(unittest.TestCase):
+    """What the comparison with main lets through."""
+
+    OLD = {"id": "a", "first_day": 1, "last_day": None, "tables": ["trace"], "columns": {},
+           "effect": {"trace": "to_know"}, "rows": {}, "cure": {}, "what": "w", "notice": "n", "found": 1,
+           "mended": None, "notes": [{"date": 2, "text": "t"}]}  # fmt: skip
+
+    def test_mended_gets_a_date_once_and_notes_grow(self):
+        new = self.OLD | {"mended": 3, "notes": [*self.OLD["notes"], {"date": 3, "text": "u"}]}
+        self.assertEqual(changed_in_place([self.OLD], [new, self.OLD | {"id": "b"}]), [])
+        self.assertEqual(changed_in_place([new], [new | {"mended": 4}]), ["a: mended changed"])
+        self.assertEqual(changed_in_place([new], [new | {"mended": None}]), ["a: mended changed"])
+
+    def test_everything_else_of_an_entry_stays(self):
+        changes = {"what": "x", "last_day": 5, "effect": {"trace": "leave_out_rows"}, "rows": {"a": "b"}}
+        for name, value in changes.items():
+            self.assertEqual(changed_in_place([self.OLD], [self.OLD | {name: value}]), [f"a: {name} changed"])
+        self.assertEqual(changed_in_place([self.OLD], [self.OLD | {"notes": []}]), ["a: notes changed"])
+        self.assertEqual(changed_in_place([self.OLD], [self.OLD | {"notes": [{"date": 2, "text": "v"}]}]),
+                         ["a: notes changed"])
+        self.assertEqual(changed_in_place([self.OLD], []), ["a: gone"])
+
+    def test_the_form_before_this_one_could_still_become_it(self):
+        old = {"id": "a", "what": "w", "columns": ["host"]}
+        self.assertEqual(changed_in_place([old], [self.OLD]), [])
+        self.assertEqual(changed_in_place([old], []), ["a: gone"])
 
 
 if __name__ == "__main__":
