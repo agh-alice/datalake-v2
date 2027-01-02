@@ -1,8 +1,8 @@
 {
   "repoURL": "git@github.com:agh-alice/datalake-v2.git",
-  "drySha": "db8ebd17b47624d10397d4d8b4264d01e3519a5a",
+  "drySha": "8f91e4f85dfabd2bb993979c2db1d36a1d9150ca",
   "author": "groundnuty <orzechowski.michal@gmail.com>",
-  "date": "2027-01-02T09:23:19Z",
-  "subject": "Merge: every class the collectors run is in their image (0.13.0) (PR #175)",
-  "body": "Every class the collectors run is in their image (0.13.0)\n"
+  "date": "2027-01-02T10:39:11Z",
+  "subject": "Merge: room for Trino beside its heap, and no read that hangs for 30 seconds (PR #165)",
+  "body": "fix: room for Trino beside its heap, and no read that hangs for 30 seconds\n"
 }
