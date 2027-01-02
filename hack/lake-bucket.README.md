@@ -12,7 +12,7 @@ its own); one without the other is worthless.
 - **Written by:** the nightly ingest (02:00 UTC) and the weekly maintenance (Sunday), both in the Kubernetes cluster
   `alice-k8s-datalake`, namespace `datalake-orchestration`.
 - **Read by:** Trino, through the catalog.
-- **Something was deleted or written over:** it can be brought back for 14 days, `hack/lake-restore.sh` in
+- **Something was deleted or written over:** it can be brought back for 30 days, `hack/lake-restore.sh` in
   https://github.com/agh-alice/datalake-v2, runbook `docs/runbooks/lake-versioning.md`.
 - **If the catalog is lost:** `hack/recover_database.py` there, runbook `docs/runbooks/bootstrap-cyfronet.md`, chapter 8.
 - The bucket was made with object lock, which can only be done when a bucket is made. As long as it has no default

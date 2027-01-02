@@ -51,7 +51,7 @@ With `trace_text`, the packed text of each trace, which comes at the turn of the
 | S3, files in the backup bucket | 12,000 | 30,000 | 52,000 |
 | S3, database backups, of 2 TB for everything | 0.4 TB | 0.9 TB | 1.6 TB |
 | S3, the lake, per year | 0.23 TB | 0.57 TB | 0.98 TB |
-| ... and its old versions, constant | 0.07 TB | 0.17 TB | 0.29 TB |
+| ... and its old versions, constant | 0.11 TB | 0.26 TB | 0.45 TB |
 
 The nightly's hours are those of `avx2-0`; a worker needs twice as long. Old versions of the lake's files are an amount
 that does not add up over the years, so they have a line of their own.
@@ -196,7 +196,7 @@ One limit for all buckets of the grant: 2 TB (2,000 GiB) and 5 million files. On
 - **Closed directories** of the databases (`closed` in `envs/prod/storage/values.yaml`): Barman deletes only in the directory that is in use. When their `retention` has passed nobody needs them.
 - **Change log of old timelines** after a failover: `hack/db-backups.sh old-wal <directory>`.
 - **Deleted files** stay as old versions for 7 days (backups) and count until then.
-- **Replaced files of the lake** stay up to 28 days: 0.08 TB at today's mean, 0.35 at 5x V1 [C].
+- **Replaced files of the lake** stay up to 44 days since 2 January 2027 (28 before): 0.11 TB at the mean of the last year, 0.45 at 5x V1 [C]. Beside 5x V1's backups 2 TB are full with 30 days as they were with 14: ask for more before the load grows so far. The days: `OLD_VERSION_DAYS` in `hack/lake-versioning.sh`.
 - **Fewer days**: `backups.landing.retention`; every day less saves one day of change log and one base backup.
 
 ## Lessons of the outage of 2026-12-23
@@ -227,7 +227,7 @@ Cyfronet shut down db-2 (from 10:44 UTC), workers-1 and db-1 (11:04 to 13:04), i
   `trace_text` from 583 texts; `trace_usage` from made-up rows]; a table without it at 0.045 of its size in
   PostgreSQL [M]. No factor.
 - **Lake, old versions**, an amount: a night writes anew every partition that holds a changed row (`rewritten_days`),
-  and a replaced file is held up to 28 days: 7 before the maintenance may remove it, up to 7 until that Sunday, 14 as an
+  and a replaced file is held up to 44 days: 7 before the maintenance may remove it, up to 7 until that Sunday, 30 as an
   old version in the bucket. It is that much only if the bucket's rule does remove them
   (`docs/runbooks/lake-versioning.md`, "If old versions are not removed"). Manifests and table metadata are not counted.
 - Without ingest and retention `landing` only grows: full after about 28 days.

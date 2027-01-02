@@ -1,7 +1,7 @@
 # Versioning of the lake
 
-With versioning, a file of the lake that is deleted or written over is only hidden: the earlier version stays for 14 days
-and can be brought back. It protects against a wrong command or a fault of a program. It is not a second copy.
+With versioning, a file of the lake that is deleted or written over is only hidden: the earlier version stays for 30 days
+(14 until 2 January 2027) and can be brought back. It protects against a wrong command or a fault of a program. It is not a second copy.
 
 ## Switching it on
 
@@ -102,10 +102,10 @@ a restore, too: that commit is then the old one.)
 #### Files that were written over
 
 What was only deleted has one content, and that comes back. Of a file that was written over there are several, and the script
-cannot know which one is right: usually the oldest, but the oldest runs out first, after 14 days, and then the oldest that is
+cannot know which one is right: usually the oldest, but the oldest runs out first, after 30 days, and then the oldest that is
 left may be a bad one. So it leaves these files alone and names them. The oldest version is the right one if **both** are true:
 
-- the damage began less than 14 days ago. `look` without a time shows all there is; when in doubt compare with the time of the
+- the damage began less than 30 days ago. `look` without a time shows all there is; when in doubt compare with the time of the
   oldest version, which stands beside each name;
 - nobody has repaired these files by other means (rclone, by hand) since.
 
@@ -115,7 +115,7 @@ Then say so:
 hack/lake-restore.sh files 2027-01-03T11:00 --written-over
 ```
 
-If you are not sure of one of them, ask for help and touch nothing: the versions stay until 14 days after they were replaced.
+If you are not sure of one of them, ask for help and touch nothing: the versions stay until 30 days after they were replaced.
 A file repaired this way carries a mark (`x-amz-meta-restored-from`), and from then on the script knows what is right.
 
 #### After it
@@ -128,8 +128,21 @@ does no harm, the next maintenances remove them again.
 
 ### B. One table back to an earlier time
 
-**Is the time you want less than 14 days ago? If not, stop here and ask for help.** `landing` holds 14 days and old versions
-are kept as long: what is older does not come back this way, and the table would lack it afterwards.
+**How long ago is the time you want?** Two limits, and the second is the shorter one:
+
+- **30 days:** so long are old versions of the files kept. Older than that the table cannot go back.
+- **The days that `landing` holds** (`ingest.retentionDays` in `envs/prod/orchestration/values.yaml`; 14, and to be 12 and then 10 in
+  January 2027): only these can be loaded again into the hole of step 2. **Is the time longer ago than that, stop here and ask for
+  help:** since 6 January 2027 nobody but the lake has the older jobs, and those loaded between that time and the first day of
+  `landing` would be missing for good.
+
+**The table is protected against being dropped** (`hack/lake-protect.sh` shows which are; the four large ones since 2 January 2027)?
+Then the catalog refuses step 1 with 409. Take the protection off this one table first, and **put it on again when step 4 is done**:
+
+```bash
+hack/lake-protect.sh --off job_info --yes     # before step 1
+hack/lake-protect.sh --yes job_info           # after step 4
+```
 
 1. The table back. The script brings back the files that were deleted since, finds the table's metadata file of that time,
    and lets the catalog point to it. The other tables stay as they are.
@@ -207,9 +220,10 @@ Where a table's files are: `SHOW CREATE TABLE lake.alice.job_info` shows its `lo
 
 ## If old versions are not removed
 
-`status` prints the date of the oldest deletion still held. With the rule working it is at most about 15 days old. That
-this S3 removes anything by such a rule **has not been seen yet** (the first look at a trial bucket is due 26 December).
-If it does not:
+`status` prints the date of the oldest deletion still held. With the rule working it is at most about 31 days old. That this S3
+removes old versions by such a rule was seen on 2 January 2027 in the databases' backup bucket, whose rule has 7 days: of 27
+names deleted longer ago than that no version was left. In the lake's own bucket it can be seen from 27 January 2027 on. If it
+does not:
 
 ```bash
 rclone backend cleanup-hidden s3:alice-datalake-v2-lake --dry-run
@@ -222,7 +236,7 @@ stay. Run it only after the tables have been read and nothing has to come back.
 ## What it costs
 
 Old versions count against the grant like any file, and the alert `S3NearlyFull` sees them. What the weekly maintenance
-removes is held 14 days longer.
+removes is held 30 days longer: some 105 GB in all at the mean of the last year (`hack/capacity.py`).
 
 ## What has been tried, and what has not
 
@@ -245,4 +259,4 @@ removes is held 14 days longer.
 - `cleanup-hidden` removed old versions and deletion marks and kept the current files.
 
 Not tried: any of it on the real bucket (run `look` first, it changes nothing); the present form in a cluster; case D; more than
-2,744 files at once (24 seconds, with a prototype); that the rule expires anything on this S3.
+2,744 files at once (24 seconds, with a prototype).
