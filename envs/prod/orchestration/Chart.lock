@@ -1,6 +1,6 @@
 dependencies:
 - name: cern-jobs-collector
   repository: oci://ghcr.io/agh-alice/charts
-  version: 0.13.0
-digest: sha256:a16d2e4f78ae7344c94b70826dae866e42bba154cd049d25d5917948ebf6f39f
-generated: "2027-01-02T09:17:39.620248193Z"
+  version: 0.14.0
+digest: sha256:ac8258a671a94f788e5e4c9715091afa11b62dc7617a4caa8dd4a0a9973444f5
+generated: "2027-01-02T10:48:47.154210319Z"
