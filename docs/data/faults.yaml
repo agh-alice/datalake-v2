@@ -498,6 +498,11 @@ faults:
           cputime is also cut alone, 53 of 785,662 traces of 30 December, all at the four sites where CERN's CPU
           counter can start with an earlier job's time: 46 started over the limit and hold 0, the other 7 passed it
           on the way and stop short. cpu-time-of-an-earlier-job-at-four-sites leaves cputime out at those sites.
+      - date: 2027-01-02
+        text: >-
+          Its repair and that of cputime-short-of-cerns-last-value come together, in the night of 8 January 2027.
+          Readers with checksums: walltime, cputime, cpuefficiency and aliencpuefficiency of the days from 27
+          December on differ after that night.
 
   - id: waiting-lacking-for-two-jobs-in-three
     replaces: null
@@ -667,6 +672,45 @@ faults:
       Where the history has an ending, and no start after it, that is how the run ended, and not KILLED; of 22 to 25
       December nothing says how. status is left out for these jobs, as a program would take KILLED for the end of
       the run. The condition reads the whole history each time, 2 s on 2 January, and longer as that grows.
+    found: 2027-01-02
+    mended: null
+    notes: []
+
+  - id: cputime-short-of-cerns-last-value
+    replaces: null
+    first_day: 2026-12-22
+    last_day: null
+    ended: null
+    tables: [trace]
+    columns: {trace: [cputime, cpuefficiency]}
+    effect: {trace: leave_out_columns}
+    rows:
+      trace: >-
+        coalesce(cputime < 0 OR (walltime > 0 AND aliencpuefficiency > 0 AND cputime < 0.99 * aliencpuefficiency *
+        walltime / 100), false)
+    cure: {}
+    what: >-
+      Our fetcher's parser also gets cputime, and cpuefficiency with it, too small where no limit is reached. The
+      collector's side counted 5,676 of the 786,017 traces of 30 December: 4,318 of jobs that had run before, as the
+      parser takes the earlier run's last CPU time off the new one; 1,025 whose last lines repeat the core time with
+      more CPU time, which it does not take; 330 without a line with core time above 0, which hold -1 (not known) in
+      walltime, cputime and aliencpuefficiency; 3 not explained. walltime, memory and trace_usage are right, and the
+      last of trace_usage.cpu_seconds is CERN's value. aliencpuefficiency is CERN's own figure and the first does
+      not touch it; by the second it is that of an earlier line, more than 1 point off CERN's last in 1,708 of
+      784,370 traces of that day. Rows since 27 December, 15:43 UTC, are to be mended in the night of 8 January 2027
+      together with walltime-cut-off-at-seven-days-of-core-time; older ones stay, and so do those with -1. After
+      that night cputime and cpuefficiency of the days from 27 December on differ.
+    notice: >-
+      cputime is -1, or below aliencpuefficiency / 100 * walltime by more than 1 %. That is `rows`, from trace
+      alone; it takes 1,640 to 8,749 traces a day of the jobs of 22 December to 1 January. Where trace_usage can
+      tell, from 27 December, 98 to 100 of 100 that it takes are short or hold -1. Of those short by more than 1 %
+      and half a second it finds 98, 97, 98, 96, 56 and 45 of 100 on 27 December to 1 January; of those short by
+      more than a minute 98 to 100 of 100; of all the CPU time that is lacking 97 % or more. What it misses the
+      trace alone cannot show: where only lines repeating the core time shorten a run, aliencpuefficiency is of the
+      same line as cputime and agrees with it. These are nearly all runs of up to 10 core seconds (4,146 of the
+      4,192 missed on 1 January). The sure sign, cputime below the last trace_usage.cpu_seconds, would join all
+      traces with all courses and outgrow Trino; whoever needs the exact value takes that one. A mended row no
+      longer matches, if the repair gives aliencpuefficiency from the same line as cputime.
     found: 2027-01-02
     mended: null
     notes: []
