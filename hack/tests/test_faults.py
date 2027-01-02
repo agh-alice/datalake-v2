@@ -21,8 +21,8 @@ sys.path.insert(0, str(r.REPO_ROOT / "ingest" / "src"))
 from alice_ingest import contract_columns as contract  # noqa: E402  (data only)
 
 FILE = "docs/data/faults.yaml"
-FIELDS = ["id", "first_day", "last_day", "tables", "columns", "effect", "rows", "cure", "what", "notice", "found",
-          "mended", "notes"]  # fmt: skip
+FIELDS = ["id", "replaces", "first_day", "last_day", "ended", "tables", "columns", "effect", "rows", "cure", "what",
+          "notice", "found", "mended", "notes"]  # fmt: skip
 EFFECTS = ("leave_out_days", "leave_out_columns", "leave_out_rows", "to_know")
 # The lake's names (lake.alice). `_dlt_load_id` is dlt's, on the job tables.
 COLUMNS = {
@@ -44,9 +44,10 @@ def columns_of(table: str) -> set:
 
 
 def changed_in_place(before: list, after: list) -> list[str]:
-    """What an entry of `before` may not have done in `after`: go, or change, but for `mended`, which gets a date once,
-    and `notes`, which grows. An entry without `effect` is of the form before 2 January 2027, which changed as a whole
-    then: of such a one only the id has to stay."""
+    """What an entry of `before` may not have done in `after`: go, or change, but for `mended` and `ended`, which get a
+    date once, and `notes`, which grows. A field that an entry of `before` has not got came later, and is null in it.
+    An entry without `effect` is of the form before 2 January 2027, which changed as a whole then: of such a one only
+    the id has to stay."""
     now = {fault["id"]: fault for fault in after}
     found = []
     for old in before:
@@ -55,14 +56,38 @@ def changed_in_place(before: list, after: list) -> list[str]:
             found.append(f"{old['id']}: gone")
         elif "effect" in old:
             for name in FIELDS:
+                was, now_is = old.get(name), new.get(name)
                 if name == "notes":
-                    kept = new[name][: len(old[name])] == old[name]
-                elif name == "mended":
-                    kept = old[name] is None or new[name] == old[name]
+                    kept = now_is[: len(was)] == was
+                elif name in ("mended", "ended"):
+                    kept = was is None or now_is == was
                 else:
-                    kept = new[name] == old[name]
+                    kept = now_is == was
                 if not kept:
                     found.append(f"{old['id']}: {name} changed")
+    return found
+
+
+def wrong_in_the_later_fields(faults: list) -> list[str]:
+    """What is wrong with `replaces` and `ended`. An entry takes over from one above it, which makes that the older one,
+    and each is taken over once. A cause has `ended` only where no `last_day` says when."""
+    found, above, taken = [], set(), set()
+    for fault in faults:
+        older, ended = fault["replaces"], fault["ended"]
+        if older is not None:
+            if older not in above:
+                found.append(f"{fault['id']}: replaces no entry above it")
+            if older in taken:
+                found.append(f"{fault['id']}: {older} is replaced already")
+            taken.add(older)
+        if ended is not None:
+            if type(ended) is not datetime.date:
+                found.append(f"{fault['id']}: ended is no day")
+            elif fault["last_day"] is not None:
+                found.append(f"{fault['id']}: ended beside a last_day")
+            elif ended < fault["first_day"]:
+                found.append(f"{fault['id']}: ended before its first day")
+        above.add(fault["id"])
     return found
 
 
@@ -102,6 +127,9 @@ class Faults(unittest.TestCase):
             dates = [found, *(note["date"] for note in fault["notes"])]
             self.assertEqual(dates, sorted(dates), f"{fault['id']}: notes in the order of their dates, none before it")
 
+    def test_what_takes_over_and_what_ended(self):
+        self.assertEqual(wrong_in_the_later_fields(self.faults), [])
+
     def test_the_tables_and_columns_exist(self):
         for table, source in PLAIN.items():
             self.assertIn(f'"{table}"', (r.REPO_ROOT / "ingest/src/alice_ingest" / source).read_text())
@@ -140,7 +168,34 @@ class Faults(unittest.TestCase):
         if before.returncode:
             return  # the list is newer than that commit
         self.assertEqual(changed_in_place(yaml.safe_load(before.stdout)["faults"], self.faults), [],
-                         "an entry stays as it is: only mended gets a date, and notes grow")
+                         "an entry stays as it is: only mended and ended get a date, and notes grow")
+
+
+class LaterFields(unittest.TestCase):
+    """What `replaces` and `ended` may say."""
+
+    DAY = datetime.date(2026, 12, 27)
+
+    def entry(self, name, replaces=None, ended=None, last_day=None):
+        return {"id": name, "replaces": replaces, "ended": ended, "first_day": self.DAY, "last_day": last_day}
+
+    def test_a_chain_of_entries_and_a_cause_that_ended(self):
+        faults = [self.entry("a"), self.entry("b", "a"), self.entry("c", "b", ended=self.DAY)]
+        self.assertEqual(wrong_in_the_later_fields(faults), [])
+
+    def test_what_is_refused(self):
+        a, later = self.entry("a"), self.DAY + datetime.timedelta(days=1)
+        cases = (
+            ([a, self.entry("b", "a"), self.entry("c", "a")], "c: a is replaced already"),
+            ([self.entry("b", "a"), a], "b: replaces no entry above it"),
+            ([a, self.entry("b", "x")], "b: replaces no entry above it"),
+            ([self.entry("b", "b")], "b: replaces no entry above it"),
+            ([self.entry("a", ended=later, last_day=later)], "a: ended beside a last_day"),
+            ([self.entry("a", ended=self.DAY - datetime.timedelta(days=1))], "a: ended before its first day"),
+            ([self.entry("a", ended="27 December")], "a: ended is no day"),
+        )
+        for faults, said in cases:
+            self.assertEqual(wrong_in_the_later_fields(faults), [said])
 
 
 class Unchanged(unittest.TestCase):
@@ -164,6 +219,15 @@ class Unchanged(unittest.TestCase):
         self.assertEqual(changed_in_place([self.OLD], [self.OLD | {"notes": [{"date": 2, "text": "v"}]}]),
                          ["a: notes changed"])
         self.assertEqual(changed_in_place([self.OLD], []), ["a: gone"])
+
+    def test_the_fields_that_came_later(self):
+        # OLD is as main had it before `replaces` and `ended`.
+        new = self.OLD | {"replaces": None, "ended": None}
+        self.assertEqual(changed_in_place([self.OLD], [new]), [])
+        self.assertEqual(changed_in_place([self.OLD], [new | {"replaces": "b"}]), ["a: replaces changed"])
+        self.assertEqual(changed_in_place([new], [new | {"ended": 7}]), [])
+        self.assertEqual(changed_in_place([new | {"ended": 7}], [new | {"ended": 8}]), ["a: ended changed"])
+        self.assertEqual(changed_in_place([new | {"ended": 7}], [new]), ["a: ended changed"])
 
     def test_the_form_before_this_one_could_still_become_it(self):
         old = {"id": "a", "what": "w", "columns": ["host"]}

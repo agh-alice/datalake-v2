@@ -1,15 +1,18 @@
 # What is wrong with the lake's data, or lacking in it, and what a program does about it. A training notes the commit of
-# this file that it read. A new entry goes at the end. An entry that is there stays as it is, but for `mended`, which
-# gets a date, and `notes`, which grow (hack/tests/test_faults.py): so a day marked later differs from one that was
-# always good. A reload or a repair by hand gets its line before it is done.
+# this file that it read. A new entry goes at the end. An entry that is there stays as it is, but for `mended` and
+# `ended`, which get a date, and `notes`, which grow (hack/tests/test_faults.py): so a day marked later differs from one
+# that was always good. A reload or a repair by hand gets its line before it is done.
 #
+#   replaces             the id of an entry above that this one takes over from: a program skips that one; else null
 #   first_day, last_day  the UTC days concerned, as lake.contract.days_ready counts them; last_day null: the cause
-#                        still stands. An entry says nothing of rows of other days.
+#                        still stood when the entry was written. An entry says nothing of rows of other days.
+#   ended                of an entry with last_day null: the day its cause ended, after which no day is concerned;
+#                        null while the cause stands
 #   tables               the lake's names (lake.alice)
 #   columns              by table, the columns concerned; a table that has none here lacks rows, or all of a row is
 #                        concerned
 #   effect               by table, what a program does with the rows of those days:
-#                          leave_out_days     the days are of no use in that table
+#                          leave_out_days     the days are not to be used for learning, counts or shares in that table
 #                          leave_out_columns  do not use `columns`, in the rows of `rows`; without `rows`, in all
 #                          leave_out_rows     WHERE NOT (the condition of `rows`)
 #                          to_know            take nothing out; `notice` and `notes` say what it skews
@@ -20,13 +23,22 @@
 #   found, mended        days; mended: when the rows concerned were put right, null while they are not
 #   notes                what was added later, each with its date
 #
+# How to read it:
+#   - The day of a row of job_info, trace, trace_usage, trace_text or mon_jdls_parsed is that of the job's
+#     job_info.last_update; of job_status_changes that of status_time; of site_sonar that of CERN's file.
+#   - A column that is left out in some rows is read as NULL there.
+#   - `cure` applies under to_know, too. Where a column is also left out, NULL beats the cure.
+#   - Conditions are asked on the values as the lake holds them, before another entry blanks any.
+#
 # A condition or an effect that proves wrong stays as it is: a note says so, and a new entry takes over.
 #
 # This repository is public: no job numbers, no names of people, no contents of a job.
 faults:
   - id: details-lacking-at-the-start
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-24
+    ended: null
     tables: [mon_jdls_parsed, trace]
     columns: {}
     effect: {mon_jdls_parsed: to_know, trace: to_know}
@@ -45,8 +57,10 @@ faults:
           only.
 
   - id: status-lacking-on-22-december
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-22
+    ended: null
     tables: [job_info]
     columns: {job_info: [status]}
     effect: {job_info: leave_out_rows}
@@ -61,8 +75,10 @@ faults:
     notes: []
 
   - id: trace-of-an-earlier-run
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-27
+    ended: null
     tables: [trace]
     columns: {}
     effect: {trace: to_know}
@@ -83,8 +99,10 @@ faults:
           them by, so no condition can be written for those days.
 
   - id: requested-ttl-and-master-job-not-kept
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-27
+    ended: null
     tables: [trace]
     columns: {trace: [requestedttl, masterjobid]}
     effect: {trace: leave_out_columns}
@@ -101,8 +119,10 @@ faults:
     notes: []
 
   - id: short-jobs-nearly-absent
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-27
+    ended: null
     tables: [job_info, trace, mon_jdls_parsed]
     columns: {}
     effect: {job_info: to_know, trace: to_know, mon_jdls_parsed: to_know}
@@ -120,10 +140,15 @@ faults:
         text: >-
           Skews every count and distribution over the jobs of these days: run times upwards, shares of failures
           downwards.
+      - date: 2027-01-02
+        text: >-
+          short-jobs-missing-until-27-december takes over: these days are to be left out.
 
   - id: site-of-the-first-run
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-27
+    ended: null
     tables: [job_info]
     columns: {job_info: [site]}
     effect: {job_info: leave_out_columns}
@@ -140,8 +165,10 @@ faults:
     notes: []
 
   - id: courses-begin-27-december
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-27
+    ended: null
     tables: [trace_usage]
     columns: {}
     effect: {trace_usage: to_know}
@@ -155,10 +182,15 @@ faults:
       - date: 2027-01-02
         text: >-
           Skews: what is learnt from courses comes from jobs from 27 December on.
+      - date: 2027-01-02
+        text: >-
+          no-courses-until-27-december takes over: these days are to be left out.
 
   - id: peaks-of-memory-and-disk-from-28-december
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-28
+    ended: null
     tables: [trace_usage]
     columns: {trace_usage: [rss_max_mb, virtual_max_mb, disk_max_mb]}
     effect: {trace_usage: leave_out_columns}
@@ -175,8 +207,10 @@ faults:
     notes: []
 
   - id: queue-columns-from-28-december
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-28
+    ended: null
     tables: [job_info]
     columns: {job_info: [resubmissions, error_code, price]}
     effect: {job_info: leave_out_columns}
@@ -191,8 +225,10 @@ faults:
     notes: []
 
   - id: texts-begin-29-december
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-29
+    ended: null
     tables: [trace_text]
     columns: {}
     effect: {trace_text: to_know}
@@ -206,10 +242,15 @@ faults:
       - date: 2027-01-02
         text: >-
           Skews: what is learnt from texts comes from jobs from 29 December on.
+      - date: 2027-01-02
+        text: >-
+          no-texts-until-29-december takes over: these days are to be left out.
 
   - id: history-begins-25-december
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-25
+    ended: null
     tables: [job_status_changes]
     columns: {}
     effect: {job_status_changes: to_know}
@@ -225,8 +266,10 @@ faults:
           Skews: a job that began before 25 December looks as if it had waited less and tried fewer times.
 
   - id: killed-is-not-in-the-history
+    replaces: null
     first_day: 2026-12-25
     last_day: null
+    ended: null
     tables: [job_status_changes]
     columns: {job_status_changes: [status]}
     effect: {job_status_changes: to_know}
@@ -247,8 +290,10 @@ faults:
           history of the killed jobs.
 
   - id: killed-jobs-without-a-trace
+    replaces: null
     first_day: 2026-12-22
     last_day: 2026-12-27
+    ended: null
     tables: [trace]
     columns: {}
     effect: {trace: to_know}
@@ -264,8 +309,10 @@ faults:
           Skews: run times and memory of killed jobs are lacking before 28 December.
 
   - id: end-of-killed-jobs-estimated
+    replaces: null
     first_day: 2026-12-28
     last_day: null
+    ended: null
     tables: [trace]
     columns: {trace: [finaltimestamp]}
     effect: {trace: leave_out_columns}
@@ -280,11 +327,20 @@ faults:
       savingtimestamp <= 0, or laststatuschangetimestamp < finaltimestamp. Take its run time as "at least so long".
     found: 2026-12-28
     mended: null
-    notes: []
+    notes:
+      - date: 2027-01-02
+        text: >-
+          Few jobs with the status KILLED match, and rightly: an end is estimated only for a job killed while it
+          ran. Of the 654 of 30 December the condition takes 2. Of 3,097 killed jobs of 28 to 31 December that it
+          leaves, all but 4 had ended by their own before, their history ends with the trace (2,147 ERROR_E, 643
+          ERROR_SV, 165 DONE, 77 EXPIRED, 58 ERROR_V, 3 others), and were killed later. In those 4 the history goes
+          on 5 to 30 minutes after the trace's end: the trace is of an earlier run, and holds no estimate either.
 
   - id: done-stays-done
+    replaces: null
     first_day: 2026-12-22
     last_day: null
+    ended: null
     tables: [job_info]
     columns: {job_info: [status]}
     effect: {job_info: to_know}
@@ -302,8 +358,10 @@ faults:
           28 December.
 
   - id: cpu-time-of-an-earlier-job-at-four-sites
+    replaces: null
     first_day: 2026-12-22
     last_day: null
+    ended: null
     tables: [trace, trace_usage]
     columns: {trace: [cputime, cpuefficiency, aliencpuefficiency], trace_usage: [cpu_seconds, cpu_percent]}
     effect: {trace: leave_out_columns, trace_usage: leave_out_columns}
@@ -325,8 +383,10 @@ faults:
     notes: []
 
   - id: texts-not-kept
+    replaces: null
     first_day: 2026-12-29
     last_day: null
+    ended: null
     tables: [trace_text]
     columns: {trace_text: [text]}
     effect: {trace_text: leave_out_rows}
@@ -344,8 +404,10 @@ faults:
     notes: []
 
   - id: holes-in-the-history-at-peaks
+    replaces: null
     first_day: 2026-12-25
     last_day: null
+    ended: null
     tables: [job_status_changes]
     columns: {}
     effect: {job_status_changes: to_know}
@@ -376,8 +438,10 @@ faults:
           grows.
 
   - id: jobs-that-never-started
+    replaces: null
     first_day: 2026-12-26
     last_day: null
+    ended: null
     tables: [job_info, job_status_changes, mon_jdls_parsed]
     columns: {}
     effect: {job_info: to_know, job_status_changes: to_know, mon_jdls_parsed: to_know}
@@ -398,8 +462,10 @@ faults:
           Skews: submissions, waiting and cancellations cannot be counted from the data.
 
   - id: walltime-cut-off-at-seven-days-of-core-time
+    replaces: null
     first_day: 2026-12-22
     last_day: null
+    ended: null
     tables: [trace]
     columns: {trace: [walltime, cputime, cpuefficiency, aliencpuefficiency]}
     effect: {trace: leave_out_columns}
@@ -428,8 +494,10 @@ faults:
           on the way and stop short. cpu-time-of-an-earlier-job-at-four-sites leaves cputime out at those sites.
 
   - id: waiting-lacking-for-two-jobs-in-three
+    replaces: null
     first_day: 2026-12-25
     last_day: null
+    ended: null
     tables: [job_status_changes]
     columns: {job_status_changes: [status]}
     effect: {job_status_changes: to_know}
@@ -451,8 +519,10 @@ faults:
           Skews: a waiting time taken from WAITING is far too short.
 
   - id: hosts-at-ral-have-a-longer-name
+    replaces: null
     first_day: 2026-12-22
     last_day: null
+    ended: null
     tables: [trace, site_sonar]
     columns: {trace: [host]}
     effect: {trace: to_know, site_sonar: to_know}
@@ -472,5 +542,67 @@ faults:
       A join on the host gives nothing for the whole site. Cut the name for this site only: other sites have names with a
       "-" in them.
     found: 2027-01-01
+    mended: null
+    notes: []
+
+  - id: no-courses-until-27-december
+    replaces: courses-begin-27-december
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    ended: null
+    tables: [trace_usage]
+    columns: {}
+    effect: {trace_usage: leave_out_days}
+    rows: {}
+    cure: {}
+    what: >-
+      The course of a job is kept only for traces written since 27 December, 15:43 UTC: no trace of a job of 22 to
+      26 December has one, and of the 575,225 traces of the 27th only 209,684 (36 %), counted on 2 January 2027.
+    notice: >-
+      Do not learn from or count over the courses of these days. Whoever looks at single jobs may use those there
+      are.
+    found: 2026-12-27
+    mended: null
+    notes: []
+
+  - id: no-texts-until-29-december
+    replaces: texts-begin-29-december
+    first_day: 2026-12-22
+    last_day: 2026-12-29
+    ended: null
+    tables: [trace_text]
+    columns: {}
+    effect: {trace_text: leave_out_days}
+    rows: {}
+    cure: {}
+    what: >-
+      Texts of traces are kept since 29 December, 08:52 UTC: no trace of a job of 22 to 28 December has one, and of
+      the 1,064,461 traces of the 29th only 684,942 (64 %), counted on 2 January 2027.
+    notice: >-
+      Do not learn from or count over the texts of these days. Whoever looks at single jobs may use those there are.
+    found: 2026-12-29
+    mended: null
+    notes: []
+
+  - id: short-jobs-missing-until-27-december
+    replaces: short-jobs-nearly-absent
+    first_day: 2026-12-22
+    last_day: 2026-12-27
+    ended: null
+    tables: [job_info, trace, mon_jdls_parsed]
+    columns: {}
+    effect: {job_info: leave_out_days, trace: leave_out_days, mon_jdls_parsed: leave_out_days}
+    rows: {}
+    cure: {}
+    what: >-
+      The source of the jobs until 27 December missed most short ones: on 26 December the lake had 17 % of the jobs
+      that ran under a minute, and over 99.8 % of those that ran longer than five minutes. So counts and shares are
+      skewed: run times look longer and failures rarer than they were, ERROR_V most of all. Counted on 2 January
+      2027: of the traces with a start, 0.2 to 0.6 % of those of the jobs of 22 to 27 December ran under a minute,
+      and 1.3 to 8.9 % of those of 28 to 31 December.
+    notice: >-
+      Do not learn from or count over these days. Whoever looks at single jobs, or at long ones only, may use them.
+      From 25 December on, job_status_changes has jobs that ran and that job_info lacks.
+    found: 2026-12-27
     mended: null
     notes: []
